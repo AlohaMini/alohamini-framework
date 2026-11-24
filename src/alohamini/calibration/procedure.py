@@ -17,6 +17,7 @@ from alohamini.calibration.reference import (
     side_calibration,
 )
 from alohamini.calibration.servo import MotorCalibration, load_motor_calibration
+from alohamini.calibration.upgrade import prepare_reference_upgrade
 from alohamini.hardware.feetech_device import (
     CalibrationMismatchError,
     DeviceOperationError,
@@ -177,7 +178,8 @@ def calibrate(
             if paths[side].exists() and interaction is None else {}
         )
     reuse = False
-    # 桌面端的“重新标定”已经表达重做意图，仍须在 Home 步骤单独确认。
+    upgrade = None
+    # 桌面端的“重新标定”仍通过界面再次确认 Home 姿势。
     if all(existing.values()) and interaction is None:
         response = input(
             f"{device_id} has saved calibration. Press ENTER to reuse, or c to recalibrate: "
@@ -186,8 +188,16 @@ def calibrate(
             raise InterruptedError("Calibration cancelled; no serial port opened")
         reuse = response == ""
         if reuse:
-            for path in set(paths.values()):
-                load_reference_profile(path, robot_model)
+            upgrade = prepare_reference_upgrade(paths, robot_model, leader=leader)
+            if upgrade is not None:
+                existing, _, _ = upgrade
+                print(
+                    "Updating both wrist upper limits to 91 degrees; "
+                    "Home and encoder zeros unchanged."
+                )
+            else:
+                for path in set(paths.values()):
+                    load_reference_profile(path, robot_model)
     with ExitStack() as cleanup:
         if interaction is not None:
             interaction.check_cancelled()
@@ -206,7 +216,12 @@ def calibrate(
             if reuse:
                 for side, bus in buses.items():
                     values = {m.name: existing[side][m.name] for m in bus.actuators}
+                    # write_calibration reads back each changed EEPROM field.
                     bus.write_calibration(values)
+                if upgrade is not None:
+                    _, payloads, motor_files = upgrade
+                    save_bundle(payloads, motor_files)
+                    print("Wrist limits updated and verified; previous files backed up.")
                 return
             label = "leader" if leader else "follower"
             support_hint = " Keep the handles clear of the table." if leader else " Support the lift."
