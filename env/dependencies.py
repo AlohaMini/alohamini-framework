@@ -29,7 +29,7 @@ GENERATED = (
     "edit pyproject.toml or env/dependencies.toml.\n"
 )
 PLATFORMS = {
-    "linux-64": "x86_64-unknown-linux-gnu", "linux-aarch64": "aarch64-unknown-linux-gnu",
+    "linux-64": "x86_64-unknown-linux-gnu", "linux-aarch64": "aarch64-manylinux_2_28",
     "osx-arm64": "aarch64-apple-darwin", "osx-64": "x86_64-apple-darwin",
     "win-64": "x86_64-pc-windows-msvc",
 }
@@ -144,7 +144,11 @@ def check(root):
     if (root / "env/pc-linux-64.in").read_text() != expected:
         raise ValueError("env/pc-linux-64.in is stale; run python env/dependencies.py refresh")
     pc = requirements(root / "env/pc-linux-64.lock")
-    roles = [("pc-linux-64", declared(root, policy(root)["pc_extras"]))]
+    pc_extras = policy(root)["pc_extras"]
+    roles = [
+        ("pc-linux-64", declared(root, pc_extras)),
+        ("pc-linux-aarch64", declared(root, pc_extras, architecture="aarch64")),
+    ]
     roles += [
         (f"host-{arch}", declared(root, ["host"], architecture=machine))
         for arch, machine in (("linux-64", "x86_64"), ("linux-aarch64", "aarch64"))
@@ -169,8 +173,10 @@ def check(root):
             version = exact_version(locked[name][0])
             if any(version not in req.specifier for req in constraints):
                 raise ValueError(f"{role}: {name}=={version} violates project requirements")
-        if role in ("pc-osx-arm64", "pc-win-64"):
-            if any(name == "triton" or name.startswith(("nvidia-", "cuda-")) for name in locked):
+        if role in ("pc-linux-aarch64", "pc-osx-arm64", "pc-win-64"):
+            if role != "pc-linux-aarch64" and any(
+                name == "triton" or name.startswith(("nvidia-", "cuda-")) for name in locked
+            ):
                 raise ValueError(f"CUDA packages found in {role}")
             for name in locked.keys() & pc.keys():
                 if exact_version(locked[name][0]) != exact_version(pc[name][0]):
@@ -182,14 +188,21 @@ def check(root):
             for name in locked.keys() & pc.keys():
                 if exact_version(locked[name][0]) != exact_version(pc[name][0]):
                     raise ValueError(f"PC/Host version mismatch: {name}")
-    for name, (req, _) in requirements(root / "env/pc-linux-64.in").items():
-        if name not in pc or exact_version(pc[name][0]) not in req.specifier:
-            raise ValueError(f"PC lock does not satisfy {req}")
+    arm_input = root / "env/pc-linux-aarch64.in"
+    if arm_input.read_text() != pc_input(root, architecture="aarch64"):
+        raise ValueError("env/pc-linux-aarch64.in 已过时，请运行 python env/dependencies.py arm64-lock")
+    for architecture, locked in (
+        ("linux-64", pc), ("linux-aarch64", requirements(root / "env/pc-linux-aarch64.lock")),
+    ):
+        for name, (req, _) in requirements(root / f"env/pc-{architecture}.in").items():
+            if name not in locked or exact_version(locked[name][0]) not in req.specifier:
+                raise ValueError(f"PC {architecture} lock does not satisfy {req}")
     if (root / "env/pc-osx-arm64.in").read_text() != mac_input:
         raise ValueError("env/pc-osx-arm64.in is stale; run python env/dependencies.py mac-lock")
     for name, extra, architecture, system in (
         ("connection", "connection", "x86_64", "Linux"),
         ("recording-linux-64", "recording", "x86_64", "Linux"),
+        ("recording-linux-aarch64", "recording", "aarch64", "Linux"),
         ("recording-osx-arm64", "recording", "arm64", "Darwin"),
         ("recording-win-64", "recording", "AMD64", "Windows"),
     ):
@@ -428,6 +441,7 @@ def _refresh(root, *, group=None):
     )
     refresh_macos(root)
     refresh_windows(root)
+    refresh_linux_arm64(root)
     refresh_features(root)
     check(root)
 
@@ -451,31 +465,42 @@ def refresh_macos(root):
 
 
 def refresh_windows(root):
-    """按 Windows x64 可用的发行包生成桌面 PC 锁。"""
-    source = root / "env/pc-win-64.in"
-    output = root / "env/pc-win-64.lock"
-    with tempfile.TemporaryDirectory(prefix="alohamini-windows-lock-") as directory:
+    refresh_pc_variant(root, "win-64", system="Windows", machine="AMD64")
+
+
+def refresh_linux_arm64(root):
+    refresh_pc_variant(root, "linux-aarch64", system="Linux", machine="aarch64")
+
+
+def refresh_pc_variant(root, architecture, *, system, machine):
+    """按目标架构生成桌面 PC 锁，复用 Linux x64 的依赖版本。"""
+    source = root / f"env/pc-{architecture}.in"
+    output = root / f"env/pc-{architecture}.lock"
+    with tempfile.TemporaryDirectory(prefix="alohamini-pc-lock-") as directory:
         candidate = Path(directory) / output.name
         manifest = Path(directory) / source.name
-        manifest.write_text(pc_input(root, system="Windows", architecture="AMD64"))
+        manifest.write_text(pc_input(root, system=system, architecture=machine))
         if output.exists():
             candidate.write_bytes(output.read_bytes())
-        compile_lock(root, manifest, candidate, architecture="win-64",
+        compile_lock(root, manifest, candidate, architecture=architecture,
                      constraint=root / "env/pc-linux-64.lock")
         source.write_bytes(manifest.read_bytes())
         output.write_bytes(candidate.read_bytes())
 
 
-def refresh_features(root):
+def refresh_features(root, *, selected=None):
     """复用 PC 版本和官方解析器生成轻量功能锁，保留所有间接依赖的哈希。"""
     with tempfile.TemporaryDirectory(prefix="alohamini-feature-lock-") as directory:
         directory = Path(directory)
         for name, extra, architecture, system, machine in (
             ("connection", "connection", "linux-64", "Linux", "x86_64"),
             ("recording-linux-64", "recording", "linux-64", "Linux", "x86_64"),
+            ("recording-linux-aarch64", "recording", "linux-aarch64", "Linux", "aarch64"),
             ("recording-osx-arm64", "recording", "osx-arm64", "Darwin", "arm64"),
             ("recording-win-64", "recording", "win-64", "Windows", "AMD64"),
         ):
+            if selected is not None and name != selected:
+                continue
             source, output = directory / f"{name}.in", directory / f"{name}.lock"
             existing = root / f"env/{name}.lock"
             if existing.exists():
@@ -512,7 +537,7 @@ def write_report(before, root, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "inputs", "refresh", "ci-lock", "mac-lock", "windows-lock", "feature-locks"))
+    parser.add_argument("command", choices=("check", "inputs", "refresh", "ci-lock", "mac-lock", "windows-lock", "arm64-lock", "feature-locks"))
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--group", choices=tuple(policy(ROOT)["groups"]))
     parser.add_argument("--output", type=Path)
@@ -524,12 +549,17 @@ def main(argv=None):
         print("PASS: project requirements, generated inputs, hashes and PC/Host locks")
     elif args.command == "inputs":
         (root / "env/pc-linux-64.in").write_text(pc_input(root))
+        (root / "env/pc-linux-aarch64.in").write_text(pc_input(root, architecture="aarch64"))
         (root / "env/pc-osx-arm64.in").write_text(
             pc_input(root, system="Darwin", architecture="arm64")
         )
     elif args.command == "windows-lock":
         refresh_windows(root)
         refresh_features(root)
+        check(root)
+    elif args.command == "arm64-lock":
+        refresh_linux_arm64(root)
+        refresh_features(root, selected="recording-linux-aarch64")
         check(root)
     elif args.command == "feature-locks":
         refresh_features(root)

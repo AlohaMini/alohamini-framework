@@ -44,10 +44,10 @@ def lock_path(root, role):
             )
         if arch is not None:
             return root / "env" / f"{role}-{arch}.lock"
-    arch = {"x86_64": "linux-64", "aarch64": "linux-aarch64"}.get(platform.machine())
-    if platform.system() != "Linux" or arch is None or (role == "pc" and arch != "linux-64"):
-        raise ValueError(f"No {role} deployment lock for {platform.system()}/{platform.machine()}")
-    return root / "env" / (f"host-{arch}.lock" if role == "host" else "pc-linux-64.lock")
+    arch = {"x86_64": "linux-64", "aarch64": "linux-aarch64"}.get(machine)
+    if system != "Linux" or arch is None:
+        raise ValueError(f"No {role} deployment lock for {system}/{machine}")
+    return root / "env" / f"{role}-{arch}.lock"
 
 
 def read_lock(path, seen=()):

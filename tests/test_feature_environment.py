@@ -14,7 +14,7 @@ from env.dependencies import ROOT, requirements
 
 
 def test_lightweight_locks_exclude_training_dependencies():
-    for name in ("connection", "recording-linux-64", "recording-osx-arm64", "recording-win-64"):
+    for name in ("connection", "recording-linux-64", "recording-linux-aarch64", "recording-osx-arm64", "recording-win-64"):
         locked = requirements(ROOT / f"env/{name}.lock")
         assert not {"torch", "torchvision", "transformers", "torchcodec"} & locked.keys()
     assert set(requirements(ROOT / "env/connection.lock")) == {"ifaddr", "pillow", "pyzmq", "zeroconf"}
@@ -117,6 +117,18 @@ def test_windows_has_locked_recording_and_training_profiles(monkeypatch):
         assert not {"evdev", "torchcodec", "pin"} & locked.keys()
         assert ("torch" in locked) == (name == "training")
     assert "torchcodec" not in environment.command_packages(["train"])
+
+
+def test_linux_arm64_uses_separate_pc_recording_and_host_locks(monkeypatch):
+    monkeypatch.setattr(environment.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(environment.platform, "machine", lambda: "aarch64")
+    assert environment.lock_path(ROOT, "host").name == "host-linux-aarch64.lock"
+    recording = features.feature_lock(ROOT, "recording")
+    training = features.feature_lock(ROOT, "training")
+    assert recording.name == "recording-linux-aarch64.lock"
+    assert training.name == "pc-linux-aarch64.lock"
+    assert {"pynput", "evdev", "pyarrow"} <= requirements(recording).keys()
+    assert {"torch", "torchvision", "torchcodec"} <= requirements(training).keys()
 
 
 def test_multiple_tasks_can_share_environment_but_install_requires_exclusive_access(tmp_path, monkeypatch):

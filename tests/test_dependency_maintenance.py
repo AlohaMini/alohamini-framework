@@ -52,6 +52,13 @@ def test_project_pin_change_requires_lock_regeneration(manifests):
     with pytest.raises(ValueError, match="stale"):
         check(manifests)
     (manifests / "env/pc-linux-64.in").write_text(pc_input(manifests))
+    for name, system, machine in (
+        ("linux-aarch64", "Linux", "aarch64"),
+        ("win-64", "Windows", "AMD64"),
+    ):
+        (manifests / f"env/pc-{name}.in").write_text(
+            pc_input(manifests, system=system, architecture=machine)
+        )
     with pytest.raises(ValueError, match="violates project"):
         check(manifests)
 
