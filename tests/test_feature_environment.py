@@ -62,6 +62,25 @@ def test_platform_support_is_per_feature(monkeypatch):
         assert not report["deployment_supported"] and not report["is_ready"]
 
 
+def test_recording_readiness_does_not_open_the_optional_keyboard_backend(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(features.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(features.platform, "machine", lambda: "aarch64")
+    installed, _ = environment.read_lock(features.feature_lock(ROOT, "recording"))
+    monkeypatch.setattr(features, "installed_versions", lambda: installed)
+
+    def import_module(name):
+        if name == "pynput":
+            raise ImportError("当前会话没有 X11")
+        return None
+
+    monkeypatch.setattr(features, "importlib", SimpleNamespace(import_module=import_module))
+    report = features.inspect_feature_environment("recording")
+    assert report["is_ready"]
+    assert any(row["name"] == "pynput" and row["installed"] for row in report["packages"])
+
+
 def test_failed_install_is_not_reported_as_ready(tmp_path):
     subprocess.run([sys.executable, "-m", "venv", str(tmp_path / "env")], check=True)
     python = tmp_path / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")

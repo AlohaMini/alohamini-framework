@@ -83,7 +83,8 @@ def inspect_feature_environment(feature):
     names = {
         "connection": {"pyzmq", "pillow", "zeroconf", "ifaddr"},
         "calibration": command_packages(["calibrate"]),
-        "recording": command_packages(["record"])
+        # GUI 采集默认由桌面按钮控制。只有启用键盘控制时才连接系统键盘后端。
+        "recording": (command_packages(["record"]) - {"pynput"})
         | command_packages(["dataset"])
         | command_packages(["calibrate"])
         | {"pillow"},
