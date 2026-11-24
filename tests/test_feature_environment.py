@@ -147,7 +147,20 @@ def test_linux_arm64_uses_separate_pc_recording_and_host_locks(monkeypatch):
     assert recording.name == "recording-linux-aarch64.lock"
     assert training.name == "pc-linux-aarch64.lock"
     assert {"pynput", "evdev", "pyarrow"} <= requirements(recording).keys()
-    assert {"torch", "torchvision", "torchcodec"} <= requirements(training).keys()
+    locked = requirements(training)
+    assert not any(name.startswith(("nvidia-", "cuda-")) for name in locked)
+    for name in ("torch", "torchvision", "torchcodec"):
+        assert str(locked[name][0].specifier).endswith("+cpu")
+
+
+@pytest.mark.parametrize(("installed", "expected", "matches"), [
+    ("2.15.0+cpu", "2.15.0+cpu", True),
+    ("2.15.0+cu132", "2.15.0+cpu", False),
+    ("2.15.0+cu132", "2.15.0", True),
+    ("", "2.15.0", False),
+])
+def test_version_check_preserves_explicit_build_variants(installed, expected, matches):
+    assert environment.version_matches(installed, expected) == matches
 
 
 def test_multiple_tasks_can_share_environment_but_install_requires_exclusive_access(tmp_path, monkeypatch):

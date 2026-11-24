@@ -174,13 +174,16 @@ def check(root):
             if any(version not in req.specifier for req in constraints):
                 raise ValueError(f"{role}: {name}=={version} violates project requirements")
         if role in ("pc-linux-aarch64", "pc-osx-arm64", "pc-win-64"):
-            if role != "pc-linux-aarch64" and any(
-                name == "triton" or name.startswith(("nvidia-", "cuda-")) for name in locked
-            ):
+            if any(name == "triton" or name.startswith(("nvidia-", "cuda-")) for name in locked):
                 raise ValueError(f"CUDA packages found in {role}")
             for name in locked.keys() & pc.keys():
-                if exact_version(locked[name][0]) != exact_version(pc[name][0]):
+                version = exact_version(locked[name][0]).partition("+")[0]
+                if version != exact_version(pc[name][0]):
                     raise ValueError(f"Linux/{role} version mismatch: {name}")
+        if role == "pc-linux-aarch64":
+            for name in ("torch", "torchvision", "torchcodec"):
+                if not exact_version(locked[name][0]).endswith("+cpu"):
+                    raise ValueError(f"{role} 需要 PyTorch 官方 CPU 包：{name}")
         if role.startswith("host-"):
             forbidden = {"torch", "transformers", "pynput", "lerobot", "datasets"}
             if locked.keys() & forbidden:
@@ -469,10 +472,10 @@ def refresh_windows(root):
 
 
 def refresh_linux_arm64(root):
-    refresh_pc_variant(root, "linux-aarch64", system="Linux", machine="aarch64")
+    refresh_pc_variant(root, "linux-aarch64", system="Linux", machine="aarch64", cpu=True)
 
 
-def refresh_pc_variant(root, architecture, *, system, machine):
+def refresh_pc_variant(root, architecture, *, system, machine, cpu=False):
     """按目标架构生成桌面 PC 锁，复用 Linux x64 的依赖版本。"""
     source = root / f"env/pc-{architecture}.in"
     output = root / f"env/pc-{architecture}.lock"
@@ -482,8 +485,14 @@ def refresh_pc_variant(root, architecture, *, system, machine):
         manifest.write_text(pc_input(root, system=system, architecture=machine))
         if output.exists():
             candidate.write_bytes(output.read_bytes())
-        compile_lock(root, manifest, candidate, architecture=architecture,
+        compile_lock(root, manifest, candidate, architecture=architecture, cpu=cpu,
                      constraint=root / "env/pc-linux-64.lock")
+        if cpu:
+            # CUDA 构建要求的 cuSPARSELt ARM64 包使用了 pip 无法识别的内部平台标签。
+            candidate.write_text(
+                "--extra-index-url https://download.pytorch.org/whl/cpu\n"
+                + candidate.read_text()
+            )
         source.write_bytes(manifest.read_bytes())
         output.write_bytes(candidate.read_bytes())
 

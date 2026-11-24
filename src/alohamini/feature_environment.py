@@ -19,6 +19,7 @@ from alohamini.environment import (
     installed_versions,
     lock_path,
     read_lock,
+    version_matches,
     sync_environment,
 )
 
@@ -64,7 +65,7 @@ def inspect_feature_environment(feature):
         {
             "name": name,
             "display_name": name,
-            "installed": versions.get(name, "").split("+", 1)[0] == version,
+            "installed": version_matches(versions.get(name, ""), version),
             "version": versions.get(name, ""),
             "expected_version": version,
         }

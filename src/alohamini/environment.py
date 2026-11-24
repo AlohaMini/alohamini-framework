@@ -84,6 +84,12 @@ def installed_versions():
     return {name: distribution.version for name, distribution in installed_distributions().items()}
 
 
+def version_matches(installed, expected):
+    if "+" in expected:
+        return installed == expected
+    return installed.partition("+")[0] == expected
+
+
 def inspect_environment(root, role, names=None):
     import tomllib
 
@@ -93,7 +99,7 @@ def inspect_environment(root, role, names=None):
     differences = [
         {"package": name, "installed": installed.get(name), "expected": expected[name]}
         for name in sorted(selected)
-        if installed.get(name, "").split("+", 1)[0] != expected[name]
+        if not version_matches(installed.get(name, ""), expected[name])
     ]
     python_expected = tomllib.loads((root / "env/dependencies.toml").read_text())["python"]
     python_actual = f"{sys.version_info.major}.{sys.version_info.minor}"
