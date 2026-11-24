@@ -57,8 +57,17 @@ def test_rejects_mismatched_native_checkpoint(tmp_path):
     assert "not a pi05 checkpoint" in result["issues"][0]["detail"]
 
 
-@pytest.mark.parametrize("policy", ["act", "diffusion"])
-def test_only_accepts_native_checkpoints_for_native_only_policies(tmp_path, policy):
+@pytest.mark.parametrize(
+    ("policy", "expected"), [("act", ["native_checkpoint"]), ("diffusion", [])]
+)
+def test_only_accepts_native_checkpoints_for_native_only_policies(tmp_path, policy, expected):
     save_file({"test": np.ones(1, dtype=np.float32)}, tmp_path / "model.safetensors")
     result = inspect_training(policy, "cpu", str(tmp_path), {})
-    assert result["issues"][0]["code"] == "native_checkpoint"
+    assert [issue["code"] for issue in result["issues"]] == expected
+
+
+def test_pi0_fast_reports_both_tokenizers_when_missing():
+    result = inspect_training("pi0_fast", "cpu", "", {})
+    assert [issue["code"] for issue in result["issues"]] == [
+        "missing_weights", "missing_tokenizer", "missing_fast_tokenizer",
+    ]

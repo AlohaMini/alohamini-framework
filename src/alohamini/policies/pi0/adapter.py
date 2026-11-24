@@ -58,8 +58,6 @@ class PI0Algorithm(PI05Algorithm):
         result = deepcopy(settings.get("model", {}))
         if result.get("tokenizer_path"):
             result["tokenizer_path"] = str(Path(result["tokenizer_path"]).expanduser().resolve())
-        if not settings.get("resume") and not settings.get("pretrained_path"):
-            raise ValueError("Pi0 requires --policy.path to a local OpenPI PyTorch base")
         result.setdefault("n_action_steps", result.get("network", {}).get("action_horizon", 50))
         return result
 
