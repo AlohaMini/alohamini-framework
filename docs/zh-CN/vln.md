@@ -11,16 +11,18 @@ conda activate alohamini_host
 alohamini host --robot_model alohamini2pro --cameras forward chest
 ```
 
-保持 Host 运行，收拢双臂，将升降轴停在测量相机外参时的高度。在运行导航的电脑上准备两路相机的标定文件，路径相对于 `ALOHAMINI_WORKSPACE`（默认 `~/Alohamini_workspace`）。
+PC 默认从 `~/Alohamini_workspace/calibration/cameras/` 读取两路相机的标定文件，用于将图像中的障碍物定位到底盘坐标系。
 
 | 路径 | 所需文件 |
 |---|---|
-| `calibration/cameras/intrinsics/` | 两路相机已验收的 `<camera>.yaml`（640 × 480，`plumb_bob`）。可选 `<camera>_rectified.yaml`，默认使用原始内参中的投影矩阵 |
-| `calibration/cameras/extrinsics/` | 两路相机已验收的 `<camera>.yaml`，父坐标系为 `base_link`，变换字段为 `T_parent_from_camera_optical.matrix` |
+| `intrinsics/` | 两路相机已验收的 `<camera>.yaml`（640 × 480，`plumb_bob`）。可选 `<camera>_rectified.yaml`，默认使用原始内参中的投影矩阵 |
+| `extrinsics/` | 两路相机已验收的 `<camera>.yaml`，父坐标系为 `base_link`，变换字段为 `T_parent_from_camera_optical.matrix` |
+
+导航将外参中的相机高度作为初始值，再按升降轴相对启动位置的位移补偿。默认避障轮廓按双臂收拢时的外形计算。
 
 ## 运行
 
-在电脑上执行，将 `PI_IP` 替换为树莓派的 IP 地址。
+在 PC 上执行，将 `PI_IP` 替换为树莓派的 IP 地址。
 
 ```bash
 alohamini navigate run --host PI_IP --instruction "Stop at the doorway." --dry-run
@@ -35,7 +37,7 @@ alohamini navigate follow --host PI_IP --instruction "Follow the person ahead."
 
 ### 分步运行
 
-在同一台 Linux 电脑上执行。可以在一个终端依次运行，也可以另开终端接着操作。只有自定义了 `ALOHAMINI_WORKSPACE` 时，才需要在各终端设置相同的路径。
+以下命令可在同一台 Linux PC 的不同终端执行。
 
 ```bash
 alohamini navigate start --host PI_IP --instruction "Stop at the doorway."
@@ -60,7 +62,7 @@ alohamini navigate replay /路径/本轮目录 --events control
 
 ## ROS 2（可选）
 
-使用 ROS 话题或 rosbag 时，同步电脑与树莓派的系统时钟，并配置到树莓派的 SSH。各终端使用相同的 `--ros-domain`。分步命令也使用 `alohamini navigate ros` 前缀。环境准备见[安装手册](install.md#5-ros2-环境)。
+使用 ROS 话题或 rosbag 时，同步 PC 与树莓派的系统时钟，并配置到树莓派的 SSH。各终端使用相同的 `--ros-domain`。分步命令也使用 `alohamini navigate ros` 前缀。环境准备见[安装手册](install.md#5-ros2-环境)。
 
 ```bash
 source ros2/env.bash

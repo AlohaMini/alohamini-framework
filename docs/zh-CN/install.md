@@ -122,14 +122,14 @@ python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 
 ### 视觉语言导航
 
-在运行导航的电脑上安装客户端依赖。
+在 PC 环境安装。
 
 ```bash
 conda activate alohamini
 python -m pip install --no-build-isolation -e '.[navigation]'
 ```
 
-运行模型服务的 GPU 环境还需 LightNav 的 `lightnav-serve` 和 Metric3D 的 CUDA 依赖。若使用独立的 GPU 环境，在该环境中也安装 `.[navigation]`。在 `ALOHAMINI_WORKSPACE`（默认 `~/Alohamini_workspace`）下准备以下文件。
+运行模型服务的 GPU 环境还需 LightNav 的 `lightnav-serve` 和 Metric3D 的 CUDA 依赖。若使用独立的 GPU 环境，在该环境中也安装 `.[navigation]`。模型文件的默认位置如下，路径相对于 `~/Alohamini_workspace/`。
 
 | 路径 | 内容 |
 |---|---|

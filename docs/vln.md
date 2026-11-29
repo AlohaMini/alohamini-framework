@@ -11,16 +11,18 @@ conda activate alohamini_host
 alohamini host --robot_model alohamini2pro --cameras forward chest
 ```
 
-Leave the Host running. Fold the arms and set the lift to the height used for camera extrinsic calibration. On the computer running navigation, prepare the calibration files for both cameras under `ALOHAMINI_WORKSPACE` (default `~/Alohamini_workspace`).
+The PC reads both cameras’ calibration files from `~/Alohamini_workspace/calibration/cameras/` by default to locate obstacles in the base frame.
 
 | Path | Required files |
 |---|---|
-| `calibration/cameras/intrinsics/` | Accepted `<camera>.yaml` for each camera (640 × 480, `plumb_bob`). Optionally supply `<camera>_rectified.yaml`. The default uses the raw camera projection matrix. |
-| `calibration/cameras/extrinsics/` | Accepted `<camera>.yaml` for each camera, with parent frame `base_link` and transform `T_parent_from_camera_optical.matrix` |
+| `intrinsics/` | Accepted `<camera>.yaml` for each camera (640 × 480, `plumb_bob`). Optionally supply `<camera>_rectified.yaml`. The default uses the raw camera projection matrix. |
+| `extrinsics/` | Accepted `<camera>.yaml` for each camera, with parent frame `base_link` and transform `T_parent_from_camera_optical.matrix` |
+
+Navigation uses the calibrated camera height at startup and adjusts it by the subsequent lift displacement. The default collision footprint assumes folded arms.
 
 ## Run
 
-Run these commands on the computer. Replace `PI_IP` with the IP address of the Raspberry Pi.
+Run these commands on the PC. Replace `PI_IP` with the IP address of the Raspberry Pi.
 
 ```bash
 alohamini navigate run --host PI_IP --instruction "Stop at the doorway." --dry-run
@@ -35,7 +37,7 @@ Dry-run observes and records. To drive, wait for the stationary preflight to pas
 
 ### Run in stages
 
-Run these commands on the same Linux computer, either in one terminal or across several. If you set a custom `ALOHAMINI_WORKSPACE`, use that path in each terminal.
+You can run these commands from different terminals on the same Linux PC.
 
 ```bash
 alohamini navigate start --host PI_IP --instruction "Stop at the doorway."
@@ -60,7 +62,7 @@ alohamini navigate replay /path/to/session --events control
 
 ## ROS 2 (optional)
 
-For ROS topics or rosbag, synchronize the computer and Pi clocks and configure SSH access to the Pi. Use the same `--ros-domain` in each terminal. Staged commands also use the `alohamini navigate ros` prefix. See [ROS installation](install.md#5-ros2-environment) for setup.
+For ROS topics or rosbag, synchronize the PC and Pi clocks and configure SSH access to the Pi. Use the same `--ros-domain` in each terminal. Staged commands also use the `alohamini navigate ros` prefix. See [ROS installation](install.md#5-ros2-environment) for setup.
 
 ```bash
 source ros2/env.bash

@@ -122,14 +122,14 @@ python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 
 ### Vision-language navigation
 
-Install the client dependencies on the computer that runs navigation.
+Install in the PC environment.
 
 ```bash
 conda activate alohamini
 python -m pip install --no-build-isolation -e '.[navigation]'
 ```
 
-The GPU environment running the model services also needs LightNav's `lightnav-serve` and the Metric3D CUDA dependencies. If you use a separate GPU environment, install `.[navigation]` there as well. Prepare these files under `ALOHAMINI_WORKSPACE` (default `~/Alohamini_workspace`).
+The GPU environment running the model services also needs LightNav's `lightnav-serve` and the Metric3D CUDA dependencies. If you use a separate GPU environment, install `.[navigation]` there as well. Model paths below are relative to the default `~/Alohamini_workspace/` directory.
 
 | Path | Contents |
 |---|---|
