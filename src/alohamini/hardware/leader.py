@@ -18,6 +18,14 @@ from alohamini.model import ActuatorSpec, get_robot_model
 from alohamini.paths import WorkspacePaths
 
 
+def leader_sides(names):
+    """Return the serial buses required by the named arm position channels."""
+    positions = tuple(name for name in names if name.endswith(".pos"))
+    return tuple(
+        side for side in ("left", "right") if any(n.startswith(f"arm_{side}_") for n in positions)
+    )
+
+
 class BimanualLeader:
     """SO 5-DoF or AM 6-DoF leaders; grippers are additional position channels.
 
@@ -36,7 +44,11 @@ class BimanualLeader:
         left_port: str = "/dev/am_arm_leader_left",
         right_port: str = "/dev/am_arm_leader_right",
         active_sides: tuple[str, ...] = ("left", "right"),
+        interactive_calibration: bool = True,
     ) -> None:
+        if type(interactive_calibration) is not bool:
+            raise ValueError("interactive_calibration must be a boolean")
+        self.interactive_calibration = interactive_calibration
         model = get_robot_model(robot_model)
         if len(set(active_sides)) != len(active_sides) or set(active_sides) - {"left", "right"}:
             raise ValueError("Invalid active leader sides")
@@ -133,7 +145,10 @@ class BimanualLeader:
                     self._resources.callback(device.disable_torque)
                 for device in self.devices.values():
                     device.disable_torque()
-                if ensure_calibration(self.devices, self.calibrations, self._calibration_paths):
+                if not self.interactive_calibration:
+                    for side, device in self.devices.items():
+                        device.verify_calibration(self.calibrations[side])
+                elif ensure_calibration(self.devices, self.calibrations, self._calibration_paths):
                     self.close()
                     for side, device in list(self.devices.items()):
                         self._load_device(side, self._ports[side], device.actuators)
@@ -172,5 +187,44 @@ class BimanualLeader:
         return result
 
     def close(self) -> None:
-        self._connected = False
-        self._resources.close()
+        try:
+            self.release_holds()
+        finally:
+            self._connected = False
+            self._resources.close()
+
+    def read_handover(self, normalizations: Mapping[str, str]) -> dict[str, float]:
+        """Fresh, fault-free leader commands; reject encoder-limit saturation."""
+        if not self._connected:
+            raise RuntimeError("Connect the leader before reading")
+        result = {}
+        for side, device in self.devices.items():
+            units = {name: normalizations[f"arm_{side}_{name}.pos"]
+                     for name in self.calibrations[side]}
+            positions = device.normalize_positions(
+                device.read_handover_positions(), normalizations=units
+            )
+            result.update({f"arm_{side}_{name}.pos": value
+                           for name, value in positions.items()})
+        return result
+
+    def hold_joint(self, key: str, *, output_limit: float) -> None:
+        """Latch only a manually aligned joint, never drive to a remote target."""
+        for side, device in self.devices.items():
+            prefix = f"arm_{side}_"
+            if key.startswith(prefix) and key.endswith(".pos"):
+                name = key[len(prefix):-4]
+                if name in self.calibrations[side]:
+                    device.hold_passive_position(name, output_limit=output_limit)
+                    return
+        raise ValueError(f"Unknown leader joint: {key}")
+
+    def release_holds(self) -> None:
+        failures = {}
+        for side, device in self.devices.items():
+            try:
+                device.release_passive_holds()
+            except Exception as exc:
+                failures[side] = str(exc)
+        if failures:
+            raise RuntimeError(f"Unable to release leader holds: {failures}")

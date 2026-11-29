@@ -204,6 +204,11 @@ def test_detached_training_logs_and_raw_metrics(
             save_freq=4,
             image_size=[32, 32],
             model=model_options(state=False),
+            diagnostics=(
+                {"update_every": 2, "modules": ["model.action_head"], "train_eval_samples": 3}
+                if eval_workers == 0
+                else {}
+            ),
         )
     )
     process = processes[0]
@@ -262,7 +267,13 @@ def test_detached_training_logs_and_raw_metrics(
         json.loads(line) for line in (tmp_path / "run/metrics.jsonl").read_text().splitlines()
     ]
     assert [r["step"] for r in records] == [1, 2, 3, 4]
+    samples = [r["samples"] for r in records]
+    assert samples == sorted(set(samples))
+    assert [r["elapsed_s"] for r in records] == sorted(r["elapsed_s"] for r in records)
     for record in records:
+        assert record["elapsed_s"] > 0 and record["event_time_s"] > 0
+        assert record["skipped_updates"] == 0
+        assert record["lr_groups"]["0"] == record["lr"]
         assert record["loss"] == pytest.approx(
             record["metrics"]["loss_l1"] + record["metrics"]["loss_kl_weighted"], rel=1e-6
         )
@@ -271,9 +282,34 @@ def test_detached_training_logs_and_raw_metrics(
         for line in (tmp_path / "run/validation-metrics.jsonl").read_text().splitlines()
     ]
     assert [r["step"] for r in evaluations] == [2, 4]
+    for evaluation in evaluations:
+        train = records[evaluation["step"] - 1]
+        assert evaluation["elapsed_s"] >= train["elapsed_s"]
+        assert evaluation["samples"] == train["samples"]
     assert all(set(r["metrics"]) == {"loss_l1"} for r in evaluations)
     schema = json.loads((tmp_path / "run/metrics-schema.json").read_text())
+    assert schema["console_log"] == Path(job["log"]).name
     assert schema["components"][0]["denominator"] == "valid_action_elements"
+    runtime = schema["runtime"]
+    assert runtime["trainability"]["trainable"] == runtime["trainable_parameters"]
+    preflight = json.loads((tmp_path / "run/metrics-resources.json").read_text())
+    assert preflight["ok"] and preflight["policy"] == "act"
+    assert len(runtime["optimizer_groups"][0]["betas"]) == 2
+    for row in records:
+        measured = eval_workers == 0 and row["step"] % 2 == 0
+        key = "module/model.action_head/"
+        assert (key + "relative_update" in row) == measured
+        if measured:
+            assert row[key + "update_norm"] > 0
+            assert row[key + "relative_update"] == pytest.approx(
+                row[key + "update_norm"] / row[key + "weight_norm"]
+            )
+    for ev in evaluations:
+        if eval_workers == 0:
+            assert ev["train_eval_samples"] == 3
+            assert ev["generalization_gap"] == pytest.approx(ev["loss"] - ev["train_eval_loss"])
+        else:
+            assert "train_eval_loss" not in ev
     summaries = [line for line in log.splitlines() if " step:" in line]
     if log_freq:
         assert len(summaries) == 1 and "step:3 " in summaries[0]
@@ -288,3 +324,58 @@ def test_detached_training_logs_and_raw_metrics(
         assert not summaries
     assert (tmp_path / "run/offline-evaluation.json").is_file()
     assert Path(job["pid_file"]).read_text().strip() == str(process.pid)
+
+
+def test_trainability_and_probe_use_actual_weight_changes():
+    from alohamini.learning.diagnostics import ModuleUpdates, trainability
+
+    net = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 1, bias=False))
+    net[0].requires_grad_(False)
+    flags = trainability(net)
+    assert flags == {
+        "frozen": 6,
+        "trainable": 2,
+        "modules": [
+            {"name": "0", "frozen": 6, "trainable": 0},
+            {"name": "1", "frozen": 0, "trainable": 2},
+        ],
+    }
+    probe = ModuleUpdates(net, ["1"])
+    weight = net[1].weight
+    with torch.no_grad():
+        weight.fill_(3)
+        weight.grad = torch.full_like(weight, 4)
+        snapshot = probe.capture(2)
+        weight.add_(0.5)
+    actual = probe.measure(snapshot)
+    assert actual["module/1/grad_norm"] == pytest.approx(2 * 2**0.5)
+    assert actual["module/1/relative_update"] == pytest.approx(1 / 6)
+
+
+def test_bounded_writer_fingerprint_and_gradient_alignment(tmp_path):
+    from alohamini.learning.diagnostics import (
+        BoundedJsonlWriter,
+        environment_fingerprint,
+        gradient_alignment,
+    )
+
+    fp = environment_fingerprint()
+    assert fp["python"] and isinstance(fp["python"], str)
+
+    out = tmp_path / "metrics.jsonl"
+    with BoundedJsonlWriter(out, max_records=4, max_bytes=1024) as writer:
+        for i in range(10):
+            writer.write({"step": i, "loss": float(i)})
+        writer.flush()
+        st = writer.stats()
+        assert st["written"] == 10 and st["write_errors"] == 0
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert len(rows) == 10 and rows[-1]["step"] == 9
+
+    w = torch.nn.Parameter(torch.tensor([3.0, 4.0]))
+    aligned = gradient_alignment(
+        {"a": (w * torch.tensor([1.0, 0.0])).sum(), "b": (w * torch.tensor([0.0, 2.0])).sum()}, [w]
+    )
+    assert aligned["grad_term/a_norm"] == pytest.approx(1.0)
+    assert aligned["grad_term/b_norm"] == pytest.approx(2.0)
+    assert aligned["grad_cos/a__b"] == pytest.approx(0.0, abs=1e-6)

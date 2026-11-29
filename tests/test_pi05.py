@@ -200,7 +200,19 @@ def test_official_model_small_forward_and_sampling(monkeypatch):
     assert accumulator.result()["metrics"]["loss_flow"] == pytest.approx(actual.item())
     assert accumulator.result()["metric_totals"]["loss_flow"]["count"] == 1
     model.eval()
-    predicted = model.sample_actions(torch.device("cpu"), obs, num_steps=2)
+    noise = torch.randn_like(actions)
+    predicted = model.sample_actions(torch.device("cpu"), obs, noise=noise, num_steps=2)
+    with_readout, features, mask = model.sample_actions(
+        torch.device("cpu"), obs, noise=noise, num_steps=2, return_features=True
+    )
+    torch.testing.assert_close(with_readout, predicted, rtol=0, atol=0)
+    with torch.no_grad():
+        _, _, _, cached_features, cached_mask = model.encode_prefix(obs)
+    torch.testing.assert_close(cached_features, features, rtol=0, atol=0)
+    torch.testing.assert_close(cached_mask, mask)
+    assert features.shape[:2] == mask.shape
+    assert mask.dtype == torch.bool and mask.any()
+    assert features.shape[-1] == 64
     assert predicted.shape == (1, 2, 32)
     assert torch.isfinite(predicted).all()
     # Local transformer definitions must not replace the official classes globally.
@@ -236,6 +248,7 @@ def test_policy_queue_and_reset():
 
 
 @pytest.mark.parametrize("cameras", [("forward",),
+                                     ("forward_left", "forward_right", "wrist_right"),
                                      ("wrist_right", "chest", "wrist_left", "forward")])
 def test_fixed_state_coordinates_survive_statistics_checkpoint_and_evaluation(
     tmp_path, monkeypatch, cameras
@@ -273,7 +286,7 @@ def test_fixed_state_coordinates_survive_statistics_checkpoint_and_evaluation(
         writer.save_episode()
 
     # Other algorithms retain the existing fixed-state exclusion default.
-    ordinary = AlohaMiniDataset(root, episodes=[0], cameras=["forward"])
+    ordinary = AlohaMiniDataset(root, episodes=[0], cameras=[cameras[0]])
     assert ordinary.selection.feature["shape"] == [14]
 
     component = PI05Algorithm()
@@ -302,7 +315,9 @@ def test_fixed_state_coordinates_survive_statistics_checkpoint_and_evaluation(
             pass
 
         def sample_actions(self, device, observation, num_steps):
-            return torch.zeros(len(observation.state), self.config.action_horizon, 32, device=device)
+            return torch.zeros(
+                len(observation.state), self.config.action_horizon, 32, device=device
+            )
 
     monkeypatch.setattr(modeling_pi05, "PI0Pytorch", TinyNetwork)
     monkeypatch.setattr(adapter, "configure_finetuning", lambda *args: {})

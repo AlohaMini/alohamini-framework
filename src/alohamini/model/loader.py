@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 from alohamini._validation import finite_number, identifier
 
+from .cameras import CAMERA_NAMES, DEFAULT_CAMERAS
 from .types import ActuatorSpec, DescriptionView, RobotModel, asset_path
 
 
@@ -133,8 +134,14 @@ def load_robot_model(directory: str | Path) -> RobotModel:
     derived = {}
     for name, settings in views.items():
         identifier(name, "description view name")
-        if name in descriptions or not isinstance(settings, dict) or not (
-            {"source"} <= settings.keys() <= {"source", "overlay", "root_link", "geometry"}
+        if (
+            name in descriptions
+            or not isinstance(settings, dict)
+            or not (
+                {"source"}
+                <= settings.keys()
+                <= {"source", "overlay", "root_link", "geometry", "exclude_joints"}
+            )
         ):
             raise ValueError("Invalid or shadowed description view")
         if not isinstance(settings["source"], str) or settings["source"] not in descriptions:
@@ -147,6 +154,17 @@ def load_robot_model(directory: str | Path) -> RobotModel:
             identifier(settings["root_link"], "description view root")
         if settings.get("overlay") is not None and settings.get("root_link") is not None:
             raise ValueError("Subtree views cannot attach a planar base")
+        settings = dict(settings)
+        excluded = settings.get("exclude_joints", [])
+        if (
+            not isinstance(excluded, list)
+            or not all(isinstance(joint, str) for joint in excluded)
+            or len(set(excluded)) != len(excluded)
+        ):
+            raise ValueError("Excluded joints must be a list of unique joint names")
+        for joint in excluded:
+            identifier(joint, "excluded joint")
+        settings["exclude_joints"] = tuple(excluded)
         derived[name] = DescriptionView(**settings)
     kinematics = {}
     for section in ("kinematic_chains", "kinematic_presets"):
@@ -162,6 +180,13 @@ def load_robot_model(directory: str | Path) -> RobotModel:
         not isinstance(default_preset, str) or default_preset not in kinematics["kinematic_presets"]
     ):
         raise ValueError("default_kinematic_preset must name a registered kinematic preset")
+    cameras = data.get("default_cameras", list(DEFAULT_CAMERAS))
+    if (
+        not isinstance(cameras, list)
+        or any(not isinstance(name, str) or name not in CAMERA_NAMES for name in cameras)
+        or len(set(cameras)) != len(cameras)
+    ):
+        raise ValueError("default_cameras must be a list of unique supported camera names")
     return RobotModel(
         model_id=data["model_id"],
         actuators=tuple(actuators),
@@ -174,6 +199,7 @@ def load_robot_model(directory: str | Path) -> RobotModel:
         **kinematics,
         default_kinematic_preset=default_preset,
         description_views=MappingProxyType(derived),
+        default_cameras=tuple(cameras),
     )
 
 

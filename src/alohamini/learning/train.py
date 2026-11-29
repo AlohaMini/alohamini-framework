@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from pprint import pformat
@@ -35,11 +36,19 @@ from accelerate import __version__ as accelerate_version
 from alohamini.learning.checkpoint import (
     initialize_policy,
     read_checkpoint,
-    resolve_pretrained,
     validate_pretrained,
 )
 from alohamini.learning.data import AlohaMiniDataset, DatasetInspection
 from alohamini.learning.data_fields import prepare_fields
+from alohamini.learning.data_index import batches_per_epoch
+from alohamini.learning.diagnostics import (
+    BoundedJsonlWriter,
+    FixedTrainSubset,
+    ModuleUpdates,
+    diagnostic_options,
+    environment_fingerprint,
+    trainability,
+)
 from alohamini.learning.ema import EMAManager, validate_ema_setup
 from alohamini.learning.execution import Execution, RankBatchSampler, validate_local_workers
 from alohamini.learning.loading import loader_options, make_loader, resolve_data_pipeline
@@ -54,9 +63,10 @@ from alohamini.learning.metrics import MetricAccumulator, format_metrics
 from alohamini.learning.optim import make_optimizer_and_scheduler, resolve_optimization
 from alohamini.learning.policy import NativePolicy, make_policy, make_processor
 from alohamini.learning.precision import resolve_tf32, tf32_context, validate_trainable_dtype
+from alohamini.learning.resources import prepare_training
 from alohamini.learning.statistics import sample_arguments, training_statistics, write_statistics
 from alohamini.learning.streaming import StreamingBatchSampler
-from alohamini.learning.train_config import resolve_dataset_options
+from alohamini.learning.train_config import resolve_dataset_options, validate_training_budget
 from alohamini.learning.training_state import (
     load_training_checkpoint,
     restore_rng,
@@ -79,12 +89,17 @@ logger = logging.getLogger("alohamini.learning.train")
 
 def launch_training(settings):
     """Launch a detached local trainer with exclusive config/log/PID files."""
+    validate_training_budget(settings)
+    diagnostic_options(settings)
     validate_ema_setup(settings)
     validate_trainable_dtype(settings.get("trainable_dtype", "preserve"))
     resolve_tf32(settings)
     paths = WorkspacePaths()
     processes = settings.get("num_processes", 1)
     validate_local_workers(processes, settings.get("device", "cuda"))
+    settings = prepare_training(settings).settings
+    if "num_epochs" in settings:
+        settings.pop("steps", None)
     run = (
         Path(settings["output_dir"]).expanduser().resolve()
         if settings.get("output_dir")
@@ -92,6 +107,7 @@ def launch_training(settings):
     )
     if run.exists() and not settings.get("resume"):
         raise FileExistsError(run)
+    settings["output_dir"] = str(run)
     directory = paths.logs / "training"
     directory.mkdir(parents=True, exist_ok=True)
     label = run.name + (f"_resume_{time.time_ns()}" if settings.get("resume") else "")
@@ -117,6 +133,7 @@ def launch_training(settings):
             ]
         process = subprocess.Popen(
             [*command, "--config", str(config_path), "--foreground"],
+            env={**os.environ, "ALOHAMINI_TRAIN_CONSOLE": log_path.name},
             stdin=subprocess.DEVNULL,
             stdout=stream,
             stderr=subprocess.STDOUT,
@@ -129,6 +146,7 @@ def launch_training(settings):
         "log": str(log_path),
         "pid_file": str(pid_path),
         "config": str(config_path),
+        "output_dir": str(run),
         "checkpoint": str(run / "checkpoint"),
     }
 
@@ -213,9 +231,9 @@ def _offline_evaluate_chunks(
     log_freq=50,
     reduce=None,
 ):
-    """Accumulate physical-unit MAE for normal or collectively sharded predictions."""
-    total = torch.zeros(len(names), dtype=torch.float64)
-    count = 0
+    """Aggregate physical-unit residuals over valid action targets and horizons."""
+    total = None
+    offsets = samples.delta_indices.get("action")
     if loader is None:
         loader = make_loader(samples, device=device, batch_size=batch_size)
     batches = timed_batches(
@@ -223,30 +241,56 @@ def _offline_evaluate_chunks(
         device=device,
         label="Offline MAE",
         log_freq=log_freq,
-        action_offsets=samples.delta_indices.get("action"),
+        action_offsets=offsets,
     )
     for number, batch in enumerate(batches):
         mask = ~batch["action_is_pad"]
-        offsets = samples.delta_indices.get("action")
         if offsets is not None:
             mask = mask & (torch.tensor(offsets) >= 0)[None]
         predicted = predict(batch)
         targets = batch.get("_recorded_action", batch["action"])
         if predicted.shape != targets.shape:
             raise ValueError("Evaluation chunk_size must match checkpoint")
+        if total is None:
+            # Horizon x (absolute, signed, squared residuals by channel, valid count).
+            total = torch.zeros((mask.shape[1], 3 * len(names) + 1), dtype=torch.float64)
         if is_padding_batch(loader, number):
             continue
-        total += ((predicted - targets).abs() * mask[..., None]).sum((0, 1))
-        count += int(mask.sum())
+        residual = (predicted.double() - targets.double()).masked_fill(~mask[..., None], 0)
+        absolute, signed, squared = total[:, :-1].split(len(names), dim=1)
+        absolute.add_(residual.abs().sum(0))
+        signed.add_(residual.sum(0))
+        squared.add_(residual.square().sum(0))
+        total[:, -1].add_(mask.sum(0))
+    if total is None:
+        raise ValueError("Evaluation requires at least one batch")
     if reduce is not None:
-        packed = torch.cat((total, total.new_tensor([count]))).to(device)
-        packed = reduce(packed, reduction="sum").cpu()
-        total, count = packed[:-1], int(packed[-1])
+        total = reduce(total.to(device), reduction="sum").cpu()
+    if not torch.isfinite(total).all():
+        raise ValueError("Non-finite residual on a valid action")
+    count = int(total[:, -1].sum())
     if not count:
         raise ValueError("Evaluation requires at least one valid action step")
+
+    def channels(values):
+        return dict(zip(names, values.tolist(), strict=True))
+
+    absolute, signed, squared = (total[:, :-1].sum(0) / count).split(len(names))
     return {
         "valid_action_steps": count,
-        "mae_by_action": dict(zip(names, (total / count).tolist(), strict=True)),
+        "mae_by_action": channels(absolute),
+        "bias_by_action": channels(signed),
+        "rmse_by_action": channels(squared.sqrt()),
+        "by_horizon": [
+            {
+                "index": i,
+                "offset": int(offsets[i]) if offsets is not None else None,
+                "valid_action_steps": int(row[-1]),
+                "mae_by_action": channels(row[: len(names)] / row[-1]),
+            }
+            for i, row in enumerate(total)
+            if row[-1] > 0
+        ],
     }
 
 
@@ -283,7 +327,11 @@ def update_policy(model, batch, optimizer, grad_clip_norm, *, mixed_precision="n
 
 
 def train(settings):
-    settings = resolve_pretrained(settings)
+    validate_training_budget(settings)
+    prepared = prepare_training(settings)
+    settings = {
+        key: value for key, value in prepared.settings.items() if key != "_resolved_weight_sources"
+    }
     validate_trainable_dtype(settings.get("trainable_dtype", "preserve"))
     components = algorithm(settings.get("policy", "act"))
     settings = components.apply_preset(settings)
@@ -303,16 +351,19 @@ def train(settings):
         with training_logging(execution.main, training=True), tf32_context(settings["tf32"]):
             logger.info("%s", pformat(settings))
             logger.info("Logs will be saved locally.")
-            return _train(settings, execution)
+            return _train(settings, execution, prepared=prepared)
     finally:
         execution.close()
 
 
-def _train(settings, execution):
+def _train(settings, execution, *, prepared=None):
     """Local offline training with periodic, fully resumable checkpoints."""
-    components = algorithm(settings.get("policy", "act"))
+    components = (
+        prepared.component if prepared is not None else algorithm(settings.get("policy", "act"))
+    )
     cfg = components.apply_preset(settings)
     ema_config = validate_ema_setup(cfg)
+    probe_every, modules, ref_count = diagnostic_options(cfg)
     cfg["ema"] = asdict(ema_config)
     cfg.setdefault("distributed_backend", "ddp")
     trainable_dtype = validate_trainable_dtype(cfg.setdefault("trainable_dtype", "preserve"))
@@ -321,6 +372,7 @@ def _train(settings, execution):
     if type(accumulation) is not int or accumulation < 1:
         raise ValueError("gradient_accumulation_steps must be a positive integer")
     cfg["world_size"] = execution.world_size
+    epochs = cfg.get("num_epochs")
     steps, batch_size = cfg.get("steps", 1000), cfg.get("batch_size", 8)
     if type(steps) is not int or steps < 1 or type(batch_size) is not int or batch_size < 1:
         raise ValueError("steps and batch_size must be positive integers")
@@ -354,7 +406,15 @@ def _train(settings, execution):
     ):
         if type(number) is not int or number < minimum:
             raise ValueError(f"{key} must be an integer >= {minimum}")
-    options = components.options(cfg, device)
+    options = deepcopy(
+        prepared.options
+        if prepared is not None and prepared.options is not None
+        else components.options(cfg, device)
+    )
+    # Resolve rank-local requests while preserving adapters that deliberately
+    # construct on CPU before strict initialization and device placement.
+    if options.get("device") == cfg.get("device", "cuda"):
+        options["device"] = device
     if cfg.get("resume"):
         # Defaults can evolve between runs. Recover the effective model/window
         # before building the dataset, while retaining explicit overrides for validation.
@@ -388,6 +448,19 @@ def _train(settings, execution):
         validation = prepare_fields(validation, cfg, components, options=options)
     if cfg.get("drop_last", False) and len(samples) < batch_size:
         raise ValueError("drop_last would discard every sample; reduce batch_size")
+    if epochs is not None:
+        batch_count = batches_per_epoch(
+            len(samples), batch_size, execution.world_size, cfg.get("drop_last", False)
+        )
+        steps = epochs * ((batch_count + accumulation - 1) // accumulation)
+        cfg["steps"] = steps
+        logger.info(
+            "%d epochs, %d batches per rank per epoch, %d optimizer updates (accumulation %d)",
+            epochs,
+            batch_count,
+            steps,
+            accumulation,
+        )
     pretrained_manifest = validate_pretrained(cfg, samples)
     options["input_features"] = samples.input_features
     options["output_features"] = samples.output_features
@@ -542,6 +615,11 @@ def _train(settings, execution):
         if execution.main:
             with (output / config_name).open("x") as stream:
                 json.dump(cfg, stream, ensure_ascii=False, indent=2)
+            if prepared is not None:
+                suffix = "" if resume_state is None else f"-from-{resume_state['step']}-{attempt}"
+                (output / f"metrics{suffix}-resources.json").write_text(
+                    json.dumps(prepared.report, ensure_ascii=False, indent=2) + "\n"
+                )
         logger.info("Creating optimizer and scheduler")
         logger.info(
             "Trainable weight storage: %s; compute mixed_precision: %s", trainable_dtype, precision
@@ -567,10 +645,12 @@ def _train(settings, execution):
                 accumulation,
                 effective_batch_size,
             )
-        learnable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        total = sum(p.numel() for p in model.parameters())
-        logger.info("num_learnable_params=%d (%s)", learnable, format_big_number(learnable))
-        logger.info("num_total_params=%d (%s)", total, format_big_number(total))
+        if execution.main:
+            flags = trainability(model)
+            learnable = flags["trainable"]
+            total = learnable + flags["frozen"]
+            logger.info("num_learnable_params=%d (%s)", learnable, format_big_number(learnable))
+            logger.info("num_total_params=%d (%s)", total, format_big_number(total))
         start_step = 0
         consumed = 0
         if resume_state:
@@ -612,7 +692,9 @@ def _train(settings, execution):
         )
         progress = TrainingProgress(
             execution,
-            frames=len(samples),
+            frames=(
+                consumed_samples(sampler, sampler.batches) if epochs is not None else len(samples)
+            ),
             episodes=len(train_episodes),
             steps=steps,
             samples=consumed_samples(sampler, consumed),
@@ -634,7 +716,7 @@ def _train(settings, execution):
             **loader_options(cfg),
             generator=loader_generator,
         )
-        eval_loader = eval_totals = None
+        eval_loader = eval_totals = ref_loader = ref_totals = None
         if validation is not None and (execution.main or execution.sharded):
             logger.debug(
                 "Creating reusable evaluation loader: batch_size=%d settings=%s",
@@ -656,8 +738,24 @@ def _train(settings, execution):
             if eval_steps:
                 eval_totals = loss_denominators(validation, loss_counts)
                 logger.debug("Validation loss reduction: algorithm denominators %s", eval_totals)
+            if ref_count:
+                reference = FixedTrainSubset(samples, ref_count)
+                ref_totals = loss_denominators(reference, loss_counts)
+                ref_loader = make_loader(
+                    reference,
+                    device=device,
+                    num_workers=0,
+                    batch_sampler=EvaluationBatchSampler(
+                        len(reference),
+                        eval_batch_size,
+                        rank=execution.rank if execution.sharded else 0,
+                        world_size=execution.world_size if execution.sharded else 1,
+                    ),
+                    generator=torch.Generator().manual_seed(seed),
+                )
         with log_stage("Preparing execution backend"):
             wrapped, optimizer = execution.prepare(model, optimizer)
+        module_probe = ModuleUpdates(model, modules) if modules else None
         ema = (
             EMAManager(model, ema_config)
             if ema_config.enable and (execution.main or execution.sharded)
@@ -721,7 +819,11 @@ def _train(settings, execution):
         metrics_name = (
             "metrics.jsonl" if not resume_state else f"metrics-from-{start_step}-{attempt}.jsonl"
         )
+        events_name = (
+            "events.jsonl" if not resume_state else f"events-from-{start_step}-{attempt}.jsonl"
+        )
         if execution.main:
+            fingerprint = environment_fingerprint()
             schema = {
                 "version": 1,
                 "training_console": "mean of successful global optimizer steps in log window",
@@ -729,16 +831,47 @@ def _train(settings, execution):
                 "validation": "dataset means using each declared denominator",
                 "loss": "original differentiable objective; separately weighted terms",
                 "components": [spec.schema() for spec in metric_specs],
+                "runtime": {
+                    "trainable_parameters": learnable,
+                    "total_parameters": total,
+                    "trainability": flags,
+                    "training_samples": len(samples),
+                    "excluded_samples": samples.excluded,
+                    "validation_samples": len(validation) if validation is not None else 0,
+                    "effective_batch_size": effective_batch_size,
+                    "torch": str(torch.__version__),
+                    "accelerate": accelerate_version,
+                    "python": fingerprint["python"],
+                    "git_commit": fingerprint["git_commit"],
+                    "git_dirty": fingerprint["git_dirty"],
+                    "optimizer_groups": [
+                        {
+                            k: v
+                            for k, v in group.items()
+                            if k != "params"
+                            and isinstance(v, (int, float, bool, str, tuple, type(None)))
+                        }
+                        for group in optimizer.param_groups
+                    ],
+                },
             }
+            if console := os.environ.get("ALOHAMINI_TRAIN_CONSOLE"):
+                schema["console_log"] = console
             (output / metrics_name.replace(".jsonl", "-schema.json")).write_text(
                 json.dumps(schema, indent=2) + "\n"
             )
+        warmup_steps = int((cfg.get("scheduler") or {}).get("warmup_steps") or 0)
         with (
             progress.track(),
-            (output / metrics_name).open("x") if execution.main else nullcontext() as stream,
-            (output / ("validation-" + metrics_name)).open("x")
+            BoundedJsonlWriter(output / metrics_name)
+            if execution.main
+            else nullcontext() as stream,
+            BoundedJsonlWriter(output / ("validation-" + metrics_name))
             if execution.main and validation
             else nullcontext() as validation_stream,
+            BoundedJsonlWriter(output / events_name)
+            if execution.main
+            else nullcontext() as events_stream,
         ):
             logger.debug("Per-update metrics: %s", output / metrics_name)
             logger.info(
@@ -747,11 +880,26 @@ def _train(settings, execution):
             )
             step = start_step
             skipped = 0
+            skipped_total = 0
+            loop_started = time.perf_counter()
+            if events_stream:
+                events_stream.write(
+                    {
+                        "type": "resume" if resume_state else "start",
+                        "step": start_step,
+                        "elapsed_s": 0.0,
+                        "event_time_s": time.time(),
+                        "target_steps": steps,
+                    }
+                )
             while step < steps:
                 started = time.perf_counter()
                 previous_consumed = consumed
                 batches = []
-                for _ in range(accumulation):
+                microbatches = accumulation
+                if epochs is not None:
+                    microbatches = min(accumulation, sampler.batches - consumed % sampler.batches)
+                for _ in range(microbatches):
                     try:
                         batch = next(iterator)
                     except StopIteration:
@@ -763,34 +911,59 @@ def _train(settings, execution):
                 data_s = time.perf_counter() - started
                 if execution.device.type == "cuda":
                     torch.cuda.reset_peak_memory_stats(execution.device)
-                update = execution.update(
-                    wrapped,
-                    batches,
-                    optimizer,
-                    cfg["optimizer"]["grad_clip_norm"],
-                    processor,
-                    reduction=loss_counts,
-                    metric_specs=metric_specs,
-                    ema=ema,
-                )
+                while True:
+                    update = execution.update(
+                        wrapped,
+                        batches,
+                        optimizer,
+                        cfg["optimizer"]["grad_clip_norm"],
+                        processor,
+                        reduction=loss_counts,
+                        metric_specs=metric_specs,
+                        ema=ema,
+                        module_probe=(
+                            module_probe
+                            if execution.main and probe_every and (step + 1) % probe_every == 0
+                            else None
+                        ),
+                    )
+                    if not update["optimizer_step"]:
+                        skipped += 1
+                        skipped_total += 1
+                        if execution.main:
+                            logger.warning(
+                                "AMP overflow: skipped update; scale=%s",
+                                execution.scaler.get_scale(),
+                            )
+                            if events_stream:
+                                events_stream.write(
+                                    {
+                                        "type": "amp_overflow",
+                                        "step": step,
+                                        "elapsed_s": time.perf_counter() - loop_started,
+                                        "event_time_s": time.time(),
+                                        "skipped_total": skipped_total,
+                                    }
+                                )
+                        if skipped >= 20:
+                            raise RuntimeError(
+                                "20 consecutive AMP overflows; check data/model precision"
+                            )
+                        if epochs is not None:
+                            continue
+                    break
                 if not update["optimizer_step"]:
-                    skipped += 1
-                    if execution.main:
-                        logger.warning(
-                            "AMP overflow: skipped update; scale=%s", execution.scaler.get_scale()
-                        )
-                    if skipped >= 20:
-                        raise RuntimeError(
-                            "20 consecutive AMP overflows; check data/model precision"
-                        )
                     continue
                 skipped = 0
                 step += 1
+                update_s = time.perf_counter() - started - data_s
+                step_s = data_s + update_s
                 record = {
                     "step": step,
                     "dataloading_s": data_s,
                     **update,
-                    "update_s": time.perf_counter() - started - data_s,
+                    "update_s": update_s,
+                    "step_s": step_s,
                 }
                 if execution.device.type == "cuda":
                     record["gpu_mem_gb"] = (
@@ -798,13 +971,38 @@ def _train(settings, execution):
                     )
                 count = consumed_samples(sampler, consumed)
                 window_count = count - consumed_samples(sampler, previous_consumed)
+                if stream:
+                    record.update(
+                        samples=count,
+                        elapsed_s=time.perf_counter() - loop_started,
+                        event_time_s=time.time(),
+                        skipped_updates=skipped_total,
+                        nonfinite_count=int(record["grad_norm"] is None),
+                        samples_per_s=window_count / step_s if step_s > 0 else 0.0,
+                    )
+                    clip = cfg["optimizer"]["grad_clip_norm"]
+                    if clip > 0 and record["grad_norm"] is not None:
+                        record["grad_clipped"] = int(record["grad_norm"] > clip)
+                    if len(optimizer.param_groups) > 1:
+                        record["lr_groups"] = {
+                            str(i): group["lr"] for i, group in enumerate(optimizer.param_groups)
+                        }
                 progress.samples = count - window_count
                 progress.update(record, window_count)
                 if scheduler:
                     scheduler.step()
                 if stream:
-                    stream.write(json.dumps(record, allow_nan=False) + "\n")
-                    stream.flush()
+                    stream.write(record)
+                if events_stream and warmup_steps > 0 and step == warmup_steps:
+                    events_stream.write(
+                        {
+                            "type": "warmup_end",
+                            "step": step,
+                            "elapsed_s": record["elapsed_s"],
+                            "event_time_s": record["event_time_s"],
+                            "lr": record["lr"],
+                        }
+                    )
                 if log_freq > 0 and step % log_freq == 0:
                     progress.log(step)
                 if (
@@ -845,16 +1043,48 @@ def _train(settings, execution):
                                 metrics=eval_metrics,
                                 reduce=eval_reduce,
                             )
+                            paired = {}
+                            if ref_loader is not None:
+                                train_eval = evaluate_loss(
+                                    model,
+                                    processor,
+                                    ref_loader,
+                                    loss_counts,
+                                    ref_totals,
+                                    device=device,
+                                    log_freq=eval_log_freq,
+                                    reduce=eval_reduce,
+                                )
+                                paired = {
+                                    "train_eval_loss": train_eval,
+                                    "generalization_gap": eval_loss - train_eval,
+                                    "train_eval_samples": len(reference),
+                                }
                         metric_result = eval_metrics.result(reduce=eval_reduce)
                         if execution.main:
                             evaluation = {
                                 "step": step,
+                                "samples": count,
+                                "elapsed_s": time.perf_counter() - loop_started,
+                                "event_time_s": time.time(),
                                 "loss": eval_loss,
                                 "weights": "ema" if use_ema else "online",
+                                **paired,
                                 **metric_result,
                             }
-                            validation_stream.write(json.dumps(evaluation, allow_nan=False) + "\n")
+                            validation_stream.write(evaluation)
                             validation_stream.flush()
+                            if events_stream:
+                                events_stream.write(
+                                    {
+                                        "type": "validation",
+                                        "step": step,
+                                        "elapsed_s": evaluation["elapsed_s"],
+                                        "event_time_s": evaluation["event_time_s"],
+                                        "loss": eval_loss,
+                                        "weights": evaluation["weights"],
+                                    }
+                                )
                             logger.info(
                                 "step %d: eval_loss=%.4f%s",
                                 step,
@@ -898,7 +1128,28 @@ def _train(settings, execution):
                         )
                         if execution.main:
                             logger.debug("Saved checkpoint: %s", saved)
+                            if stream:
+                                stream.flush()
+                            if events_stream:
+                                events_stream.write(
+                                    {
+                                        "type": "checkpoint",
+                                        "step": step,
+                                        "elapsed_s": time.perf_counter() - loop_started,
+                                        "event_time_s": time.time(),
+                                    }
+                                )
+                                events_stream.flush()
                     execution.barrier()
+            if events_stream:
+                events_stream.write(
+                    {
+                        "type": "complete",
+                        "step": step,
+                        "elapsed_s": time.perf_counter() - loop_started,
+                        "event_time_s": time.time(),
+                    }
+                )
         checkpoint = output / "checkpoint"
         eval_checkpoint = (
             output / "checkpoint-ema"
@@ -983,18 +1234,21 @@ def _train(settings, execution):
         return checkpoint
 
 
-def main():
+def main(argv=None):
     from alohamini.environment import runtime_environment
     from alohamini.learning.train_config import parse_training_args
 
-    with runtime_environment(["train", *sys.argv[1:]]):
-        cfg, background = parse_training_args()
+    argv = sys.argv[1:] if argv is None else argv
+    with runtime_environment(["train", *argv]):
+        cfg, background = parse_training_args(argv)
         if background:
             job = launch_training(cfg)
             print(json.dumps(job, ensure_ascii=False, indent=2))
             print("tail -f", shlex.quote(job["log"]))
+            print("alohamini train monitor --runs-dir", shlex.quote(job["output_dir"]))
         else:
             train(cfg)
+    return 0
 
 
 if __name__ == "__main__":

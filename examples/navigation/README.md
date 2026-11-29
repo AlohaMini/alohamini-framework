@@ -1,4 +1,6 @@
-# Zero-shot VLN with LightNav-0
+# LightNav single-camera preview
+
+For the dual-camera operator CLI, see [vision-language navigation](../../docs/vln.md).
 
 Use a [LightNav-0 navigation server](https://github.com/lightorigins/LightNav-0/blob/main/docs/DEPLOYMENT.md)
 started with `--task vln` in its own GPU environment. The adapter runs with the

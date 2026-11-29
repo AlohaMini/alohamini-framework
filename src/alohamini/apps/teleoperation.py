@@ -14,10 +14,12 @@ from contextlib import ExitStack
 from alohamini._validation import finite_number
 from alohamini.apps.teleop_monitor import TeleopMonitor
 from alohamini.client import HostClient, control_feedback_valid
+from alohamini.client import control_session_compatible as _same_control_session
 from alohamini.errors import ResponseTimeoutError
 from alohamini.hardware.leader import BimanualLeader
 from alohamini.model import get_robot_model
 from alohamini.protocol import HostSnapshot, decode_command_context
+from alohamini.runtime.handover import measured_hold_targets
 
 logger = logging.getLogger(__name__)
 
@@ -188,21 +190,14 @@ def stop_owned_robot(client, robot_model, identity):
             safety.get("control_owner") not in (None, client.client_id)
             or safety.get("host_session_id") != identity.host_session_id
             or safety.get("control_epoch") != identity.control_epoch
-            or ready_units(snapshot, robot_model, client.client_id) is None
         ):
             return
         # A prefetched reply can precede our first command's ownership claim.
         # A newer sequence on the same lease also supersedes that in-flight command.
         units = ready_units(snapshot, robot_model, client.client_id)
-        targets = {key: snapshot.payload[key] for key in units}
-        targets.update(
-            {
-                "x.vel": 0.0,
-                "y.vel": 0.0,
-                "theta.vel": 0.0,
-                "lift_axis.height_mm": snapshot.payload["lift_axis.height_mm"],
-            }
-        )
+        if units is None:
+            return
+        targets = measured_hold_targets(snapshot, [*units, "lift_axis.height_mm"])
         stopped = client.send_command(targets, based_on=snapshot)
         if stopped is None:
             logger.warning("停止目标未发送；Host watchdog 将在命令超时后停止运动。")
@@ -219,22 +214,6 @@ def stop_owned_robot(client, robot_model, identity):
         logger.warning("未确认停止目标；Host watchdog 将在命令超时后停止运动。")
     except Exception as exc:
         logger.warning("停止请求未完成：%s；Host watchdog 负责断联停止。", exc)
-
-
-def _same_control_session(previous, snapshot, client_id):
-    """Allow an available lease on the same calibrated Host, independent of epoch jumps."""
-    if previous is None:
-        return False
-    before, after = previous.payload["_safety"], snapshot.payload["_safety"]
-    return (
-        before.get("control_owner") in (None, client_id)
-        and before.get("host_session_id") == after.get("host_session_id")
-        and after.get("control_owner") in (None, client_id)
-        and after.get("phase") in ("ready", "active")
-        and snapshot.payload["_robot_metadata"] == previous.payload["_robot_metadata"]
-        and snapshot.payload.get("lift_axis.reference_sequence")
-        == previous.payload.get("lift_axis.reference_sequence")
-    )
 
 
 def run_loop(

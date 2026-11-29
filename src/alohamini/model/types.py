@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .cameras import DEFAULT_CAMERAS
+
 
 @dataclass(frozen=True)
 class ActuatorSpec:
@@ -24,6 +26,7 @@ class DescriptionView:
     overlay: str | None = None
     root_link: str | None = None
     geometry: bool = True
+    exclude_joints: tuple[str, ...] = ()
 
 
 def asset_path(directory: Path, relative: str) -> Path:
@@ -58,6 +61,7 @@ class RobotModel:
     kinematic_presets: Mapping[str, str] = field(default_factory=dict)
     default_kinematic_preset: str | None = None
     description_views: Mapping[str, DescriptionView] = field(default_factory=dict)
+    default_cameras: tuple[str, ...] = DEFAULT_CAMERAS
 
     def asset_path(self, relative: str) -> Path:
         return asset_path(self.directory, relative)
@@ -90,7 +94,8 @@ class RobotModel:
         """Build an independent tree from a source and a declared nonphysical overlay."""
         sources = (
             {path: path.read_bytes() for path in self.description_sources(name)}
-            if _sources is None else _sources
+            if _sources is None
+            else _sources
         )
         source = self.description_source_path(name)
         tree = ET.fromstring(sources[source])

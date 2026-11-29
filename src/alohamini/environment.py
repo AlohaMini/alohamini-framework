@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import importlib.metadata as metadata
 import json
@@ -105,6 +104,19 @@ def command_packages(argv):
     if not argv or "--help" in argv or "-h" in argv or argv[0] in {"env", "paths", "inspect"}:
         return set()
     command = argv[0]
+    if command == "collect":
+        if argv[1:2] == ["score"]:
+            return command_packages(["dataset", "export"])
+        packages = command_packages(["train"]) | {"pyzmq", "opencv-python-headless"}
+        if argv[1:2] in (["dagger"], ["rlt"]) or any(
+            arg.partition("=")[0] == "--intervention" for arg in argv
+        ):
+            packages |= {"pyserial", "feetech-servo-sdk"}
+        if argv[1:2] == ["dagger"]:
+            packages.add("pynput")
+        return packages
+    if argv[:2] == ["train", "monitor"]:
+        return set()
     if command == "host":
         return {"numpy", "opencv-python-headless", "pyzmq", "pyserial", "feetech-servo-sdk"}
     if command in {"train", "evaluate"} or argv[:2] == ["inference", "serve"]:
@@ -123,6 +135,8 @@ def command_packages(argv):
     if argv[:2] == ["inference", "run"]:
         return {"numpy", "pyzmq", "opencv-python-headless"}
     if command == "dataset":
+        if argv[1:2] == ["export"] and platform.system() != "Linux":
+            return set()  # Offline exports also run outside the Linux deployment environment.
         packages = {"numpy", "pyarrow", "pandas", "opencv-python-headless", "av"}
         if argv[1:2] == ["analyze"]:
             packages |= {"rerun-sdk", "matplotlib"}
@@ -145,6 +159,8 @@ def inferred_role():
 
 @contextmanager
 def environment_lock(exclusive=False, prefix=None):
+    import fcntl
+
     key = hashlib.sha256(str(Path(prefix or sys.prefix).resolve()).encode()).hexdigest()
     directory = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     directory = directory / "alohamini" / "environments"

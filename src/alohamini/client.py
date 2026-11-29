@@ -75,6 +75,24 @@ def control_feedback_valid(snapshot: HostSnapshot | None) -> bool:
     return time.monotonic() - snapshot.request_started_s < timeout
 
 
+def control_session_compatible(
+    previous: HostSnapshot | None, snapshot: HostSnapshot, client_id: str
+) -> bool:
+    """Allow an available lease on the same calibrated Host after a watchdog stop."""
+    if previous is None:
+        return False
+    before, after = previous.payload["_safety"], snapshot.payload["_safety"]
+    return (
+        before.get("control_owner") in (None, client_id)
+        and before.get("host_session_id") == after.get("host_session_id")
+        and after.get("control_owner") in (None, client_id)
+        and after.get("phase") in ("ready", "active")
+        and snapshot.payload["_robot_metadata"] == previous.payload["_robot_metadata"]
+        and snapshot.payload.get("lift_axis.reference_sequence")
+        == previous.payload.get("lift_axis.reference_sequence")
+    )
+
+
 class HostClient:
     """Single-threaded client with a bounded observation request window.
 
@@ -344,14 +362,20 @@ class HostClient:
                 _software_label(remote),
             )
 
-    def read(self, *, include_images: bool = False) -> HostSnapshot:
+    def read(
+        self, *, include_images: bool = False, timeout_s: float | None = None
+    ) -> HostSnapshot:
         """Return the newest matching reply in a bounded ready batch, or raise.
 
         The deadline bounds this receive call, not time spent prefetched or sensor age. Host clocks
         and telemetry validity remain explicitly available in the returned payload.
         No cached state is returned here. Recording cursors retain ordered reads.
         """
-        return self._read(include_images=include_images, timeout_s=self._timeout_s)
+        if timeout_s is None:
+            timeout_s = self._timeout_s
+        elif type(timeout_s) not in (float, int) or not 0 < timeout_s <= 60:
+            raise ValueError("timeout_s must be in (0, 60]")
+        return self._read(include_images=include_images, timeout_s=timeout_s)
 
     def read_recording(self, *, include_images: bool = False) -> HostSnapshot:
         """Consume the oldest reply and refill before decoding, as in AlohaMiniClient.

@@ -6,6 +6,14 @@ from alohamini.model import get_robot_model, loader, robot_models
 
 
 class ModelTests(unittest.TestCase):
+    def test_camera_defaults_preserve_order_and_other_models(self):
+        self.assertEqual(
+            get_robot_model("alohamini2edu").default_cameras,
+            ("forward_left", "forward_right", "wrist_right"),
+        )
+        for name in ("alohamini1", "alohamini2", "alohamini2pro"):
+            self.assertEqual(get_robot_model(name).default_cameras, ("forward", "wrist_right"))
+
     def test_repeated_model_lookup_performs_no_asset_io(self):
         loader._installed_robot_model.cache_clear()
         self.addCleanup(loader._installed_robot_model.cache_clear)
@@ -28,12 +36,13 @@ class ModelTests(unittest.TestCase):
 
     def test_supported_layouts_and_bus_addresses(self):
         self.assertEqual(
-            robot_models(), ("alohamini1", "alohamini2", "alohamini2pro")
+            robot_models(), ("alohamini1", "alohamini2", "alohamini2pro", "alohamini2edu")
         )
         for name, count in (
             ("alohamini1", 16),
             ("alohamini2", 18),
             ("alohamini2pro", 18),
+            ("alohamini2edu", 18),
         ):
             with self.subTest(name=name):
                 model = get_robot_model(name)
@@ -71,6 +80,7 @@ class ModelTests(unittest.TestCase):
             ("alohamini1", 0.05, 0.125, 0.084),
             ("alohamini2", 0.063, 0.195, 0.131),
             ("alohamini2pro", 0.063, 0.195, 0.131),
+            ("alohamini2edu", 0.063, 0.195, 0.131),
         ):
             model = get_robot_model(name)
             self.assertEqual(

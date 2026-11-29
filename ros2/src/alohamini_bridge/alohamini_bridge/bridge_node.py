@@ -14,7 +14,7 @@ import rclpy
 from builtin_interfaces.msg import Time as TimeMsg
 from control_msgs.msg import JointJog
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from geometry_msgs.msg import Twist, TwistStamped
+from geometry_msgs.msg import Twist, TwistStamped, TwistWithCovarianceStamped
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
@@ -101,7 +101,7 @@ class StateReceiver:
                     except ResponseTimeoutError as exc:
                         result = None, generation, exc
                         if self.commands is not None:
-                            self.commands.discard_feedback(str(exc))
+                            self.commands.step(client, None)
                     except AlohaMiniError as exc:
                         control_connected = False
                         generation += 1
@@ -148,9 +148,13 @@ class AlohaMiniBridge(Node):
             "observation_timeout_sec": 0.5,
             "max_state_response_age_sec": 0.25,
             "expected_robot_model": "alohamini2pro",
+            "base_only": False,
             "state_timestamp_mode": "receipt",
             "joint_states_topic": "/joint_states",
             "base_velocity_topic": "/alohamini/base_velocity",
+            "wheel_twist_topic": "/wheel/twist",
+            "wheel_velocity_variance_xy": 0.04,
+            "wheel_velocity_variance_yaw": 0.09,
             "base_frame": "base_link",
             "max_clock_offset_ms": 250.0,
             "command_timeout_sec": 0.5,
@@ -178,8 +182,9 @@ class AlohaMiniBridge(Node):
             "linear_y_scale": 1.0,
             "angular_z_scale": 1.0,
             "swap_xy": False,
-            "wheel_radius": 0.063,
-            "base_radius": 0.195,
+            # Zero selects the registered model geometry.
+            "wheel_radius": 0.0,
+            "base_radius": 0.0,
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -188,6 +193,7 @@ class AlohaMiniBridge(Node):
             return self.get_parameter(name).value
 
         self.model = get_robot_model(parameter("expected_robot_model"))
+        self.base_only = parameter("base_only")
         geometry = ModelJointSpecification.from_model(self.model).geometry_model
         joints = ET.parse(geometry.description_path("collision")).findall("joint")
         joint_names = {joint.get("name") for joint in joints}
@@ -196,7 +202,7 @@ class AlohaMiniBridge(Node):
             for name in ("root_x_axis_joint", "root_y_axis_joint", "root_z_rotation_joint")
             if name in joint_names
         )
-        self.mapper = JointMapper()
+        self.mapper = None if self.base_only else JointMapper()
         self.obs_timeout = finite_number(
             parameter("observation_timeout_sec"), "observation timeout"
         )
@@ -213,8 +219,8 @@ class AlohaMiniBridge(Node):
         if self.max_clock_offset_ms <= 0:
             raise ValueError("max_clock_offset_ms must be positive")
         self.state_timestamp_mode = parameter("state_timestamp_mode")
-        if self.state_timestamp_mode not in ("receipt", "host_wall", "request_bound"):
-            raise ValueError("state_timestamp_mode must be receipt, host_wall or request_bound")
+        if self.state_timestamp_mode not in ("receipt", "host_wall"):
+            raise ValueError("state_timestamp_mode must be receipt or host_wall")
         self.base_frame = parameter("base_frame")
         command_timeout = finite_number(parameter("command_timeout_sec"), "command timeout")
         if not 0 < command_timeout <= 1:
@@ -229,7 +235,7 @@ class AlohaMiniBridge(Node):
         self.commands = RobotCommands(
             self.max_age,
             command_timeout,
-            mapper=JointMapper(),
+            mapper=None if self.base_only else JointMapper(),
             observation_timeout=self.obs_timeout,
             arm_tracking_error=parameter("arm_path_tolerance_rad"),
             lift_tracking_error=parameter("lift_path_tolerance_m"),
@@ -265,7 +271,16 @@ class AlohaMiniBridge(Node):
             raise ValueError("Jog limits must be positive; arm timeout must be in (0,1]")
         self.command_enabled_at_ns = 0
         self.jog_subscriptions = []
-        self.kinematics = OmniBaseKinematics(parameter("wheel_radius"), parameter("base_radius"))
+        self.kinematics = OmniBaseKinematics(
+            parameter("wheel_radius") or self.model.wheel_radius_m,
+            parameter("base_radius") or self.model.base_radius_m,
+        )
+        self.wheel_variances = tuple(
+            finite_number(parameter(name), name)
+            for name in ("wheel_velocity_variance_xy", "wheel_velocity_variance_yaw")
+        )
+        if any(value <= 0 for value in self.wheel_variances):
+            raise ValueError("Wheel velocity variances must be positive")
         self.last_observation_monotonic = None
         self.last_state_clock_offset_ms = math.nan
         self.last_observation_error = ""
@@ -283,12 +298,15 @@ class AlohaMiniBridge(Node):
         self.base_velocity_pub = self.create_publisher(
             TwistStamped, parameter("base_velocity_topic"), 10
         )
+        self.wheel_twist_pub = self.create_publisher(
+            TwistWithCovarianceStamped, parameter("wheel_twist_topic"), 10
+        )
         self.raw_pub = self.create_publisher(String, "~/state_json", 10)
         self.diagnostics_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
         self.cmd_vel_topic = parameter("cmd_vel_topic")
         self.cmd_subscription = None
         self.create_service(SetBool, "~/command_enable", self.on_command_enable)
-        self.actions = ControllerActions(self)
+        self.actions = None if self.base_only else ControllerActions(self)
         self.create_timer(1 / rate, self.on_timer)
         self.create_timer(1.0, self.publish_diagnostics)
         self.receiver = StateReceiver(
@@ -327,41 +345,31 @@ class AlohaMiniBridge(Node):
 
     def on_command_enable(self, request, response):
         if request.data:
-            if (
-                self.last_observation_monotonic is None
-                or time.monotonic() - self.last_observation_monotonic > self.obs_timeout
-            ):
-                response.success, response.message = (
-                    False,
-                    "Fresh valid ROS joint feedback is required",
+            response.success, response.message = self.commands.enable()
+            if response.success:
+                if self.cmd_subscription is not None:
+                    self.destroy_subscription(self.cmd_subscription)
+                # A new volatile subscription discards the pre-enable queue;
+                # the captured epoch rejects callbacks already in the executor.
+                epoch = self.commands.input_epoch
+                self.command_enabled_at_ns = self.get_clock().now().nanoseconds
+                self.cmd_subscription = self.create_subscription(
+                    Twist,
+                    self.cmd_vel_topic,
+                    lambda message: self.on_cmd_vel(message, epoch),
+                    1,
                 )
-            else:
-                response.success, response.message = self.commands.enable()
-                if response.success:
-                    if self.cmd_subscription is not None:
-                        self.destroy_subscription(self.cmd_subscription)
-                    # Humble callbacks receive no MessageInfo. A new volatile
-                    # subscription discards the pre-enable queue; the captured
-                    # epoch also rejects callbacks already taken by the executor.
-                    epoch = self.commands.input_epoch
-                    self.command_enabled_at_ns = self.get_clock().now().nanoseconds
-                    self.cmd_subscription = self.create_subscription(
-                        Twist,
-                        self.cmd_vel_topic,
-                        lambda message: self.on_cmd_vel(message, epoch),
+                for subscription in self.jog_subscriptions:
+                    self.destroy_subscription(subscription)
+                self.jog_subscriptions = [
+                    self.create_subscription(
+                        JointJog,
+                        self.jog_topics[name],
+                        lambda message, resource=name: self.on_jog(message, resource, epoch),
                         1,
                     )
-                    for subscription in self.jog_subscriptions:
-                        self.destroy_subscription(subscription)
-                    self.jog_subscriptions = [
-                        self.create_subscription(
-                            JointJog,
-                            self.jog_topics[name],
-                            lambda message, resource=name: self.on_jog(message, resource, epoch),
-                            1,
-                        )
-                        for name in ("left_arm", "right_arm", "lift")
-                    ]
+                    for name in (() if self.base_only else ("left_arm", "right_arm", "lift"))
+                ]
         else:
             self.commands.disable()
             if self.cmd_subscription is not None:
@@ -414,9 +422,13 @@ class AlohaMiniBridge(Node):
         except (KeyError, TypeError, ValueError) as exc:
             self.get_logger().warning(f"Rejected {resource} JointJog: {exc}")
 
-    def reject(self, reason):
-        self.commands.fail(reason)
-        self.mapper.reset()
+    def reject(self, reason, *, temporary=False):
+        if temporary:
+            self.commands.discard_feedback(reason)
+        else:
+            self.commands.fail(reason)
+        if self.mapper is not None:
+            self.mapper.reset()
         # Keep the sample watermark so stale replies cannot become fresh after rejection.
         self.last_observation_monotonic = None
         self.invalid_observations += 1
@@ -430,7 +442,7 @@ class AlohaMiniBridge(Node):
             self.last_observation_monotonic is None
             or time.monotonic() - self.last_observation_monotonic > self.obs_timeout
         ):
-            self.reject(reason)
+            self.reject(reason, temporary=True)
 
     def on_timer(self):
         result = self.receiver.take()
@@ -439,7 +451,7 @@ class AlohaMiniBridge(Node):
                 self.last_observation_monotonic is not None
                 and time.monotonic() - self.last_observation_monotonic > self.obs_timeout
             ):
-                self.reject("Host observation stale")
+                self.discard_observation("Host observation stale")
             return
         snapshot, generation, error = result
         if isinstance(error, ResponseTimeoutError):
@@ -463,9 +475,15 @@ class AlohaMiniBridge(Node):
             metadata["robot_model"] != self.model.model_id
             or type(safety.get("version")) is not int
             or safety["version"] != 1
-            or safety.get("feedback_valid") is not True
         ):
             raise ValueError("Host model mismatch or invalid feedback")
+        if safety.get("feedback_valid") is not True:
+            self.reject(
+                "Host feedback is unavailable",
+                temporary=not safety.get("fault")
+                and safety.get("phase") not in ("fault", "closed"),
+            )
+            return
         session = safety.get("host_session_id")
         if not isinstance(session, str) or not session:
             raise ValueError("Host session is missing")
@@ -484,7 +502,8 @@ class AlohaMiniBridge(Node):
             return
         stream = session, generation
         if stream != self._stream:
-            self.mapper.reset()
+            if self.mapper is not None:
+                self.mapper.reset()
             self.wheel_positions = [0.0, 0.0, 0.0]
             # Reconnection breaks continuity, not the Host's monotonic clock.
             if self._stream is None or session != self._stream[0]:
@@ -500,8 +519,9 @@ class AlohaMiniBridge(Node):
             self._last_host_sample is not None
             and sample - self._last_host_sample > self.obs_timeout
         ):
-            self.mapper.reset()
-        stamp = self.observation_stamp(observation, snapshot.request_started_s)
+            if self.mapper is not None:
+                self.mapper.reset()
+        stamp = self.observation_stamp(observation)
         x = finite_number(observation["x.vel"], "x.vel")
         y = finite_number(observation["y.vel"], "y.vel")
         if self.swap_xy:
@@ -512,7 +532,11 @@ class AlohaMiniBridge(Node):
             math.radians(finite_number(observation["theta.vel"], "theta.vel"))
             / self.base_scales[2],
         )
-        positions = self.mapper.observation_to_joint_positions(observation, metadata)
+        positions = (
+            {}
+            if self.mapper is None
+            else self.mapper.observation_to_joint_positions(observation, metadata)
+        )
         wheels = self.kinematics.body_to_wheels(velocity)
         dt = (
             0
@@ -539,12 +563,25 @@ class AlohaMiniBridge(Node):
         measured.twist.linear.x, measured.twist.linear.y = velocity.x_m_s, velocity.y_m_s
         measured.twist.angular.z = velocity.yaw_rad_s
         self.base_velocity_pub.publish(measured)
+        # Measured wheel-derived body velocity only: no integrated pose or
+        # commanded-velocity fallback. robot_localization owns odom -> base_link.
+        wheel_twist = TwistWithCovarianceStamped()
+        wheel_twist.header = measured.header
+        wheel_twist.twist.twist = measured.twist
+        wheel_twist.twist.covariance = [0.0] * 36
+        for index in (0, 7):
+            wheel_twist.twist.covariance[index] = self.wheel_variances[0]
+        wheel_twist.twist.covariance[35] = self.wheel_variances[1]
+        for index in (14, 21, 28):
+            wheel_twist.twist.covariance[index] = 1e6
+        self.wheel_twist_pub.publish(wheel_twist)
         self.raw_pub.publish(String(data=json.dumps(observation, separators=(",", ":"))))
         message = JointState()
         message.header.stamp = stamp
         message.name, message.position = list(positions), list(positions.values())
-        self.joint_pub.publish(message)
-        self.measured_joint_pub.publish(message)
+        if positions:
+            self.joint_pub.publish(message)
+            self.measured_joint_pub.publish(message)
         derived = JointState()
         derived.header.stamp = stamp
         # Integrated wheel angles are not measured odometry. Only legacy models
@@ -560,21 +597,7 @@ class AlohaMiniBridge(Node):
         self.joint_pub.publish(derived)
         self.derived_wheel_pub.publish(derived)
 
-    def observation_stamp(self, observation, request_started_s):
-        if self.state_timestamp_mode == "request_bound":
-            # Earliest sample time consistent with the request/reply. The Host
-            # status is sampled after request arrival, and its state may be cached.
-            # Subtract the full Host cache age measured on its own steady clock.
-            wall_ns = self.get_clock().now().nanoseconds
-            age = time.monotonic() - request_started_s
-            timing = observation["_host_timing"]
-            cache_age = (observation["_safety"]["sampled_at_monotonic_s"]
-                         - timing["state_sample_started_monotonic_s"])
-            if not (0 <= age and 0 <= cache_age and age + cache_age <= self.max_age):
-                raise ValueError("request_bound: sample age exceeds bridge deadline")
-            ns = wall_ns - math.ceil((age + cache_age) * 1e9)
-            self.last_state_clock_offset_ms = math.nan
-            return TimeMsg(sec=ns // 1_000_000_000, nanosec=ns % 1_000_000_000)
+    def observation_stamp(self, observation):
         if self.state_timestamp_mode == "receipt":
             self.last_state_clock_offset_ms = math.nan
             return self.get_clock().now().to_msg()

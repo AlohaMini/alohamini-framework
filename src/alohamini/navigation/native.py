@@ -1,0 +1,250 @@
+"""Native Host control loop. Only this thread reads feedback and submits commands."""
+
+import math
+import select
+import sys
+import time
+from dataclasses import asdict
+
+from alohamini.client import HostClient
+from alohamini.datasets.experience.storage import atomic_json
+from alohamini.jsonl import BoundedJsonlWriter
+from alohamini.runtime.host_commands import RobotCommands
+
+from .controller import Controller
+from .host_feedback import HostTimeline, lift_conversion
+from .output import BaseOutput, actuator_enabled
+from .perception import Perception
+from .rgb_navigation import CAMERAS, LiftHistory
+from .scheduler import Periodic
+from .state import ZERO, load_config
+
+
+def wheels_still(velocity, control):
+    return (
+        math.hypot(velocity.x_m_s, velocity.y_m_s) <= control["still_linear_m_s"]
+        and abs(velocity.yaw_rad_s) <= control["still_angular_rad_s"]
+    )
+
+
+def confirm_stop(client, gate, timeline, control, log):
+    gate.finish(client, timeout=1.0)
+    diag = gate.diagnostics()
+    if diag["stop_pending"] or diag["command_fault"]:
+        raise RuntimeError("Host stop unconfirmed; inspect Host watchdog and measured wheels")
+    deadline = time.monotonic() + 1.0
+    still_since = None
+    while time.monotonic() < deadline:
+        snapshot = client.read()
+        feedback = timeline.feedback(snapshot, time.monotonic())
+        status = snapshot.payload["_safety"]
+        if (
+            status["feedback_valid"] is not True
+            or status["fault"]
+            or status["control_owner"] not in (None, client.client_id)
+        ):
+            break
+        if feedback is None:
+            continue
+        if wheels_still(feedback.velocity, control):
+            if still_since is None:
+                still_since = feedback.stamp
+            if feedback.stamp - still_since >= control["stop_confirm_s"]:
+                log.write(
+                    {
+                        "event": "shutdown",
+                        "stamp": feedback.stamp,
+                        "wheel": asdict(feedback.velocity),
+                        "host_ack": status["command"],
+                        "standstill": True,
+                    }
+                )
+                return
+        else:
+            still_since = None
+    raise RuntimeError("Standstill unconfirmed from fresh wheel feedback")
+
+
+def run(args, directory, stopping, state):
+    config = load_config(args.config)
+    if config["control"]["continuous_follow"] != (args.action == "follow"):
+        raise ValueError("Navigation profile does not match the requested mode")
+    actuator_enabled(
+        args.dry_run, not args.dry_run, "measured_metric", args.config, config, "alohamini2pro"
+    )
+    atomic_json(directory / "config.json", config)
+    core = Controller(config)
+    timeline = HostTimeline(core.c["feedback_age_s"])
+    lift = LiftHistory()
+    scheduler = Periodic(core.c["frequency_hz"])
+    gate = RobotCommands(core.c["feedback_age_s"], core.c["command_ttl_s"])
+    perception = Perception(
+        config,
+        args.calibration,
+        args.color,
+        args.instruction,
+        args.lightnav_url,
+        args.depth_url,
+        directory,
+    )
+    output = BaseOutput(
+        lambda v: gate.accept(v, gate.input_epoch), core.limits, clock=time.monotonic
+    )
+    armed = prompted = False
+    initial = conversion = previous_reason = None
+    started = time.monotonic()
+    result = "stopped"
+    try:
+        with (
+            BoundedJsonlWriter(directory / "events.jsonl") as log,
+            HostClient(
+                args.host, expected_model="alohamini2pro", request_window=1, timeout_s=0.12
+            ) as client,
+        ):
+            try:
+                if not args.dry_run:
+                    client.connect_control()
+                while not stopping():
+                    snapshot = client.read(include_images=True)
+                    now = time.monotonic()
+                    status = snapshot.payload["_safety"]
+                    context = (
+                        status["host_session_id"],
+                        status["control_epoch"],
+                        status["watchdog_events"],
+                        snapshot.payload.get("lift_axis.reference_sequence"),
+                        snapshot.payload["_robot_metadata"],
+                    )
+                    if initial is None:
+                        initial, conversion = context, lift_conversion(snapshot)
+                    if (
+                        context != initial
+                        or status["phase"] not in ("ready", "active")
+                        or status["feedback_valid"] is not True
+                        or status["lift_reference_valid"] is not True
+                        or status["fault"]
+                        or status["joint_holds"]
+                        or status["control_owner"] not in (None, client.client_id)
+                    ):
+                        raise ValueError(
+                            "Host ownership, protection, calibration or feedback changed"
+                        )
+                    feedback = timeline.feedback(snapshot, now)
+                    if feedback is None:
+                        if now - started > args.startup_timeout and not prompted and not armed:
+                            raise ValueError("No advancing Host feedback")
+                        continue
+                    if (
+                        core.odom.history
+                        and feedback.stamp - core.odom.history[-1][0].stamp
+                        > core.c["max_wheel_gap_s"]
+                    ):
+                        raise ValueError("Wheel feedback gap; restart navigation")
+                    core.feedback(feedback)
+                    if core.odom.fault:
+                        raise ValueError(core.odom.fault)
+                    q = conversion.height_to_position(
+                        snapshot.payload["lift_axis.height_mm"] / 1000
+                    )
+                    lift.push(feedback.stamp, q)
+                    perception.update(snapshot, timeline, lift, core, now, log)
+                    tick = scheduler.poll(time.monotonic())
+                    if tick is None:
+                        time.sleep(min(0.005, scheduler.period))
+                        continue
+                    decision = core.tick(tick)
+                    v = feedback.velocity
+                    still = wheels_still(v, core.c)
+                    camera_deadline = (
+                        min(perception.accepted.get(cam, -math.inf) for cam in CAMERAS)
+                        + core.c["map_ttl_s"]
+                    )
+                    cameras_ready = tick.now < camera_deadline
+                    ready = (
+                        lift.baseline is not None
+                        and cameras_ready
+                        and core.reference is not None
+                        and 0 <= tick.now - core.reference.capture < core.c["reference_ttl_s"]
+                    )
+                    if armed and (
+                        core.arrival
+                        and core.valid_arrival(tick.now, measured_only=True)
+                        and core.arrival.distance_m < 0.105
+                    ):
+                        raise ValueError("Target inside protective clearance")
+                    if not armed:
+                        gate.step(client, snapshot)
+                        if ready and still and not prompted:
+                            state("observing" if args.dry_run else "awaiting_GO")
+                            prompted = True
+                            if not args.dry_run:
+                                print("Preflight passed. Type GO to enable the base.", flush=True)
+                        if not prompted and now - started > args.startup_timeout:
+                            raise RuntimeError(
+                                "Preflight timed out waiting for wheels, cameras, map and reference"
+                            )
+                        if (
+                            prompted
+                            and not args.dry_run
+                            and select.select([sys.stdin], [], [], 0)[0]
+                        ):
+                            if sys.stdin.readline().strip() != "GO" or not ready or not still:
+                                raise ValueError("Enable cancelled or preflight expired")
+                            ok, reason = gate.enable()
+                            if not ok:
+                                raise ValueError(reason)
+                            armed = True
+                            state("enabled")
+                            continue
+                    if stopping():
+                        break
+                    actual = ZERO
+                    if armed:
+                        submit_at = time.monotonic()
+                        if submit_at >= camera_deadline:
+                            raise ValueError("Dual-camera measured map expired")
+                        decision = output.apply(core, decision, submit_at)
+                        gate.step(client, snapshot)
+                        if not gate.status()[0]:
+                            raise RuntimeError(gate.status()[2])
+                        actual = decision.command
+                    log.write(
+                        {
+                            "event": "control",
+                            "stamp": tick.now,
+                            "feedback_stamp": feedback.stamp,
+                            "host_sample_ns": feedback.source_stamp_ns,
+                            "host_session": timeline.session,
+                            "clock_anchor_uncertainty_s": timeline.uncertainty,
+                            "wheel": asdict(v),
+                            "pose": asdict(core.odom.history[-1][1]),
+                            "lift": q,
+                            "state": decision.state,
+                            "reason": decision.reason,
+                            "planned": asdict(decision.command),
+                            "requested": asdict(actual),
+                            "command_count": gate.diagnostics()["command_count"],
+                            "host_ack": status.get("command"),
+                            "armed": armed,
+                        }
+                    )
+                    if decision.reason != previous_reason:
+                        print(f"{decision.state}: {decision.reason}", flush=True)
+                        previous_reason = decision.reason
+                    if still and (
+                        decision.state == "ARRIVED"
+                        or (
+                            args.action != "follow"
+                            and core.stop_source == "model_stop"
+                            and decision.state == "REOBSERVE"
+                            and decision.reason == "arrival_evidence_missing_or_invalid"
+                        )
+                    ):
+                        result = "metric_arrival" if decision.state == "ARRIVED" else "model_stop"
+                        break
+            finally:
+                if armed:
+                    confirm_stop(client, gate, timeline, core.c, log)
+    finally:
+        perception.close()
+    return result

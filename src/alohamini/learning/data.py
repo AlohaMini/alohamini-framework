@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
+from fractions import Fraction
 from functools import wraps
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from alohamini.datasets.images import image_path, image_rgb
 from alohamini.datasets.record import StateSelection
 from alohamini.datasets.tools import check_dataset, dataset_info
 from alohamini.datasets.video_reader import VideoFrameCache
-from alohamini.learning.data_index import EpisodeLayout, ordered_indices
+from alohamini.learning.data_index import EpisodeLayout, ordered_indices, recorded_frame
 from alohamini.learning.data_store import FileBackedIntSequence, IndexSet, RowStore
 from alohamini.learning.logging import log_stage
 from alohamini.learning.processor import DEFAULT_IMAGE_SIZE, image_tensor
@@ -224,11 +225,11 @@ class AlohaMiniDataset(Dataset):
     row offsets, e.g. {"observation.state": [-1, 0], "action": [0, 1, 2]}.
     Windowed fields gain a leading time dimension and a ``<key>_is_pad`` mask;
     boundary values are repeated, as in LeRobot's DatasetReader. Offsets follow
-    recorded row order, not nearest physical timestamps. No interpolation,
-    resampling or new image/state/action pairing is performed.
+    the episode-local training clock. Optional fps selects whole recorded rows
+    on a nearest-frame nominal grid. downsample_rate strides window anchors.
 
     Only episodes bound windows. All selected fields must be usable throughout
-    the selected episodes; invalid values raise with their episode/frame location.
+    the selected training rows; invalid values raise with their recorded episode/frame location.
     Safety events never remove samples. ``sample_indices`` maps
     Dataset indices to physical ``rows``/``records``/``locations`` indices.
     Control events and camera intervals do not split windows. Timing
@@ -261,10 +262,13 @@ class AlohaMiniDataset(Dataset):
         image_size=DEFAULT_IMAGE_SIZE,
         image_resize_mode="stretch",
         image_pad_value=0.0,
+        fps=None,
+        downsample_rate=1,
         drop_n_first_frames=0,
         drop_n_last_frames=0,
         review_note="",
         include_task=False,
+        include_action=True,
         video_cache_size=8,
         video_backend="pyav",
         camera_workers=0,
@@ -322,7 +326,7 @@ class AlohaMiniDataset(Dataset):
             )
             logging.getLogger(__name__).warning(
                 "Dataset has %d warning(s): %s. No samples are removed by quality warnings; "
-                "timestamps are not resampled. Full report is available as samples.report.",
+                "original timestamps are preserved. Full report is available as samples.report.",
                 self.report["warnings"],
                 ", ".join(codes),
             )
@@ -340,6 +344,16 @@ class AlohaMiniDataset(Dataset):
 
             self._storage = SimulationSource(self.root)
             self.info = self._storage.info
+        self.source_fps = self.info["fps"]
+        if fps is not None and (type(fps) is not int or not 0 < fps <= self.source_fps):
+            raise ValueError("fps must be a positive integer at or below the recorded FPS")
+        if type(downsample_rate) is not int or downsample_rate < 1:
+            raise ValueError("downsample_rate must be a positive integer")
+        self.downsample_rate = downsample_rate
+        self.frame_ratio = Fraction(str(self.source_fps)) / fps if fps else Fraction(1)
+        if self.frame_ratio != 1:
+            # The storage reader keeps the original FPS for video and timestamp lookup.
+            self.info = {**self.info, "fps": fps}
         requested_annotations = {} if annotation_fields is None else annotation_fields
         self.annotation_context = annotation_fields is not None
         if not isinstance(requested_annotations, Mapping) or any(
@@ -445,7 +459,9 @@ class AlohaMiniDataset(Dataset):
                 "STATE", tuple(self.selection.feature["shape"])
             )
         self.output_features = {}
-        if "action" in self.info["features"]:
+        if not include_action and {"action", "past_action"} & self.delta_indices.keys():
+            raise ValueError("Observation-only samples cannot request action windows")
+        if include_action and "action" in self.info["features"]:
             self.output_features["action"] = PolicyFeature(
                 "ACTION", tuple(self.info["features"]["action"]["shape"])
             )
@@ -497,6 +513,14 @@ class AlohaMiniDataset(Dataset):
         ):
             raise ValueError("Loss metadata requires selected numeric fields and an enabled task")
         columns = [k for k in self.sample_keys if k != "observation.state"]
+        validity = self.info.get("action_validity_fields", ()) if include_action else ()
+        for key in validity:
+            feature = self.info["features"].get(key, {})
+            if feature.get("dtype") != "bool" or feature.get("shape") not in (
+                [1], self.info["features"]["action"]["shape"]
+            ):
+                raise ValueError("Action validity fields must be scalar or per-coordinate booleans")
+            columns.append(key)
         self.context_fields = tuple(context_fields)
         if any(key not in self.info["features"] for key in self.context_fields):
             raise ValueError("Required context field is absent from the recording")
@@ -551,7 +575,14 @@ class AlohaMiniDataset(Dataset):
                         records = _safety_records(safety_path)
                         episode_resources.callback(records.close)
                         pairs = zip(rows, records, strict=True)
-                    for row, record in pairs:
+                    next_frame = 0
+                    for frame, (row, record) in enumerate(pairs):
+                        if self.frame_ratio != 1:
+                            if frame != next_frame:
+                                continue
+                            next_frame = recorded_frame(
+                                len(self.rows) - start + 1, self.frame_ratio
+                            )
                         self.rows.append(row)
                         self.records.append(record)
                     spans.append((episode, start, len(self.rows)))
@@ -569,7 +600,7 @@ class AlohaMiniDataset(Dataset):
             cache_size_mb,
             cache_block_rows,
         )
-        layout = EpisodeLayout(spans)
+        layout = EpisodeLayout(spans, self.frame_ratio)
         self.locations = layout.view("location")
         self.segment_starts = layout.view("start")
         self.segment_ends = layout.view("end")
@@ -593,14 +624,25 @@ class AlohaMiniDataset(Dataset):
                 type="episode_windows_v3", drop_n_first_frames=drop_n_first_frames,
                 drop_n_last_frames=drop_n_last_frames,
             )
+        if self.frame_ratio != 1 or downsample_rate != 1:
+            self.sample_filter = dict(
+                type="episode_windows_v4", source_fps=self.source_fps, fps=self.info["fps"],
+                downsample_rate=downsample_rate, drop_n_first_frames=drop_n_first_frames,
+                drop_n_last_frames=drop_n_last_frames,
+            )
         for i in range(len(self.rows)):
-            if (i < self.segment_starts[i] + drop_n_first_frames
+            offset = i - self.segment_starts[i] - drop_n_first_frames
+            if (offset < 0 or offset % downsample_rate
                     or i >= self.segment_ends[i] - drop_n_last_frames):
                 continue
             windows, padding = self._get_query_indices(i)
             requested = {key: windows.get(key, [i]) for key in self.sample_keys}
             if "action_is_pad" in padding and padding["action_is_pad"].all():
                 continue
+            if validity:
+                action_rows = {*requested.get("action", [i]), *windows.get("past_action", [])}
+                if not all(np.all(self.rows[j][key]) for j in action_rows for key in validity):
+                    continue
             self.sample_indices.append(i)
             for key, indices in requested.items():
                 self._used_rows[key].update(indices)
@@ -648,7 +690,13 @@ class AlohaMiniDataset(Dataset):
                         or not np.isfinite(values).all()
                     ):
                         raise ValueError("Invalid numeric observation context")
-                if not (self._storage and self._storage.unannotated) and (
+                if not (
+                    self._storage
+                    and (
+                        self._storage.unannotated
+                        or not getattr(self._storage, "has_safety_metadata", True)
+                    )
+                ) and (
                     key in self.context_fields
                     or any(
                         k == "observation.state"

@@ -7,43 +7,7 @@ import math
 import time
 
 
-def exchange(ws, action, data):
-    ws.send(json.dumps({"action": action, "data": data}))
-    msg = json.loads(ws.recv())
-    if not isinstance(msg, dict) or msg.get("action") != action:
-        raise ValueError(f"Unexpected reply to {action}")
-    reply = msg.get("data")
-    if not isinstance(reply, dict) or type(reply.get("rc")) is not int or reply["rc"] != 0:
-        raise ValueError(f"LightNav {action} failed")
-    return reply
-
-
-def request_prediction(ws, seq, jpeg, instruction, *, continuous_follow=False):
-    # SlowFast stores complete episodes. Rotate visual history before frame 65;
-    # the ROS sequence and controller STOP/estop state are independent of reset.
-    if continuous_follow and seq > 1 and (seq - 1) % 64 == 0:
-        exchange(ws, "reset", {})
-    return exchange(ws, "next", {
-        "seq": seq, "instruction": instruction, "image": base64.b64encode(jpeg).decode("ascii")
-    })
-
-
-def predict(ws, seq, jpeg, instruction):
-    reply = request_prediction(ws, seq, jpeg, instruction)
-    if type(reply.get("seq")) is not int or reply["seq"] != seq or type(reply.get("stop")) is not bool:
-        raise ValueError("Invalid sequence or stop flag")
-    if reply["stop"]:
-        return None
-    chunk = reply.get("actions")
-    rows = chunk.get("actions") if isinstance(chunk, dict) else None
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("Empty LightNav trajectory")
-    row = rows[0]
-    if not isinstance(row, list) or len(row) != 3 or not all(
-        type(v) in (int, float) and math.isfinite(v) for v in row
-    ):
-        raise ValueError("Expected a finite forward, lateral, yaw waypoint")
-    return row
+from alohamini.navigation.lightnav import camera_topic, exchange, predict, request_prediction
 
 
 def velocity(waypoint):
@@ -52,14 +16,6 @@ def velocity(waypoint):
     limits = (0.15, 0.15, 0.5)  # m/s forward, m/s left, rad/s counterclockwise
     return tuple(max(-1.0, min(1.0, v / scale)) * limit
                  for v, scale, limit in zip(waypoint, scales, limits))
-
-
-def camera_topic(camera):
-    if camera in ("forward", "chest"):
-        return f"/alohamini/cameras/{camera}/image_raw/compressed"
-    if camera.startswith("/"):
-        return camera
-    raise ValueError("Select forward, chest, or an absolute compressed-image topic")
 
 
 def main():

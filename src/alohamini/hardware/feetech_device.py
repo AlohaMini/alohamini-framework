@@ -3,6 +3,8 @@
 # Register layout and command encoding adapted from LeRobot FeetechMotorsBus.
 """Host-owned STS bus with explicit connection, preparation and torque enable."""
 
+import logging
+import math
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -38,6 +40,7 @@ _GOAL_POSITION = 42
 _GOAL_VELOCITY = 46
 _OUTPUT_LIMIT = 48
 _TORQUE_ENABLE = 40
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,7 @@ class FeetechBusDevice(MotorsBus):
         velocity_limits: Mapping[str, int],
         position_units: Mapping[str, HostPositionUnits] | None = None,
         position_profiles: Mapping[str, PositionMotionProfile] | None = None,
+        hold_tolerance_rad: float = 0.0,
     ) -> None:
         if not isinstance(port, str) or not port or "\x00" in port:
             raise ValueError("Provide a serial device path")
@@ -142,6 +146,10 @@ class FeetechBusDevice(MotorsBus):
             if type(limit) is not int or not 1 <= limit <= 32767:
                 raise ValueError("Velocity limits must fit the signed STS register")
         self._path = port
+        finite_number(hold_tolerance_rad, "hold tolerance")
+        if hold_tolerance_rad < 0:
+            raise ValueError("Hold tolerance must be nonnegative")
+        self._hold_tolerance_rad = hold_tolerance_rad
         super().__init__(
             position_calibrations=position_calibrations, position_units=position_units
         )
@@ -173,7 +181,9 @@ class FeetechBusDevice(MotorsBus):
         self._ready = False
         self._prepared = False
         self._calibrating = False
+        self._calibration_touched: set[str] | None = None
         self._passive = False
+        self._passive_holds: dict[str, tuple[int, int]] = {}
         self._released_velocities: set[str] = set()
         self._output_limit_baselines: dict[str, int] = {}
         self._output_limits: dict[str, float] = {}
@@ -548,7 +558,7 @@ class FeetechBusDevice(MotorsBus):
         selected = list(self._ids) if names is None else list(names)
         if len(set(selected)) != len(selected) or not set(selected) <= self._ids.keys():
             raise ValueError("Position selection must contain distinct configured motors")
-        passive = self._calibrating or self._passive
+        passive = self._calibrating or (self._passive and not self._passive_holds)
         # SOLeader.get_action used sync_read's 50 ms allowance and three retries.
         # Only torque-off leader/calibration reads use that policy. Host feedback
         # and position holds retain their separate, shorter cyclic budgets.
@@ -596,6 +606,106 @@ class FeetechBusDevice(MotorsBus):
             positions[name] = value
         return positions
 
+    def read_handover_positions(self) -> dict[str, int]:
+        """Strict, complete feedback for a leader that may be holding position.
+
+        Unlike torque-off sampling, no voltage or other servo alarm is tolerated.
+        Never clamp an out-of-range encoder reading into an apparent alignment.
+        """
+        self._check_thread()
+        if not self._passive or self._reader is None:
+            raise RuntimeError("Prepare a passive leader before handover")
+        batch = self._reader.read()
+        failures = dict(batch.failures)
+        positions = {}
+        for name in self._ids:
+            sample = batch.samples.get(name)
+            if sample is None:
+                failures.setdefault(name, "Missing leader feedback")
+                continue
+            values = sample.registers
+            if sample.packet_error or values.get("status_raw", -1) != 0:
+                failures[name] = "Leader voltage, temperature, current or servo alarm"
+                continue
+            raw = values.get("position_raw")
+            if type(raw) is not int or not 0 <= raw < 4096:
+                failures[name] = "Invalid leader position"
+                continue
+            try:
+                self._positions[name].validate_position(
+                    self._positions[name].position_from_tick(raw)
+                )
+            except ValueError as exc:
+                failures[name] = str(exc)
+                continue
+            if name in self._passive_holds:
+                target, _ = self._passive_holds[name]
+                if abs(raw - target) > 12:
+                    failures[name] = "Leader position hold slipped; support the arm"
+            positions[name] = raw
+        if failures:
+            raise DeviceOperationError(failures, context="Leader handover feedback")
+        return positions
+
+    def hold_passive_position(self, name: str, *, output_limit: float) -> None:
+        """Latch one leader at its measured position; change RAM only.
+
+        A small output ceiling assists manual support. It is not a calibrated
+        torque value. Firmware voltage/current/temperature protections stay intact.
+        """
+        finite_number(output_limit, "Leader hold output limit")
+        if not 0 < output_limit <= 1 or name not in self._positions:
+            raise ValueError("Leader hold requires a known joint and output limit in (0, 1]")
+        raw = self.read_handover_positions()[name]
+        if name in self._passive_holds:
+            return
+        if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
+            raise RuntimeError("Leader must be unloaded before latching a hold")
+        minimum = self._read_register(name, 15, 1)
+        maximum = self._read_register(name, 14, 1)
+        voltage = self._read_register(name, 62, 1)
+        if not 0 < minimum < maximum or not minimum <= voltage <= maximum:
+            raise RuntimeError("Leader voltage is outside its configured protection limits")
+        ceiling = self._read_register(name, _OUTPUT_LIMIT, 2)
+        persistent = self._read_register(name, 16, 2)
+        if not 0 < ceiling <= 1000 or not 0 < persistent <= 1000:
+            raise RuntimeError("Invalid leader output ceiling")
+        # Register the attempt before I/O, so even a lost torque-enable ACK is
+        # followed by explicit torque-off during cleanup.
+        self._passive_holds[name] = (raw, ceiling)
+        try:
+            cap = min(ceiling, persistent, max(1, int(output_limit * 1000)))
+            self._write_verified(name, _OUTPUT_LIMIT, 2, cap)
+            self._write_verified(name, _GOAL_POSITION, 2, raw)
+            self._write_verified(name, _TORQUE_ENABLE, 1, 1)
+        except BaseException:
+            self.release_passive_holds()
+            raise
+
+    def release_passive_holds(self) -> None:
+        """Unload every attempted hold before restoring its original RAM cap."""
+        if not self._passive_holds:
+            return
+        self._check_thread()
+        failures, interrupts = {}, []
+        for name in self._passive_holds:
+            try:
+                self._write_verified(name, _TORQUE_ENABLE, 1, 0)
+            except BaseException as exc:
+                failures[name] = str(exc)
+                if not isinstance(exc, Exception):
+                    interrupts.append(exc)
+        if not failures:
+            for name, (_, ceiling) in list(self._passive_holds.items()):
+                try:
+                    self._write_verified(name, _OUTPUT_LIMIT, 2, ceiling)
+                    del self._passive_holds[name]
+                except BaseException as exc:
+                    failures[name] = str(exc)
+                    if not isinstance(exc, Exception):
+                        interrupts.append(exc)
+        _finish_cleanup(failures, interrupts)
+
     def read_calibration(self) -> dict[str, MotorCalibration]:
         """Read verified motors' EEPROM offsets/ranges without writing registers.
 
@@ -623,9 +733,15 @@ class FeetechBusDevice(MotorsBus):
     def _calibration_write(self, name: str, settings: Sequence[tuple[int, int, int]]) -> None:
         """Changed EEPROM fields only, each acknowledged and read back, then locked."""
         primary = None
+        relock = True
         try:
             changed = [s for s in settings if self._read_register(name, s[0], s[1]) != s[2]]
+            if not changed and self._read_register(name, 55, 1) == 1:
+                relock = False
             if changed:
+                # A missing ACK can still mean that the write took effect.
+                if self._calibration_touched is not None:
+                    self._calibration_touched.add(name)
                 self._write_verified(name, 55, 1, 0)
                 for address, width, value in changed:
                     self._write_verified(name, address, width, value)
@@ -633,23 +749,26 @@ class FeetechBusDevice(MotorsBus):
             primary = exc
             raise
         finally:
-            try:
-                self._write_verified(name, 55, 1, 1)
-            except Exception as exc:
-                if primary is None:
-                    raise
-                if not isinstance(primary, Exception):
-                    primary.add_note(f"Relock failed: {exc}")
-                else:
-                    raise DeviceOperationError(
-                        {"register update": str(primary), "relock": str(exc)}
-                    ) from primary
+            if relock:
+                if self._calibration_touched is not None:
+                    self._calibration_touched.add(name)
+                try:
+                    self._write_verified(name, 55, 1, 1)
+                except Exception as exc:
+                    if primary is None:
+                        raise
+                    if not isinstance(primary, Exception):
+                        primary.add_note(f"Relock failed: {exc}")
+                    else:
+                        raise DeviceOperationError(
+                            {"register update": str(primary), "relock": str(exc)}
+                        ) from primary
 
     @contextmanager
     def calibration_session(self):
         """Explicit, torque-off calibration transaction; no Host motion configuration.
 
-        Restore the original calibration/mode on failure, attempting every motor.
+        Restore the original calibration/mode for every attempted modification.
         Torque remains disabled, including after success; callers must reconnect.
         """
         self._check_thread()
@@ -679,12 +798,16 @@ class FeetechBusDevice(MotorsBus):
             if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
                 raise ConnectionError("Disable both buses before calibration")
             original[name] = [(a, w, self._read_register(name, a, w)) for a, w in fields]
+        touched = set()
         self._calibrating = True
+        self._calibration_touched = touched
         try:
             yield self
         except BaseException as exc:
             errors = {}
             for name, settings in original.items():
+                if name not in touched:
+                    continue
                 try:
                     self._calibration_write(name, settings)
                 except BaseException as restore_error:
@@ -696,6 +819,7 @@ class FeetechBusDevice(MotorsBus):
             raise
         finally:
             self._calibrating = False
+            self._calibration_touched = None
 
     def configure_calibration(
         self, position_names: Sequence[str], *, preserve_other_motors: bool = False
@@ -777,7 +901,121 @@ class FeetechBusDevice(MotorsBus):
         # after all mode/Profile writes. Keep readiness false on any failure.
         for name in self._ids:
             self._write_verified(name, _TORQUE_ENABLE, 1, 0)
+        # Single-turn feedback can hide a retained firmware turn after manual
+        # movement/calibration. Do not let failed preparation or its cleanup
+        # write a hold goal using that misleading position.
+        self._modes.difference_update(self._positions)
+        self._ensure_single_turn_references()
+        self._modes.update(self._positions)
         self._prepared = self._ready = True
+
+    def _ensure_single_turn_references(self) -> None:
+        """Clear retained STS turns with torque off; restore the RAM Phase.
+
+        Phase bit 4 hides turns in feedback, but does not clear the controller's
+        turn count. A goal equal to wrapped feedback can therefore move a full
+        turn. RESET 0x0A clears that count, not EEPROM (RECOVERY 0x06). Keep
+        EEPROM locked, verify the result and never rewrite offsets or goals.
+        """
+        for name in self._positions:
+            if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
+                raise ConnectionError(f"Position reference check requires torque OFF: {name}")
+            if self._read_register(name, 55, 1) != 1:
+                raise ConnectionError(f"Position reference check requires EEPROM locked: {name}")
+            phase = self._read_register(name, 18, 1)
+            primary = None
+            try:
+                if not phase & 0x10:
+                    self._write_verified(name, 18, 1, phase | 0x10)
+                    time.sleep(0.02)  # Let firmware refresh the feedback representation.
+                raw = self._read_register(name, _START, 2)
+                position = -(raw & 0x7FFF) if raw & 0x8000 else raw
+                if not 0 <= position < 4096:
+                    self._reset_retained_turn(name, position)
+            except BaseException as exc:
+                primary = exc
+                raise
+            finally:
+                if not phase & 0x10:
+                    try:
+                        self._write_verified(name, 18, 1, phase)
+                        time.sleep(0.02)
+                    except Exception as exc:
+                        if primary is None:
+                            raise
+                        if not isinstance(primary, Exception):
+                            primary.add_note(f"Phase restoration failed: {exc}")
+                        else:
+                            raise DeviceOperationError(
+                                {"position reference": str(primary), "restore Phase": str(exc)}
+                            ) from primary
+            if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
+                raise ConnectionError(f"Torque changed during position reference check: {name}")
+
+    def _reset_retained_turn(self, name: str, previous: int) -> None:
+        """One acknowledged RESET, then check coordinates and torque before proceeding.
+
+        FEETECH magnetic-encoder protocol manual, section 1.3.9: RESET 0x0A.
+        No broadcast, retry, mode switch, factory reset or torque-enable fallback.
+        """
+        fields = ((9, 2), (11, 2), (18, 1), (31, 2), (33, 1), (40, 1), (42, 2), (55, 1))
+        before = {address: self._read_register(name, address, width) for address, width in fields}
+        if before[40] != 0 or before[33] != 0 or before[55] != 1 or not before[18] & 0x10:
+            raise ConnectionError(f"Unsafe turn-reset state: {name}; startup aborted")
+        port = self._packet_port(register=True)
+        motor_id = self._ids[name]
+        try:
+            # txPacket supplies header/checksum; _PacketPort bounds the ACK wait.
+            result = self._handler.txPacket(port, [0, 0, motor_id, 2, 0x0A, 0])
+            while result == 0:
+                packet, result = port.read_packet()
+                if result:
+                    break
+                if packet[2] != motor_id or len(packet) != 6:
+                    continue
+                if packet[4]:
+                    raise ConnectionError(f"RESET servo_error=0x{packet[4]:02x}")
+                break
+            if result:
+                raise ConnectionError(f"RESET transport={result}")
+            time.sleep(0.02)
+            for address, width in fields:
+                if self._read_register(name, address, width) != before[address]:
+                    raise ConnectionError(f"RESET changed register {address}")
+            current = self._read_register(name, _START, 2)
+            delta = (current - previous % 4096 + 2048) % 4096 - 2048
+            if not 0 <= current < 4096 or abs(delta) > 4:
+                raise ConnectionError(
+                    f"RESET position verification failed: {previous} -> {current}"
+                )
+        except Exception as exc:
+            raise ConnectionError(
+                f"Cannot clear retained encoder turn: {self._path} {name} (ID {motor_id}); "
+                f"{exc}. Power-cycle the motor supply (not just USB), then reuse calibration."
+            ) from exc
+        finally:
+            port.is_using = False
+        logger.info("Cleared retained encoder turn: %s, %s -> %s", name, previous, current)
+
+    def _hold_position_target(self, name: str, tick: int) -> int:
+        """Keep feedback unchanged; project only endpoint noise into legal goals."""
+        if type(tick) is not int or not 0 <= tick < 4096:
+            raise ConnectionError(f"Invalid single-turn position feedback: {name}")
+        calibration = self._positions[name]
+        position = calibration.position_from_tick(tick)
+        lower, upper = calibration.position_min_rad, calibration.position_max_rad
+        target = min(upper, max(lower, position))
+        if abs(target - position) > self._hold_tolerance_rad + 1e-12:
+            bounds = sorted(calibration.position_to_tick(value) for value in (lower, upper))
+            excess_deg = math.degrees(abs(target - position))
+            tolerance_deg = math.degrees(self._hold_tolerance_rad)
+            raise ConnectionError(
+                f"Cannot hold {self._path} {name} (ID {self._ids[name]}): "
+                f"position {tick} is outside the calibrated range [{bounds[0]}, {bounds[1]}] "
+                f"by {excess_deg:.2f} deg (endpoint tolerance {tolerance_deg:g} deg); "
+                "check joint position and calibration before enabling."
+            )
+        return tick if target == position else calibration.position_to_tick(target)
 
     def enable_torque(self) -> None:
         """Refresh and read back every safe target before enabling any motor.
@@ -989,7 +1227,7 @@ class FeetechBusDevice(MotorsBus):
                 or not 0 <= tick < 4096
             ):
                 raise ConnectionError(f"Invalid watchdog position feedback: {name}")
-            positions[name] = tick
+            positions[name] = self._hold_position_target(name, tick)
         velocities = {name: 0 for name in self._velocities if name not in self._released_velocities}
         lift = velocities.pop("lift_axis", None)
         errors, interrupts = {}, []
@@ -1037,7 +1275,8 @@ class FeetechBusDevice(MotorsBus):
         """Zero velocity axes, then replace position targets using a fresh read.
 
         Each target is read back. This confirms the target register, not physical
-        standstill. Missing/faulted positions are never replaced with cached goals.
+        standstill. Endpoint noise uses the nearest legal goal within tolerance;
+        missing, faulted or farther out-of-range positions never become goals.
         """
         self._check_thread()
         errors, interrupts = {}, []
@@ -1085,8 +1324,7 @@ class FeetechBusDevice(MotorsBus):
                         if sample is None
                         else sample.registers.get("position_raw")
                     )
-                    if type(position) is not int or not 0 <= position < 4096:
-                        raise ConnectionError("Invalid single-turn position feedback")
+                    position = self._hold_position_target(name, position)
                     self._write_register(name, _GOAL_POSITION, 2, position)
                     if self._read_register(name, _GOAL_POSITION, 2) != position:
                         raise ConnectionError("Position hold target was not accepted")

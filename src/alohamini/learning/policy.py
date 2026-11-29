@@ -74,6 +74,11 @@ def save_checkpoint(path, model, stats, samples, *, training, model_state=None):
         "sample_boundary": "episode",
         "sample_filter": samples.sample_filter,
     }
+    if getattr(samples, "frame_ratio", 1) != 1 or getattr(samples, "downsample_rate", 1) != 1:
+        manifest["temporal_sampling"] = {
+            "fps": samples.info["fps"], "downsample_rate": samples.downsample_rate,
+        }
+        manifest["source_info"] = {**samples.info, "fps": samples.source_fps}
     from alohamini.learning.fixed import action_summary
 
     manifest["fixed_state_excluded"] = getattr(samples, "fixed_state_excluded", True)
@@ -170,7 +175,7 @@ class NativePolicy:
             self.robot_metadata is None or robot_model != self.robot_metadata["robot_model"]
         ):
             raise ValueError("Declared robot model differs from checkpoint")
-        self.fps = self.source["fps"]
+        self.fps = manifest.get("temporal_sampling", {}).get("fps", self.source["fps"])
         self.names = self.source["features"]["action"]["names"]
         if not offline and self.names != state_names(self.robot_metadata["robot_model"]):
             raise ValueError("Checkpoint action coordinates must retain all Host targets")
@@ -509,8 +514,14 @@ class NativePolicy:
             )
         return self._query_language_batch(batch, kind=kind, question=question, camera=camera)
 
+    def prepare_snapshot(self, snapshot, *, rgb_images=None):
+        """Prepare a bound Host observation, optionally using already-decoded RGB frames."""
+        if not self._robot_bound:
+            self.bind_robot(snapshot)
+        return self._observation_batch(snapshot, rgb_images=rgb_images)
+
     def _observation_batch(
-        self, snapshot, *, history=True, preprocess=True, language_control=True,
+        self, snapshot, *, history=True, preprocess=True, language_control=True, rgb_images=None,
     ):
         """Prepare one live Host snapshot with the checkpoint's original input contract."""
         self._check_calibration(snapshot)
@@ -538,11 +549,13 @@ class NativePolicy:
                         or not 0 <= now - row["motor_feedback.sample_finished_s"][index] <= 0.25
                     ):
                         raise ValueError("Selected motor feedback is stale")
+        images = snapshot.images if rgb_images is None else rgb_images
         for camera in self.manifest["cameras"]:
-            if camera not in snapshot.images:
+            if camera not in images:
                 raise ValueError(f"Missing policy camera: {camera}")
+            rgb = decode_host_image(images[camera]) if rgb_images is None else images[camera]
             observation[f"observation.images.{camera}"] = image_tensor(
-                decode_host_image(snapshot.images[camera]),
+                rgb,
                 self.manifest["image_size"],
                 resize_mode=self.manifest.get("image_resize_mode", "stretch"),
                 pad_value=self.manifest.get("image_pad_value", 0.0),

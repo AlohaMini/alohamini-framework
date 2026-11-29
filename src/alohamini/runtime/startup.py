@@ -6,6 +6,7 @@ import logging
 import math
 import shlex
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from alohamini.calibration.procedure import ensure_calibration
@@ -40,6 +41,7 @@ def open_host(
     left_port: str = "/dev/am_arm_follower_left",
     right_port: str = "/dev/am_arm_follower_right",
     cameras: Mapping[str, CameraConfig] | None = None,
+    camera_mjpeg: bool = True,
     use_degrees: bool = False,
     bind_host: str = "0.0.0.0",
     command_port: int = 5555,
@@ -57,6 +59,8 @@ def open_host(
     file. A mismatch requires interactive confirmation before restoring EEPROM
     from that file. cameras={} explicitly selects camera-free operation.
     """
+    if type(camera_mjpeg) is not bool:
+        raise ValueError("camera_mjpeg must be a boolean")
     for _ in range(2):
         host = _open_host(
             robot_model,
@@ -64,6 +68,7 @@ def open_host(
             left_port=left_port,
             right_port=right_port,
             cameras=cameras,
+            camera_mjpeg=camera_mjpeg,
             use_degrees=use_degrees,
             bind_host=bind_host,
             command_port=command_port,
@@ -82,6 +87,7 @@ def _open_host(
     left_port,
     right_port,
     cameras,
+    camera_mjpeg,
     use_degrees,
     bind_host,
     command_port,
@@ -132,6 +138,11 @@ def _open_host(
         joints.append(ArmJointSpec(motor, encoder, contact))
         units[motor.name] = wire
     positions = {joint.actuator.name: joint.calibration for joint in joints}
+    reference_profile = load_reference_profile(path, robot_model)
+    hold_tolerance = (
+        math.radians(reference_profile["boundary_policy"]["feedback_tolerance_deg"])
+        if reference_profile is not None else 0.0
+    )
     devices = {}
     for source, port in (("left", left_port), ("right", right_port)):
         motors = [motor for motor in model.actuators if motor.bus == source]
@@ -142,6 +153,7 @@ def _open_host(
                 m.name: positions[m.name] for m in motors if m.name in positions
             },
             position_units={m.name: units[m.name] for m in motors if m.name in units},
+            hold_tolerance_rad=hold_tolerance,
             position_profiles={
                 m.name: (
                     _GRIPPER_MOTION_PROFILE
@@ -159,10 +171,11 @@ def _open_host(
         )
     if cameras is None:
         cameras = {
-            name: CameraConfig(f"/dev/am_camera_{name}") for name in ("forward", "wrist_right")
+            name: CameraConfig(f"/dev/am_camera_{name}") for name in model.default_cameras
         }
     if not all(isinstance(config, CameraConfig) for config in cameras.values()):
         raise TypeError("Expected named CameraConfig values")
+    cameras = {name: replace(config, mjpeg=camera_mjpeg) for name, config in cameras.items()}
     lift = next(m for m in model.actuators if m.name == "lift_axis")
     host = NativeHost(
         model,
@@ -175,7 +188,7 @@ def _open_host(
         state_port=state_port,
         camera_port=camera_port,
         motor_calibrations=calibrations,
-        reference_calibration=load_reference_profile(path, robot_model),
+        reference_calibration=reference_profile,
     )
     logger.info("Connecting AlohaMini")
     try:
@@ -213,7 +226,9 @@ def _open_host(
         host.begin_lift_homing()
     except BaseException as exc:
         try:
-            host.close()
+            # Failed preparation/hold is not a valid source for another arm
+            # goal. Zero base/lift and unload both buses, including partial enable.
+            host.close(hold_positions=False)
         except BaseException as cleanup:
             raise RuntimeError(f"Host startup failed: {exc}; cleanup failed: {cleanup}") from exc
         if isinstance(exc, CalibrationMismatchError):

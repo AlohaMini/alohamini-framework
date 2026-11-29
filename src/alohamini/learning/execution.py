@@ -18,6 +18,7 @@ from accelerate.utils import (
     patch_environment,
 )
 
+from alohamini.learning.data_index import batches_per_epoch
 from alohamini.learning.metrics import MetricAccumulator
 from alohamini.learning.training_state import EpisodeAwareSampler
 
@@ -274,7 +275,17 @@ class Execution:
         return self.accelerator.autocast()
 
     def update(
-        self, model, batches, optimizer, clip, processor, *, reduction, metric_specs=(), ema=None
+        self,
+        model,
+        batches,
+        optimizer,
+        clip,
+        processor,
+        *,
+        reduction,
+        metric_specs=(),
+        ema=None,
+        module_probe=None,
     ):
         """Execute algorithm-declared loss means over one global update window.
 
@@ -320,6 +331,8 @@ class Execution:
                     raise RuntimeError("Non-finite loss; no optimizer step performed")
                 metrics += loss.detach().double()
                 self.accelerator.backward(loss)
+        if module_probe is not None:
+            snapshots = module_probe.capture(self.scaler.get_scale() if self.scaler else 1.0)
         norm = self.accelerator.clip_grad_norm_(
             model.parameters(),
             clip if clip > 0 else float("inf"),
@@ -328,6 +341,9 @@ class Execution:
             raise RuntimeError("Non-finite gradients; no optimizer step performed")
         optimizer.step()
         applied = not optimizer.step_was_skipped
+        measurements = (
+            module_probe.measure(snapshots) if module_probe is not None and applied else {}
+        )
         optimizer.zero_grad(set_to_none=True)
         metrics = self.accelerator.reduce(metrics, reduction="sum")
         raw_model = self.accelerator.unwrap_model(model)
@@ -340,6 +356,7 @@ class Execution:
             grad_norm=norm.item() if torch.isfinite(norm) else None,
             lr=optimizer.param_groups[0]["lr"],
             optimizer_step=applied,
+            **measurements,
             **diagnostics.result(self.accelerator.reduce),
         )
 
@@ -356,12 +373,7 @@ class RankBatchSampler:
         self.size, self.batch_size = size, batch_size
         self.rank, self.world_size, self.drop_last = rank, world_size, drop_last
         self.sampler = EpisodeAwareSampler([0], [size], shuffle=True, seed=seed)
-        global_batch = batch_size * world_size
-        self.batches = (
-            size // global_batch if drop_last else (size + global_batch - 1) // global_batch
-        )
-        if not self.batches:
-            raise ValueError("drop_last would discard every global batch")
+        self.batches = batches_per_epoch(size, batch_size, world_size, drop_last)
         self.epoch, self.offset = divmod(consumed, self.batches)
 
     def __len__(self):

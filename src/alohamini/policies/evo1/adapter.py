@@ -21,6 +21,14 @@ class Evo1Processor(TaskProcessor):
 
 
 class Evo1Algorithm(ChunkAlgorithm):
+    training_parameter_fields = {
+        "nheads": "num_heads",
+        "enc_layers": "vlm_num_layers",
+        "dec_layers": "num_layers",
+    }
+    visual_backbone_modules = ("model.embedder.model.vision_tower",)
+
+    tokenizer_fields = ("vlm_model_name",)
     asset_fields = ("vlm_model_name",)
     config_class = Evo1Config
     fsdp_classes = ("InternVLVisionLayer", "Qwen2DecoderLayer", "BasicTransformerBlock")
@@ -111,7 +119,13 @@ class Evo1Algorithm(ChunkAlgorithm):
                 "loss",
                 "valid_action_elements",
                 loss_count("_loss_weight", config.action_feature.shape[0]),
-            )
+            ),
+            MetricSpec(
+                "active_action_dims",
+                "active_action_dims",
+                "samples",
+                lambda batch, counts: len(batch["action"]),
+            ),
         ]
 
     def build(self, options, stats=None):
@@ -123,11 +137,11 @@ class Evo1Algorithm(ChunkAlgorithm):
     def processor(model, stats, device):
         return Evo1Processor(model.config, stats, device)
 
-    @staticmethod
-    def initialize(model, settings):
+    def initialize(self, model, settings):
+        from alohamini.learning.resources import training_weights
         from alohamini.learning.weights import load_weights
 
-        load_weights(model, settings["pretrained_path"])
+        load_weights(model, training_weights(self, settings, model))
 
     @staticmethod
     def checkpoint_options(path, options, device, n_action_steps, temporal_ensemble_coeff):
