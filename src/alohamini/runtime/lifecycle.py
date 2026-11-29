@@ -80,6 +80,13 @@ class CommandSubmission:
             raise TypeError("Command validation must be callable")
 
 
+@dataclass(frozen=True)
+class IdleLease:
+    """Stop motion and retain an existing owner's lease."""
+
+    identity: CommandIdentity
+
+
 class HostPhase(str, Enum):
     NEW = "new"
     STARTING = "starting"
@@ -285,23 +292,64 @@ class HostSupervisor:
         finally:
             self._busy = False
 
+    def _apply_command(
+        self, command: CommandSubmission | IdleLease, feedback: tuple[FeedbackBatch, ...]
+    ) -> tuple[bool, str | None]:
+        if isinstance(command, IdleLease):
+            if self._owner.owner != command.identity.client_id or not self._owner.accept(
+                command.identity
+            ):
+                return False, "Idle requests require the current owner's lease"
+            if self._phase is HostPhase.ACTIVE:
+                if not self._stop_to_ready(feedback, "Idle stop failed"):
+                    return False, "Idle stop failed"
+            elif self._control is not None:
+                self._control.supervise()
+        else:
+            write = command.write
+            if command.validate is not None:
+                try:
+                    prepared = command.validate()
+                except CommandRejectedError as exc:
+                    return False, str(exc)
+                if prepared is not None:
+                    if not callable(prepared):
+                        raise TypeError("Prepared command write must be callable")
+                    write = prepared
+            if self._phase is HostPhase.FAULT or not self._owner.accept(command.identity):
+                return False, None
+            write()
+            if self._control is not None:
+                self._control.supervise()
+            self._phase = HostPhase.ACTIVE
+        self._last_command_s = time.monotonic()
+        return True, None
+
     def _expire_command(self, feedback: tuple[FeedbackBatch, ...]) -> bool:
         if (
             self._last_command_s is None
             or time.monotonic() - self._last_command_s <= self.COMMAND_WATCHDOG_TIMEOUT_S
         ):
             return False
-        self._watchdog_events += 1
         self._last_command_s = None
+        if self._phase is HostPhase.READY:
+            # An idle owner disconnected after the supervised stop completed.
+            self._owner.release()
+            return True
+        self._watchdog_events += 1
+        if self._stop_to_ready(feedback, "Command watchdog stop failed"):
+            self._owner.release()
+        return True
+
+    def _stop_to_ready(self, feedback: tuple[FeedbackBatch, ...], reason: str) -> bool:
         errors = self._stop(feedback)
         if errors:
-            self._fault("Command watchdog stop failed", already_stopped=True)
+            self._fault(reason, already_stopped=True)
             for error in errors:
                 if not isinstance(error, Exception):
                     raise error
-        else:
-            self._owner.release()
-            self._phase = HostPhase.READY
+            return False
+        self._phase = HostPhase.READY
         return True
 
     def _validate_feedback(self, source: str, batch: FeedbackBatch, started: float) -> None:
@@ -346,9 +394,9 @@ class HostSupervisor:
 
     def cycle(
         self,
-        command: CommandSubmission | None = None,
+        command: CommandSubmission | IdleLease | None = None,
         *,
-        poll_command: Callable[[], CommandSubmission | None] | None = None,
+        poll_command: Callable[[], CommandSubmission | IdleLease | None] | None = None,
     ) -> CycleResult:
         self._enter()
         self.timing_ms = {}
@@ -360,7 +408,7 @@ class HostSupervisor:
             if self._phase not in (HostPhase.STARTING, HostPhase.READY, HostPhase.ACTIVE):
                 raise RuntimeError("Host must be started and free of latched faults")
             try:
-                if command is not None and not isinstance(command, CommandSubmission):
+                if command is not None and not isinstance(command, (CommandSubmission, IdleLease)):
                     raise TypeError("Expected CommandSubmission")
                 if command is not None and poll_command is not None:
                     raise ValueError("Provide a command or a command poller, not both")
@@ -398,35 +446,16 @@ class HostSupervisor:
                             self._phase = HostPhase.READY
                         if poll_command is not None:
                             command = poll_command()
-                            if command is not None and not isinstance(command, CommandSubmission):
+                            if command is not None and not isinstance(
+                                command, (CommandSubmission, IdleLease)
+                            ):
                                 raise TypeError("Expected CommandSubmission from poller")
-                        write = None if command is None else command.write
-                        if command is not None and command.validate is not None:
-                            try:
-                                prepared = command.validate()
-                                if prepared is not None:
-                                    if not callable(prepared):
-                                        raise TypeError("Prepared command write must be callable")
-                                    write = prepared
-                            except CommandRejectedError as exc:
-                                command_error = str(exc)
-                                command = None
-                        if (
-                            self._phase is not HostPhase.FAULT
-                            and command is not None
-                            and self._owner.accept(command.identity)
-                        ):
-                            write()
-                            applied = True
-                        if applied:
-                            # CommandSubmission.write may only stage targets. Complete the
-                            # controller's device writes before renewing command inactivity.
-                            if self._control is not None:
-                                self._control.supervise()
-                            self._last_command_s = time.monotonic()
-                            self._phase = HostPhase.ACTIVE
-                        # Only a validated, accepted and written command renews inactivity.
-                        expired = self._expire_command(tuple(batches))
+                        feedback = tuple(batches)
+                        if command is not None:
+                            applied, command_error = self._apply_command(command, feedback)
+                        expired = self._phase is not HostPhase.FAULT and self._expire_command(
+                            feedback
+                        )
                         if (
                             self._control is not None
                             and self._phase is not HostPhase.FAULT

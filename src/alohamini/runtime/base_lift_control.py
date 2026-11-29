@@ -153,7 +153,9 @@ class BaseLiftController:
         self._lift_settling = False
         self._lift_settle_after = None
         self._sent.clear()
-        self._measured_base = None
+        # A watchdog may cancel targets after this cycle's observe(). Keep its
+        # measured wheel velocity in telemetry; stop commands are not feedback.
+        # observe() invalidates this measurement before every new read.
         self._fresh = False
         self._new_command = False
 

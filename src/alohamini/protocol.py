@@ -23,6 +23,7 @@ MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 MAX_MESSAGE_FRAMES = 34  # token, JSON, and at most 16 camera/name pairs
 
 CAMERA_STREAM_SCHEMA_VERSION = 1
+IDLE_LEASE = "control.idle"
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,8 @@ def encode_command(
         if name == "_command" or name not in allowed_targets:
             raise ValueError(f"Unknown deployed Host target: {name}")
         finite_number(value, name)
+    if IDLE_LEASE in payload and (len(payload) != 1 or payload[IDLE_LEASE] != 1):
+        raise ValueError("control.idle requires 1 and no motion targets")
     if "lift_axis.stop" in payload:
         if payload["lift_axis.stop"] != 1 or "lift_axis.height_mm" in payload:
             raise ValueError("lift_axis.stop requires 1 and no lift height target")

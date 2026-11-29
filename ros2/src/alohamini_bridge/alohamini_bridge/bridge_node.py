@@ -237,6 +237,7 @@ class AlohaMiniBridge(Node):
         self.commands = RobotCommands(
             self.max_age,
             command_timeout,
+            retain_idle_lease=True,
             mapper=None if self.base_only else JointMapper(),
             observation_timeout=self.obs_timeout,
             arm_tracking_error=parameter("arm_path_tolerance_rad"),

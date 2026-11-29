@@ -115,6 +115,8 @@ ros2 launch alohamini_bringup hardware.launch.py host:=<PI_IP> robot_model:=<MOD
 
 Check that the model pose matches the hardware, then enable execution through `command_enable`. MoveIt uses the arm, gripper, and lift actions above; starting MoveIt alone does not enable motion.
 
+Click **Stop** in RViz to cancel the current trajectory. With a Host that supports idle leases, the Bridge keeps control after all groups finish sending targets. You can execute the next trajectory directly. If the connection drops during motion, the Host stops on command timeout.
+
 For offline planning without a robot connection:
 
 ```bash

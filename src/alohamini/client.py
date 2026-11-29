@@ -18,6 +18,7 @@ from alohamini.errors import (
     ResponseTimeoutError,
 )
 from alohamini.protocol import (
+    IDLE_LEASE,
     MAX_FRAME_BYTES,
     MAX_MESSAGE_BYTES,
     MAX_MESSAGE_FRAMES,
@@ -538,7 +539,10 @@ class HostClient:
         )
         if not control_feedback_valid(self._last_snapshot):
             return None
-        encoded = encode_command(targets, identity, allowed_targets=self._command_keys)
+        keys = self._command_keys
+        if IDLE_LEASE in targets and based_on.payload["_safety"].get("supports_idle_lease") is True:
+            keys = keys | {IDLE_LEASE}
+        encoded = encode_command(targets, identity, allowed_targets=keys)
         self._command_sequence = identity.sequence
         import zmq
 

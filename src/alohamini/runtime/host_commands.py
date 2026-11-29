@@ -7,12 +7,12 @@ import threading
 import time
 from dataclasses import asdict, replace
 
+from alohamini._validation import finite_float as finite_number
 from alohamini.client import control_feedback_valid, control_session_compatible
 from alohamini.errors import AlohaMiniError
-from alohamini.protocol import decode_command_context
+from alohamini.protocol import IDLE_LEASE, decode_command_context
 from alohamini.schema import BodyVelocity
 
-from alohamini._validation import finite_float as finite_number
 from .joint_trajectory import (
     LEFT_ARM_JOINTS,
     RIGHT_ARM_JOINTS,
@@ -36,6 +36,7 @@ class RobotCommands:
         command_timeout=0.5,
         *,
         mapper=None,
+        retain_idle_lease=False,
         observation_timeout=0.5,
         arm_tracking_error=0.35,
         lift_tracking_error=0.03,
@@ -76,6 +77,7 @@ class RobotCommands:
         self._fault = ""
         self._command_count = 0
         self.mapper = mapper
+        self.retain_idle_lease = retain_idle_lease
         self.positions = {}
         self.resources = {}
         if mapper is not None:
@@ -389,13 +391,19 @@ class RobotCommands:
             else:
                 return None  # Only an explicit stop waits for acknowledgement.
 
+        owns_idle_lease = (
+            self.retain_idle_lease
+            and status.get("supports_idle_lease") is True
+            and self._identity is not None
+            and status["control_owner"] == client.client_id
+        )
         if (
             self._enabled
             and self._command_at is not None
             and now - self._command_at > self.command_timeout
         ):
             # Base input expiry is local to the base, not a Host safety event.
-            self._command = BodyVelocity()
+            self._command = None if owns_idle_lease else BodyVelocity()
             self._command_at = None
             self._reason = "/cmd_vel timed out; base stopped"
         if self._stop_needed and not self._stopping:
@@ -483,9 +491,17 @@ class RobotCommands:
                 for joint, position in positions.items():
                     targets.update(self._convert(joint, position, snapshot))
         if not targets:
-            return None
-        for key, value in self._base_targets(BodyVelocity()).items():
-            targets.setdefault(key, value)
+            if not measured_fresh or not owns_idle_lease:
+                return None
+            if (
+                status["phase"] == "ready"
+                and now - self._sent_at < status["command_watchdog_timeout_s"] / 3
+            ):
+                return None
+            targets = {IDLE_LEASE: 1}
+        else:
+            for key, value in self._base_targets(BodyVelocity()).items():
+                targets.setdefault(key, value)
         self._inflight = True
         self._cancel_stops.clear()
         return (

@@ -115,6 +115,8 @@ ros2 launch alohamini_bringup hardware.launch.py host:=<PI_IP> robot_model:=<型
 
 检查模型姿态与实物一致，再通过 `command_enable` 服务启用执行。MoveIt 使用双臂、夹爪和升降的上述 action；启动 MoveIt 本身不会启用运动。
 
+在 RViz 点 **Stop** 可取消当前轨迹。使用支持空闲续租的 Host 时，待各控制组结束发送目标，Bridge 保留控制权，可直接执行下一条轨迹。运动中连接中断，Host 在命令超时后停车。
+
 不连接机器人，仅离线规划：
 
 ```bash

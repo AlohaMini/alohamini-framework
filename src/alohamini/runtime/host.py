@@ -17,12 +17,18 @@ from alohamini.calibration.servo import MotorCalibration
 from alohamini.errors import ProtocolError
 from alohamini.kinematics import OmniBaseKinematics
 from alohamini.model import RobotModel
-from alohamini.protocol import command_target_keys, decode_command, encode_reply
+from alohamini.protocol import IDLE_LEASE, command_target_keys, decode_command, encode_reply
 from alohamini.runtime.arm_contact import ArmJointSpec
 from alohamini.runtime.arm_control import ArmController
 from alohamini.runtime.base_lift_control import BaseLiftController
 from alohamini.runtime.camera_stream import CameraStreamPublisher
-from alohamini.runtime.lifecycle import CycleResult, HostPhase, HostStatus, HostSupervisor
+from alohamini.runtime.lifecycle import (
+    CycleResult,
+    HostPhase,
+    HostStatus,
+    HostSupervisor,
+    IdleLease,
+)
 from alohamini.runtime.lift_control import LiftAxisSpec
 from alohamini.runtime.robot_control import RobotController
 from alohamini.schema import BodyVelocity, RobotCommand
@@ -160,7 +166,7 @@ class NativeHost:
             raise ValueError("Lift specification does not match the robot model")
         self.model = model
         self._motor_buses = dict(devices)
-        self._keys = command_target_keys(model.model_id)
+        self._keys = command_target_keys(model.model_id) | {IDLE_LEASE}
         insets = {}
         if reference_calibration is not None:
             from alohamini.model.joint_spec import ModelJointSpecification
@@ -435,6 +441,8 @@ class NativeHost:
 
     def _submission(self, data: bytes):
         identity, targets = decode_command(data, allowed_targets=self._keys)
+        if IDLE_LEASE in targets:
+            return IdleLease(identity), targets
         positions = {}
         for bus in self._motor_buses.values():
             positions.update(bus.prepare_position_targets({
@@ -551,8 +559,10 @@ class NativeHost:
                 "host_session_id": status.host_session_id,
                 "control_epoch": status.control_epoch,
                 "control_owner": status.control_owner,
+                "supports_idle_lease": True,
                 "watchdog_events": status.watchdog_events,
-                "watchdog_active": status.watchdog_events > 0 and status.control_owner is None,
+                "watchdog_active": self._target_source == "watchdog"
+                and status.control_owner is None,
                 "command_watchdog_timeout_s": self.supervisor.COMMAND_WATCHDOG_TIMEOUT_S,
                 "command": asdict(self._last_identity) if self._last_identity else {},
                 "target_source": self._target_source,
@@ -686,14 +696,20 @@ class NativeHost:
                 self._last_identity = None
                 self._requested.clear()
                 self._accepted_at = None
-                self._target_source = "watchdog"
+                if self._target_source != "idle" or result.status.watchdog_events > watchdog_events:
+                    self._target_source = "watchdog"
             if result.command_applied:
-                self._target_source = "command"
                 self._last_identity = submission.identity
-                self._requested.update(targets)
-                self._requested.update(
-                    {key: targets.get(key, 0.0) for key in ("x.vel", "y.vel", "theta.vel")}
-                )
+                if isinstance(submission, IdleLease):
+                    self._target_source = "idle"
+                    self._requested.clear()
+                    self._accepted_at = None
+                else:
+                    self._target_source = "command"
+                    self._requested.update(targets)
+                    self._requested.update(
+                        {key: targets.get(key, 0.0) for key in ("x.vel", "y.vel", "theta.vel")}
+                    )
                 self._last_error = None
                 self._watchdog_last_applied_s = time.monotonic()
                 self._watchdog_rejected_baseline = self._rejected

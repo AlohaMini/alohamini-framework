@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
 from alohamini.model import ActuatorSpec
 from alohamini.runtime.current_protection import CurrentProtection
-from alohamini.runtime.lifecycle import CommandSubmission, HostPhase, HostSupervisor
+from alohamini.runtime.lifecycle import CommandSubmission, HostPhase, HostSupervisor, IdleLease
 from alohamini.schema import CommandIdentity
 
 
@@ -272,6 +272,37 @@ class HostLifecycleTests(unittest.TestCase):
         result = self.host.cycle()
         self.assertEqual(result.status.phase, HostPhase.READY)
         self.assertEqual(result.status.watchdog_events, 0)
+
+    def test_only_current_owner_can_stop_and_renew_an_idle_lease(self):
+        self.start()
+        idle = IdleLease(self.command(1).identity)
+        self.assertFalse(self.host.cycle(idle).command_applied)
+        self.host.cycle(self.command())
+        self.assertFalse(
+            self.host.cycle(IdleLease(self.command(1, client="other").identity)).command_applied
+        )
+        self.assertEqual(self.host.status.phase, HostPhase.ACTIVE)
+        self.assertTrue(self.host.cycle(idle).command_applied)
+        self.assertFalse(self.host.cycle(idle).command_applied)
+        self.assertEqual(self.host.status.control_owner, "pc")
+        self.events.clear()
+        self.assertTrue(self.host.cycle(IdleLease(self.command(2).identity)).command_applied)
+        self.now += 5
+        status = self.host.cycle().status
+        self.assertEqual(status.watchdog_events, 0)
+        self.assertIsNone(status.control_owner)
+        self.assertEqual(status.control_epoch, 1)
+        self.assertNotIn(("left", "stop"), self.events)
+        self.assertFalse(self.host.cycle(idle).command_applied)
+
+    def test_failed_idle_stop_latches_a_fault(self):
+        self.start()
+        self.host.cycle(self.command())
+        self.devices["left"].errors["stop"] = OSError("stop failed")
+        result = self.host.cycle(IdleLease(self.command(1).identity))
+        self.assertFalse(result.command_applied)
+        self.assertEqual(result.status.phase, HostPhase.FAULT)
+        self.assertIn("Idle stop failed", result.status.fault)
 
     def test_context_manager_cleans_up_on_application_interrupt(self):
         with self.assertRaises(KeyboardInterrupt), self.host:

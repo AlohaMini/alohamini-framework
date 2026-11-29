@@ -212,6 +212,9 @@ class HostCommandMappingTests(unittest.TestCase):
             self.host.step()  # Earlier rejection must be excluded after acceptance.
             self.assertTrue(self.host.step().command_applied)
         clock = time.monotonic
+        # A watchdog stop must retain the current measured sample, not erase it
+        # or replace it with the newly commanded zero velocity.
+        self.serials["/dev/test-left"].set(8, 58, 2, 150)
         with (
             patch("time.monotonic", side_effect=lambda: clock() + 2.1),
             patch.object(
@@ -222,6 +225,11 @@ class HostCommandMappingTests(unittest.TestCase):
             result = self.host.step()
         self.assertEqual(result.status.watchdog_events, 1)
         self.assertIsNone(result.status.control_owner)
+        payload = self.host._payload(result)
+        self.assertTrue(payload["_safety"]["feedback_valid"])
+        self.assertGreater(payload["x.vel"], 0)
+        self.assertLess(payload["y.vel"], 0)
+        self.assertGreater(payload["theta.vel"], 0)
         self.assertEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
         self.assertEqual(len(logs.output), 1)
         self.assertIn("timeout=2.000s", logs.output[0])
@@ -1226,6 +1234,37 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertIsNone(stopped.payload["_safety"]["control_owner"])
         self.assertEqual(stopped.payload["_safety"]["command"], {})
         self.assertEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
+
+    def test_idle_owner_can_start_lift_after_five_seconds_then_disconnect_in_motion(self):
+        self.serials["/dev/test-left"].set(11, 69, 2, 50)
+        self.hooks.put(self.host.begin_lift_homing)
+        state = self.wait_for(lambda p: p["_safety"]["lift_homing_phase"] == "complete")
+        epoch = state.payload["_safety"]["control_epoch"]
+
+        def submit(targets, snapshot):
+            identity = self.client.send_command(targets, based_on=snapshot)
+            return self.wait_for(
+                lambda p: p["_safety"]["command"].get("sequence") == identity.sequence
+            )
+
+        submit({"arm_left_shoulder_pan.pos": 10, "arm_right_shoulder_pan.pos": 10}, state)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = submit({"control.idle": 1}, self.client.read())
+            status = state.payload["_safety"]
+            self.assertEqual(status["control_owner"], self.client.client_id)
+            self.assertEqual(status["control_epoch"], epoch)
+            self.assertEqual(status["phase"], "ready")
+            self.assertEqual(status["watchdog_events"], 0)
+            time.sleep(0.5)
+        state = submit({"lift_axis.height_mm": 100}, self.client.read())
+        self.assertEqual(state.payload["_safety"]["phase"], "active")
+        self.assertNotEqual(self.serials["/dev/test-left"].get(11, 46, 2), 0)
+        self.client.close()
+        time.sleep(state.payload["_safety"]["command_watchdog_timeout_s"] + 0.15)
+        self.assertEqual(self.host.supervisor.status.watchdog_events, 1)
+        self.assertIsNone(self.host.supervisor.status.control_owner)
+        self.assertEqual(self.serials["/dev/test-left"].get(11, 46, 2), 0)
 
     def test_unchanged_stationary_targets_keep_responses_and_command_lease_alive(self):
         state = self.client.read()
