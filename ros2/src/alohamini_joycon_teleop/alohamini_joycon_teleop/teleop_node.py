@@ -171,7 +171,7 @@ class JoyConTeleop(Node):
             "button_release_grace_sec": 0.12,
             "gripper_button_debounce_sec": 0.30,
             "preview_joint_states_topic": "/alohamini_plan_only/joint_states",
-            "measured_joint_states_topic": "/alohamini_lerobot_bridge/measured_joint_states",
+            "measured_joint_states_topic": "/alohamini_bridge/measured_joint_states",
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -884,7 +884,7 @@ class JoyConTeleop(Node):
                     side,
                     "bridge rejected the arm goal (commands disabled?); "
                     "enable with: ros2 service call "
-                    "/alohamini_lerobot_bridge/command_enable "
+                    "/alohamini_bridge/command_enable "
                     "std_srvs/srv/SetBool '{data: true}'",
                 )
                 return

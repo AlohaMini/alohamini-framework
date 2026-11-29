@@ -50,4 +50,4 @@ alohamini_joycon_teleop:
     # a continuous release for button_release_grace_sec.
     gripper_button_debounce_sec: 0.30
     preview_joint_states_topic: /alohamini_plan_only/joint_states
-    measured_joint_states_topic: /alohamini_lerobot_bridge/measured_joint_states
+    measured_joint_states_topic: /alohamini_bridge/measured_joint_states

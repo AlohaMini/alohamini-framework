@@ -85,7 +85,7 @@ def main(argv=None):
     from .map_session import call
 
     mode = "simulation" if args.simulation else "hardware"
-    prefix = "/alohamini_nav_sim" if args.simulation else "/alohamini_lerobot_bridge"
+    prefix = "/alohamini_nav_sim" if args.simulation else "/alohamini_bridge"
     logs = WorkspacePaths().logs / "navigation" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     logs.mkdir(parents=True)
     # Keep the context alive while finally disables motion and closes children.

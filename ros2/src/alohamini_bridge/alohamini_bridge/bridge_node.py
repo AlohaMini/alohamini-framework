@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -30,6 +32,7 @@ from alohamini.schema import BodyVelocity
 
 from .actions import ControllerActions
 from .commands import RobotCommands
+from .instance import BridgeConflictError, BridgeReplaced, claim_joint_state_topic, poll_replacement
 from .mapping import JointMapper, finite_number
 
 
@@ -135,9 +138,8 @@ class StateReceiver:
 
 
 class AlohaMiniBridge(Node):
-    def __init__(self, **kwargs):
-        # Retain existing private ROS topic paths for existing ROS clients.
-        super().__init__("alohamini_lerobot_bridge", **kwargs)
+    def __init__(self, *, instance_socket=None, **kwargs):
+        super().__init__("alohamini_bridge", **kwargs)
         defaults = {
             "host": "127.0.0.1",
             "observation_port": 5556,
@@ -292,6 +294,13 @@ class AlohaMiniBridge(Node):
         self._lift_command_ready = False
         self._stream = self._motor_metadata = self._last_host_sample = None
         self.wheel_positions = [0.0, 0.0, 0.0]
+        target = (
+            parameter("host"), parameter("observation_port"), parameter("command_port"),
+            self.model.model_id, self.base_only,
+        )
+        if instance_socket is not None:
+            claim_joint_state_topic(self, parameter("joint_states_topic"), instance_socket, target)
+            self.create_timer(0.1, lambda: poll_replacement(self, instance_socket, target))
         self.joint_pub = self.create_publisher(JointState, parameter("joint_states_topic"), 10)
         self.measured_joint_pub = self.create_publisher(JointState, "~/measured_joint_states", 10)
         self.derived_wheel_pub = self.create_publisher(JointState, "~/derived_wheel_states", 10)
@@ -642,6 +651,10 @@ class AlohaMiniBridge(Node):
                 else "Stop request pending"
             )
         status.values = [
+            KeyValue(key="bridge_machine", value=socket.gethostname()),
+            KeyValue(key="bridge_pid", value=str(os.getpid())),
+            KeyValue(key="bridge_parent_pid", value=str(os.getppid())),
+            KeyValue(key="host_address", value=self.get_parameter("host").value),
             KeyValue(key="observation_age_sec", value=f"{age:.3f}"),
             KeyValue(key="observation_count", value=str(self.observation_count)),
             KeyValue(key="invalid_observations", value=str(self.invalid_observations)),
@@ -683,13 +696,17 @@ class AlohaMiniBridge(Node):
 def main():
     rclpy.init()
     node = None
+    instance_socket = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
-        node = AlohaMiniBridge()
+        node = AlohaMiniBridge(instance_socket=instance_socket)
         rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+    except BridgeConflictError as exc:
+        raise SystemExit(str(exc)) from None
+    except (KeyboardInterrupt, ExternalShutdownException, BridgeReplaced):
         pass
     finally:
         if node is not None:
             node.destroy_node()
+        instance_socket.close()
         if rclpy.ok():
             rclpy.shutdown()

@@ -29,7 +29,8 @@ def bag_messages(path):
         "/scan",
         "/imu/data_raw",
         "/alohamini/camera_clock",
-        "/alohamini_lerobot_bridge/state_json",
+        "/alohamini_bridge/state_json",
+        "/alohamini_lerobot_bridge/state_json",  # Read bags recorded with the former node name.
     }
     reader.set_filter(rosbag2_py.StorageFilter(topics=sorted(selected & types.keys())))
     classes = {topic: get_message(types[topic]) for topic in selected & types.keys()}

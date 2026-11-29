@@ -29,7 +29,7 @@ TOPICS = [
     "/cmd_vel_safe",
     "/collision_monitor_state",
     "/diagnostics",
-    "/alohamini_lerobot_bridge/state_json",
+    "/alohamini_bridge/state_json",
     "/alohamini/camera_clock",
     "/clock",
     "/map",

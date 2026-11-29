@@ -2,7 +2,7 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Shutdown
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -35,7 +35,8 @@ def generate_launch_description() -> LaunchDescription:
             Node(
                 package="alohamini_bridge",
                 executable="bridge_node",
-                name="alohamini_lerobot_bridge",
+                on_exit=Shutdown(reason="AlohaMini Bridge exited"),
+                name="alohamini_bridge",
                 output="screen",
                 parameters=[
                     str(bridge_share / "config" / "bridge.yaml"),

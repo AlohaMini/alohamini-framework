@@ -477,7 +477,7 @@ def robot(ros, host, tmp_path):
             GripperCommand if gripper else FollowJointTrajectory,
             f"/{name}_controller/" + ("gripper_cmd" if gripper else "follow_joint_trajectory"),
         )
-    service = operator.create_client(SetBool, "/alohamini_lerobot_bridge/command_enable")
+    service = operator.create_client(SetBool, "/alohamini_bridge/command_enable")
     try:
         until(
             lambda: (

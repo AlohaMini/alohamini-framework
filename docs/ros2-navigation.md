@@ -96,7 +96,7 @@ By default, the EKF fuses wheel vx/vy and IMU gz, excluding gravity-containing a
 Check state and motion directions before enabling ROS control:
 
 ```bash
-ros2 service call /alohamini_lerobot_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
+ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
 ros2 run alohamini_navigation base_teleop
 ```
 
