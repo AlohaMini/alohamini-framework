@@ -27,8 +27,8 @@ The PC uses the `alohamini_ros` Conda environment from [ROS2 installation](insta
 cd ~/Alohamini
 source ros2/env.bash --base
 bash deploy/edu/build-pc.sh
-source ros2/env.bash
-export ROS_DOMAIN_ID=5 ROS_LOCALHOST_ONLY=0
+source ros2/env.bash --network
+export ROS_DOMAIN_ID=5
 ```
 
 The Raspberry Pi runs the Host and sensor drivers. On Debian, use the sensor container described here; on Ubuntu, build `--packages-up-to alohamini_sensors` with the matching ROS distribution. The container's ROS distribution must match the PC.
