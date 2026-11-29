@@ -110,8 +110,8 @@ class RGBGrid(SpatialNode):
                                      obstacle_min_z_m=grid_config.get("obstacle_min_z_m",.045))
         self.grid=self.create_publisher(OccupancyGrid,CTRL+"local_grid",1)
         self.witness_pub=self.create_publisher(String,CTRL+"target_cell_witnesses",10)
-        self.target_id=os.environ.get("M3_TARGET_ID",args.target_id)
-        self.detector=HSVContact(os.environ.get("M3_COLOR",args.color),args.hue,args.min_area,
+        self.target_id=os.environ.get("ALOHAMINI_VLN_TARGET_ID",args.target_id)
+        self.detector=HSVContact(os.environ.get("ALOHAMINI_VLN_COLOR",args.color),args.hue,args.min_area,
                                  args.min_saturation,args.min_value)
         self.witnesses=TargetVoteHistory()
         self.last_chest=0.
@@ -235,7 +235,7 @@ class ArrivalNode(SpatialNode):
 
 class Brain(CameraNode):
     def __init__(self,args):
-        super().__init__("lightnav_reference_bridge",args)
+        super().__init__("lightnav_reference_node",args)
         import websocket
         self.ws=websocket.create_connection(f"ws://127.0.0.1:{args.lightnav_port}",timeout=4,http_no_proxy=["127.0.0.1"])
         exchange(self.ws,"login",{"clientId":"m2b-front-dry-run"})

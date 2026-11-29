@@ -9,6 +9,8 @@ import math
 from pathlib import Path
 from statistics import median
 
+from alohamini.navigation.timing import clock_kind
+
 
 @dataclass(frozen=True)
 class Wheel:
@@ -16,14 +18,6 @@ class Wheel:
     vx: float
     vy: float
     omega: float
-
-
-def clock_kind(stamp):
-    if type(stamp) is not int or stamp <= 0:
-        return "invalid"
-    if 946684800_000000000 <= stamp < 4102444800_000000000:
-        return "unix_like"
-    return "other_epoch"
 
 
 def load_run(evidence: Path, run: str):

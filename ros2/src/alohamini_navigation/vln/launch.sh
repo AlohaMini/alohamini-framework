@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M3 AlohaMini2 Pro operator entry point, on the inference workstation.
+# Dual-camera VLN launcher in the sourced ROS workstation environment.
 set -eo pipefail
 if [[ ${1:-} == follow ]]; then
     shift
@@ -7,8 +7,6 @@ if [[ ${1:-} == follow ]]; then
 fi
 repo=$(cd "$(dirname "$0")" && pwd)
 cd "$repo"
-source "${CONDA_BASE:-$HOME/miniconda3}/etc/profile.d/conda.sh"
-conda activate "${M3_ROS_ENV:-${ALOHAMINI_ROS_ENV:-alohamini_ros}}"
 set -u
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-181} ROS_LOCALHOST_ONLY=1
 [[ "$ROS_DOMAIN_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Set an isolated ROS domain." >&2; exit 2; }
@@ -19,18 +17,18 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 profile_path() {
     python3 -c 'import sys; from alohamini.model import get_robot_model; print(get_robot_model("alohamini2pro").asset_path("config/navigation/" + sys.argv[1] + ".json"))' "$1"
 }
-requested_config=${M3_CONFIG:-}
-export M3_CONFIG=${M3_CONFIG:-"$(profile_path rgb-navigation)"}
-host=${M3_PI_HOST:-192.168.2.2}
-peer=${M3_PI_USER:-pi5}@$host
-socket=${M3_SSH_SOCKET:-"/tmp/alohamini-vln-$UID-$ROS_DOMAIN_ID-$host"}
+requested_config=${ALOHAMINI_VLN_CONFIG:-}
+export ALOHAMINI_VLN_CONFIG=${ALOHAMINI_VLN_CONFIG:-"$(profile_path rgb-navigation)"}
+host=${ALOHAMINI_VLN_PI_HOST:-192.168.2.2}
+peer=${ALOHAMINI_VLN_PI_USER:-pi5}@$host
+socket=${ALOHAMINI_VLN_SSH_SOCKET:-"/tmp/alohamini-vln-$UID-$ROS_DOMAIN_ID-$host"}
 pretrained=$(workspace_path pretrained)
-export M2B_OPENVO=${M2B_OPENVO:-"$pretrained/openvo"}
-export M2B_LIGHTNAV_MODEL=${M2B_LIGHTNAV_MODEL:-"$pretrained/LightNav-0"}
-export M2B_GPU_ENV=${M2B_GPU_ENV:-"${CONDA_BASE:-$HOME/miniconda3}/envs/lightnav-server"}
-export M2B_DEPTH_WIDTH=384
-run=${M3_RUN_DIR:-"$(workspace_path logs)/navigation/$ROS_DOMAIN_ID"}
-mkdir -p "$run"
+export ALOHAMINI_VLN_OPENVO=${ALOHAMINI_VLN_OPENVO:-"$pretrained/openvo"}
+export ALOHAMINI_VLN_LIGHTNAV_MODEL=${ALOHAMINI_VLN_LIGHTNAV_MODEL:-"$pretrained/LightNav-0"}
+export ALOHAMINI_VLN_GPU_ENV=${ALOHAMINI_VLN_GPU_ENV:-"$(python3 -c 'import sys; print(sys.prefix)')"}
+export ALOHAMINI_VLN_DEPTH_WIDTH=384
+run=${ALOHAMINI_VLN_RUN_DIR:-"$(workspace_path logs)/navigation/$ROS_DOMAIN_ID"}
+if [[ ${1:-status} != status ]]; then mkdir -p "$run"; fi
 service=/alohamini_lerobot_bridge/command_enable
 ctrl=/alohamini_local_controller
 launch() {
@@ -99,7 +97,7 @@ action=${1:-status}
 session=false
 if [[ "$action" == run ]]; then
     [[ $# == 2 && -n "$2" ]] || { echo "Usage: bash $0 run 'navigation instruction'" >&2; exit 2; }
-    export M3_INSTRUCTION="$2"
+    export ALOHAMINI_VLN_INSTRUCTION="$2"
     session=true
     action=start
     set -- start
@@ -121,29 +119,29 @@ if [[ "$action" == start || "$action" == restart || "$action" == preflight || "$
 fi
 case "$action" in
 start|restart)
-    dry=${M3_DRY_RUN:-false}
+    dry=${ALOHAMINI_VLN_DRY_RUN:-false}
     case "$dry" in false) actuate=true;; true) actuate=false;; *) echo "Invalid dry-run mode" >&2; exit 2;; esac
     if "$follow"; then
-        export M3_CONFIG=${requested_config:-"$(profile_path rgb-follow)"}
-        unset M3_COLOR M3_TARGET_ID
+        export ALOHAMINI_VLN_CONFIG=${requested_config:-"$(profile_path rgb-follow)"}
+        unset ALOHAMINI_VLN_COLOR ALOHAMINI_VLN_TARGET_ID
     fi
-    color=${M3_COLOR:-}
+    color=${ALOHAMINI_VLN_COLOR:-}
     if "$chair"; then color=${color:-purple}; fi
-    case "$color" in ''|purple|blue|green) ;; *) echo "Unsupported M3_COLOR: $color" >&2; exit 2 ;; esac
-    export M3_TARGET_ID=${M3_TARGET_ID:-}
-    instruction=${M3_INSTRUCTION:-}
+    case "$color" in ''|purple|blue|green) ;; *) echo "Unsupported ALOHAMINI_VLN_COLOR: $color" >&2; exit 2 ;; esac
+    export ALOHAMINI_VLN_TARGET_ID=${ALOHAMINI_VLN_TARGET_ID:-}
+    instruction=${ALOHAMINI_VLN_INSTRUCTION:-}
     target_args=()
     roles=(camera bridge grid controller brain services)
     if [[ -n "$color" ]]; then
-        export M3_COLOR="$color"
-        export M3_TARGET_ID=${M3_TARGET_ID:-"${color}_toy"}
-        target_args=(-p "target_id:='$M3_TARGET_ID'")
+        export ALOHAMINI_VLN_COLOR="$color"
+        export ALOHAMINI_VLN_TARGET_ID=${ALOHAMINI_VLN_TARGET_ID:-"${color}_toy"}
+        target_args=(-p "target_id:='$ALOHAMINI_VLN_TARGET_ID'")
         roles+=(arrival)
         instruction=${instruction:-"Approach the $color toy and stop in front of it."}
-    elif [[ -n "$M3_TARGET_ID" ]]; then
-        echo "Set M3_COLOR when selecting a metric target." >&2; exit 2
+    elif [[ -n "$ALOHAMINI_VLN_TARGET_ID" ]]; then
+        echo "Set ALOHAMINI_VLN_COLOR when selecting a metric target." >&2; exit 2
     else
-        unset M3_COLOR
+        unset ALOHAMINI_VLN_COLOR
         instruction=${instruction:-"Move forward through the open space."}
     fi
     exec 8>"$run/start.lock"; flock -n 8 || exit 1
@@ -160,7 +158,7 @@ start|restart)
         if owned "$role"; then echo "$role is already running in $run" >&2; exit 1; fi
         rm -f -- "$run/$role.pid"
     done
-    [[ "$M3_CONFIG" = /* && -f "$M3_CONFIG" ]] || { echo "Expected absolute M3_CONFIG" >&2; exit 2; }
+    [[ "$ALOHAMINI_VLN_CONFIG" = /* && -f "$ALOHAMINI_VLN_CONFIG" ]] || { echo "Expected absolute ALOHAMINI_VLN_CONFIG" >&2; exit 2; }
     if ! ssh -S "$socket" -O check "$peer" 2>/dev/null; then
         ssh -MNf -S "$socket" -o ConnectTimeout=5 -o ControlPersist=2h -o StrictHostKeyChecking=yes "$peer"
     fi
@@ -169,12 +167,12 @@ start|restart)
     if ss -H -ltn '( sport = :18642 or sport = :18643 )' | grep -q .; then echo "Model ports already occupied" >&2; exit 1; fi
     existing=$(ros2 node list --no-daemon --spin-time 1)
     if [[ -n "$existing" ]]; then echo "Use an empty isolated domain: $existing" >&2; exit 1; fi
-    printf '%s\n' "$M3_CONFIG" "$M3_TARGET_ID" "$color" >"$run/profile"
+    printf '%s\n' "$ALOHAMINI_VLN_CONFIG" "$ALOHAMINI_VLN_TARGET_ID" "$color" >"$run/profile"
     printf '%s' "$instruction" >"$run/instruction"
     printf '%s\n' "$dry" >"$run/dry-run"
     printf '%s\n' "$follow" >"$run/follow"
-    printf '%s\n' "${M3_SESSION_TOKEN:-standalone}" >"$run/session"
-    sha256sum "$M3_CONFIG" >"$run/config.sha256"
+    printf '%s\n' "${ALOHAMINI_VLN_SESSION_TOKEN:-standalone}" >"$run/session"
+    sha256sum "$ALOHAMINI_VLN_CONFIG" >"$run/config.sha256"
     nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv >"$run/gpu-before.txt"
     # Install rollback before launching detached processes. ERR alone misses Ctrl-C.
     registering=false
@@ -186,7 +184,7 @@ start|restart)
     launch bridge python -u -c 'from alohamini_bridge.bridge_node import main; main()' --ros-args -p host:="$host" -p state_timestamp_mode:=host_wall -p command_timeout_sec:=0.20
     disable
     launch camera python -u camera_clock.py "$socket" "$peer" --ros-args -p host:="$host" -p 'camera_names:=[forward,chest]' -p publish_raw:=false -p timestamp_mode:=host_wall
-    export M2B_LOG_DIR="$run"
+    export ALOHAMINI_VLN_LOG_DIR="$run"
     : >"$run/lightnav.log"
     : >"$run/depth.log"
     launch services bash model_services.sh
@@ -197,12 +195,12 @@ start|restart)
         sleep 1
     done
     if ! "$ready"; then echo "Model startup failed; inspect $run" >&2; exit 1; fi
-    launch grid python -u perception_nodes.py grid --config "$M3_CONFIG"
+    launch grid python -u perception_nodes.py grid --config "$ALOHAMINI_VLN_CONFIG"
     if [[ -n "$color" ]]; then
-        launch arrival python -u perception_nodes.py arrival --config "$M3_CONFIG" --color "$color" --target-id "$M3_TARGET_ID"
+        launch arrival python -u perception_nodes.py arrival --config "$ALOHAMINI_VLN_CONFIG" --color "$color" --target-id "$ALOHAMINI_VLN_TARGET_ID"
     fi
-    launch controller python -u -m alohamini_navigation.vln_controller --ros-args -p dry_run:="$dry" -p enable_actuators:="$actuate" -p grid_source:=measured_metric -p config:="$M3_CONFIG" -p publish_capture_pose:=true "${target_args[@]}" -p stop_confirm_count:=2
-    launch brain python -u perception_nodes.py brain --config "$M3_CONFIG" --instruction "$instruction"
+    launch controller python -u -m alohamini_navigation.vln_controller --ros-args -p dry_run:="$dry" -p enable_actuators:="$actuate" -p grid_source:=measured_metric -p config:="$ALOHAMINI_VLN_CONFIG" -p publish_capture_pose:=true "${target_args[@]}" -p stop_confirm_count:=2
+    launch brain python -u perception_nodes.py brain --config "$ALOHAMINI_VLN_CONFIG" --instruction "$instruction"
     sleep 2
     for role in "${roles[@]}"; do
         if ! owned "$role"; then echo "$role exited during startup; check $run/$role.log" >&2; exit 1; fi
@@ -221,18 +219,18 @@ start|restart)
 preflight|drive)
     exec 8>"$run/trial.lock"; flock -n 8 || exit 1
     mapfile -t profile <"$run/profile"
-    if [[ -z "$requested_config" && ${#profile[@]} == 3 ]]; then export M3_CONFIG="${profile[0]}"; fi
-    [[ ${#profile[@]} == 3 && "${profile[0]}" == "$M3_CONFIG" ]] || { echo "Restart services with the current profile." >&2; exit 2; }
-    if [[ ${M3_COLOR-${profile[2]}} != "${profile[2]}" || ${M3_TARGET_ID-${profile[1]}} != "${profile[1]}" ]]; then
+    if [[ -z "$requested_config" && ${#profile[@]} == 3 ]]; then export ALOHAMINI_VLN_CONFIG="${profile[0]}"; fi
+    [[ ${#profile[@]} == 3 && "${profile[0]}" == "$ALOHAMINI_VLN_CONFIG" ]] || { echo "Restart services with the current profile." >&2; exit 2; }
+    if [[ ${ALOHAMINI_VLN_COLOR-${profile[2]}} != "${profile[2]}" || ${ALOHAMINI_VLN_TARGET_ID-${profile[1]}} != "${profile[1]}" ]]; then
         echo "Metric target changed; stop and start services with the new target." >&2; exit 2
     fi
-    export M3_TARGET_ID="${profile[1]}"
+    export ALOHAMINI_VLN_TARGET_ID="${profile[1]}"
     instruction=$(cat "$run/instruction")
-    if [[ -n "${M3_INSTRUCTION:-}" && "$M3_INSTRUCTION" != "$instruction" ]]; then
+    if [[ -n "${ALOHAMINI_VLN_INSTRUCTION:-}" && "$ALOHAMINI_VLN_INSTRUCTION" != "$instruction" ]]; then
         echo "Instruction changed; stop and start services with the new instruction." >&2; exit 2
     fi
     roles=(bridge services controller grid camera brain)
-    if [[ -n "$M3_TARGET_ID" ]]; then roles+=(arrival); fi
+    if [[ -n "$ALOHAMINI_VLN_TARGET_ID" ]]; then roles+=(arrival); fi
     for role in "${roles[@]}"; do owned "$role" || { echo "Missing $role" >&2; exit 1; }; done
     sha256sum -c "$run/config.sha256"
     startup_follow=false
@@ -242,10 +240,10 @@ preflight|drive)
     if "$follow"; then args+=(--follow); fi
     dry=$(cat "$run/dry-run")
     [[ "$dry" == true || "$dry" == false ]] || exit 2
-    [[ "${M3_DRY_RUN:-$dry}" == "$dry" ]] || { echo "Dry-run mode differs from the startup profile." >&2; exit 2; }
+    [[ "${ALOHAMINI_VLN_DRY_RUN:-$dry}" == "$dry" ]] || { echo "Dry-run mode differs from the startup profile." >&2; exit 2; }
     if [[ "$dry" == true ]]; then args+=(--observe-only-graph); fi
     if "$chair"; then
-        [[ -n "$M3_TARGET_ID" ]] || { echo "Chair acceptance requires start --chair or M3_COLOR at startup." >&2; exit 2; }
+        [[ -n "$ALOHAMINI_VLN_TARGET_ID" ]] || { echo "Chair acceptance requires start --chair or ALOHAMINI_VLN_COLOR at startup." >&2; exit 2; }
         args+=(--chair)
     fi
     if [[ "$action" == drive && "$dry" == true ]]; then
@@ -268,9 +266,9 @@ estop)
     ;;
 stop)
     exec 8>"$run/start.lock"
-    if [[ -n "${M3_STOP_TOKEN:-}" ]]; then
+    if [[ -n "${ALOHAMINI_VLN_STOP_TOKEN:-}" ]]; then
         flock -w 15 8 || exit 1
-        [[ -r "$run/session" && "$(cat "$run/session")" == "$M3_STOP_TOKEN" ]] || exit 0
+        [[ -r "$run/session" && "$(cat "$run/session")" == "$ALOHAMINI_VLN_STOP_TOKEN" ]] || exit 0
     elif ! flock -n 8; then
         # Stop a partially launched transaction before it can create more roles.
         if owned startup; then
@@ -286,7 +284,7 @@ stop)
 status)
     ros2 node list
     ros2 topic info -v /cmd_vel || true
-    nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv
+    if command -v nvidia-smi >/dev/null; then nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv || true; fi
     ;;
 *) echo "Usage: bash $0 {follow --instruction 'instruction'|run 'instruction'|start [--chair]|restart [--chair]|preflight DIR [--chair]|drive DIR [--chair]|estop|stop|status}" >&2; exit 2 ;;
 esac

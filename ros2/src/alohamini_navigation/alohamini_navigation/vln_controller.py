@@ -13,7 +13,7 @@ from alohamini.navigation.output import BaseOutput, StopDebounce, actuator_enabl
 from alohamini.navigation.obstacles import Cell, Grid
 from alohamini.navigation.scheduler import Periodic
 from alohamini.navigation.state import Arrival, Feedback, load_config, Pose, Reference
-from alohamini.navigation.timeline import clock_kind
+from alohamini.navigation.timing import clock_kind
 
 
 

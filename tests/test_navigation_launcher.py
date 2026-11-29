@@ -25,12 +25,9 @@ class LauncherTests(unittest.TestCase):
             shutil.copyfile(source, launcher)
             (nav / "model_services.sh").write_text(
                 'if [[ "$READY" == yes ]]; then\n'
-                '  echo "READY host=" > "$M2B_LOG_DIR/lightnav.log"\n'
-                '  echo "Metric3D ready" > "$M2B_LOG_DIR/depth.log"\n'
+                '  echo "READY host=" > "$ALOHAMINI_VLN_LOG_DIR/lightnav.log"\n'
+                '  echo "Metric3D ready" > "$ALOHAMINI_VLN_LOG_DIR/depth.log"\n'
                 'fi\nexec sleep 60\n')
-            conda = root / "etc/profile.d/conda.sh"
-            conda.parent.mkdir(parents=True)
-            conda.write_text("conda() { :; }\n")
             bin_dir = root / "bin"
             bin_dir.mkdir()
             for name, body in {
@@ -38,7 +35,7 @@ class LauncherTests(unittest.TestCase):
                 "timeout": 'shift; if [[ "$1" == bash ]]; then exit 0; fi; exec "$@"',
                 "ros2": 'echo "$*" >> "$FAKE_ROS_LOG"; if [[ "$1" == service ]]; then echo success=True; fi',
                 "python": ('if [[ "$2" == supervisor.py ]]; then\n'
-                           '  echo "${3##*/} $M3_COLOR $M3_TARGET_ID" >> "$TRACE"; exit 0\n'
+                           '  echo "${3##*/} $ALOHAMINI_VLN_COLOR $ALOHAMINI_VLN_TARGET_ID" >> "$TRACE"; exit 0\n'
                            'fi\nexec sleep 60'),
             }.items():
                 path = bin_dir / name
@@ -50,8 +47,8 @@ class LauncherTests(unittest.TestCase):
             run.mkdir()
             (run / "arrival.pid").write_text("99999999 0")
             ros_log = root / "ros.log"
-            env = dict(os.environ, ALOHAMINI_WORKSPACE=str(root / "workspace"), CONDA_BASE=tmp, M3_CONFIG=str(config), M3_RUN_DIR=str(run),
-                       ROS_DOMAIN_ID="181", M3_COLOR="", M3_TARGET_ID="", FAKE_ROS_LOG=str(ros_log),
+            env = dict(os.environ, ALOHAMINI_WORKSPACE=str(root / "workspace"), CONDA_BASE=tmp, ALOHAMINI_VLN_CONFIG=str(config), ALOHAMINI_VLN_RUN_DIR=str(run),
+                       ROS_DOMAIN_ID="181", ALOHAMINI_VLN_COLOR="", ALOHAMINI_VLN_TARGET_ID="", FAKE_ROS_LOG=str(ros_log),
                        PATH=f"{bin_dir}:{os.environ['PATH']}")
             def wait_until(check):
                 for _ in range(150):
@@ -87,7 +84,7 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("data: true", ros_log.read_text())
             assert_clean()
             for op in ("start", "restart", "stop"):
-                result=subprocess.run(["bash", str(launcher), op], env=dict(env, READY="yes", M3_DRY_RUN="true"),
+                result=subprocess.run(["bash", str(launcher), op], env=dict(env, READY="yes", ALOHAMINI_VLN_DRY_RUN="true"),
                                       capture_output=True, text=True, timeout=18)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse(list(run.glob("*.pid")))
@@ -97,7 +94,7 @@ class LauncherTests(unittest.TestCase):
             for case, flags in (("explicit",["--color","purple"]), ("inferred",[])):
                 trace=root/(case+".trace")
                 with self.subTest(case=case), patch.dict(os.environ,dict(env,READY="yes",
-                                                          TRACE=str(trace),M3_TARGET_ID="stale_id")):
+                                                          TRACE=str(trace),ALOHAMINI_VLN_TARGET_ID="stale_id")):
                     args=cli.parser().parse_args(["run","--instruction","Approach the purple toy.",
                                                   "--dry-run","--output-dir",str(root/case),*flags])
                     self.assertEqual(cli.execute(args,launcher),0)

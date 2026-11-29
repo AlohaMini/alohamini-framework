@@ -44,7 +44,7 @@ class NavigationCLI(unittest.TestCase):
             folder = root/"examples/navigation"
             folder.mkdir(parents=True)
             script = folder/"launch.sh"
-            script.write_text('echo "$1 $M3_DRY_RUN $M3_SESSION_TOKEN $M3_STOP_TOKEN" >> "$TRACE"\n'
+            script.write_text('echo "$1 $ALOHAMINI_VLN_DRY_RUN $ALOHAMINI_VLN_SESSION_TOKEN $ALOHAMINI_VLN_STOP_TOKEN" >> "$TRACE"\n'
                               'if [[ "$1" == preflight && "$FAIL" == yes ]]; then exit 17; fi\n'
                               'if [[ "$1" == drive ]]; then exec sleep 60; fi\n')
             harness = ("import sys; from pathlib import Path; from alohamini.navigation import ros_cli as cli; "

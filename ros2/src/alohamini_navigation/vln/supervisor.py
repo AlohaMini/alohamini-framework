@@ -2,40 +2,10 @@
 import sys
 import argparse,json,math,os,signal,subprocess,time
 from pathlib import Path
-from collections import OrderedDict, deque
-from alohamini.navigation.obstacles import occupied_contacts
+from collections import OrderedDict
 from alohamini.navigation.rgb_navigation import LiftHistory, PoseHistory
 from alohamini.navigation.state import Pose
 C='/alohamini_local_controller/'
-
-
-def confirmed_target_odom(target, history, epoch, now_ns, target_id):
-    """Use the pose at stamp_ns. observed_ns is the age of the underlying exposure."""
-    if (history.epoch != epoch or target.get('source') != 'measured_metric'
-            or target.get('target_id') != target_id or target.get('target_confirmed') is not True):
-        return None
-    stamp, observed = target.get('stamp_ns'), target.get('observed_ns')
-    if not all(type(t) is int and 0 <= now_ns-t < 500_000_000 for t in (observed,stamp)):
-        return None
-    x, y = target.get('x_m'), target.get('y_m')
-    if not all(isinstance(v,(int,float)) and math.isfinite(v) for v in (x,y)):
-        return None
-    pose = history.at(stamp*1e-9)
-    return pose.transform(Pose(x,y,0.)) if pose is not None else None
-
-
-def occupancy_guard(initial, live, footprint, pose, margin, target, witnesses):
-    """Witness keys belong to this exact map and identify target-only depth votes."""
-    if initial is not None and occupied_contacts(initial, footprint, pose, margin):
-        return 'initial occupied_footprint'
-    for i,j in occupied_contacts(live, footprint, pose, margin):
-        cx = live.origin[0]+(i+.5)*live.resolution
-        cy = live.origin[1]+(j+.5)*live.resolution
-        if target is None or math.hypot(cx-target.x,cy-target.y) > .12:
-            return 'live occupied_footprint'
-        if (i,j) not in witnesses:
-            return 'unattributed live occupied_footprint'
-    return None
 
 
 def target_range(target, target_id, now_ns, max_age):
@@ -67,6 +37,8 @@ def completion(decision, distance, wheel, control, chair, *, follow=False):
 
 def main():
     import rclpy
+    from alohamini_navigation.map_session import call
+    from alohamini_navigation.processes import close
     from geometry_msgs.msg import Twist,TwistStamped
     from std_msgs.msg import Bool,String
     from diagnostic_msgs.msg import DiagnosticArray
@@ -89,16 +61,18 @@ def main():
     def log(topic,data):f.write(json.dumps(dict(t=time.time_ns(),topic=topic,data=data))+'\n')
     rclpy.init();n=rclpy.create_node('alohamini_vln_supervisor')
     d={};diag={};hw={};images={};wheel=[0,0,0];seen={};vel=[0,0,0]
-    recent=deque(); history=PoseHistory(); lift=LiftHistory()
-    target_id=os.environ.get('M3_TARGET_ID','')
+    course = None
+    if a.chair:
+        from alohamini_navigation.examples.chair_detour import ChairDetour
+        course = ChairDetour()
+    history=PoseHistory(); lift=LiftHistory()
+    target_id=os.environ.get('ALOHAMINI_VLN_TARGET_ID','')
     def stamp_ns(msg):
         return msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
     def decision(msg):
         d.clear();d.update(json.loads(msg.data));seen['decision']=time.monotonic();log('decision',d)
-        if a.chair:
-            recent.append((seen['decision'],d.get('reason'),d['planned_velocity']['y_m_s']))
-            while recent and recent[0][0]<seen['decision']-3:
-                recent.popleft()
+        if course:
+            course.observe(seen["decision"],d)
     def feedback(msg):
         if msg.header.frame_id!='base_link' or not 0<=time.time_ns()-stamp_ns(msg)<cfg['control']['feedback_age_s']*1e9:return
         if not all(math.isfinite(v) for v in (msg.twist.linear.x,msg.twist.linear.y,msg.twist.angular.z)):return
@@ -138,7 +112,7 @@ def main():
     from alohamini.navigation.obstacles import Grid
     from alohamini.navigation.state import load_config
     import numpy as np
-    cfg=load_config(Path(os.environ['M3_CONFIG']))
+    cfg=load_config(Path(os.environ['ALOHAMINI_VLN_CONFIG']))
     if a.follow != cfg["control"]["continuous_follow"] or (a.follow and target_id):
         raise ValueError("monitor follow mode must match the controller and use no color target")
     maps={}; seen['grid']=0
@@ -156,7 +130,7 @@ def main():
         witnesses_by_stamp[key]=data['target_only_cells']
         while len(witnesses_by_stamp)>32:
             witnesses_by_stamp.popitem(last=False)
-    if target_id:n.create_subscription(String,C+'target_cell_witnesses',witness,10)
+    if course:n.create_subscription(String,C+'target_cell_witnesses',witness,10)
     def grid(m):
         if m.header.frame_id!='odom' or not 0<=time.time_ns()-stamp_ns(m)<cfg['control']['map_ttl_s']*1e9:return
         cells=np.array(m.data).reshape(m.info.height,m.info.width)
@@ -169,9 +143,9 @@ def main():
     n.create_subscription(OccupancyGrid,C+'local_grid',grid,1)
     def check_health(now, *, startup=False):
         strict = startup or a.chair
-        streams = [('wheel',.14),('decision',.16),('diag',2.)]
+        streams = [('wheel',.14),('decision',.16),('diag',2.),('forward',.45),('chest',.45)]
         if strict:
-            streams.extend((('grid',.65),('forward',.45),('chest',.45)))
+            streams.append(('grid',.65))
         for stream,limit in streams:
             if now-seen.get(stream,-math.inf)>limit:
                 raise RuntimeError(f'{stream} missing or stale')
@@ -191,7 +165,7 @@ def main():
                 print('rosbag recorder exited; events.jsonl recording continues.',flush=True)
         if now-seen.get('graph',-math.inf)>=.2:
             for topic,owner in (('/cmd_vel','alohamini_local_controller'),(C+'local_grid','rgb_grid_node'),
-                                (C+'reference','lightnav_reference_bridge'),(C+'stop','lightnav_reference_bridge')):
+                                (C+'reference','lightnav_reference_node'),(C+'stop','lightnav_reference_node')):
                 actual=[i.node_name for i in n.get_publishers_info_by_topic(topic)]
                 expected=[] if topic=='/cmd_vel' and (a.dry_run or a.observe_only_graph) else [owner]
                 if actual!=expected and (strict or topic=='/cmd_vel' or actual):
@@ -200,9 +174,7 @@ def main():
     service=n.create_client(SetBool,'/alohamini_lerobot_bridge/command_enable')
     def enable(on):
         req=SetBool.Request();req.data=on
-        fut=service.call_async(req);end=time.monotonic()+1.2
-        while not fut.done() and time.monotonic()<end:rclpy.spin_once(n,timeout_sec=.015)
-        result=fut.result() if fut.done() else None
+        result=call(n,SetBool,'/alohamini_lerobot_bridge/command_enable',req,1.2)
         log('bridge',[on, None if not result else result.success,None if not result else result.message])
         if not result or not result.success:raise RuntimeError('bridge enable/disable unacknowledged')
     def spin(dt):
@@ -228,54 +200,29 @@ def main():
             raise RuntimeError('native bridge must be connected and disabled at startup')
         if math.hypot(*wheel[:2])>control['still_linear_m_s'] or abs(wheel[2])>control['still_angular_rad_s']:
             raise RuntimeError('base must be stationary at startup')
-        x0,y0,w0=hw['x'],hw['y'],hw['yaw'];epoch=hw['epoch'];ca,sa=math.cos(w0),math.sin(w0)
-        if a.chair:
-            live=maps['grid']
-            assert any(k[0]==epoch and abs(k[1]-maps['stamp_ns'])<250_000_000
-                       and k[3]==live.resolution for k in witnesses_by_stamp), 'missing grid attribution stream'
+        start_pose=Pose(hw['x'],hw['y'],hw['yaw'])
+        epoch=hw['epoch']
         for k,data in images.items():(a.out/('start-'+k+'.jpg')).write_bytes(data)
-        passes=True
-        result.update(start_target=target.copy(),pose_start=[x0,y0,w0],last_state=d['state'],last_reason=d['reason'])
-        if a.chair:
-            xy=maps['xy']-np.array([x0,y0]);bx=ca*xy[:,0]+sa*xy[:,1];by=-sa*xy[:,0]+ca*xy[:,1]
-            chair_points=maps['xy'][(bx>.45)&(bx<1.25)&(abs(by)<.32)]
-            right_samples=sum(why=='detour_subgoal' and vy<-.005 for t,why,vy in recent if time.monotonic()-t<=3)
-            result.update(chair_points=chair_points.tolist(),right_samples=right_samples,cap_m=2.)
-            passes=(target_range(target,target_id,time.time_ns(),control['arrival_age_s']) is not None
-                    and 1.15<=target.get('range_from_base_m',0)<=2.0 and target.get('y_m',0)<.02
-                    and d['state']=='TRACKING' and not d.get('stop_source') and len(chair_points)>=3
-                    and right_samples>=30 and vel[1]<-.003)
+        result.update(start_target=target.copy(),pose_start=[start_pose.x,start_pose.y,start_pose.yaw],last_state=d['state'],last_reason=d['reason'])
+        passes = course is None or course.preflight(time.monotonic(),start_pose,maps,witnesses_by_stamp,epoch,
+                          target,target_range(target,target_id,time.time_ns(),control['arrival_age_s']),d,vel[1],result)
         print(json.dumps(dict(preflight=passes,**result)),flush=True)
         result['preflight_passed']=passes
         if not a.operator_confirmed and not a.dry_run:
             if not passes:raise RuntimeError('static gate did not pass')
             return
         if not passes:raise RuntimeError('preflight: bridge stays disabled')
-        initial_grid=maps['grid'] if a.chair else None
         start=time.monotonic()
         while True:
             now=time.monotonic()
             check_health(now)
             if hw['epoch']!=epoch:raise RuntimeError('odometry epoch changed')
-            x,y=hw['x']-x0,hw['y']-y0
-            travel=ca*x+sa*y;side=-sa*x+ca*y
-            pose_now=Pose(hw['x'],hw['y'],hw['yaw'])
             dist=target_range(target,target_id,time.time_ns(),control['arrival_age_s'])
             if dist is not None and dist<.105:
                 raise RuntimeError('protective target range floor')
-            if a.chair:
-                live=maps['grid']
-                goal=confirmed_target_odom(target,history,epoch,time.time_ns(),target_id) if dist is not None else None
-                key=(epoch,maps['stamp_ns'],live.origin,live.resolution)
-                witnesses={(i,j) for i,j,x,y,t in witnesses_by_stamp.get(key,())
-                           if goal is not None and 0<=time.time_ns()-t<500_000_000
-                           and math.hypot(x-goal.x,y-goal.y)<=.12}
-                hit=occupancy_guard(initial_grid,live,cfg['footprint_m'],pose_now,cfg['planner']['margin_m'],goal,witnesses)
-                if hit:raise RuntimeError('occupancy guard: '+hit)
-            if a.chair and (dist is None or travel<-.03 or travel>2. or not -1.05<=side<=.10
-                    or abs(math.remainder(hw['yaw']-w0,math.tau))>1.25 or now-start>65
-                    or (now-start>4 and math.hypot(travel,side)<.015)):
-                raise RuntimeError('chair approach envelope: '+str((travel,side,d['state'],d['reason'])))
+            if course:
+                course.check(now-start,start_pose,Pose(hw["x"],hw["y"],hw["yaw"]),maps,history,epoch,target,
+                             target_id,dist,witnesses_by_stamp,cfg,time.time_ns())
             done=completion(d,dist,wheel,control,a.chair,follow=a.follow)
             if done:
                 result.update(outcome=done,arrival_at=target.copy(),elapsed_s=now-start,stop_source=d['stop_source']);break
@@ -309,8 +256,7 @@ def main():
             for k,data in images.items():(a.out/(k+'.jpg')).write_bytes(data)
             (a.out/'result.json').write_text(json.dumps(result,indent=2))
         finally:
-            if bag.poll() is None:os.killpg(bag.pid,signal.SIGINT)
-            code = bag.wait(timeout=30)
+            code = close(bag, process_group=True, timeout=30)
             f.close();n.destroy_node();rclpy.try_shutdown()
             if code: raise RuntimeError(f"ROS recording failed: {code}")
 if __name__=='__main__':main()

@@ -10,8 +10,10 @@
 |---|---|
 | `pretrained/LightNav-0/` | 本地 LightNav 权重 |
 | `pretrained/openvo/` | 含 `processor/Metric3D` 与 `weights/Metric3D/metric_depth_vit_large_800k.pth` 的 OpenVO 源码 |
-| `calibration/cameras/` | `intrinsics/` 下的原始及矫正内参，`extrinsics/` 下已验收的相机到底盘外参 |
+| `calibration/cameras/` | `intrinsics/` 下的原始内参、可选的矫正内参，`extrinsics/` 下已验收的相机到底盘外参 |
 | `runs/navigation/`、`logs/navigation/` | 运行记录及服务日志 |
+
+相机需使用已验收的 640 × 480 `plumb_bob` 内参。默认从原始 CameraInfo 的投影矩阵生成矫正图；提供 `<camera>_rectified.yaml` 时使用该文件。外参使用升降参考位置下、以 `base_link` 为父坐标系的 `T_parent_from_camera_optical.matrix`。启动时将升降保持在测量该外参时的高度。
 
 ## 原生 Host
 
@@ -37,7 +39,7 @@ alohamini navigate replay /路径/本轮目录 --events control
 
 ## ROS 2 适配器
 
-使用 ROS 话题、rosbag 或绕椅专项验收时，加载已构建的 ROS 工作区，同步树莓派和工作站的系统时钟，并配置到树莓派的 SSH。桥和相机节点使用 Host 原始测量时间填写消息。可用 `--services-env` 指定 GPU 环境路径。
+使用 ROS 话题、rosbag 或绕椅专项验收时，加载已构建的 ROS 工作区，同步树莓派和工作站的系统时钟，并配置到树莓派的 SSH。桥和相机节点使用 Host 原始测量时间填写消息。模型服务位于单独的 GPU 环境时，用 `--services-env` 指定该环境路径。
 
 ```bash
 source ros2/env.bash

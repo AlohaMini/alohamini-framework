@@ -3,9 +3,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from alohamini.navigation.replay import main, simulate
+from examples.navigation.replay_trial import main, simulate
 from alohamini.navigation.state import load_config
-from alohamini.navigation.timeline import Wheel, audit, load_run
+from examples.navigation.trial_timeline import Wheel, audit, load_run
 
 
 class TimelineTest(unittest.TestCase):

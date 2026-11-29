@@ -7,17 +7,27 @@ import time
 from dataclasses import asdict
 
 from alohamini.client import HostClient
+from alohamini.calibration.lift import LiftCalibration
+from alohamini.model.joint_spec import ModelJointSpecification
 from alohamini.datasets.experience.storage import atomic_json
 from alohamini.jsonl import BoundedJsonlWriter
 from alohamini.runtime.host_commands import RobotCommands
 
 from .controller import Controller
-from .host_feedback import HostTimeline, lift_conversion
+from .timing import HostTimeline
 from .output import BaseOutput, actuator_enabled
 from .perception import Perception
 from .rgb_navigation import CAMERAS, LiftHistory
 from .scheduler import Periodic
 from .state import ZERO, load_config
+
+
+def lift_conversion(snapshot):
+    joint = ModelJointSpecification.from_model(snapshot.robot_model).joints["vertical_move"]
+    limits = snapshot.payload["_robot_metadata"]["lift_axis"]
+    return LiftCalibration(
+        limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000, joint.lower, joint.upper
+    )
 
 
 def wheels_still(velocity, control):

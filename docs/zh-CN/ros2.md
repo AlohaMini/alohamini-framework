@@ -60,7 +60,7 @@ ros2 launch alohamini_bringup hardware.launch.py host:=<PI_IP> robot_model:=<型
 - `/alohamini_lerobot_bridge/derived_wheel_states`：速度积分的车轮角度，不代表定位或实测里程计。
 - `/alohamini/base_velocity`：底盘速度，m/s 和 rad/s；`/diagnostics`：连接与状态有效性。
 
-失联或反馈无效时停止刷新状态。默认使用 PC 接收时间；`state_timestamp_mode:=host_wall` 使用 Host 时间，须先同步两端时钟。
+失联或反馈无效时停止刷新状态。桥默认以 `receipt` 填写 `header.stamp`，取工作站处理消息的时间。跨传感器融合使用 `state_timestamp_mode:=host_wall` 和 `camera_timestamp_mode:=host_wall`，分别取 Host 状态采样区间中点和相机曝光时间；先同步两端系统时钟。请求耗时用于估计反馈年龄上界。
 
 单独启动 Bridge 并指定参数文件：
 

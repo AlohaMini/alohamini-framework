@@ -7,7 +7,10 @@ from alohamini.navigation.rgb_navigation import PoseHistory
 from alohamini.navigation.state import Pose
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ros2/src/alohamini_navigation/vln"))
-from supervisor import completion, confirmed_target_odom, occupancy_guard, target_range
+from supervisor import completion, target_range
+from unittest.mock import patch
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "ros2/src/alohamini_navigation"), *sys.path]):
+    from alohamini_navigation.examples.chair_detour import confirmed_target_odom, occupancy_guard
 
 
 class TrialMonitorTest(unittest.TestCase):

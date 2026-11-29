@@ -51,3 +51,8 @@ Run the wire protocol and conversion tests without ROS or a model:
 ```bash
 python3 -m unittest discover -s examples/navigation
 ```
+
+## Offline checks
+
+Replay an archived trial from the checkout with `python -m examples.navigation.replay_trial --help`.
+To import a reviewed floor-pair archive, pass its deployment review to `import_reviewed_calibration.py ARCHIVE --review REVIEW.json`. The review supplies the accepted status, archive SHA-256 and deployment scope.

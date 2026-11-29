@@ -7,7 +7,7 @@ from unittest.mock import patch
 from alohamini.navigation import ros_cli as cli
 from alohamini.navigation.controller import Controller
 from alohamini.navigation.output import actuator_enabled
-from alohamini.navigation.scenarios import synthetic_grid
+from examples.navigation.scenarios import synthetic_grid
 from alohamini.navigation.scheduler import Tick
 from alohamini.navigation.state import Feedback, Pose, Reference, ZERO, load_config
 from alohamini.schema import BodyVelocity

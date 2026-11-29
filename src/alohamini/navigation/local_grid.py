@@ -31,7 +31,7 @@ class CalibrationSource:
                     and np.array_equal(np.asarray(intr["camera_matrix"]["data"]).reshape(3,3), K)
                     and not np.any(intr["distortion_coefficients"]["data"])
                     and np.array_equal(ext["T_parent_from_camera_optical"]["matrix"], T)
-                    and np.array_equal(ext["T_base_from_camera_optical"], T))
+                    and ("T_base_from_camera_optical" not in ext or np.array_equal(ext["T_base_from_camera_optical"], T)))
         except (KeyError, TypeError, ValueError):
             return False
 

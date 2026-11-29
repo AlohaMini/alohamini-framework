@@ -10,7 +10,7 @@ from alohamini.navigation.obstacles import (
     Cell, Grid, _distance, _lower_distance, _support, initial_unknown, inspect_pose, world_polygon,
 )
 from alohamini.navigation.output import StopDebounce
-from alohamini.navigation.scenarios import synthetic_grid
+from examples.navigation.scenarios import synthetic_grid
 from alohamini.navigation.scheduler import Periodic, Tick
 from alohamini.navigation.state import Arrival, Feedback, Pose, Reference, ZERO, load_config
 from alohamini.schema import BodyVelocity

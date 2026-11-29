@@ -3,7 +3,7 @@ from pathlib import Path
 from alohamini.navigation.controller import Controller
 from alohamini.navigation.obstacles import inspect_pose
 from alohamini.navigation.state import Pose, ZERO, Feedback, Odometry, integrate, load_config
-from alohamini.navigation.scenarios import synthetic_grid
+from examples.navigation.scenarios import synthetic_grid
 
 class ChairDetourTest(unittest.TestCase):
     def setUp(self):

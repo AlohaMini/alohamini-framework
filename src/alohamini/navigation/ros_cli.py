@@ -48,13 +48,15 @@ def parser():
 
 
 def launcher():
-    checkout = Path(__file__).resolve().parents[3]
-    prefix = os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep)
-    candidates = [checkout / "ros2/src/alohamini_navigation/vln/launch.sh"]
-    candidates.extend(Path(p) / "share/alohamini_navigation/vln/launch.sh" for p in prefix if p)
-    for script in candidates:
-        if script.is_file():
-            return script
+    for prefix in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep):
+        if prefix:
+            share = Path(prefix) / "share"
+            marker = share / "ament_index/resource_index/packages/alohamini_navigation"
+            if marker.is_file():
+                script = share / "alohamini_navigation/vln/launch.sh"
+                if not script.is_file():
+                    raise FileNotFoundError(f"Incomplete alohamini_navigation installation: {script}")
+                return script
     raise FileNotFoundError("Source the installed alohamini_navigation ROS environment first.")
 
 
@@ -104,27 +106,27 @@ class Session:
 
 def execute(args, script):
     env = dict(os.environ, ROS_DOMAIN_ID=str(args.ros_domain), ROS_LOCALHOST_ONLY="1")
-    for key in ("M3_STOP_TOKEN", "M3_SESSION_TOKEN"):
+    for key in ("ALOHAMINI_VLN_STOP_TOKEN", "ALOHAMINI_VLN_SESSION_TOKEN"):
         env.pop(key, None)
     follow = args.action == "follow"
     if hasattr(args, "instruction"):
         color = None if follow else arrival_color(args)
-        env.pop("M3_TARGET_ID", None)
-        env.update(M3_INSTRUCTION=args.instruction or "", M3_COLOR=color or "", M3_PI_HOST=str(args.pi_host))
-        env["M3_DRY_RUN"] = "true" if args.dry_run else "false"
+        env.pop("ALOHAMINI_VLN_TARGET_ID", None)
+        env.update(ALOHAMINI_VLN_INSTRUCTION=args.instruction or "", ALOHAMINI_VLN_COLOR=color or "", ALOHAMINI_VLN_PI_HOST=str(args.pi_host))
+        env["ALOHAMINI_VLN_DRY_RUN"] = "true" if args.dry_run else "false"
     elif getattr(args, "dry_run", False):
-        env["M3_DRY_RUN"] = "true"
+        env["ALOHAMINI_VLN_DRY_RUN"] = "true"
     if getattr(args, "services_env", None):
-        env["M2B_GPU_ENV"] = str(args.services_env.expanduser().resolve())
+        env["ALOHAMINI_VLN_GPU_ENV"] = str(args.services_env.expanduser().resolve())
     if getattr(args, "config", None):
-        env["M3_CONFIG"] = str(args.config.expanduser().resolve())
+        env["ALOHAMINI_VLN_CONFIG"] = str(args.config.expanduser().resolve())
     flags = ["--chair"] if getattr(args, "chair", False) else []
     if follow:
         from alohamini.navigation.state import load_config
         from alohamini.model import get_robot_model
         config = args.config or get_robot_model("alohamini2pro").asset_path("config/navigation/rgb-follow.json")
-        env["M3_CONFIG"] = str(config.expanduser().resolve())
-        if not load_config(env["M3_CONFIG"])["control"]["continuous_follow"]:
+        env["ALOHAMINI_VLN_CONFIG"] = str(config.expanduser().resolve())
+        if not load_config(env["ALOHAMINI_VLN_CONFIG"])["control"]["continuous_follow"]:
             raise ValueError("follow requires control.continuous_follow=true")
         flags = ["--follow"]
     session = Session(script, env)
@@ -137,7 +139,7 @@ def execute(args, script):
         if args.action in ("run", "follow"):
             output.mkdir(parents=True, exist_ok=False)
             print(f"导航记录 {output}", flush=True)
-            env["M3_SESSION_TOKEN"] = uuid4().hex
+            env["ALOHAMINI_VLN_SESSION_TOKEN"] = uuid4().hex
             try:
                 session.call("start", *flags)
                 session.call("preflight", output / "preflight", *flags)
@@ -145,7 +147,7 @@ def execute(args, script):
             finally:
                 # Only release a bridge belonging to this invocation. A rejected
                 # second invocation must never disable the first operator's bridge.
-                env["M3_STOP_TOKEN"] = env["M3_SESSION_TOKEN"]
+                env["ALOHAMINI_VLN_STOP_TOKEN"] = env["ALOHAMINI_VLN_SESSION_TOKEN"]
                 for s in old:
                     signal.signal(s, signal.SIG_IGN)
                 session.call("stop", cleanup=True)

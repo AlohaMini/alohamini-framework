@@ -40,8 +40,8 @@ def validate_publish_deadline(controller, decision, now):
 
 
 PROFILES = {
-    "alohamini2pro-m3-low-speed-v1": "rgb-navigation",
-    "alohamini2pro-m4-follow-v1": "rgb-follow",
+    "alohamini2pro-rgb-navigation-v1": "rgb-navigation",
+    "alohamini2pro-rgb-follow-v1": "rgb-follow",
 }
 
 
@@ -59,7 +59,7 @@ def actuator_enabled(dry_run, enable_actuators, grid_source, config_path, config
     ):
         raise ValueError("expected measured_metric and explicit AlohaMini2 Pro low-speed profile")
     if bool(config["control"].get("continuous_follow")) != (
-        profile == "alohamini2pro-m4-follow-v1"
+        profile == "alohamini2pro-rgb-follow-v1"
     ):
         raise ValueError("actuation profile does not match continuous_follow")
     baseline = load_config(

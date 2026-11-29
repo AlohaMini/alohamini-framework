@@ -1,6 +1,6 @@
 """Clearly labeled synthetic metric maps for offline validation."""
 
-from .obstacles import Cell, Grid
+from alohamini.navigation.obstacles import Cell, Grid
 
 
 def synthetic_grid(stamp, *, rectangles=(), unknown=(), resolution=.10):

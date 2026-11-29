@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 
+from alohamini.calibration.camera_extrinsics import load_extrinsic_document, parent_camera_matrix
 from alohamini.calibration.camera_info import load_camera_info_document, validate_frame_against_camera_info
 
 from .local_grid import CalibrationSource, ground_ray_distance, _valid_geometry
@@ -39,30 +40,46 @@ def mask_depth_padding(depth,width):
 class Rectifier:
     def __init__(self, folder, camera):
         import cv2
-        import yaml
         folder = Path(folder).expanduser()
-        def load(part, name):
-            return yaml.safe_load((folder/part/(name+".yaml")).read_text())
-        raw = load_camera_info_document(folder / "intrinsics" / (camera + ".yaml"))
+        if camera not in CAMERAS:
+            raise ValueError(f"Unknown VLN camera: {camera}")
+        raw = load_camera_info_document(folder / "intrinsics" / f"{camera}.yaml")
         validate_frame_against_camera_info(raw, camera, 640, 480)
-        intr = load_camera_info_document(folder / "intrinsics" / (camera + "_rectified.yaml"))
-        validate_frame_against_camera_info(intr, camera, 640, 480)
-        ext = load("extrinsics", camera)
-        rect = intr["rectification"]
-        self.K = np.array(rect["K_new"], float)
-        self.T = np.array(ext["T_base_from_camera_optical"], float)
+        if (not str(raw.get("status", "")).startswith("accepted_")
+                or raw.get("image_geometry", "raw") != "raw" or raw["distortion_model"] != "plumb_bob"):
+            raise ValueError(f"{camera}: expected accepted raw plumb_bob intrinsics")
+        K0 = np.array(raw["camera_matrix"]["data"], float).reshape(3, 3)
+        D = np.array(raw["distortion_coefficients"]["data"], float)
+        rect_path = folder / "intrinsics" / f"{camera}_rectified.yaml"
+        if rect_path.exists():
+            intr = load_camera_info_document(rect_path)
+            validate_frame_against_camera_info(intr, camera, 640, 480)
+        else:
+            # A monocular CameraInfo projection already specifies the rectified output intrinsics.
+            projection = np.asarray(raw["projection_matrix"]["data"], float).reshape(3, 4)
+            intr = {**raw, "image_geometry": "rectified",
+                    "camera_matrix": {"data": projection[:, :3].ravel().tolist()},
+                    "distortion_coefficients": {"data": [0.] * len(D)},
+                    "rectification": {"K_new": projection[:, :3].tolist(),
+                                      "K_original": K0.tolist(), "distortion_original": D.tolist()}}
+        ext = load_extrinsic_document(folder / "extrinsics" / f"{camera}.yaml")
+        rect = intr.get("rectification")
+        if not isinstance(rect, dict) or not {"K_new", "K_original", "distortion_original"} <= rect.keys():
+            raise ValueError(f"{camera}: incomplete rectification parameters")
+        self.K = np.asarray(rect["K_new"], float)
+        self.T = parent_camera_matrix(ext, "base_link", raw["frame_id"])
         self.source = CalibrationSource(intr, ext)
         self.camera = camera
-        K0 = np.array(raw["camera_matrix"]["data"], float).reshape(3,3)
-        D = np.array(raw["distortion_coefficients"]["data"], float)
-        if (camera not in CAMERAS or any(not str(d.get("status", "")).startswith("accepted_") or d["camera_name"] != camera
-                                          for d in (raw,intr,ext))
-                or raw["image_geometry"] != "raw" or raw["distortion_model"] != "plumb_bob"
-                or not _valid_geometry(self.K,self.T)
-                or not np.array_equal(rect["K_original"],K0) or not np.array_equal(rect["distortion_original"],D)
-                or not self.source.matches(self.K,self.T,(480,640))):
-            raise ValueError("inconsistent signed raw/rectified calibration for "+camera)
-        self.maps = cv2.initUndistortRectifyMap(K0,D,None,self.K,(640,480),cv2.CV_32FC1)
+        projection = np.asarray(intr["projection_matrix"]["data"], float).reshape(3, 4)
+        rotation = np.asarray(intr["rectification_matrix"]["data"], float).reshape(3, 3)
+        if (ext.get("camera_name") != camera or raw["frame_id"] != intr["frame_id"]
+                or not np.allclose(rotation, np.eye(3)) or not np.allclose(projection[:, 3], 0)
+                or not _valid_geometry(self.K, self.T) or self.T[2, 3] <= 0
+                or not np.allclose(projection[:, :3], self.K) or len(D) not in (4, 5, 8, 12, 14)
+                or not np.array_equal(rect["K_original"], K0) or not np.array_equal(rect["distortion_original"], D)
+                or not self.source.matches(self.K, self.T, (480,640))):
+            raise ValueError(f"{camera}: inconsistent optical frames, rectification or base calibration")
+        self.maps = cv2.initUndistortRectifyMap(K0, D, None, self.K, (640,480), cv2.CV_32FC1)
         x,y = self.maps
         self.excluded, self.arrival_excluded = self.masks(x, y, camera)
 

@@ -79,7 +79,7 @@
     "footprint": "base_link XY bounds from URDF collisions and SRDF stowed/closed/bottom: x [-0.22768,+0.24745], y [-0.25656,+0.25656] m. Outward 32-34 mm envelope plus independent 25 mm planner margin. Verify folded posture, cables and attachments on site before M3.2.",
     "planner": "Offline design assumptions; tune on labeled data before commissioning."
   },
-  "actuation_profile": "alohamini2pro-m3-low-speed-v1",
+  "actuation_profile": "alohamini2pro-rgb-navigation-v1",
   "rgb_grid": {
     "min_hit_frames": 1,
     "obstacle_min_z_m": 0.07,

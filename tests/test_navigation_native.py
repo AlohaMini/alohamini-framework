@@ -1,10 +1,12 @@
 """Native session regression tests with synthetic sensors and a memory-only Host."""
 
+import hashlib
 import io
 import json
 import os
 import sys
 import time
+import zipfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -14,7 +16,7 @@ import pytest
 import yaml
 
 from alohamini.apps import navigation
-from alohamini.navigation.host_feedback import HostTimeline
+from alohamini.navigation.timing import HostTimeline
 from alohamini.navigation.rgb_navigation import Rectifier
 from alohamini.protocol import HostSnapshot
 from alohamini.schema import CommandIdentity
@@ -121,6 +123,79 @@ def test_recalibrated_robot_and_rejected_candidate(tmp_path):
     calibration(tmp_path, "candidate")
     with pytest.raises(ValueError):
         Rectifier(tmp_path, "forward")
+
+
+def test_import_uses_deployment_review(tmp_path):
+    from examples.navigation.import_reviewed_calibration import install
+
+    source = tmp_path / "source"
+    calibration(source, status="candidate")
+    archive = tmp_path / "pair.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for cam in ("forward", "chest"):
+            bundle.write(
+                source / f"intrinsics/{cam}.yaml",
+                f"intrinsic_review/historical_candidates/{cam}.yaml",
+            )
+            rect = yaml.safe_load((source / f"intrinsics/{cam}_rectified.yaml").read_text())
+            bundle.writestr(
+                f"floor_pair/review_config/{cam}.json", json.dumps(rect["rectification"])
+            )
+            bundle.write(
+                source / f"extrinsics/{cam}.yaml", f"floor_pair/{cam}-ground-candidate.yaml"
+            )
+    review = tmp_path / "review.json"
+    fields = dict(status="accepted_unit_pair", deployment_scope="unit", archive_sha256="incorrect")
+    review.write_text(json.dumps(fields))
+    target = tmp_path / "installed"
+    with pytest.raises(ValueError, match="digest mismatch"):
+        install(archive, target, review)
+    assert not target.exists()
+    fields["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    review.write_text(json.dumps(fields))
+    assert len(install(archive, target, review)) == 6
+    for cam in ("forward", "chest"):
+        camera = Rectifier(target, cam)
+        assert camera.source.extrinsics["status"] == fields["status"]
+        assert camera.source.extrinsics["deployment_scope"] == fields["deployment_scope"]
+
+
+def test_standard_accepted_platform_calibration(tmp_path):
+    calibration(tmp_path)
+    cam = "forward"
+    raw = tmp_path / "intrinsics/forward.yaml"
+    info = yaml.safe_load(raw.read_text())
+    info.pop("image_geometry")
+    raw.write_text(yaml.safe_dump(info))
+    (tmp_path / "intrinsics/forward_rectified.yaml").unlink()
+    path = tmp_path / "extrinsics/forward.yaml"
+    doc = yaml.safe_load(path.read_text())
+    matrix = doc.pop("T_base_from_camera_optical")
+    doc.update(optical_frame=info["frame_id"], status="accepted_hand_eye")
+    from alohamini.kinematics.arm import matrix_to_quaternion
+
+    doc["T_parent_from_camera_optical"].update(
+        xyz_m=[r[-1] for r in matrix[:3]],
+        quaternion_xyzw=matrix_to_quaternion(np.asarray(matrix)[:3, :3]),
+    )
+    path.write_text(yaml.safe_dump(doc))
+    camera = Rectifier(tmp_path, cam)
+    np.testing.assert_allclose(camera.T, matrix)
+    assert camera.source.matches(camera.K, camera.T, (480, 640))
+    path.write_text(yaml.safe_dump({k: v for k, v in doc.items() if k != "optical_frame"}))
+    with pytest.raises(ValueError, match="Expected calibration"):
+        Rectifier(tmp_path, cam)
+    for changed in (
+        dict(parent_frame="gripper"),
+        dict(optical_frame="chest_optical"),
+        dict(T_base_from_camera_optical=np.eye(4).tolist()),
+        dict(
+            T_parent_from_camera_optical={**doc["T_parent_from_camera_optical"], "xyz_m": [0, 0, 0]}
+        ),
+    ):
+        path.write_text(yaml.safe_dump({**doc, **changed}))
+        with pytest.raises(ValueError):
+            Rectifier(tmp_path, cam)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux workstation operator input")

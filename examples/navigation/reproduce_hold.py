@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from alohamini.navigation.controller import Controller
 from alohamini.navigation.obstacles import Cell, Grid
-from alohamini.navigation.scenarios import synthetic_grid
+from scenarios import synthetic_grid
 from alohamini.navigation.scheduler import Tick
 from alohamini.navigation.state import Feedback, Pose, Reference, ZERO, load_config
 

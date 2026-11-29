@@ -3,8 +3,6 @@
 import math
 
 from alohamini._validation import finite_float
-from alohamini.calibration.lift import LiftCalibration
-from alohamini.model.joint_spec import ModelJointSpecification
 from alohamini.schema import BodyVelocity
 
 from .state import Feedback
@@ -66,9 +64,9 @@ class HostTimeline:
         return self.offset + capture
 
 
-def lift_conversion(snapshot):
-    joint = ModelJointSpecification.from_model(snapshot.robot_model).joints["vertical_move"]
-    limits = snapshot.payload["_robot_metadata"]["lift_axis"]
-    return LiftCalibration(
-        limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000, joint.lower, joint.upper
-    )
+def clock_kind(stamp):
+    if type(stamp) is not int or stamp <= 0:
+        return "invalid"
+    if 946684800_000000000 <= stamp < 4102444800_000000000:
+        return "unix_like"
+    return "other_epoch"

@@ -2,7 +2,7 @@ import unittest
 
 from alohamini.navigation.controller import Controller
 from alohamini.navigation.obstacles import Cell,Grid,inspect_pose
-from alohamini.navigation.scenarios import synthetic_grid
+from examples.navigation.scenarios import synthetic_grid
 from alohamini.navigation.scheduler import Tick
 from alohamini.navigation.state import Feedback,Pose,Reference,ZERO,load_config
 from alohamini.schema import BodyVelocity

@@ -44,7 +44,7 @@ class FreeDriveSmoke(unittest.TestCase):
             self.assertNotIn("/alohamini_lerobot_bridge/command_enable",
                              dict(fixture.get_service_names_and_types()))
             ctrl=node("alohamini_local_controller")
-            brain=node("lightnav_reference_bridge")
+            brain=node("lightnav_reference_node")
             grid_node=node("rgb_grid_node")
             ns="/alohamini_local_controller/"
             velocity=ctrl.create_publisher(Twist,"/cmd_vel",10)
@@ -67,8 +67,8 @@ class FreeDriveSmoke(unittest.TestCase):
             def run(case):
                 calls.clear();trips.clear()
                 out=Path(tmp)/case
-                env=dict(os.environ,M3_CONFIG=str(root/"models/alohamini2pro/config/navigation"/("rgb-follow.json" if case=="follow" else "rgb-navigation.json")),
-                         M3_TARGET_ID="purple_toy" if case=="chair" else "")
+                env=dict(os.environ,ALOHAMINI_VLN_CONFIG=str(root/"models/alohamini2pro/config/navigation"/("rgb-follow.json" if case=="follow" else "rgb-navigation.json")),
+                         ALOHAMINI_VLN_TARGET_ID="purple_toy" if case=="chair" else "")
                 cmd=[sys.executable,str(root/"ros2/src/alohamini_navigation/vln/supervisor.py"),str(out),
                      "--dry-run" if case=="dry" else "--operator-confirmed"]
                 if case in ("follow","chair"):cmd.append("--"+case)
@@ -86,7 +86,9 @@ class FreeDriveSmoke(unittest.TestCase):
                         w=TwistStamped();w.header.stamp=stamp;w.header.frame_id="base_link";wheels.publish(w)
                         j=JointState();j.header.stamp=stamp;j.name=["vertical_move"];j.position=[-.30];joints.publish(j)
                         cam=CompressedImage();cam.header.stamp=stamp;cam.data=[1]
-                        for pub in cameras:pub.publish(cam)
+                        for idx,pub in enumerate(cameras):
+                            if case != "camera_lost" or idx == 0 or enabled_at is None:
+                                pub.publish(cam)
                         m=OccupancyGrid();m.header.stamp=stamp;m.header.frame_id="odom"
                         m.info.width=m.info.height=16;m.info.resolution=.25;m.info.origin.orientation.w=1.
                         cells=[0]*256
@@ -128,11 +130,13 @@ class FreeDriveSmoke(unittest.TestCase):
                         self.assertEqual(proc.returncode,0,output)
                         self.assertEqual(result["outcome"],"model_stop")
                     else:
+                        if case=="camera_lost":
+                            self.assertIn("chest missing or stale",result["failure"])
                         if case=="follow":
                             self.assertTrue(sent, output)
                             self.assertEqual(result["last_decision"]["state"], "REOBSERVE")
                         self.assertIn(True,trips,output)
                         self.assertNotEqual(proc.returncode,0)
-            for case in ("chair","free","interrupt","follow","dry"):
+            for case in ("chair","free","camera_lost","interrupt","follow","dry"):
                 if case=="dry":ctrl.destroy_publisher(velocity)
                 with self.subTest(case=case):run(case)

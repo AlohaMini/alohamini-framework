@@ -10,8 +10,10 @@ Install the workstation client with `python -m pip install -e '.[navigation]'`. 
 |---|---|
 | `pretrained/LightNav-0/` | Local LightNav model |
 | `pretrained/openvo/` | OpenVO checkout with `processor/Metric3D` and `weights/Metric3D/metric_depth_vit_large_800k.pth` |
-| `calibration/cameras/` | Raw and rectified camera intrinsics under `intrinsics/` and accepted camera-to-base transforms under `extrinsics/` |
+| `calibration/cameras/` | Raw and optional rectified camera intrinsics under `intrinsics/` and accepted camera-to-base transforms under `extrinsics/` |
 | `runs/navigation/`, `logs/navigation/` | Session records and service logs |
+
+Use accepted 640 × 480 `plumb_bob` intrinsics. The rectifier uses the raw CameraInfo projection matrix or an explicit `<camera>_rectified.yaml`. Supply `T_parent_from_camera_optical.matrix` in `base_link` at the reference lift height. Start with the lift held at that height.
 
 ## Native Host
 
@@ -37,7 +39,7 @@ Each session saves its resolved profile, a manifest, timestamped camera JPEGs an
 
 ## ROS 2 adapter
 
-Source the built ROS workspace when using ROS topics, rosbag or the chair-detour acceptance procedure. Synchronize the workstation and Pi wall clocks and configure SSH access to the Pi. The adapter uses the existing Host measurement timestamps for both wheel and camera messages. Pass `--services-env` if the GPU environment has a custom prefix.
+Source the built ROS workspace when using ROS topics, rosbag or the chair-detour acceptance procedure. Synchronize the workstation and Pi wall clocks and configure SSH access to the Pi. The adapter uses the existing Host measurement timestamps for both wheel and camera messages. Pass `--services-env` when the model services run in a separate GPU environment.
 
 ```bash
 source ros2/env.bash
