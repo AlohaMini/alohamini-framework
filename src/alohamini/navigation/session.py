@@ -1,4 +1,4 @@
-"""Workstation navigation sessions, operator requests and recorded events."""
+"""Native navigation sessions, operator requests and recorded events."""
 import json
 import os
 import signal

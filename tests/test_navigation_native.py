@@ -198,7 +198,7 @@ def test_standard_accepted_platform_calibration(tmp_path):
             Rectifier(tmp_path, cam)
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux workstation operator input")
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux terminal input")
 @pytest.mark.parametrize("mode", ["observe", "drive", "camera_lost"])
 def test_native_navigation_session(tmp_path, monkeypatch, mode):
     live = mode != "observe"

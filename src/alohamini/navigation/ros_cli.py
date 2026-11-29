@@ -1,4 +1,4 @@
-"""Operator CLI for the Linux navigation workstation. No ROS import in the CLI process."""
+"""Command-line interface for the optional ROS 2 navigation adapter."""
 import argparse
 import ipaddress
 import os
@@ -168,7 +168,7 @@ def execute(args, script):
 def main(argv=None):
     args = parser().parse_args(argv)
     if not sys.platform.startswith("linux"):
-        print("请在 Linux ROS 2 工作站上运行导航服务。", file=sys.stderr)
+        print("请在 Linux 的 ROS 2 环境中运行导航服务。", file=sys.stderr)
         return 2
     try:
         return execute(args, launcher())

@@ -60,7 +60,7 @@ Cameras enabled on the Host are subscribed by default; add `enable_cameras:=fals
 - `/alohamini_bridge/derived_wheel_states`: wheel angles integrated from velocity; these are not localization or measured odometry.
 - `/alohamini/base_velocity`: base velocity in m/s and rad/s; `/diagnostics`: connection and state validity.
 
-State updates stop when disconnected or feedback is invalid. With the default `receipt`, `header.stamp` carries workstation processing time. For sensor fusion, synchronize both machines and select `state_timestamp_mode:=host_wall` and `camera_timestamp_mode:=host_wall` to stamp the state sample midpoint and camera exposure. Request timing bounds feedback age.
+State updates stop when disconnected or feedback is invalid. With the default `receipt`, `header.stamp` carries the time the bridge processes the message. For sensor fusion, synchronize both machines and select `state_timestamp_mode:=host_wall` and `camera_timestamp_mode:=host_wall` to stamp the state sample midpoint and camera exposure. Request timing bounds feedback age.
 
 Start the Bridge alone with a parameter file:
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dual-camera VLN launcher in the sourced ROS workstation environment.
+# Dual-camera VLN launcher in the sourced ROS environment.
 set -eo pipefail
 if [[ ${1:-} == follow ]]; then
     shift

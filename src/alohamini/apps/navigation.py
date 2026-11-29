@@ -1,4 +1,4 @@
-"""Workstation entry point for native RGB navigation and the optional ROS adapter."""
+"""Command-line entry point for native RGB navigation and the optional ROS adapter."""
 
 import argparse
 import sys

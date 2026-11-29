@@ -12,7 +12,7 @@ import pytest
 
 
 @pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="Linux workstation and ROS launcher"
+    not sys.platform.startswith("linux"), reason="Linux ROS launcher"
 )
 def test_installed_navigation_outside_checkout(tmp_path):
     root = Path(__file__).resolve().parents[1]

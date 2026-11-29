@@ -1,4 +1,4 @@
-"""Manage only the GPU model services started by this workstation session."""
+"""Manage only the GPU model services started by this navigation session."""
 
 from contextlib import ExitStack, contextmanager
 from pathlib import Path

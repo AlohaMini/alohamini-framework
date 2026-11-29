@@ -2,22 +2,27 @@
 
 [简体中文](zh-CN/vln.md)
 
-Start a calibrated Pro Host with the `forward` and `chest` cameras at 640 × 480. The workstation uses the forward frame for LightNav waypoints and both cameras for a short-range metric obstacle grid. Wheel feedback supplies local odometry. Fold the arms to fit the configured base footprint.
+## Setup
 
-Install the workstation client with `python -m pip install -e '.[navigation]'`. The GPU environment needs the same platform package, LightNav's `lightnav-serve` and the CUDA dependencies for Metric3D. Prepare these paths under `ALOHAMINI_WORKSPACE` (default `~/Alohamini_workspace`).
+Start the Pro Host on the Raspberry Pi with the `forward` and `chest` cameras at 640 × 480. Fold the arms and set the lift to the height used for camera extrinsic calibration.
 
-| Path | Contents |
+On the computer running navigation, install from the repository root and set the Pi address.
+
+```bash
+python -m pip install -e '.[navigation]'
+export HOST=192.168.2.2  # Set to the Pi address
+```
+
+Install the same platform package, LightNav's `lightnav-serve`, and the Metric3D CUDA dependencies in the GPU environment. Prepare these files under `ALOHAMINI_WORKSPACE` (default `~/Alohamini_workspace`).
+
+| Path | Required files |
 |---|---|
-| `pretrained/LightNav-0/` | Local LightNav model |
+| `pretrained/LightNav-0/` | LightNav weights |
 | `pretrained/openvo/` | OpenVO checkout with `processor/Metric3D` and `weights/Metric3D/metric_depth_vit_large_800k.pth` |
-| `calibration/cameras/` | Raw and optional rectified camera intrinsics under `intrinsics/` and accepted camera-to-base transforms under `extrinsics/` |
-| `runs/navigation/`, `logs/navigation/` | Session records and service logs |
+| `calibration/cameras/intrinsics/` | Accepted `<camera>.yaml` for each camera (640 × 480, `plumb_bob`). Optionally supply `<camera>_rectified.yaml`. The default uses the raw camera projection matrix. |
+| `calibration/cameras/extrinsics/` | Accepted `<camera>.yaml` for each camera, with parent frame `base_link` and transform `T_parent_from_camera_optical.matrix` |
 
-Use accepted 640 × 480 `plumb_bob` intrinsics. The rectifier uses the raw CameraInfo projection matrix or an explicit `<camera>_rectified.yaml`. Supply `T_parent_from_camera_optical.matrix` in `base_link` at the reference lift height. Start with the lift held at that height.
-
-## Native Host
-
-Run from the GPU environment or pass its prefix with `--services-env`. Set `HOST` to the Raspberry Pi address. The Host timestamps wheel samples and camera exposures on its monotonic clock.
+## Run
 
 ```bash
 alohamini navigate run --host "$HOST" --instruction "Stop at the doorway." --dry-run
@@ -25,7 +30,14 @@ alohamini navigate run --host "$HOST" --instruction "Stop at the doorway."
 alohamini navigate follow --host "$HOST" --instruction "Follow the person ahead."
 ```
 
-Dry-run reads and records observations. For motion, wait for the stationary preflight and type `GO` in the same terminal. Use Ctrl-C or `estop` in another terminal to request a stop. The session checks the Host stop acknowledgement and measured standstill. Following uses visual instructions and can switch subjects after occlusion.
+Dry-run observes and records. To drive, wait for the stationary preflight to pass and type `GO` in the same terminal. Following may switch subjects after an occlusion.
+
+- For a separate GPU environment, pass `--services-env PATH`. To connect to running services, use `--external-services` and optionally set `--lightnav-url` and `--depth-url`.
+- For color-based arrival, set `--color` to `purple`, `blue` or `green` or disable it with `--no-color-arrival`.
+
+## Stop and replay
+
+Press Ctrl+C to stop, or use `estop` from another terminal. Sessions are saved under `runs/navigation/` and service logs under `logs/navigation/`. Use `--output-dir` to select a new session directory.
 
 ```bash
 alohamini navigate status
@@ -33,13 +45,11 @@ alohamini navigate estop
 alohamini navigate replay /path/to/session --events control
 ```
 
-`run` recognizes a single purple, blue or green target in the instruction. Use `--color` to select one or `--no-color-arrival` to disable color-based arrival. `--external-services` connects to existing LightNav (WebSocket) and depth (HTTP) services. Override their addresses with `--lightnav-url` and `--depth-url`.
+`--events` accepts `control`, `reference`, `grid`, `shutdown` or `all`.
 
-Each session saves its resolved profile, a manifest, timestamped camera JPEGs and an event stream. Replay accepts `control`, `reference`, `grid`, `shutdown` or `all`. Map and reference events identify the input image. Use `--output-dir` to select a new session directory.
+## ROS 2 (optional)
 
-## ROS 2 adapter
-
-Source the built ROS workspace when using ROS topics, rosbag or the chair-detour acceptance procedure. Synchronize the workstation and Pi wall clocks and configure SSH access to the Pi. The adapter uses the existing Host measurement timestamps for both wheel and camera messages. Pass `--services-env` when the model services run in a separate GPU environment.
+For ROS topics or rosbag, [set up ROS](ros2.md), synchronize the computer and Pi clocks, and configure SSH access to the Pi. Use the same `--ros-domain` in each terminal.
 
 ```bash
 source ros2/env.bash
@@ -48,4 +58,4 @@ alohamini navigate ros status
 alohamini navigate ros estop
 ```
 
-Use the same `--ros-domain` in each terminal. `ros run --chair` adds the chair-specific preflight and drive checks. The ROS recorder writes its bag and topic-count manifest in the run directory.
+To drive, omit `--dry-run` and type `GO` when prompted. Add `--chair` for the chair-detour test. The session directory contains the bag and its topic-count manifest.
