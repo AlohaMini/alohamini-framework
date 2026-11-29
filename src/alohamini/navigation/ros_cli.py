@@ -13,8 +13,8 @@ from alohamini.paths import WorkspacePaths
 from alohamini.navigation.lightnav import arrival_color
 
 
-def parser():
-    root = argparse.ArgumentParser(prog="alohamini navigate ros", description="LightNav 自由导航和底盘桥管理")
+def parser(prog="alohamini navigate ros"):
+    root = argparse.ArgumentParser(prog=prog, description="LightNav 自由导航和底盘桥管理")
     actions = root.add_subparsers(dest="action", required=True)
     for name, help_text in (
         ("run", "启动、静检、等待 GO 并导航，退出时关闭会话"),
@@ -36,7 +36,7 @@ def parser():
                 arrival = sub.add_mutually_exclusive_group()
                 arrival.add_argument("--color", choices=("purple", "blue", "green"), help="明确指定近场目标颜色")
                 arrival.add_argument("--no-color-arrival", action="store_true", help="仅按导航指令运行，关闭颜色停靠")
-            sub.add_argument("--pi-host", type=ipaddress.IPv4Address, default="192.168.2.2", help="树莓派 IPv4 地址")
+            sub.add_argument("--host", "--pi-host", dest="pi_host", type=ipaddress.IPv4Address, default="192.168.2.2", help="树莓派 IPv4 地址")
         if name in ("start", "restart", "run", "follow", "drive", "preflight"):
             sub.add_argument("--config", type=Path, help="低速导航配置 JSON 的路径")
             if name != "follow":
@@ -165,8 +165,8 @@ def execute(args, script):
     return 0
 
 
-def main(argv=None):
-    args = parser().parse_args(argv)
+def main(argv=None, *, prog="alohamini navigate ros"):
+    args = parser(prog).parse_args(argv)
     if not sys.platform.startswith("linux"):
         print("请在 Linux 的 ROS 2 环境中运行导航服务。", file=sys.stderr)
         return 2

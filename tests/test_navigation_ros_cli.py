@@ -33,6 +33,11 @@ class NavigationCLI(unittest.TestCase):
         with patch.object(cli, "main", return_value=7) as navigate:
             self.assertEqual(main(["navigate", "ros", "run", "--instruction", "go left"]), 7)
             navigate.assert_called_once_with(["run", "--instruction", "go left"])
+        for action in ("start", "preflight", "drive", "stop"):
+            with self.subTest(action=action), patch.object(cli, "main", return_value=0) as ros:
+                self.assertEqual(main(["navigate", "--backend", "ros", action]), 0)
+                ros.assert_called_once_with([action], prog="alohamini navigate --backend ros")
+        self.assertEqual(str(cli.parser().parse_args(["start", "--host", "127.0.0.1"]).pi_host), "127.0.0.1")
         for action in ("preflight","drive","status","estop","stop","restart","start"):
             self.assertEqual(cli.parser().parse_args([action]).action, action)
 

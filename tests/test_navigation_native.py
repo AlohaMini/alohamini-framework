@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 import zipfile
@@ -198,9 +199,7 @@ def test_standard_accepted_platform_calibration(tmp_path):
             Rectifier(tmp_path, cam)
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux terminal input")
-@pytest.mark.parametrize("mode", ["observe", "drive", "camera_lost"])
-def test_native_navigation_session(tmp_path, monkeypatch, mode):
+def mock_inputs(tmp_path, monkeypatch, mode):
     live = mode != "observe"
     from alohamini.navigation import native, perception
     from alohamini.navigation.state import Pose
@@ -230,6 +229,8 @@ def test_native_navigation_session(tmp_path, monkeypatch, mode):
 
         def connect_control(self):
             assert live
+            if mode == "staged":
+                (tmp_path / "connected").touch()
 
         def read(self, include_images=False):
             time.sleep(0.012)
@@ -249,9 +250,21 @@ def test_native_navigation_session(tmp_path, monkeypatch, mode):
             identity = CommandIdentity(self.client_id, len(sent) + 1, "fixture", 0)
             self.ack = asdict(identity)
             sent.append(targets)
+            if mode == "staged" and targets["x.vel"] > 0:
+                (tmp_path / "moving").touch()
             return identity
 
     monkeypatch.setattr(native, "HostClient", FakeHost)
+    return sent
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux terminal input")
+@pytest.mark.parametrize("mode", ["observe", "drive", "camera_lost"])
+def test_native_navigation_session(tmp_path, monkeypatch, mode):
+    from alohamini.navigation import native
+
+    live = mode != "observe"
+    sent = mock_inputs(tmp_path, monkeypatch, mode)
     output = tmp_path / "trial"
     states = []
 
@@ -335,3 +348,112 @@ def test_status_estop_and_replay(tmp_path, monkeypatch, capsys):
     )
     assert navigation.main(["replay", str(tmp_path), "--events", "shutdown"]) == 0
     assert json.loads(capsys.readouterr().out)["standstill"] is True
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux staged session")
+def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
+    from alohamini.navigation import staged
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(Path(__file__).parent), os.environ.get("PYTHONPATH", "")]),
+    )
+    cli = [sys.executable, "-m", "alohamini.apps.navigation"]
+    active = tmp_path / "logs/navigation/active.json"
+    original_popen = subprocess.Popen
+
+    # Only replace the detached worker's sensor and model inputs. The CLI, session lock,
+    # socket, operator terminals, real controller and stop acknowledgement run normally.
+    def simulated_worker(command, **kwargs):
+        assert command[1:3] == ["-m", "alohamini.navigation.staged"]
+        bootstrap = (
+            "import os, runpy; from pathlib import Path; from pytest import MonkeyPatch; "
+            "from test_navigation_native import mock_inputs; "
+            "mock_inputs(Path(os.environ['ALOHAMINI_WORKSPACE']), MonkeyPatch(), 'staged'); "
+            "runpy.run_module('alohamini.navigation.staged',run_name='__main__')"
+        )
+        return original_popen([command[0], "-c", bootstrap, *command[3:]], **kwargs)
+
+    def invoke(*args, check=True):
+        return subprocess.run(
+            [*cli, *args], capture_output=True, text=True, timeout=15, check=check
+        )
+
+    def wait_for(check):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(0.025)
+        pytest.fail(f"Navigation transition timed out: {active.read_text()}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(staged.subprocess, "Popen", simulated_worker)
+        assert (
+            navigation.main(
+                [
+                    "start",
+                    "--host",
+                    "localhost",
+                    "--instruction",
+                    "go",
+                    "--calibration",
+                    str(tmp_path / "cal"),
+                    "--external-services",
+                ]
+            )
+            == 0
+        )
+    folder = Path(json.loads(active.read_text())["directory"])
+    try:
+        assert "preflight_passed" in invoke("preflight").stdout
+        assert not (tmp_path / "connected").exists()
+        assert (
+            invoke(
+                "start",
+                "--host",
+                "localhost",
+                "--instruction",
+                "go",
+                "--external-services",
+                check=False,
+            ).returncode
+            != 0
+        )
+        for disconnect in (True, False):
+            (tmp_path / "moving").unlink(missing_ok=True)
+            with original_popen(
+                [*cli, "drive"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            ) as driver:
+                try:
+                    wait_for(lambda: json.loads(active.read_text())["state"] == "awaiting_GO")
+                    assert not (tmp_path / "moving").exists()
+                    assert invoke("preflight", check=False).returncode != 0
+                    driver.stdin.write("GO\n")
+                    driver.stdin.flush()
+                    wait_for(lambda: (tmp_path / "moving").is_file())
+                    if disconnect:
+                        driver.kill()
+                        driver.wait(timeout=5)
+                        wait_for(lambda: json.loads(active.read_text())["state"] == "ready")
+                    else:
+                        invoke("stop")
+                        assert driver.wait(timeout=5) == 0
+                finally:
+                    if driver.poll() is None:
+                        driver.kill()
+        assert json.loads(invoke("status").stdout)["state"] == "ended"
+        assert invoke("stop").returncode == 0
+        assert invoke("drive", check=False).returncode != 0
+        results = list(folder.glob("drive-*/events.jsonl"))
+        assert len(results) == 2
+        for events in results:
+            last = json.loads(events.read_text().splitlines()[-1])
+            assert last["event"] == "shutdown" and last["standstill"] and last["host_ack"]
+    finally:
+        (folder / "stop.request").touch()

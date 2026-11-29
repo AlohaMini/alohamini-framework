@@ -95,3 +95,4 @@ def test_installed_navigation_outside_checkout(tmp_path):
     gpu.chmod(0o755)
     assert "graph: node list" in run(cli, "navigate", "ros", "status")
     assert not workspace.exists()
+    assert "graph: node list" in run(cli, "navigate", "--backend", "ros", "status")

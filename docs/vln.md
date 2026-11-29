@@ -35,6 +35,19 @@ Dry-run observes and records. To drive, wait for the stationary preflight to pas
 - For a separate GPU environment, pass `--services-env PATH`. To connect to running services, use `--external-services` and optionally set `--lightnav-url` and `--depth-url`.
 - For color-based arrival, set `--color` to `purple`, `blue` or `green` or disable it with `--no-color-arrival`.
 
+### Run in stages
+
+On Linux, run these commands from terminals using the same `ALOHAMINI_WORKSPACE`.
+
+```bash
+alohamini navigate start --host "$HOST" --instruction "Stop at the doorway."
+alohamini navigate preflight
+alohamini navigate drive
+alohamini navigate stop
+```
+
+`start` prepares the model services in the background. `preflight` performs one read-only check. `drive` checks again and waits for `GO` in its terminal. Run `drive` again after a drive ends, or use `stop` to close the session and wait for shutdown. Each preflight and drive prints its recording directory.
+
 ## Stop and replay
 
 Press Ctrl+C to stop, or use `estop` from another terminal. Sessions are saved under `runs/navigation/` and service logs under `logs/navigation/`. Use `--output-dir` to select a new session directory.
@@ -49,7 +62,7 @@ alohamini navigate replay /path/to/session --events control
 
 ## ROS 2 (optional)
 
-For ROS topics or rosbag, [set up ROS](ros2.md), synchronize the computer and Pi clocks, and configure SSH access to the Pi. Use the same `--ros-domain` in each terminal.
+For ROS topics or rosbag, [set up ROS](ros2.md), synchronize the computer and Pi clocks, and configure SSH access to the Pi. Use the same `--ros-domain` in each terminal. For staged operation, use the same four commands with `--backend ros` after `navigate`.
 
 ```bash
 source ros2/env.bash

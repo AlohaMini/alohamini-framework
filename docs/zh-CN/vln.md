@@ -35,6 +35,19 @@ alohamini navigate follow --host "$HOST" --instruction "Follow the person ahead.
 - 模型在其他环境中时，添加 `--services-env 环境路径`。连接已启动的服务用 `--external-services`，地址可用 `--lightnav-url` 和 `--depth-url` 指定。
 - 按颜色停靠可用 `--color` 选择 `purple`、`blue` 或 `green`，用 `--no-color-arrival` 关闭颜色停靠。
 
+### 分步运行
+
+在 Linux 上，以下命令可从使用同一 `ALOHAMINI_WORKSPACE` 的不同终端执行。
+
+```bash
+alohamini navigate start --host "$HOST" --instruction "Stop at the doorway."
+alohamini navigate preflight
+alohamini navigate drive
+alohamini navigate stop
+```
+
+`start` 在后台准备模型服务。`preflight` 只读检查一次。`drive` 重新预检，在当前终端输入 `GO` 后行驶。结束后可再次执行 `drive`；`stop` 结束整个会话并等待退出。每次预检、行驶的记录目录会打印到终端。
+
 ## 停车和回放
 
 按 Ctrl+C 停车，也可在另一终端执行 `estop`。运行记录默认位于 `runs/navigation/`，服务日志位于 `logs/navigation/`。可用 `--output-dir` 指定新的记录目录。
@@ -49,7 +62,7 @@ alohamini navigate replay /路径/本轮目录 --events control
 
 ## ROS 2（可选）
 
-需要 ROS 话题或 rosbag 时，先[安装 ROS 环境](ros2.md)，同步电脑与树莓派的系统时钟，并配置到树莓派的 SSH。各终端使用相同的 `--ros-domain`。
+需要 ROS 话题或 rosbag 时，先[安装 ROS 环境](ros2.md)，同步电脑与树莓派的系统时钟，并配置到树莓派的 SSH。各终端使用相同的 `--ros-domain`。分步运行使用相同的四个命令，在 `navigate` 后加 `--backend ros`。
 
 ```bash
 source ros2/env.bash

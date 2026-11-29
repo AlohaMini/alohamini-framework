@@ -1,7 +1,9 @@
 """Native navigation sessions, operator requests and recorded events."""
+
 import json
 import os
 import signal
+import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,34 +23,54 @@ def execute(args):
                 if args.events == "all" or row["event"] == args.events:
                     print(json.dumps(row, ensure_ascii=False))
         return 0
-    if args.action in ("status", "estop"):
-        if not active.is_file():
-            if args.action == "status":
-                print(json.dumps({"state": "idle"}))
-                return 0
-            raise ValueError("No navigation session in this workspace")
-        record = json.loads(active.read_text())
-        if record["state"] not in ("ended", "failed"):
-            try:
-                with RunLock(active.with_suffix(".lock")):
-                    record = json.loads(active.read_text())
-                    if record["state"] not in ("ended", "failed"):
-                        record["state"] = "interrupted"
-            except RuntimeError:
-                pass
-        if args.action == "estop":
-            # Bind the request to this session even if another one starts concurrently.
-            if record["state"] in ("ended", "failed", "interrupted"):
-                raise ValueError("Navigation session has ended")
-            (Path(record["directory"]) / "stop.request").touch()
-            print("Stop requested for", record["session"])
-        else:
+    if args.action in ("status", "estop", "stop", "preflight", "drive"):
+        record = current_record(active)
+        if args.action == "status":
             print(json.dumps(record, ensure_ascii=False))
-        return 0
+            return 0
+        if args.action == "stop" and record["state"] in ("idle", "ended"):
+            return 0
+        if record["state"] in ("idle", "ended", "failed", "interrupted"):
+            raise ValueError(f"No active navigation session (state: {record['state']})")
+        if args.action in ("drive", "preflight"):
+            from .staged import operate
+
+            return operate(record, args.action)
+        # Bind requests and acknowledgements to the same run across a concurrent restart.
+        directory = Path(record["directory"])
+        (directory / "stop.request").touch()
+        if args.action == "estop":
+            print("Stop requested for", record["session"])
+            return 0
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            final = json.loads((directory / "manifest.json").read_text())
+            if final["state"] == "ended":
+                print("Stopped", record["session"])
+                return 0
+            if final["state"] == "failed":
+                raise RuntimeError(final.get("error", "Navigation shutdown failed"))
+            if current_record(active)["state"] == "interrupted":
+                break
+            time.sleep(0.05)
+        raise RuntimeError("Navigation shutdown unconfirmed")
     return run_session(args, workspace, active)
 
 
-def run_session(args, workspace, active):
+def current_record(active):
+    if not active.is_file():
+        return {"state": "idle"}
+    try:
+        with RunLock(active.with_suffix(".lock")):
+            record = json.loads(active.read_text())
+            if record["state"] not in ("ended", "failed"):
+                record["state"] = "interrupted"
+            return record
+    except RuntimeError:
+        return json.loads(active.read_text())
+
+
+def run_session(args, workspace, active, *, staged_id=None):
     import math
     from alohamini.navigation.native import run
     from alohamini.navigation.services import model_services
@@ -68,10 +90,11 @@ def run_session(args, workspace, active):
         "config/navigation/" + profile
     )
     args.calibration = args.calibration or workspace.calibration / "cameras"
-    session = uuid4().hex
+    session = staged_id or uuid4().hex
     directory = (args.output_dir or workspace.runs / "navigation" / session).resolve()
     record = dict(
         session=session,
+        staged=staged_id is not None,
         pid=os.getpid(),
         host=args.host,
         directory=str(directory),
@@ -105,10 +128,19 @@ def run_session(args, workspace, active):
             stack.callback(signal.signal, sig, signal.signal(sig, interrupt))
         state("starting")
         try:
-            stack.enter_context(
-                model_services(args, workspace.logs / "navigation" / session, stopping)
-            )
-            record["outcome"] = run(args, directory, stopping, state)
+            with model_services(args, workspace.logs / "navigation" / session, stopping):
+                if staged_id:
+                    from .staged import serve
+
+                    record["outcome"] = serve(args, directory, stopping, state, record)
+                else:
+                    record["outcome"] = run(args, directory, stopping, state)
+        except InterruptedError as exc:
+            if not stopping() or record["state"] != "starting":
+                record["error"] = str(exc)
+                state("failed")
+                raise
+            record["outcome"] = "stopped"
         except BaseException as exc:
             record["error"] = str(exc)
             state("failed")

@@ -75,7 +75,16 @@ def confirm_stop(client, gate, timeline, control, log):
     raise RuntimeError("Standstill unconfirmed from fresh wheel feedback")
 
 
-def run(args, directory, stopping, state):
+def terminal_approval():
+    if not select.select([sys.stdin], [], [], 0)[0]:
+        return False
+    if sys.stdin.readline().strip() != "GO":
+        raise ValueError("Enable cancelled")
+    return True
+
+
+def run(args, directory, stopping, state, *, check_only=False, approval=terminal_approval):
+    observe_only = args.dry_run or check_only
     config = load_config(args.config)
     if config["control"]["continuous_follow"] != (args.action == "follow"):
         raise ValueError("Navigation profile does not match the requested mode")
@@ -112,7 +121,7 @@ def run(args, directory, stopping, state):
             ) as client,
         ):
             try:
-                if not args.dry_run:
+                if not observe_only:
                     client.connect_control()
                 while not stopping():
                     snapshot = client.read(include_images=True)
@@ -185,20 +194,18 @@ def run(args, directory, stopping, state):
                     if not armed:
                         gate.step(client, snapshot)
                         if ready and still and not prompted:
+                            if check_only:
+                                return "preflight_passed"
                             state("observing" if args.dry_run else "awaiting_GO")
                             prompted = True
-                            if not args.dry_run:
+                            if not args.dry_run and approval is terminal_approval:
                                 print("Preflight passed. Type GO to enable the base.", flush=True)
                         if not prompted and now - started > args.startup_timeout:
                             raise RuntimeError(
                                 "Preflight timed out waiting for wheels, cameras, map and reference"
                             )
-                        if (
-                            prompted
-                            and not args.dry_run
-                            and select.select([sys.stdin], [], [], 0)[0]
-                        ):
-                            if sys.stdin.readline().strip() != "GO" or not ready or not still:
+                        if prompted and not observe_only and approval():
+                            if stopping() or not ready or not still:
                                 raise ValueError("Enable cancelled or preflight expired")
                             ok, reason = gate.enable()
                             if not ok:
@@ -241,13 +248,17 @@ def run(args, directory, stopping, state):
                     if decision.reason != previous_reason:
                         print(f"{decision.state}: {decision.reason}", flush=True)
                         previous_reason = decision.reason
-                    if still and (
-                        decision.state == "ARRIVED"
-                        or (
-                            args.action != "follow"
-                            and core.stop_source == "model_stop"
-                            and decision.state == "REOBSERVE"
-                            and decision.reason == "arrival_evidence_missing_or_invalid"
+                    if (
+                        (armed or (args.dry_run and prompted))
+                        and still
+                        and (
+                            decision.state == "ARRIVED"
+                            or (
+                                args.action != "follow"
+                                and core.stop_source == "model_stop"
+                                and decision.state == "REOBSERVE"
+                                and decision.reason == "arrival_evidence_missing_or_invalid"
+                            )
                         )
                     ):
                         result = "metric_arrival" if decision.state == "ARRIVED" else "model_stop"
