@@ -218,6 +218,7 @@ def mock_inputs(
         perception.Perception, "_predict", lambda self, jpeg: (Pose(0.5, 0.0, 0.0),) * 10
     )
     sent = []
+    clock_origin = time.monotonic()
 
     class FakeHost:
         client_id = "fixture-client"
@@ -241,7 +242,8 @@ def mock_inputs(
         def read(self, include_images=False):
             time.sleep(0.012)
             now = time.monotonic()
-            s = observation(now - 100 - 0.003, now - 0.002, now)
+            host_now = 10.0 + (now - clock_origin)
+            s = observation(host_now - 0.003, now - 0.002, now)
             s.payload["_robot_metadata"].update(robot_model=model, cameras=[waypoint, "chest"])
             s.payload["_host_timing"]["camera_capture_monotonic_s"][waypoint] = s.payload[
                 "_host_timing"
@@ -270,6 +272,16 @@ def mock_inputs(
 
     monkeypatch.setattr(native, "HostClient", FakeHost)
     return sent
+
+
+def test_simulated_host_clock_on_fresh_runner(tmp_path, monkeypatch):
+    from alohamini.navigation import native
+
+    monkeypatch.setattr(time, "monotonic", lambda: 3.0)
+    mock_inputs(tmp_path, monkeypatch, "observe")
+    with native.HostClient("localhost") as host:
+        snapshot = host.read()
+    assert HostTimeline(0.12).feedback(snapshot, 3.0) is not None
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux terminal input")
