@@ -181,6 +181,7 @@ class FeetechBusDevice(MotorsBus):
         self._ready = False
         self._prepared = False
         self._calibrating = False
+        self._calibration_touched: set[str] | None = None
         self._passive = False
         self._passive_holds: dict[str, tuple[int, int]] = {}
         self._released_velocities: set[str] = set()
@@ -732,9 +733,15 @@ class FeetechBusDevice(MotorsBus):
     def _calibration_write(self, name: str, settings: Sequence[tuple[int, int, int]]) -> None:
         """Changed EEPROM fields only, each acknowledged and read back, then locked."""
         primary = None
+        relock = True
         try:
             changed = [s for s in settings if self._read_register(name, s[0], s[1]) != s[2]]
+            if not changed and self._read_register(name, 55, 1) == 1:
+                relock = False
             if changed:
+                # A missing ACK can still mean that the write took effect.
+                if self._calibration_touched is not None:
+                    self._calibration_touched.add(name)
                 self._write_verified(name, 55, 1, 0)
                 for address, width, value in changed:
                     self._write_verified(name, address, width, value)
@@ -742,23 +749,26 @@ class FeetechBusDevice(MotorsBus):
             primary = exc
             raise
         finally:
-            try:
-                self._write_verified(name, 55, 1, 1)
-            except Exception as exc:
-                if primary is None:
-                    raise
-                if not isinstance(primary, Exception):
-                    primary.add_note(f"Relock failed: {exc}")
-                else:
-                    raise DeviceOperationError(
-                        {"register update": str(primary), "relock": str(exc)}
-                    ) from primary
+            if relock:
+                if self._calibration_touched is not None:
+                    self._calibration_touched.add(name)
+                try:
+                    self._write_verified(name, 55, 1, 1)
+                except Exception as exc:
+                    if primary is None:
+                        raise
+                    if not isinstance(primary, Exception):
+                        primary.add_note(f"Relock failed: {exc}")
+                    else:
+                        raise DeviceOperationError(
+                            {"register update": str(primary), "relock": str(exc)}
+                        ) from primary
 
     @contextmanager
     def calibration_session(self):
         """Explicit, torque-off calibration transaction; no Host motion configuration.
 
-        Restore the original calibration/mode on failure, attempting every motor.
+        Restore the original calibration/mode for every attempted modification.
         Torque remains disabled, including after success; callers must reconnect.
         """
         self._check_thread()
@@ -788,12 +798,16 @@ class FeetechBusDevice(MotorsBus):
             if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
                 raise ConnectionError("Disable both buses before calibration")
             original[name] = [(a, w, self._read_register(name, a, w)) for a, w in fields]
+        touched = set()
         self._calibrating = True
+        self._calibration_touched = touched
         try:
             yield self
         except BaseException as exc:
             errors = {}
             for name, settings in original.items():
+                if name not in touched:
+                    continue
                 try:
                     self._calibration_write(name, settings)
                 except BaseException as restore_error:
@@ -805,6 +819,7 @@ class FeetechBusDevice(MotorsBus):
             raise
         finally:
             self._calibrating = False
+            self._calibration_touched = None
 
     def configure_calibration(
         self, position_names: Sequence[str], *, preserve_other_motors: bool = False

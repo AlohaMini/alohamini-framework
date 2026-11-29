@@ -2006,6 +2006,101 @@ class FeetechDeviceTests(unittest.TestCase):
         self.assertAlmostEqual(observed[0], 0.003)
         self.assertEqual(self.serial.write_timeout, 0.005)
 
+    def test_matching_eeprom_and_confirmed_lock_do_not_send_a_write(self):
+        self.connect()
+        self.serial.set(1, 55, 1, 1)
+        self.serial.drop.add((1, 3, 55))
+        self.device._calibration_write("joint", [(31, 2, 0)])
+        self.assertFalse(self.writes())
+        self.assertEqual(self.serial.get(1, 55, 1), 1)
+
+    def test_matching_eeprom_still_closes_a_preexisting_unlocked_register(self):
+        self.connect()
+        self.serial.set(1, 55, 1, 0)
+        self.device._calibration_write("joint", [(31, 2, 0)])
+        self.assertEqual([(packet[5], packet[6]) for packet in self.writes()], [(55, 1)])
+        self.assertEqual(self.serial.get(1, 55, 1), 1)
+
+    def test_cancelled_calibration_before_changes_does_not_touch_any_motor(self):
+        device = self.new_device(position_calibrations={}, velocity_limits={})
+        device.connect("calibration")
+        device.disable_torque()
+        for motor_id in (1, 2):
+            self.serial.set(motor_id, 55, 1, 1)
+        with self.assertRaisesRegex(RuntimeError, "capture cancelled"):
+            with device.calibration_session():
+                self.serial.requests.clear()
+                raise RuntimeError("capture cancelled")
+        self.assertEqual(self.serial.requests, [])
+
+    def test_calibration_rollback_only_visits_motors_with_attempted_changes(self):
+        device = self.new_device(position_calibrations={}, velocity_limits={})
+        device.connect("calibration")
+        device.disable_torque()
+        for motor_id in (1, 2):
+            self.serial.set(motor_id, 55, 1, 1)
+        with self.assertRaisesRegex(RuntimeError, "capture failed"):
+            with device.calibration_session():
+                self.serial.requests.clear()
+                device._calibration_write("joint", [(31, 2, 123)])
+                raise RuntimeError("capture failed")
+        self.assertEqual(self.serial.get(1, 31, 2), 0)
+        self.assertEqual(self.serial.get(1, 55, 1), 1)
+        self.assertTrue(self.serial.requests)
+        self.assertTrue(all(packet[2] == 1 for packet in self.serial.requests))
+
+    def test_lost_eeprom_ack_is_included_in_rollback_without_blind_retry(self):
+        device = self.new_device(position_calibrations={}, velocity_limits={})
+        device.connect("calibration")
+        device.disable_torque()
+        for motor_id in (1, 2):
+            self.serial.set(motor_id, 55, 1, 1)
+        reply = self.serial.reply
+        dropped = False
+
+        def drop_once(motor_id, instruction, address, data=b""):
+            nonlocal dropped
+            if motor_id == 1 and instruction == 3 and address == 31 and not dropped:
+                dropped = True
+                return
+            reply(motor_id, instruction, address, data)
+
+        with patch.object(self.serial, "reply", side_effect=drop_once):
+            with self.assertRaisesRegex(ConnectionError, "Write 31=123"):
+                with device.calibration_session():
+                    self.serial.requests.clear()
+                    device._calibration_write("joint", [(31, 2, 123)])
+        self.assertEqual(self.serial.get(1, 31, 2), 0)
+        self.assertEqual(self.serial.get(1, 55, 1), 1)
+        changes = [
+            int.from_bytes(packet[6:8], "little")
+            for packet in self.writes() if packet[2] == 1 and packet[5] == 31
+        ]
+        self.assertEqual(changes, [123, 0])
+        self.assertTrue(all(packet[2] == 1 for packet in self.serial.requests))
+
+    def test_failed_rollback_continues_to_other_changed_motors(self):
+        device = self.new_device(position_calibrations={}, velocity_limits={})
+        device.connect("calibration")
+        device.disable_torque()
+        for motor_id in (1, 2):
+            self.serial.set(motor_id, 55, 1, 1)
+        with self.assertRaisesRegex(DeviceOperationError, "restore joint"):
+            with device.calibration_session():
+                device._calibration_write("joint", [(31, 2, 123)])
+                device._calibration_write("wheel", [(31, 2, 456)])
+                self.serial.ignore_writes.add((1, 31))
+                raise RuntimeError("capture failed")
+        self.assertEqual(self.serial.get(1, 31, 2), 123)
+        self.assertEqual(self.serial.get(2, 31, 2), 0)
+        self.assertTrue(all(self.serial.get(motor_id, 55, 1) == 1 for motor_id in (1, 2)))
+        # A new transaction must not retain the previous transaction's update set.
+        with self.assertRaisesRegex(RuntimeError, "capture cancelled"):
+            with device.calibration_session():
+                self.serial.requests.clear()
+                raise RuntimeError("capture cancelled")
+        self.assertEqual(self.serial.requests, [])
+
     def test_eeprom_primary_error_is_not_replaced_by_relock_error(self):
         self.connect()
         original_write = self.serial.write
