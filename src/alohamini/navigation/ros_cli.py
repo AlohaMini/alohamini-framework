@@ -1,6 +1,7 @@
 """Command-line interface for the optional ROS 2 navigation adapter."""
 import argparse
 import ipaddress
+import json
 import os
 from pathlib import Path
 import signal
@@ -10,6 +11,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from alohamini.paths import WorkspacePaths
+from alohamini.navigation.configuration import add_camera_arguments, selected_cameras
 from alohamini.navigation.lightnav import arrival_color
 
 
@@ -30,6 +32,7 @@ def parser(prog="alohamini navigate ros"):
         sub = actions.add_parser(name, help=help_text, description=help_text)
         sub.add_argument("--ros-domain", type=int, choices=range(1, 233), metavar="1..232", default=181)
         if name in ("start", "restart", "run", "follow"):
+            add_camera_arguments(sub)
             sub.add_argument("--calibration", type=Path, help="Camera calibration directory on the PC")
             sub.add_argument("--services-env", type=Path, help="GPU environment with LightNav and Metric3D")
             sub.add_argument("--instruction", required=name in ("run", "follow"), help="LightNav 自然语言指令")
@@ -111,6 +114,7 @@ def execute(args, script):
         env.pop(key, None)
     follow = args.action == "follow"
     if hasattr(args, "instruction"):
+        env["ALOHAMINI_VLN_CAMERA_ROLES"] = json.dumps(selected_cameras(args))
         color = None if follow else arrival_color(args)
         env.pop("ALOHAMINI_VLN_TARGET_ID", None)
         env.update(ALOHAMINI_VLN_INSTRUCTION=args.instruction or "", ALOHAMINI_VLN_COLOR=color or "", ALOHAMINI_VLN_PI_HOST=str(args.pi_host))

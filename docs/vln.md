@@ -20,13 +20,14 @@ The PC reads the selected cameras’ calibration files from `~/Alohamini_workspa
 
 After moving a camera, update its extrinsic transform and `mount_link`. Use `base_link` for a chassis mount or `vertical_link` for a lift mount. A lift-mounted camera uses its calibrated startup height plus the lift displacement at capture. The default footprint assumes folded arms.
 
-By default, `forward` supplies waypoints and `forward` and `chest` supply the obstacle grid. To use a front-left camera, save the following as `vln.yaml`, enable `--cameras forward_left chest` on the Host and pass `--config vln.yaml` to `navigate start`, `run` or `follow` on the PC. The waypoint camera must face the direction of forward travel. Both backends use the same config.
+By default, `forward` supplies waypoints and `forward` and `chest` supply the obstacle grid. If the Host has `forward_left` and `chest` enabled, select them on the PC:
 
-```yaml
-cameras:
-  waypoint: forward_left
-  obstacle_grid: [forward_left, chest]
+```bash
+alohamini navigate start --host PI_IP --instruction "Stop at the doorway." \
+  --waypoint-camera forward_left --obstacle-cameras forward_left chest
 ```
+
+The same options apply to `run`, `follow` and the ROS backend. The waypoint camera must face the direction of forward travel. When using `--config`, each explicit camera option overrides its corresponding role.
 
 ## Run
 

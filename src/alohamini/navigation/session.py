@@ -76,7 +76,7 @@ def run_session(args, workspace, active, *, staged_id=None):
     from alohamini.navigation.native import HostClient, run
     from alohamini.navigation.services import model_services
 
-    from .configuration import from_host
+    from .configuration import from_host, selected_cameras
 
     if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
         raise ValueError("startup timeout must be finite and positive")
@@ -126,7 +126,11 @@ def run_session(args, workspace, active, *, staged_id=None):
         state("starting")
         try:
             config = from_host(
-                args.host, args.config, args.action == "follow", client_factory=HostClient
+                args.host,
+                args.config,
+                args.action == "follow",
+                client_factory=HostClient,
+                cameras=selected_cameras(args),
             )
             args.resolved_config = config
             args.config = directory / "config.json"

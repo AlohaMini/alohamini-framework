@@ -11,6 +11,24 @@ MODELS = ("alohamini2", "alohamini2pro", "alohamini2edu")
 DEFAULT_CAMERAS = {"waypoint": "forward", "obstacle_grid": ["forward", "chest"]}
 
 
+def add_camera_arguments(parser):
+    parser.add_argument(
+        "--waypoint-camera", choices=CAMERA_NAMES, help="Camera for waypoint prediction"
+    )
+    parser.add_argument(
+        "--obstacle-cameras", nargs="+", choices=CAMERA_NAMES, help="Cameras for the obstacle grid"
+    )
+
+
+def selected_cameras(args):
+    roles = {}
+    if args.waypoint_camera is not None:
+        roles["waypoint"] = args.waypoint_camera
+    if args.obstacle_cameras is not None:
+        roles["obstacle_grid"] = args.obstacle_cameras
+    return roles
+
+
 def camera_roles(value):
     if not isinstance(value, dict) or set(value) - DEFAULT_CAMERAS.keys():
         raise ValueError("cameras accepts waypoint and obstacle_grid")
@@ -61,7 +79,7 @@ def baseline(model, follow):
     return config
 
 
-def resolve(path, model, follow):
+def resolve(path, model, follow, *, cameras=None):
     from .state import validate_config
 
     cfg = baseline(model, follow)
@@ -78,6 +96,11 @@ def resolve(path, model, follow):
     profile = cfg.get("actuation_profile")
     if profile is not None and profile != f"{model}-rgb-{'follow' if follow else 'navigation'}-v1":
         raise ValueError("Actuation profile does not match Host robot_model or navigation mode")
+    if cameras:
+        base_roles = cfg.get("cameras", {})
+        if not isinstance(base_roles, dict) or not isinstance(cameras, dict):
+            raise ValueError("Expected a mapping of navigation camera roles")
+        cfg["cameras"] = {**base_roles, **cameras}
     cfg = validate_config(cfg)
     if cfg["control"]["continuous_follow"] != follow:
         raise ValueError("Navigation profile does not match the requested mode")
@@ -95,21 +118,28 @@ def check_host(snapshot, config):
         raise ValueError("Host missing navigation cameras: " + ", ".join(sorted(missing)))
 
 
-def from_host(host, path, follow, *, client_factory):
+def from_host(host, path, follow, *, client_factory, cameras=None):
     with client_factory(host, request_window=1) as client:
         snapshot = client.read(include_images=False)
-    config = resolve(path, snapshot.robot_model, follow)
+    config = resolve(path, snapshot.robot_model, follow, cameras=cameras)
     check_host(snapshot, config)
     return config
 
 
 if __name__ == "__main__":
+    import os
     import sys
 
     from alohamini.client import HostClient
     from alohamini.datasets.experience.storage import atomic_json
 
     host, path, follow, output = sys.argv[1:]
-    cfg = from_host(host, path or None, follow == "true", client_factory=HostClient)
+    cfg = from_host(
+        host,
+        path or None,
+        follow == "true",
+        client_factory=HostClient,
+        cameras=json.loads(os.environ.get("ALOHAMINI_VLN_CAMERA_ROLES", "{}")),
+    )
     atomic_json(Path(output), cfg)
     print(cfg["robot_model"], ",".join(required_cameras(cfg["cameras"])))

@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from alohamini.errors import AlohaMiniError
+from alohamini.navigation.configuration import add_camera_arguments
 
 
 def backend_parser():
@@ -38,6 +39,7 @@ def parser():
             arrival.add_argument(
                 "--color", choices=("purple", "blue", "green"), help="Enable metric target arrival"
             )
+        add_camera_arguments(sub)
         sub.add_argument("--config", type=Path)
         sub.add_argument("--calibration", type=Path)
         sub.add_argument("--output-dir", type=Path)

@@ -20,13 +20,14 @@ PC 默认从 `~/Alohamini_workspace/calibration/cameras/` 读取所选相机的�
 
 改装相机时，更新外参中的变换和 `mount_link`。固定在底盘上填 `base_link`，固定在升降架上填 `vertical_link`。升降相机外参对应启动高度，导航按拍摄时的升降位移补偿。默认避障轮廓按双臂收拢时的外形计算。
 
-默认使用 `forward` 预测航点，使用 `forward` 和 `chest` 避障。要改用左前相机，将以下内容保存为 `vln.yaml`，在 Host 上启用 `--cameras forward_left chest`，在 PC 的 `navigate start`、`run` 或 `follow` 命令后加 `--config vln.yaml`。航点相机须朝向底盘前进方向。原生和 ROS 使用同一配置。
+默认使用 `forward` 预测航点，使用 `forward` 和 `chest` 避障。若 Host 已启用 `forward_left` 和 `chest`，可在 PC 上直接选择：
 
-```yaml
-cameras:
-  waypoint: forward_left
-  obstacle_grid: [forward_left, chest]
+```bash
+alohamini navigate start --host PI_IP --instruction "Stop at the doorway." \
+  --waypoint-camera forward_left --obstacle-cameras forward_left chest
 ```
+
+`run`、`follow` 和 ROS 后端使用相同参数。航点相机须朝向底盘前进方向。若同时传入 `--config`，命令行只覆盖显式指定的相机角色。
 
 ## 运行
 

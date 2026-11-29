@@ -24,6 +24,50 @@ class NavigationCLI(unittest.TestCase):
                 args=cli.parser().parse_args(["run","--instruction",words,*flags])
                 self.assertEqual(cli.arrival_color(args),expected)
 
+    def test_camera_options_override_only_the_selected_role(self):
+        from alohamini.apps.navigation import parser as native_parser
+        from alohamini.navigation.configuration import resolve, selected_cameras
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "navigation.json"
+            profile.write_text(
+                '{"cameras":{"waypoint":"forward_left","obstacle_grid":["forward_right"]}}'
+            )
+            for parser in (native_parser(), cli.parser()):
+                for action in ("start", "run", "follow"):
+                    args = parser.parse_args(
+                        [
+                            action,
+                            "--host",
+                            "127.0.0.1",
+                            "--instruction",
+                            "go",
+                            "--obstacle-cameras",
+                            "chest",
+                            "forward_left",
+                        ]
+                    )
+                    cfg = resolve(
+                        profile, "alohamini2pro", action == "follow", cameras=selected_cameras(args)
+                    )
+                    self.assertEqual(
+                        cfg["cameras"],
+                        {"waypoint": "forward_left", "obstacle_grid": ["chest", "forward_left"]},
+                    )
+            args = cli.parser().parse_args(["restart", "--waypoint-camera", "forward_right"])
+            script = Path(tmp) / "launch.sh"
+            script.write_text('printf "%s" "$ALOHAMINI_VLN_CAMERA_ROLES" > roles.json\n')
+            self.assertEqual(cli.execute(args, script), 0)
+            from json import loads
+
+            roles = loads((Path(tmp) / "roles.json").read_text())
+            cfg = resolve(profile, "alohamini2pro", False, cameras=roles)
+            self.assertEqual(
+                cfg["cameras"], {"waypoint": "forward_right", "obstacle_grid": ["forward_right"]}
+            )
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                resolve(None, "alohamini2pro", False, cameras={"obstacle_grid": ["chest", "chest"]})
+
     def test_parser_and_top_level_dispatch(self):
         from alohamini.cli import main
         args = cli.parser().parse_args(["run", "--instruction", "go left"])

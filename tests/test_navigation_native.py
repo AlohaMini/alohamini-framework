@@ -396,7 +396,8 @@ def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
         bootstrap = (
             "import os, runpy; from pathlib import Path; from pytest import MonkeyPatch; "
             "from test_navigation_native import mock_inputs; "
-            "mock_inputs(Path(os.environ['ALOHAMINI_WORKSPACE']), MonkeyPatch(), 'staged'); "
+            "mock_inputs(Path(os.environ['ALOHAMINI_WORKSPACE']), MonkeyPatch(), 'staged', "
+            "waypoint='forward_left', mounts={'forward_left':'base_link','chest':'vertical_link'}); "
             "runpy.run_module('alohamini.navigation.staged',run_name='__main__')"
         )
         return original_popen([command[0], "-c", bootstrap, *command[3:]], **kwargs)
@@ -424,6 +425,11 @@ def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
                     "localhost",
                     "--instruction",
                     "go",
+                    "--waypoint-camera",
+                    "forward_left",
+                    "--obstacle-cameras",
+                    "forward_left",
+                    "chest",
                     "--calibration",
                     str(tmp_path / "cal"),
                     "--external-services",
@@ -433,6 +439,9 @@ def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
         )
     folder = Path(json.loads(active.read_text())["directory"])
     try:
+        assert json.loads((folder / "config.json").read_text())["cameras"] == {
+            "waypoint": "forward_left", "obstacle_grid": ["forward_left", "chest"]
+        }
         assert "preflight_passed" in invoke("preflight").stdout
         assert not (tmp_path / "connected").exists()
         assert (
