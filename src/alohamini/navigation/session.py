@@ -72,9 +72,11 @@ def current_record(active):
 
 def run_session(args, workspace, active, *, staged_id=None):
     import math
-    from alohamini.navigation.native import run
+
+    from alohamini.navigation.native import HostClient, run
     from alohamini.navigation.services import model_services
-    from alohamini.model import get_robot_model
+
+    from .configuration import from_host
 
     if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
         raise ValueError("startup timeout must be finite and positive")
@@ -85,10 +87,6 @@ def run_session(args, workspace, active, *, staged_id=None):
     from alohamini.navigation.lightnav import arrival_color
 
     args.color = arrival_color(args) if args.action == "run" else None
-    profile = "rgb-follow.json" if args.action == "follow" else "rgb-navigation.json"
-    args.config = args.config or get_robot_model("alohamini2pro").asset_path(
-        "config/navigation/" + profile
-    )
     args.calibration = args.calibration or workspace.calibration / "cameras"
     session = staged_id or uuid4().hex
     directory = (args.output_dir or workspace.runs / "navigation" / session).resolve()
@@ -101,8 +99,7 @@ def run_session(args, workspace, active, *, staged_id=None):
         mode=args.action,
         dry_run=args.dry_run,
         instruction=args.instruction,
-        robot_model="alohamini2pro",
-        config=str(args.config),
+        config=str(directory / "config.json"),
         calibration=str(args.calibration),
         color=args.color,
         started=datetime.now(timezone.utc).isoformat(),
@@ -128,6 +125,13 @@ def run_session(args, workspace, active, *, staged_id=None):
             stack.callback(signal.signal, sig, signal.signal(sig, interrupt))
         state("starting")
         try:
+            config = from_host(
+                args.host, args.config, args.action == "follow", client_factory=HostClient
+            )
+            args.resolved_config = config
+            args.config = directory / "config.json"
+            atomic_json(args.config, config)
+            record.update(robot_model=config["robot_model"], cameras=config["cameras"])
             with model_services(args, workspace.logs / "navigation" / session, stopping):
                 if staged_id:
                     from .staged import serve

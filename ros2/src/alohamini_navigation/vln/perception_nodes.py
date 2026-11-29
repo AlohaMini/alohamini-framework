@@ -22,7 +22,7 @@ from sensor_msgs.msg import CompressedImage, JointState
 from std_msgs.msg import Bool,String
 
 from alohamini.navigation.local_grid import RollingLocalGrid
-from alohamini.navigation.rgb_navigation import CAMERAS, HSVContact, LiftHistory, PoseHistory, Rectifier, TargetMemory
+from alohamini.navigation.rgb_navigation import HSVContact, LiftHistory, PoseHistory, Rectifier, TargetMemory
 from alohamini.navigation.state import Pose,load_config
 from alohamini.navigation.target_votes import TargetVoteHistory
 from alohamini.navigation.lightnav import camera_topic, exchange, request_prediction
@@ -46,14 +46,16 @@ class CameraNode(Node):
         self.last_stamp={}
         self.args=args
         self.config=load_config(args.config)
+        self.roles = self.config["cameras"]
+        self.model = self.config.get("robot_model", "alohamini2pro")
         self.worker=ThreadPoolExecutor(max_workers=1)
         self.pending=None
         self.frame_context=None
 
-    def subscribe_camera(self,cam):
+    def subscribe_camera(self,cam,frame_id):
         def receive(msg):
             ts=stamp(msg)
-            if fresh(ts,.45) and ts>self.last_stamp.get(cam,0):
+            if msg.header.frame_id == frame_id and fresh(ts,.45) and ts>self.last_stamp.get(cam,0):
                 self.frames[cam]=msg
                 self.last_stamp[cam]=ts
         self.create_subscription(CompressedImage,camera_topic(cam),receive,SENSOR)
@@ -66,14 +68,14 @@ class CameraNode(Node):
 class SpatialNode(CameraNode):
     def __init__(self,name,args):
         super().__init__(name,args)
-        self.cameras={cam:Rectifier(args.calibration,cam) for cam in CAMERAS}
+        self.cameras={cam:Rectifier(args.calibration,cam,self.model) for cam in self.roles["obstacle_grid"]}
         self.poses=PoseHistory()
         self.lift=LiftHistory()
         self.wheel=0.
         self.create_subscription(String,CTRL+"capture_pose",self.pose,SENSOR)
         self.create_subscription(TwistStamped,"/alohamini/base_velocity",self.on_wheel,SENSOR)
         self.create_subscription(JointState,"/joint_states",self.joints,SENSOR)
-        for cam in CAMERAS:self.subscribe_camera(cam)
+        for cam, camera in self.cameras.items():self.subscribe_camera(cam, camera.frame_id)
 
     def on_wheel(self,msg):
         if msg.header.frame_id=="base_link" and fresh(stamp(msg),.20):
@@ -97,7 +99,7 @@ class SpatialNode(CameraNode):
             self.get_logger().info(f"startup static lift_axis_m_at_capture={self.lift.baseline:.6f} m")
 
     def geometry(self,cam,t):
-        return self.poses.at(t), (0. if cam=="forward" else self.lift.delta(t))
+        return self.poses.at(t), (self.lift.delta(t) if self.cameras[cam].on_lift else 0.)
 
 
 class RGBGrid(SpatialNode):
@@ -114,9 +116,9 @@ class RGBGrid(SpatialNode):
         self.detector=HSVContact(os.environ.get("ALOHAMINI_VLN_COLOR",args.color),args.hue,args.min_area,
                                  args.min_saturation,args.min_value)
         self.witnesses=TargetVoteHistory()
-        self.last_chest=0.
+        self.served={}
         self.last_dispatched_stamp=0.
-        self.accepted={cam:0 for cam in CAMERAS}
+        self.accepted={cam:0 for cam in self.cameras}
         self.stats_at=time.monotonic()
         self.timer=self.create_timer(.005,self.tick)
 
@@ -145,7 +147,7 @@ class RGBGrid(SpatialNode):
                     c=self.cameras[cam]
                     result=self.mapper.update(depth,c.K,c.T,stamp=t,pose_odom=pose,self_mask=c.excluded,
                                               lift_height_m=delta,calibration=c.source,self_footprint_m=self.config["footprint_m"],
-                                              max_range_m=self.chest_max_range_m if cam == "chest" else None)
+                                              max_range_m=self.chest_max_range_m if c.view == "chest" else None)
                     if result.accepted:
                         grid=self.mapper.export(t)
                         if grid.source=="measured_metric":
@@ -161,7 +163,7 @@ class RGBGrid(SpatialNode):
                             if self.target_id:
                                 try:
                                     rows=self.witnesses.update(grid,self.mapper,image,depth,c,delta,result,pose,
-                                        self.detector,capture_ns,self.chest_max_range_m if cam=="chest" else None,
+                                        self.detector,capture_ns,self.chest_max_range_m if c.view=="chest" else None,
                                         self.config["footprint_m"])
                                     packet=dict(epoch=epoch,stamp_ns=capture_ns,frame="odom",target_id=self.target_id,
                                                 origin=grid.origin,resolution=out.info.resolution,target_only_cells=rows)
@@ -182,17 +184,17 @@ class RGBGrid(SpatialNode):
 
     def dispatch(self):
         if not fresh(self.wheel,.20) or not self.poses.samples:return
-        order=("chest","forward") if time.monotonic()-self.last_chest>.24 else CAMERAS
+        order=sorted(self.cameras, key=lambda name: self.served.get(name, 0.))
         for cam in order:
             msg=self.frames.get(cam)
             if msg is None:continue
             t=stamp(msg)
             if not fresh(t,.40) or t<=self.last_dispatched_stamp:
                 self.frames.pop(cam);continue
-            delta=0. if cam=="forward" else self.lift.delta(t)
+            delta=self.lift.delta(t) if self.cameras[cam].on_lift else 0.
             if delta is None:continue
             self.frames.pop(cam)
-            if cam=="chest":self.last_chest=time.monotonic()
+            self.served[cam]=time.monotonic()
             self.last_dispatched_stamp=t
             self.frame_context=cam,msg,delta,self.poses.epoch
             self.pending=self.worker.submit(self.depth,cam,bytes(msg.data));break
@@ -214,7 +216,7 @@ class ArrivalNode(SpatialNode):
     def tick(self):
         if not fresh(self.wheel,.2) or not self.poses.samples:return
         # Keep one exposure per camera until wheel odometry brackets its capture.
-        for cam in CAMERAS:
+        for cam in self.cameras:
             if cam not in self.awaiting_pose and cam in self.frames:
                 self.awaiting_pose[cam]=self.frames.pop(cam)
         for cam,msg in sorted(list(self.awaiting_pose.items()),key=lambda pair:stamp(pair[1])):
@@ -243,7 +245,9 @@ class Brain(CameraNode):
         self.seq=0
         self.ref=self.create_publisher(Path,CTRL+"reference",1)
         self.stop=self.create_publisher(Bool,CTRL+"stop",10)
-        self.subscribe_camera("forward")
+        self.waypoint = self.roles["waypoint"]
+        camera = Rectifier(args.calibration, self.waypoint, self.model)
+        self.subscribe_camera(self.waypoint, camera.frame_id)
         self.timer=self.create_timer(.025,self.tick)
         self.dropped=0
         self.started_at=0.
@@ -273,7 +277,7 @@ class Brain(CameraNode):
                         p=PoseStamped();p.header=path.header;p.pose.position.x=x;p.pose.position.y=y
                         p.pose.orientation.z=math.sin(yaw/2);p.pose.orientation.w=math.cos(yaw/2);path.poses.append(p)
                     self.ref.publish(path)
-        msg=self.frames.pop("forward",None)
+        msg=self.frames.pop(self.waypoint,None)
         if msg is not None and fresh(stamp(msg),.40):
             self.started_at=time.monotonic();self.seq+=1;self.frame_context=msg
             self.pending=self.worker.submit(self.predict,self.seq,bytes(msg.data))

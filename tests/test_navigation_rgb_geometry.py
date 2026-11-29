@@ -13,7 +13,7 @@ class RGBNavigationTest(unittest.TestCase):
     def setUp(self):
         self.K=np.array([[100.,0,50],[0,100.,50],[0,0,1.]])
         self.T=np.array([[0.,0.,1.,0.],[-1.,0.,0.,0.],[0.,-1.,0.,.205],[0.,0.,0.,1.]])
-        self.cam=SimpleNamespace(K=self.K,T=self.T,arrival_excluded=np.zeros((160,140),bool),camera="chest")
+        self.cam=SimpleNamespace(K=self.K,T=self.T,arrival_excluded=np.zeros((160,140),bool),camera="chest",view="chest")
 
     def test_depth_canvas_and_invalid_interpolated_edges(self):
         self.assertEqual(depth_canvas(518),(388,(2,2,91,91)))
@@ -119,7 +119,7 @@ class RGBNavigationTest(unittest.TestCase):
         # Horizontal optical axis: depth = focal * height / (v - cy).
         K=np.array([[200.,0.,320],[0.,200.,240],[0.,0.,1.]])
         T=self.T.copy();T[2,3]=.396
-        cam=SimpleNamespace(K=K,T=T,arrival_excluded=arrival,camera="forward")
+        cam=SimpleNamespace(K=K,T=T,arrival_excluded=arrival,camera="forward",view="forward")
         m=TargetMemory("purple_toy",load_config()["footprint_m"])
         p=Pose(0.,0.,0.)
         self.assertTrue(m.observe(1.,p,(320.,460.),cam,0.))

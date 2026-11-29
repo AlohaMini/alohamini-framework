@@ -34,7 +34,11 @@ class LauncherTests(unittest.TestCase):
                 "ssh": "exit 0", "ss": "exit 0", "nvidia-smi": "exit 0",
                 "timeout": 'shift; if [[ "$1" == bash ]]; then exit 0; fi; exec "$@"',
                 "ros2": 'echo "$*" >> "$FAKE_ROS_LOG"; if [[ "$1" == service ]]; then echo success=True; fi',
-                "python": ('if [[ "$2" == supervisor.py ]]; then\n'
+                "python": ('if [[ "$2" == alohamini.navigation.configuration ]]; then\n'
+                           '  cp "$4" "$6"; echo "alohamini2edu forward_left,chest"; exit 0\n'
+                           'fi\n'
+                           'echo "$*" >> "$FAKE_ROS_LOG"\n'
+                           'if [[ "$2" == supervisor.py ]]; then\n'
                            '  echo "${3##*/} $ALOHAMINI_VLN_COLOR $ALOHAMINI_VLN_TARGET_ID" >> "$TRACE"; exit 0\n'
                            'fi\nexec sleep 60'),
             }.items():
@@ -74,6 +78,8 @@ class LauncherTests(unittest.TestCase):
                 finally:
                     if proc.poll() is None:
                         proc.kill()
+            self.assertIn("camera_names:=[forward_left,chest]", ros_log.read_text())
+            self.assertIn("expected_robot_model:=alohamini2edu", ros_log.read_text())
             assert_clean()
             self.assertFalse((run / "arrival.pid").exists())
             result = subprocess.run(cmd, env=dict(env, READY="yes"), input="CANCEL\n",

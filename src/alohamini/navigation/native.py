@@ -6,20 +6,21 @@ import sys
 import time
 from dataclasses import asdict
 
-from alohamini.client import HostClient
 from alohamini.calibration.lift import LiftCalibration
-from alohamini.model.joint_spec import ModelJointSpecification
+from alohamini.client import HostClient
 from alohamini.datasets.experience.storage import atomic_json
 from alohamini.jsonl import BoundedJsonlWriter
+from alohamini.model.joint_spec import ModelJointSpecification
 from alohamini.runtime.host_commands import RobotCommands
 
+from .configuration import check_host
 from .controller import Controller
-from .timing import HostTimeline
 from .output import BaseOutput, actuator_enabled
 from .perception import Perception
-from .rgb_navigation import CAMERAS, LiftHistory
+from .rgb_navigation import LiftHistory
 from .scheduler import Periodic
 from .state import ZERO, load_config
+from .timing import HostTimeline
 
 
 def lift_conversion(snapshot):
@@ -111,14 +112,17 @@ def run(
     wait_for_release=False,
 ):
     observe_only = args.dry_run or check_only
-    config = load_config(args.config)
+    config = getattr(args, "resolved_config", None)
+    if config is None:
+        config = load_config(args.config)
     if config["control"]["continuous_follow"] != (args.action == "follow"):
         raise ValueError("Navigation profile does not match the requested mode")
+    model = config.setdefault("robot_model", "alohamini2pro")
     actuator_enabled(
-        args.dry_run, not args.dry_run, "measured_metric", args.config, config, "alohamini2pro"
+        args.dry_run, not args.dry_run, "measured_metric", args.config, config, model
     )
     atomic_json(directory / "config.json", config)
-    core = Controller(config)
+    core = Controller(config, model)
     timeline = HostTimeline(core.c["feedback_age_s"])
     lift = LiftHistory()
     scheduler = Periodic(core.c["frequency_hz"])
@@ -143,7 +147,7 @@ def run(
         with (
             BoundedJsonlWriter(directory / "events.jsonl") as log,
             HostClient(
-                args.host, expected_model="alohamini2pro", request_window=1, timeout_s=0.12
+                args.host, expected_model=model, request_window=1, timeout_s=0.12
             ) as client,
         ):
             try:
@@ -161,6 +165,7 @@ def run(
                         snapshot.payload["_robot_metadata"],
                     )
                     if initial is None:
+                        check_host(snapshot, config)
                         initial, conversion = context, lift_conversion(snapshot)
                     if (
                         context != initial
@@ -201,9 +206,11 @@ def run(
                     v = feedback.velocity
                     still = wheels_still(v, core.c)
                     camera_deadline = (
-                        min(perception.accepted.get(cam, -math.inf) for cam in CAMERAS)
+                        min(perception.accepted.get(cam, -math.inf) for cam in config["cameras"]["obstacle_grid"])
                         + core.c["map_ttl_s"]
                     )
+                    waypoint = config["cameras"]["waypoint"]
+                    camera_deadline = min(camera_deadline, perception.last.get(waypoint, -math.inf) + 0.45)
                     cameras_ready = tick.now < camera_deadline
                     ready = (
                         lift.baseline is not None
@@ -245,7 +252,7 @@ def run(
                     if armed:
                         submit_at = time.monotonic()
                         if submit_at >= camera_deadline:
-                            raise ValueError("Dual-camera measured map expired")
+                            raise ValueError("Navigation camera or measured map expired")
                         decision = output.apply(core, decision, submit_at)
                         gate.step(client, snapshot)
                         if not gate.status()[0]:

@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import torch
 
-from alohamini.navigation.rgb_navigation import CAMERAS, Rectifier, depth_canvas, mask_depth_padding
+from alohamini.navigation.rgb_navigation import Rectifier, depth_canvas, mask_depth_padding
 
 
 class MetricDepth:
@@ -56,8 +56,11 @@ def main():
     p.add_argument("--openvo",type=Path,required=True)
     p.add_argument("--calibration",type=Path,default=WorkspacePaths().calibration / "cameras")
     p.add_argument("--port",type=int,default=18642)
+    p.add_argument("--config", type=Path)
     a=p.parse_args()
-    focal={c:Rectifier(a.calibration,c).K[0,0] for c in CAMERAS}
+    from .state import load_config
+    cfg = load_config(a.config)
+    focal={c:Rectifier(a.calibration,c,cfg.get("robot_model","alohamini2pro")).K[0,0] for c in cfg["cameras"]["obstacle_grid"]}
     infer=MetricDepth(a.openvo,a.width)
     guard=threading.Lock()
     worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix="metric3d")

@@ -1,5 +1,8 @@
 """Publish original exposure timestamps while the Host wall clock is synchronized."""
 
+import json
+import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -53,7 +56,17 @@ def main():
 
     # Probe before subscribing so startup does not discard frames during the SSH handshake.
     refresh()
-    rclpy.init()
+    from alohamini.calibration.camera_info import load_camera_info_document
+    from alohamini.navigation.configuration import required_cameras
+    from alohamini.navigation.state import load_config
+
+    folder = Path(os.environ["ALOHAMINI_VLN_CALIBRATION"])
+    roles = load_config(os.environ["ALOHAMINI_VLN_CONFIG"])["cameras"]
+    ros_args = ["--ros-args", "-p", "calibration_dir:=" + json.dumps(str(folder))]
+    for camera in required_cameras(roles):
+        info = load_camera_info_document(folder / "intrinsics" / f"{camera}.yaml")
+        ros_args.extend(["-p", f"{camera}.frame_id:=" + json.dumps(info["frame_id"])])
+    rclpy.init(args=[*sys.argv, *ros_args])
     node = Timed()
     worker = threading.Thread(target=probe, daemon=True)
     worker.start()

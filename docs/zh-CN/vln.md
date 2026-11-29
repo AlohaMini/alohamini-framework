@@ -1,24 +1,32 @@
-# AlohaMini2 Pro 视觉语言导航
+# AlohaMini2 系列视觉语言导航
 
 [English](../vln.md)
 
 ## 准备
 
-[安装导航依赖和模型](install.md#视觉语言导航)后，在树莓派上启动 AlohaMini2 Pro 的硬件服务，开启前视和胸部相机。
+[安装导航依赖和模型](install.md#视觉语言导航)后，在树莓派上按实际型号和相机启动 Host。支持 AlohaMini2、2 Pro 和 2 EDU。以下为 Pro 默认配置。
 
 ```bash
 conda activate alohamini_host
 alohamini host --robot_model alohamini2pro --cameras forward chest
 ```
 
-PC 默认从 `~/Alohamini_workspace/calibration/cameras/` 读取两路相机的标定文件，用于将图像中的障碍物定位到底盘坐标系。
+PC 默认从 `~/Alohamini_workspace/calibration/cameras/` 读取所选相机的标定。
 
 | 路径 | 所需文件 |
 |---|---|
-| `intrinsics/` | 两路相机已验收的 `<camera>.yaml`（640 × 480，`plumb_bob`）。可选 `<camera>_rectified.yaml`，默认使用原始内参中的投影矩阵 |
-| `extrinsics/` | 两路相机已验收的 `<camera>.yaml`，父坐标系为 `base_link`，变换字段为 `T_parent_from_camera_optical.matrix` |
+| `intrinsics/` | 每路相机已验收的 `<camera>.yaml`（640 × 480，`plumb_bob`）。可选 `<camera>_rectified.yaml`，默认使用原始内参中的投影矩阵 |
+| `extrinsics/` | 每路相机已验收的 `<camera>.yaml`，父坐标系为 `base_link`，变换字段为 `T_parent_from_camera_optical.matrix` |
 
-导航将外参中的相机高度作为初始值，再按升降轴相对启动位置的位移补偿。默认避障轮廓按双臂收拢时的外形计算。
+改装相机时，更新外参中的变换和 `mount_link`。固定在底盘上填 `base_link`，固定在升降架上填 `vertical_link`。升降相机外参对应启动高度，导航按拍摄时的升降位移补偿。默认避障轮廓按双臂收拢时的外形计算。
+
+默认使用 `forward` 预测航点，使用 `forward` 和 `chest` 避障。要改用左前相机，将以下内容保存为 `vln.yaml`，在 Host 上启用 `--cameras forward_left chest`，在 PC 的 `navigate start`、`run` 或 `follow` 命令后加 `--config vln.yaml`。航点相机须朝向底盘前进方向。原生和 ROS 使用同一配置。
+
+```yaml
+cameras:
+  waypoint: forward_left
+  obstacle_grid: [forward_left, chest]
+```
 
 ## 运行
 

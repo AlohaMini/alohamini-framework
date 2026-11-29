@@ -17,8 +17,8 @@ import pytest
 import yaml
 
 from alohamini.apps import navigation
-from alohamini.navigation.timing import HostTimeline
 from alohamini.navigation.rgb_navigation import Rectifier
+from alohamini.navigation.timing import HostTimeline
 from alohamini.protocol import HostSnapshot
 from alohamini.schema import CommandIdentity
 
@@ -33,6 +33,7 @@ def observation(sample, request, receive):
         {
             "_robot_metadata": {
                 "robot_model": "alohamini2pro",
+                "cameras": ["forward", "chest"],
                 "lift_axis": {"soft_min_mm": 0, "soft_max_mm": 600},
             },
             "_safety": {
@@ -81,10 +82,10 @@ def test_jitter_changes_age_but_preserves_sampling_interval():
         clock.feedback(second, 101.2)
 
 
-def calibration(folder, status="accepted_ground_plane_fixture"):
+def calibration(folder, status="accepted_ground_plane_fixture", *, mounts=None):
     k = [[400.0, 0, 320.0], [0, 400.0, 240.0], [0, 0, 1.0]]
     t = [[0.0, -1.0, 0.0, 0.32], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
-    for cam in ("forward", "chest"):
+    for cam in (mounts or ("forward", "chest")):
         info = dict(
             camera_name=cam,
             status=status,
@@ -112,6 +113,8 @@ def calibration(folder, status="accepted_ground_plane_fixture"):
                 T_parent_from_camera_optical={"matrix": t},
             ),
         }
+        if mounts:
+            docs["extrinsics/" + cam]["mount_link"] = mounts[cam]
         for name, value in docs.items():
             p = folder / (name + ".yaml")
             p.parent.mkdir(exist_ok=True, parents=True)
@@ -199,12 +202,14 @@ def test_standard_accepted_platform_calibration(tmp_path):
             Rectifier(tmp_path, cam)
 
 
-def mock_inputs(tmp_path, monkeypatch, mode):
+def mock_inputs(
+    tmp_path, monkeypatch, mode, *, model="alohamini2pro", waypoint="forward", mounts=None
+):
     live = mode != "observe"
     from alohamini.navigation import native, perception
     from alohamini.navigation.state import Pose
 
-    calibration(tmp_path / "cal")
+    calibration(tmp_path / "cal", mounts=mounts)
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     image = cv2.imencode(".jpg", np.zeros((480, 640, 3), np.uint8))[1].tobytes()
     depth = np.ones((480, 640), "<f4").tobytes()
@@ -237,12 +242,18 @@ def mock_inputs(tmp_path, monkeypatch, mode):
             time.sleep(0.012)
             now = time.monotonic()
             s = observation(now - 100 - 0.003, now - 0.002, now)
+            s.payload["_robot_metadata"].update(robot_model=model, cameras=[waypoint, "chest"])
+            s.payload["_host_timing"]["camera_capture_monotonic_s"][waypoint] = s.payload[
+                "_host_timing"
+            ]["camera_capture_monotonic_s"]["forward"]
             s.payload["_safety"]["command"] = self.ack
             if self.ack:
                 released = mode == "staged" and now - self.last_send >= 0.35
                 s.payload["_safety"]["control_owner"] = None if released else self.client_id
             if include_images:
-                s.images = {"forward": image}
+                s.images = {waypoint: image}
+                if mode == "waypoint_lost" and any(cmd["x.vel"] > 0 for cmd in sent):
+                    s.images.clear()
                 if mode != "camera_lost" or not any(cmd["x.vel"] > 0 for cmd in sent):
                     s.images["chest"] = image
             return s
@@ -313,7 +324,7 @@ def test_native_navigation_session(tmp_path, monkeypatch, mode):
             return stopping()
 
         if mode == "camera_lost":
-            with pytest.raises(ValueError, match="camera measured map expired"):
+            with pytest.raises(ValueError, match="camera or measured map expired"):
                 native.run(args, output, stop, state)
         else:
             native.run(args, output, stop, state)
@@ -461,3 +472,87 @@ def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
             assert last["control_released"] is True
     finally:
         (folder / "stop.request").touch()
+
+@pytest.mark.parametrize("model", ["alohamini2", "alohamini2pro", "alohamini2edu"])
+@pytest.mark.parametrize("follow", [False, True])
+def test_host_chassis_and_camera_roles(tmp_path, model, follow):
+    from alohamini.navigation.configuration import check_host, required_cameras, resolve
+    from alohamini.navigation.output import actuator_enabled
+
+    source = tmp_path / "vln.yaml"
+    source.write_text(
+        "cameras:\n  waypoint: forward_left\n  obstacle_grid: [forward_left, chest]\n"
+    )
+    config = resolve(source, model, follow)
+    assert config["robot_model"] == model
+    assert required_cameras(config["cameras"]) == ("forward_left", "chest")
+    assert actuator_enabled(False, True, "measured_metric", source, config, model)
+    snapshot = observation(1.0, 2.0, 2.01)
+    snapshot.payload["_robot_metadata"].update(robot_model=model, cameras=["chest"])
+    with pytest.raises(ValueError, match="missing.*forward_left"):
+        check_host(snapshot, config)
+    snapshot.payload["_robot_metadata"]["cameras"].append("forward_left")
+    check_host(snapshot, config)
+    if model == "alohamini2edu":
+        assert config["limits"]["brake_m_s2"] == 0.20
+        config["footprint_m"] = resolve(None, "alohamini2pro", follow)["footprint_m"]
+        with pytest.raises(ValueError, match="footprint"):
+            actuator_enabled(False, True, "measured_metric", source, config, model)
+
+
+def test_moved_camera_uses_calibrated_mount(tmp_path):
+    calibration(tmp_path)
+    assert Rectifier(tmp_path, "chest").on_lift
+    calibration(tmp_path, mounts={"chest": "base_link", "forward_left": "vertical_link"})
+    assert not Rectifier(tmp_path, "chest").on_lift
+    assert Rectifier(tmp_path, "forward_left").on_lift
+    calibration(tmp_path, mounts={"chest": "missing_link"})
+    with pytest.raises(ValueError, match="mount"):
+        Rectifier(tmp_path, "chest")
+
+
+def test_dedicated_waypoint_loss_stops_native_base(tmp_path, monkeypatch):
+    from alohamini.navigation import native
+    from alohamini.navigation.configuration import from_host
+
+    sent = mock_inputs(
+        tmp_path,
+        monkeypatch,
+        "waypoint_lost",
+        model="alohamini2edu",
+        waypoint="forward_left",
+        mounts={"forward_left": "base_link", "chest": "base_link"},
+    )
+    source = tmp_path / "vln.yaml"
+    source.write_text("cameras: {waypoint: forward_left, obstacle_grid: [chest]}\n")
+    cfg = from_host("localhost", source, False, client_factory=native.HostClient)
+    source = tmp_path / "resolved.json"
+    source.write_text(json.dumps(cfg))
+    args = navigation.parser().parse_args(
+        [
+            "run",
+            "--host",
+            "localhost",
+            "--instruction",
+            "go",
+            "--config",
+            str(source),
+            "--calibration",
+            str(tmp_path / "cal"),
+            "--startup-timeout",
+            "5",
+        ]
+    )
+    args.color = None
+    directory = tmp_path / "run"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="camera or measured map expired"):
+        native.run(args, directory, lambda: False, lambda state: None, approval=lambda: True)
+    assert any(c["x.vel"] > 0 for c in sent)
+    assert set(sent[-1].values()) == {0.0}
+    rows = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
+    for event, name in (("reference", "forward_left"), ("grid", "chest")):
+        matches = [r for r in rows if r["event"] == event]
+        assert matches and all(
+            r["camera"] == name and (directory / r["image"]).is_file() for r in matches
+        )

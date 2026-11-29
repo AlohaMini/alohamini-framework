@@ -55,8 +55,8 @@ class FreeDriveSmoke(unittest.TestCase):
             wheels=fixture.create_publisher(TwistStamped,"/alohamini/base_velocity",qos_profile_sensor_data)
             joints=fixture.create_publisher(JointState,"/joint_states",qos_profile_sensor_data)
             diag=fixture.create_publisher(DiagnosticArray,"/diagnostics",5)
-            cameras=[fixture.create_publisher(CompressedImage,f"/alohamini/cameras/{c}/image_raw/compressed",
-                                               qos_profile_sensor_data) for c in ("forward","chest")]
+            cameras={c:fixture.create_publisher(CompressedImage,f"/alohamini/cameras/{c}/image_raw/compressed",
+                                               qos_profile_sensor_data) for c in ("forward","chest","forward_left")}
             grid=grid_node.create_publisher(OccupancyGrid,ns+"local_grid",1)
             witness=grid_node.create_publisher(String,ns+"target_cell_witnesses",10)
             calls=[]; trips=[]
@@ -69,6 +69,13 @@ class FreeDriveSmoke(unittest.TestCase):
                 out=Path(tmp)/case
                 env=dict(os.environ,ALOHAMINI_VLN_CONFIG=str(root/"models/alohamini2pro/config/navigation"/("rgb-follow.json" if case=="follow" else "rgb-navigation.json")),
                          ALOHAMINI_VLN_TARGET_ID="purple_toy" if case=="chair" else "")
+                if case == "waypoint_lost":
+                    from alohamini.navigation.configuration import resolve
+                    cfg = resolve(None, "alohamini2edu", False)
+                    cfg["cameras"] = {"waypoint": "forward_left", "obstacle_grid": ["chest"]}
+                    path = Path(tmp) / "resolved.json"
+                    path.write_text(json.dumps(cfg))
+                    env["ALOHAMINI_VLN_CONFIG"] = str(path)
                 cmd=[sys.executable,str(root/"ros2/src/alohamini_navigation/vln/supervisor.py"),str(out),
                      "--dry-run" if case=="dry" else "--operator-confirmed"]
                 if case in ("follow","chair"):cmd.append("--"+case)
@@ -86,8 +93,9 @@ class FreeDriveSmoke(unittest.TestCase):
                         w=TwistStamped();w.header.stamp=stamp;w.header.frame_id="base_link";wheels.publish(w)
                         j=JointState();j.header.stamp=stamp;j.name=["vertical_move"];j.position=[-.30];joints.publish(j)
                         cam=CompressedImage();cam.header.stamp=stamp;cam.data=[1]
-                        for idx,pub in enumerate(cameras):
-                            if case != "camera_lost" or idx == 0 or enabled_at is None:
+                        lost = {"camera_lost": "chest", "waypoint_lost": "forward_left"}.get(case)
+                        for name,pub in cameras.items():
+                            if name != lost or enabled_at is None:
                                 pub.publish(cam)
                         m=OccupancyGrid();m.header.stamp=stamp;m.header.frame_id="odom"
                         m.info.width=m.info.height=16;m.info.resolution=.25;m.info.origin.orientation.w=1.
@@ -132,11 +140,17 @@ class FreeDriveSmoke(unittest.TestCase):
                     else:
                         if case=="camera_lost":
                             self.assertIn("chest missing or stale",result["failure"])
+                        if case=="waypoint_lost":
+                            self.assertIn("forward_left missing or stale", result["failure"])
+                            recording = json.loads((out / "recording/manifest.json").read_text())
+                            self.assertEqual(recording["robot_model"], "alohamini2edu")
+                            self.assertIn("/alohamini/cameras/forward_left/image_raw/compressed", recording["topics"])
+                            self.assertNotIn("/alohamini/cameras/forward/image_raw/compressed", recording["topics"])
                         if case=="follow":
                             self.assertTrue(sent, output)
                             self.assertEqual(result["last_decision"]["state"], "REOBSERVE")
                         self.assertIn(True,trips,output)
                         self.assertNotEqual(proc.returncode,0)
-            for case in ("chair","free","camera_lost","interrupt","follow","dry"):
+            for case in ("chair","free","camera_lost","waypoint_lost","interrupt","follow","dry"):
                 if case=="dry":ctrl.destroy_publisher(velocity)
                 with self.subTest(case=case):run(case)

@@ -30,6 +30,7 @@ def parser(prog="alohamini navigate ros"):
         sub = actions.add_parser(name, help=help_text, description=help_text)
         sub.add_argument("--ros-domain", type=int, choices=range(1, 233), metavar="1..232", default=181)
         if name in ("start", "restart", "run", "follow"):
+            sub.add_argument("--calibration", type=Path, help="Camera calibration directory on the PC")
             sub.add_argument("--services-env", type=Path, help="GPU environment with LightNav and Metric3D")
             sub.add_argument("--instruction", required=name in ("run", "follow"), help="LightNav 自然语言指令")
             if name != "follow":
@@ -38,7 +39,7 @@ def parser(prog="alohamini navigate ros"):
                 arrival.add_argument("--no-color-arrival", action="store_true", help="仅按导航指令运行，关闭颜色停靠")
             sub.add_argument("--host", "--pi-host", dest="pi_host", type=ipaddress.IPv4Address, default="192.168.2.2", help="树莓派 IPv4 地址")
         if name in ("start", "restart", "run", "follow", "drive", "preflight"):
-            sub.add_argument("--config", type=Path, help="低速导航配置 JSON 的路径")
+            sub.add_argument("--config", type=Path, help="导航配置（YAML 或 JSON）")
             if name != "follow":
                 sub.add_argument("--chair", action="store_true", help="启用绕椅专项验收条件")
             sub.add_argument("--dry-run", action="store_true", help="静态观察，底盘桥保持禁用")
@@ -116,18 +117,14 @@ def execute(args, script):
         env["ALOHAMINI_VLN_DRY_RUN"] = "true" if args.dry_run else "false"
     elif getattr(args, "dry_run", False):
         env["ALOHAMINI_VLN_DRY_RUN"] = "true"
+    if getattr(args, "calibration", None):
+        env["ALOHAMINI_VLN_CALIBRATION"] = str(args.calibration.expanduser().resolve())
     if getattr(args, "services_env", None):
         env["ALOHAMINI_VLN_GPU_ENV"] = str(args.services_env.expanduser().resolve())
     if getattr(args, "config", None):
         env["ALOHAMINI_VLN_CONFIG"] = str(args.config.expanduser().resolve())
     flags = ["--chair"] if getattr(args, "chair", False) else []
     if follow:
-        from alohamini.navigation.state import load_config
-        from alohamini.model import get_robot_model
-        config = args.config or get_robot_model("alohamini2pro").asset_path("config/navigation/rgb-follow.json")
-        env["ALOHAMINI_VLN_CONFIG"] = str(config.expanduser().resolve())
-        if not load_config(env["ALOHAMINI_VLN_CONFIG"])["control"]["continuous_follow"]:
-            raise ValueError("follow requires control.continuous_follow=true")
         flags = ["--follow"]
     session = Session(script, env)
     output = getattr(args, "output_dir", None)

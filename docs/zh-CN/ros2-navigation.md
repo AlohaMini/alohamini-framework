@@ -1,6 +1,6 @@
 # Alohamini2 EDU：传感器、建图与导航
 
-Pro 双摄指令导航见[视觉语言导航](vln.md)。
+RGB 指令导航见[视觉语言导航](vln.md)。
 
 [English](../ros2-navigation.md) | **简体中文**
 

@@ -84,6 +84,9 @@ def test_installed_navigation_outside_checkout(tmp_path):
         "prefix=Path(sys.prefix); model=get_robot_model('alohamini2pro'); "
         "profiles=[model.asset_path('config/navigation/rgb-'+i+'.json') for i in ('follow','low-speed','navigation')]; "
         "assert all(p.is_relative_to(prefix) and load_config(p)['actuation_profile'] for p in profiles); "
+        "from alohamini.navigation.configuration import resolve; "
+        "assert all(resolve(None,m,False)['robot_model']==m for m in ('alohamini2','alohamini2edu','alohamini2pro')); "
+        "assert model.asset_path('config/navigation/camera-mounts.json').is_relative_to(prefix); "
         "assert launcher()==prefix/'share/alohamini_navigation/vln/launch.sh'",
     )
     # Only the ROS graph commands are mocked; the installed launcher and CLI actually run.

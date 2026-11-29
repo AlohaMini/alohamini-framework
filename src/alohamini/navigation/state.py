@@ -14,11 +14,17 @@ ZERO = BodyVelocity(0., 0., 0.)
 
 def load_config(path=None):
     source = Path(path) if path else Path(__file__).with_name("config.json")
-    cfg = json.loads(source.read_text(encoding="utf-8"))
-    if path:
-        # Older saved configurations predate the guidance parameters.
-        defaults = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8"))
-        cfg["planner"] = {**defaults["planner"], **cfg["planner"]}
+    from .configuration import read_document
+
+    return validate_config(read_document(source))
+
+
+def validate_config(cfg):
+    from .configuration import camera_roles
+
+    cfg["cameras"] = camera_roles(cfg.get("cameras", {}))
+    defaults = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8"))
+    cfg["planner"] = {**defaults["planner"], **cfg["planner"]}
     planner = cfg["planner"]
     policy = planner.setdefault("unknown_policy","strict")
     weight = planner.setdefault("unknown_weight",.35)

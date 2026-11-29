@@ -1,13 +1,12 @@
 """Velocity limits, STOP debounce and command deadlines for navigation outputs."""
 
-from dataclasses import replace
 import math
 import time
+from dataclasses import replace
 
-from alohamini.model import get_robot_model
-
+from .configuration import MODELS, baseline
 from .obstacles import contains_footprint
-from .state import ZERO, load_config
+from .state import ZERO
 
 
 class StopDebounce:
@@ -39,12 +38,6 @@ def validate_publish_deadline(controller, decision, now):
     return decision
 
 
-PROFILES = {
-    "alohamini2pro-rgb-navigation-v1": "rgb-navigation",
-    "alohamini2pro-rgb-follow-v1": "rgb-follow",
-}
-
-
 def actuator_enabled(dry_run, enable_actuators, grid_source, config_path, config, model):
     if dry_run is True and enable_actuators is False:
         return False
@@ -53,21 +46,20 @@ def actuator_enabled(dry_run, enable_actuators, grid_source, config_path, config
     profile = config.get("actuation_profile")
     if (
         grid_source != "measured_metric"
-        or model != "alohamini2pro"
+        or model not in MODELS
+        or config.get("robot_model", model) != model
         or not config_path
-        or profile not in PROFILES
+        or profile not in (f"{model}-rgb-navigation-v1", f"{model}-rgb-follow-v1")
     ):
-        raise ValueError("expected measured_metric and explicit AlohaMini2 Pro low-speed profile")
+        raise ValueError("expected measured_metric and a matching chassis low-speed profile")
     if bool(config["control"].get("continuous_follow")) != (
-        profile == "alohamini2pro-rgb-follow-v1"
+        profile == f"{model}-rgb-follow-v1"
     ):
         raise ValueError("actuation profile does not match continuous_follow")
-    baseline = load_config(
-        get_robot_model(model).asset_path(f"config/navigation/{PROFILES[profile]}.json")
-    )
-    if not contains_footprint(config["footprint_m"], baseline["footprint_m"]):
+    limits_profile = baseline(model, config["control"]["continuous_follow"])
+    if not contains_footprint(config["footprint_m"], limits_profile["footprint_m"]):
         raise ValueError("Actuation requires at least the model base footprint")
-    if config["planner"]["margin_m"] < baseline["planner"]["margin_m"]:
+    if config["planner"]["margin_m"] < limits_profile["planner"]["margin_m"]:
         raise ValueError("Actuation clearance is below the model profile")
     control = config["control"]
     for key in (
@@ -79,11 +71,11 @@ def actuator_enabled(dry_run, enable_actuators, grid_source, config_path, config
         "still_linear_m_s",
         "still_angular_rad_s",
     ):
-        if control[key] > baseline["control"][key]:
+        if control[key] > limits_profile["control"][key]:
             raise ValueError(f"Unsafe actuation parameter: {key}")
-    if control["stop_confirm_s"] < baseline["control"]["stop_confirm_s"]:
+    if control["stop_confirm_s"] < limits_profile["control"]["stop_confirm_s"]:
         raise ValueError("Standstill confirmation is shorter than the model profile")
-    for key, cap in baseline["limits"].items():
+    for key, cap in limits_profile["limits"].items():
         if not 0 < config["limits"][key] <= cap:
             raise ValueError(f"unsafe low-speed limit for {profile}: {key}")
     return True

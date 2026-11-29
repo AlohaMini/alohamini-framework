@@ -54,11 +54,13 @@ def predict(ws, seq, jpeg, instruction):
 
 
 def camera_topic(camera):
-    if camera in ("forward", "chest"):
+    from alohamini.model.cameras import CAMERA_NAMES
+
+    if camera in CAMERA_NAMES:
         return f"/alohamini/cameras/{camera}/image_raw/compressed"
     if camera.startswith("/"):
         return camera
-    raise ValueError("Select forward, chest, or an absolute compressed-image topic")
+    raise ValueError("Select a registered camera or an absolute compressed-image topic")
 
 
 def arrival_color(args):

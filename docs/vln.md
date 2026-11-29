@@ -1,24 +1,32 @@
-# AlohaMini2 Pro vision-language navigation
+# AlohaMini2 series vision-language navigation
 
 [简体中文](zh-CN/vln.md)
 
 ## Setup
 
-[Install the navigation dependencies and models](install.md#vision-language-navigation). On the Raspberry Pi, start the AlohaMini2 Pro hardware service with the forward and chest cameras enabled.
+[Install the navigation dependencies and models](install.md#vision-language-navigation). On the Raspberry Pi, start the Host with the installed model and cameras. AlohaMini2, 2 Pro and 2 EDU are supported. This example uses the Pro defaults.
 
 ```bash
 conda activate alohamini_host
 alohamini host --robot_model alohamini2pro --cameras forward chest
 ```
 
-The PC reads both cameras’ calibration files from `~/Alohamini_workspace/calibration/cameras/` by default to locate obstacles in the base frame.
+The PC reads the selected cameras’ calibration files from `~/Alohamini_workspace/calibration/cameras/` by default to locate obstacles in the base frame.
 
 | Path | Required files |
 |---|---|
 | `intrinsics/` | Accepted `<camera>.yaml` for each camera (640 × 480, `plumb_bob`). Optionally supply `<camera>_rectified.yaml`. The default uses the raw camera projection matrix. |
 | `extrinsics/` | Accepted `<camera>.yaml` for each camera, with parent frame `base_link` and transform `T_parent_from_camera_optical.matrix` |
 
-Navigation uses the calibrated camera height at startup and adjusts it by the subsequent lift displacement. The default collision footprint assumes folded arms.
+After moving a camera, update its extrinsic transform and `mount_link`. Use `base_link` for a chassis mount or `vertical_link` for a lift mount. A lift-mounted camera uses its calibrated startup height plus the lift displacement at capture. The default footprint assumes folded arms.
+
+By default, `forward` supplies waypoints and `forward` and `chest` supply the obstacle grid. To use a front-left camera, save the following as `vln.yaml`, enable `--cameras forward_left chest` on the Host and pass `--config vln.yaml` to `navigate start`, `run` or `follow` on the PC. The waypoint camera must face the direction of forward travel. Both backends use the same config.
+
+```yaml
+cameras:
+  waypoint: forward_left
+  obstacle_grid: [forward_left, chest]
+```
 
 ## Run
 

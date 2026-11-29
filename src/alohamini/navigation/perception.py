@@ -6,17 +6,24 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from .configuration import required_cameras
 from .lightnav import exchange, request_prediction
 from .local_grid import RollingLocalGrid
 from .output import StopDebounce
-from .rgb_navigation import CAMERAS, HSVContact, Rectifier, TargetMemory
+from .rgb_navigation import HSVContact, Rectifier, TargetMemory
 from .state import Arrival, Pose, Reference
 
 
 class Perception:
     def __init__(self, config, calibration, color, instruction, lightnav_url, depth_url, directory):
         self.config = config
-        self.cameras = {c: Rectifier(calibration, c) for c in CAMERAS}
+        roles = config["cameras"]
+        self.waypoint = roles["waypoint"]
+        self.grid_cameras = tuple(roles["obstacle_grid"])
+        self.cameras = {
+            c: Rectifier(calibration, c, config["robot_model"]) for c in required_cameras(roles)
+        }
+        self.waypoint_frame = None
         self.color = HSVContact(color) if color else None
         self.memory = TargetMemory(color, config["footprint_m"], confirm_pair=True)
         self.instruction = instruction
@@ -29,7 +36,7 @@ class Perception:
         self.mapper = RollingLocalGrid(
             stride=4,
             min_occupied_points=grid["min_occupied_points"],
-            min_hit_frames=grid["min_hit_frames"],
+            min_hit_frames=grid.get("min_hit_frames", 1),
             obstacle_min_z_m=grid["obstacle_min_z_m"],
         )
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="navigation")
@@ -37,12 +44,17 @@ class Perception:
         self.frames = {}
         self.last = {}
         self.last_grid = -math.inf
-        self.previous_camera = None
+        self.served = {}
         self.accepted = {}
         self.debounce = StopDebounce(2)
 
     def _predict(self, jpeg):
         import websocket
+
+        from alohamini.datasets.images import prepare_recording_image
+
+        if prepare_recording_image(jpeg)[1] != (480, 640, 3):
+            raise ValueError(f"{self.waypoint}: image size differs from calibration")
 
         if self.socket is None:
             self.socket = websocket.create_connection(self.url, timeout=4)
@@ -86,7 +98,7 @@ class Perception:
             calibration=camera.source,
             self_footprint_m=self.config["footprint_m"],
             max_range_m=self.config["rgb_grid"].get("chest_max_range_m")
-            if cam == "chest"
+            if camera.view == "chest"
             else None,
         )
         if not fit.accepted:
@@ -96,13 +108,17 @@ class Perception:
         return self.mapper.export(t), self.memory.last
 
     def update(self, snapshot, timeline, lift, core, now, log):
-        for name in CAMERAS:
+        for name in self.cameras:
             if name in snapshot.images:
                 stamp = timeline.camera_stamp(snapshot, name)
                 if stamp > self.last.get(name, -math.inf) and -0.002 <= now - stamp < 0.4:
                     self.last[name] = stamp
                     # Retain a frame until odometry brackets its capture.
-                    self.frames.setdefault(name, (stamp, snapshot.images[name]))
+                    frame = (stamp, snapshot.images[name])
+                    if name == self.waypoint:
+                        self.waypoint_frame = frame
+                    if name in self.grid_cameras:
+                        self.frames.setdefault(name, frame)
         for role, (future, cam, stamp) in list(self.jobs.items()):
             if not future.done():
                 continue
@@ -120,7 +136,8 @@ class Perception:
                         "event": "reference",
                         "stamp": stamp,
                         "stop": result is None,
-                        "image": f"forward-{round(stamp * 1e9)}.jpg",
+                        "camera": cam,
+                        "image": f"{cam}-{round(stamp * 1e9)}.jpg",
                         "path": [] if result is None else [(p.x, p.y, p.yaw) for p in result],
                     }
                 )
@@ -158,18 +175,20 @@ class Perception:
                             core.set_arrival(
                                 Arrival(observed, True, clearance, "measured_metric", world)
                             )
-        if "brain" not in self.jobs and "forward" in self.frames:
-            t, jpeg = self.frames["forward"]
+        if "brain" not in self.jobs and self.waypoint_frame is not None:
+            t, jpeg = self.waypoint_frame
             if t > getattr(self, "brain_stamp", -math.inf) and 0 <= now - t < 0.4:
                 self.brain_stamp = t
                 self.jobs["brain"] = (
-                    self.pool.submit(self._record_and_run, "forward", t, jpeg, self._predict, jpeg),
-                    "forward",
+                    self.pool.submit(
+                        self._record_and_run, self.waypoint, t, jpeg, self._predict, jpeg
+                    ),
+                    self.waypoint,
                     t,
                 )
         if "map" in self.jobs:
             return
-        for cam in sorted(CAMERAS, key=lambda name: name == self.previous_camera):
+        for cam in sorted(self.grid_cameras, key=lambda name: self.served.get(name, -math.inf)):
             if cam not in self.frames:
                 continue
             t, jpeg = self.frames[cam]
@@ -177,11 +196,11 @@ class Perception:
                 del self.frames[cam]
                 continue
             pose = core.odom.at(t)
-            delta = 0.0 if cam == "forward" else lift.delta(t)
+            delta = lift.delta(t) if self.cameras[cam].on_lift else 0.0
             if pose is None or delta is None:
                 continue
             del self.frames[cam]
-            self.previous_camera = cam
+            self.served[cam] = t
             self.last_grid = t
             self.jobs["map"] = (
                 self.pool.submit(

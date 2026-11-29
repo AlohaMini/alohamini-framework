@@ -38,6 +38,8 @@ def model_services(args, logs, stopping):
                 "alohamini.navigation.metric_depth",
                 "--openvo",
                 args.openvo or paths.pretrained / "openvo",
+                "--config",
+                args.config,
                 "--calibration",
                 args.calibration,
             ],

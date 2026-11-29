@@ -1,14 +1,18 @@
 """Record the VLN sensors, controller and command stream with the platform recorder."""
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+from alohamini.navigation.configuration import required_cameras
+from alohamini.navigation.state import load_config
 from alohamini_navigation.recording import record
 
 if __name__ == "__main__":
     output = Path(sys.argv[1])
-    cameras = ("forward", "chest")
+    cfg = load_config(os.environ["ALOHAMINI_VLN_CONFIG"])
+    cameras = required_cameras(cfg["cameras"])
     controller = "/alohamini_local_controller/"
     required = [
         "/alohamini/base_velocity",
@@ -35,7 +39,7 @@ if __name__ == "__main__":
     ]
     args = SimpleNamespace(
         name=output.parent.name,
-        robot_model="alohamini2pro",
+        robot_model=cfg.get("robot_model", "alohamini2pro"),
         runtime_mode="hardware",
         cameras=cameras,
         dataset=None,

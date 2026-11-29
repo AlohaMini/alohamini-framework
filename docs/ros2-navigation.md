@@ -1,6 +1,6 @@
 # Alohamini2 EDU: Sensors, Mapping, and Navigation
 
-For dual-camera instruction following on the Pro, see [vision-language navigation](vln.md).
+For RGB instruction following, see [vision-language navigation](vln.md).
 
 **English** | [简体中文](zh-CN/ros2-navigation.md)
 

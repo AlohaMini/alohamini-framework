@@ -56,7 +56,13 @@ def main():
     a=p.parse_args()
     if not __debug__ or os.environ.get('ROS_DOMAIN_ID') in (None,'','0') or os.environ.get('ROS_LOCALHOST_ONLY')!='1':
         raise RuntimeError('requires normal Python execution in an isolated loopback ROS domain')
+    from alohamini.navigation.configuration import required_cameras
+    from alohamini.navigation.state import load_config
+
+    cfg = load_config(os.environ["ALOHAMINI_VLN_CONFIG"])
+    cameras = required_cameras(cfg["cameras"])
     a.out.mkdir(parents=True,exist_ok=False)
+    (a.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     f=(a.out/'events.jsonl').open('w',buffering=1)
     def log(topic,data):f.write(json.dumps(dict(t=time.time_ns(),topic=topic,data=data))+'\n')
     rclpy.init();n=rclpy.create_node('alohamini_vln_supervisor')
@@ -100,7 +106,7 @@ def main():
     def joints(msg):
         lift.push_joint_state(stamp_ns(msg)*1e-9,msg.name,msg.position)
     n.create_subscription(JointState,'/joint_states',joints,qos_profile_sensor_data)
-    for cam in ('forward','chest'):
+    for cam in cameras:
         n.create_subscription(CompressedImage,'/alohamini/cameras/'+cam+'/image_raw/compressed',lambda m,k=cam:camera(m,k),qos_profile_sensor_data)
     estop=n.create_publisher(Bool,C+'estop',10)
     target={}
@@ -110,9 +116,7 @@ def main():
     n.create_subscription(Bool,C+'stop',lambda m:log('stop_topic',m.data),10)
     from nav_msgs.msg import OccupancyGrid
     from alohamini.navigation.obstacles import Grid
-    from alohamini.navigation.state import load_config
     import numpy as np
-    cfg=load_config(Path(os.environ['ALOHAMINI_VLN_CONFIG']))
     if a.follow != cfg["control"]["continuous_follow"] or (a.follow and target_id):
         raise ValueError("monitor follow mode must match the controller and use no color target")
     maps={}; seen['grid']=0
@@ -143,7 +147,7 @@ def main():
     n.create_subscription(OccupancyGrid,C+'local_grid',grid,1)
     def check_health(now, *, startup=False):
         strict = startup or a.chair
-        streams = [('wheel',.14),('decision',.16),('diag',2.),('forward',.45),('chest',.45)]
+        streams = [('wheel',.14),('decision',.16),('diag',2.),*((cam,.45) for cam in cameras)]
         if strict:
             streams.append(('grid',.65))
         for stream,limit in streams:

@@ -8,7 +8,7 @@ set -eu
 mkdir -p "$ALOHAMINI_VLN_LOG_DIR"
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false OPENBLAS_NUM_THREADS=1
 gpu="$ALOHAMINI_VLN_GPU_ENV/bin"
-"$gpu/python" -u -m alohamini.navigation.metric_depth --openvo "$ALOHAMINI_VLN_OPENVO" --width "${ALOHAMINI_VLN_DEPTH_WIDTH:-384}" >"$ALOHAMINI_VLN_LOG_DIR/depth.log" 2>&1 &
+"$gpu/python" -u -m alohamini.navigation.metric_depth --calibration "$ALOHAMINI_VLN_CALIBRATION" --config "$ALOHAMINI_VLN_CONFIG" --openvo "$ALOHAMINI_VLN_OPENVO" --width "${ALOHAMINI_VLN_DEPTH_WIDTH:-384}" >"$ALOHAMINI_VLN_LOG_DIR/depth.log" 2>&1 &
 depth=$!
 brain=""
 cleanup() {

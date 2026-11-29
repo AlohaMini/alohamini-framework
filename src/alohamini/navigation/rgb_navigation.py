@@ -6,13 +6,43 @@ import math
 import numpy as np
 
 from alohamini.calibration.camera_extrinsics import load_extrinsic_document, parent_camera_matrix
+from alohamini.model import get_robot_model
+from alohamini.model.cameras import CAMERA_NAMES
+from alohamini.model.joint_spec import ModelJointSpecification
 from alohamini.calibration.camera_info import load_camera_info_document, validate_frame_against_camera_info
 
+from .configuration import read_document
 from .local_grid import CalibrationSource, ground_ray_distance, _valid_geometry
 from .state import Pose
 
-CAMERAS = ("forward", "chest")
-
+def mounting(ext, model, camera):
+    if ext.get("robot_model", model) != model:
+        raise ValueError(f"{camera}: calibration robot_model differs from Host")
+    link = ext.get("mount_link")
+    robot = get_robot_model(model)
+    if link is None:
+        stock = robot.directory / "config/navigation/camera-mounts.json"
+        if stock.is_file():
+            link = read_document(stock).get(camera)
+    if link in ("base_link", "vertical_link"):
+        return link == "vertical_link", "generic"
+    if not link:
+        raise ValueError(f"{camera}: set calibration mount_link to base_link or vertical_link")
+    geometry = ModelJointSpecification.from_model(robot).geometry_model
+    joints = {j.find("child").get("link"): j for j in geometry.description_tree("collision").findall("joint")}
+    moving = False
+    current = link
+    while current != "base_link":
+        joint = joints.get(current)
+        if joint is None:
+            raise ValueError(f"{camera}: unknown calibration mount_link {link!r}")
+        if joint.get("name") == "vertical_move":
+            moving = True
+        elif joint.get("type") != "fixed":
+            raise ValueError(f"{camera}: unsupported moving mount {link!r}")
+        current = joint.find("parent").get("link")
+    view = {"front_camera": "forward", "chest_camera": "chest"}.get(link, "generic")
+    return moving, view
 
 
 def depth_canvas(width):
@@ -38,10 +68,10 @@ def mask_depth_padding(depth,width):
 
 
 class Rectifier:
-    def __init__(self, folder, camera):
+    def __init__(self, folder, camera, model="alohamini2pro"):
         import cv2
         folder = Path(folder).expanduser()
-        if camera not in CAMERAS:
+        if camera not in CAMERA_NAMES:
             raise ValueError(f"Unknown VLN camera: {camera}")
         raw = load_camera_info_document(folder / "intrinsics" / f"{camera}.yaml")
         validate_frame_against_camera_info(raw, camera, 640, 480)
@@ -70,6 +100,8 @@ class Rectifier:
         self.T = parent_camera_matrix(ext, "base_link", raw["frame_id"])
         self.source = CalibrationSource(intr, ext)
         self.camera = camera
+        self.on_lift, self.view = mounting(ext, model, camera)
+        self.frame_id = raw["frame_id"]
         projection = np.asarray(intr["projection_matrix"]["data"], float).reshape(3, 4)
         rotation = np.asarray(intr["rectification_matrix"]["data"], float).reshape(3, 3)
         if (ext.get("camera_name") != camera or raw["frame_id"] != intr["frame_id"]
@@ -81,13 +113,15 @@ class Rectifier:
             raise ValueError(f"{camera}: inconsistent optical frames, rectification or base calibration")
         self.maps = cv2.initUndistortRectifyMap(K0, D, None, self.K, (640,480), cv2.CV_32FC1)
         x,y = self.maps
-        self.excluded, self.arrival_excluded = self.masks(x, y, camera)
+        self.excluded, self.arrival_excluded = self.masks(x, y, self.view)
 
     @staticmethod
     def masks(x, y, camera):
         # x/y index the RAW image at each rectified output pixel.
         edges = (x < 12) | (x >= 628) | (y < 0) | (y >= 480)
         edges[:, :12] = edges[:, -12:] = True
+        if camera == "generic":
+            return edges, edges.copy()
         depth = edges | (y >= (422 if camera == "forward" else 460))
         if camera == "chest":
             return depth, depth.copy()
@@ -213,8 +247,8 @@ class TargetMemory:
         ray=ground_ray_distance(u,v,camera.K,camera.T,delta)
         if ray is None:return False
         (x,y),r=ray
-        if x<=0 or (camera.camera=="chest" and not .15<=r<=1.):return False
-        if camera.camera=="forward" and (not .20 <= r <= 2.20 or abs(y)>1.):return False
+        if x<=0 or (camera.view=="chest" and not .15<=r<=1.):return False
+        if camera.view!="chest" and (not .20 <= r <= 2.20 or abs(y)>1.):return False
         if self.last and stamp<=self.last[0]:return False
         world=pose.transform(Pose(x,y,0))
         if self.confirm_pair:

@@ -14,11 +14,7 @@ workspace_path() {
     python3 -c 'import sys; from alohamini.paths import WorkspacePaths; print(getattr(WorkspacePaths(), sys.argv[1]))' "$1"
 }
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-profile_path() {
-    python3 -c 'import sys; from alohamini.model import get_robot_model; print(get_robot_model("alohamini2pro").asset_path("config/navigation/" + sys.argv[1] + ".json"))' "$1"
-}
 requested_config=${ALOHAMINI_VLN_CONFIG:-}
-export ALOHAMINI_VLN_CONFIG=${ALOHAMINI_VLN_CONFIG:-"$(profile_path rgb-navigation)"}
 host=${ALOHAMINI_VLN_PI_HOST:-192.168.2.2}
 peer=${ALOHAMINI_VLN_PI_USER:-pi5}@$host
 socket=${ALOHAMINI_VLN_SSH_SOCKET:-"/tmp/alohamini-vln-$UID-$ROS_DOMAIN_ID-$host"}
@@ -122,7 +118,6 @@ start|restart)
     dry=${ALOHAMINI_VLN_DRY_RUN:-false}
     case "$dry" in false) actuate=true;; true) actuate=false;; *) echo "Invalid dry-run mode" >&2; exit 2;; esac
     if "$follow"; then
-        export ALOHAMINI_VLN_CONFIG=${requested_config:-"$(profile_path rgb-follow)"}
         unset ALOHAMINI_VLN_COLOR ALOHAMINI_VLN_TARGET_ID
     fi
     color=${ALOHAMINI_VLN_COLOR:-}
@@ -158,7 +153,9 @@ start|restart)
         if owned "$role"; then echo "$role is already running in $run" >&2; exit 1; fi
         rm -f -- "$run/$role.pid"
     done
-    [[ "$ALOHAMINI_VLN_CONFIG" = /* && -f "$ALOHAMINI_VLN_CONFIG" ]] || { echo "Expected absolute ALOHAMINI_VLN_CONFIG" >&2; exit 2; }
+    if [[ -n "$requested_config" && ( "$requested_config" != /* || ! -f "$requested_config" ) ]]; then
+        echo "Expected an absolute navigation config path" >&2; exit 2
+    fi
     if ! ssh -S "$socket" -O check "$peer" 2>/dev/null; then
         ssh -MNf -S "$socket" -o ConnectTimeout=5 -o ControlPersist=2h -o StrictHostKeyChecking=yes "$peer"
     fi
@@ -167,12 +164,17 @@ start|restart)
     if ss -H -ltn '( sport = :18642 or sport = :18643 )' | grep -q .; then echo "Model ports already occupied" >&2; exit 1; fi
     existing=$(ros2 node list --no-daemon --spin-time 1)
     if [[ -n "$existing" ]]; then echo "Use an empty isolated domain: $existing" >&2; exit 1; fi
-    printf '%s\n' "$ALOHAMINI_VLN_CONFIG" "$ALOHAMINI_VLN_TARGET_ID" "$color" >"$run/profile"
+    export ALOHAMINI_VLN_CONFIG="$run/resolved.json"
+    binding=$(python -m alohamini.navigation.configuration "$host" "$requested_config" "$follow" "$ALOHAMINI_VLN_CONFIG")
+    read -r model cameras <<<"$binding"
+    export ALOHAMINI_VLN_CALIBRATION=${ALOHAMINI_VLN_CALIBRATION:-"$(workspace_path calibration)/cameras"}
+    printf '%s\n' "$requested_config" "$ALOHAMINI_VLN_TARGET_ID" "$color" >"$run/profile"
     printf '%s' "$instruction" >"$run/instruction"
     printf '%s\n' "$dry" >"$run/dry-run"
     printf '%s\n' "$follow" >"$run/follow"
     printf '%s\n' "${ALOHAMINI_VLN_SESSION_TOKEN:-standalone}" >"$run/session"
     sha256sum "$ALOHAMINI_VLN_CONFIG" >"$run/config.sha256"
+    if [[ -n "$requested_config" ]]; then sha256sum "$requested_config" >>"$run/config.sha256"; fi
     nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv >"$run/gpu-before.txt"
     # Install rollback before launching detached processes. ERR alone misses Ctrl-C.
     registering=false
@@ -181,9 +183,9 @@ start|restart)
     trap 'startup_interrupted 130' INT
     trap 'startup_interrupted 143' TERM
     trap 'startup_interrupted 129' HUP
-    launch bridge python -u -c 'from alohamini_bridge.bridge_node import main; main()' --ros-args -p host:="$host" -p state_timestamp_mode:=host_wall -p command_timeout_sec:=0.20
+    launch bridge python -u -c 'from alohamini_bridge.bridge_node import main; main()' --ros-args -p host:="$host" -p expected_robot_model:="$model" -p state_timestamp_mode:=host_wall -p command_timeout_sec:=0.20
     disable
-    launch camera python -u camera_clock.py "$socket" "$peer" --ros-args -p host:="$host" -p 'camera_names:=[forward,chest]' -p publish_raw:=false -p timestamp_mode:=host_wall
+    launch camera python -u camera_clock.py "$socket" "$peer" --ros-args -p host:="$host" -p "camera_names:=[$cameras]" -p publish_raw:=false -p timestamp_mode:=host_wall
     export ALOHAMINI_VLN_LOG_DIR="$run"
     : >"$run/lightnav.log"
     : >"$run/depth.log"
@@ -195,12 +197,12 @@ start|restart)
         sleep 1
     done
     if ! "$ready"; then echo "Model startup failed; inspect $run" >&2; exit 1; fi
-    launch grid python -u perception_nodes.py grid --config "$ALOHAMINI_VLN_CONFIG"
+    launch grid python -u perception_nodes.py grid --calibration "$ALOHAMINI_VLN_CALIBRATION" --config "$ALOHAMINI_VLN_CONFIG"
     if [[ -n "$color" ]]; then
-        launch arrival python -u perception_nodes.py arrival --config "$ALOHAMINI_VLN_CONFIG" --color "$color" --target-id "$ALOHAMINI_VLN_TARGET_ID"
+        launch arrival python -u perception_nodes.py arrival --calibration "$ALOHAMINI_VLN_CALIBRATION" --config "$ALOHAMINI_VLN_CONFIG" --color "$color" --target-id "$ALOHAMINI_VLN_TARGET_ID"
     fi
-    launch controller python -u -m alohamini_navigation.vln_controller --ros-args -p dry_run:="$dry" -p enable_actuators:="$actuate" -p grid_source:=measured_metric -p config:="$ALOHAMINI_VLN_CONFIG" -p publish_capture_pose:=true "${target_args[@]}" -p stop_confirm_count:=2
-    launch brain python -u perception_nodes.py brain --config "$ALOHAMINI_VLN_CONFIG" --instruction "$instruction"
+    launch controller python -u -m alohamini_navigation.vln_controller --ros-args -p dry_run:="$dry" -p enable_actuators:="$actuate" -p robot_model:="$model" -p grid_source:=measured_metric -p config:="$ALOHAMINI_VLN_CONFIG" -p publish_capture_pose:=true "${target_args[@]}" -p stop_confirm_count:=2
+    launch brain python -u perception_nodes.py brain --calibration "$ALOHAMINI_VLN_CALIBRATION" --config "$ALOHAMINI_VLN_CONFIG" --instruction "$instruction"
     sleep 2
     for role in "${roles[@]}"; do
         if ! owned "$role"; then echo "$role exited during startup; check $run/$role.log" >&2; exit 1; fi
@@ -219,8 +221,8 @@ start|restart)
 preflight|drive)
     exec 8>"$run/trial.lock"; flock -n 8 || exit 1
     mapfile -t profile <"$run/profile"
-    if [[ -z "$requested_config" && ${#profile[@]} == 3 ]]; then export ALOHAMINI_VLN_CONFIG="${profile[0]}"; fi
-    [[ ${#profile[@]} == 3 && "${profile[0]}" == "$ALOHAMINI_VLN_CONFIG" ]] || { echo "Restart services with the current profile." >&2; exit 2; }
+    export ALOHAMINI_VLN_CONFIG="$run/resolved.json"
+    [[ ${#profile[@]} == 3 && ( -z "$requested_config" || "${profile[0]}" == "$requested_config" || "$requested_config" == "$ALOHAMINI_VLN_CONFIG" ) ]] || { echo "Restart services with the current profile." >&2; exit 2; }
     if [[ ${ALOHAMINI_VLN_COLOR-${profile[2]}} != "${profile[2]}" || ${ALOHAMINI_VLN_TARGET_ID-${profile[1]}} != "${profile[1]}" ]]; then
         echo "Metric target changed; stop and start services with the new target." >&2; exit 2
     fi
