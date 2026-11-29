@@ -1,5 +1,6 @@
 """Compare capture-time lower-half ground support using one archived raw image."""
 import argparse
+from alohamini.paths import WorkspacePaths
 from pathlib import Path
 import urllib.request
 import time
@@ -11,7 +12,7 @@ from alohamini.cerebellum.state import Pose
 
 if __name__=="__main__":
     p=argparse.ArgumentParser();p.add_argument("image",type=Path);a=p.parse_args()
-    c=Rectifier(Path.home()/"Alohamini_workspace/calibration/cameras","forward");b=c.decode(a.image.read_bytes())
+    c=Rectifier(WorkspacePaths().calibration / "cameras","forward");b=c.decode(a.image.read_bytes())
     t=time.monotonic();req=urllib.request.Request("http://127.0.0.1:18642/rectified/forward",data=b.tobytes())
     with urllib.request.urlopen(req,timeout=4) as response:z=np.frombuffer(response.read(),"<f4").reshape(480,640)
     print("depth_ms",(time.monotonic()-t)*1000)

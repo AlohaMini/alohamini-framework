@@ -1,5 +1,6 @@
 """M2b isolated perception processes. Every output is data for the dry-run controller."""
 import argparse
+from alohamini.paths import WorkspacePaths
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -353,7 +354,7 @@ class Brain(CameraNode):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("node",choices=["grid","brain","arrival"])
-    p.add_argument("--calibration",type=FilePath,default=FilePath.home()/"Alohamini_workspace/calibration/cameras")
+    p.add_argument("--calibration",type=FilePath,default=WorkspacePaths().calibration / "cameras")
     p.add_argument("--config",type=FilePath)
     p.add_argument("--depth-port",type=int,default=18642)
     p.add_argument("--lightnav-port",type=int,default=18643)

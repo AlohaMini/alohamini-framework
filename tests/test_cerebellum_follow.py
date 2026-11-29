@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from alohamini.cerebellum import cli
+from alohamini.apps import navigation as cli
 from alohamini.cerebellum.controller import Controller
 from alohamini.cerebellum.ros_adapter import actuator_enabled
 from alohamini.cerebellum.scenarios import synthetic_grid

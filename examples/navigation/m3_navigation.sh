@@ -3,32 +3,32 @@
 set -eo pipefail
 if [[ ${1:-} == follow ]]; then
     shift
-    exec "${CONDA_BASE:-$HOME/miniconda3}/bin/alohamini" navigate follow "$@"
+    exec alohamini navigate follow "$@"
 fi
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"
-jjy=${JJY_HOME:-"$HOME/workspace/jjy"}
 source "${CONDA_BASE:-$HOME/miniconda3}/etc/profile.d/conda.sh"
-conda activate "${M3_ROS_ENV:-$jjy/envs/lightnav-ros}"
+conda activate "${M3_ROS_ENV:-${ALOHAMINI_ROS_ENV:-alohamini_ros}}"
 set -u
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-181} ROS_LOCALHOST_ONLY=1
 [[ "$ROS_DOMAIN_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Set an isolated ROS domain." >&2; exit 2; }
 native=${M3_NATIVE_REPO:-"$repo"}
-if [[ -z "${M3_NATIVE_REPO:-}" && ! -d "$native/ros2/src/alohamini_camera" ]]; then
-    native="$jjy/code/Alohamini_software-lightnav"
-fi
-export PYTHONPATH="$repo/src:$repo/ros2/src/alohamini_bridge:$native/ros2/src/alohamini_camera:$repo/examples/navigation"
+export PYTHONPATH="$repo/src:$repo/ros2/src/alohamini_bridge:$native/ros2/src/alohamini_camera:$repo/examples/navigation${PYTHONPATH:+:$PYTHONPATH}"
+workspace_path() {
+    python3 -c 'import sys; from alohamini.paths import WorkspacePaths; print(getattr(WorkspacePaths(), sys.argv[1]))' "$1"
+}
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 requested_config=${M3_CONFIG:-}
 export M3_CONFIG=${M3_CONFIG:-"$repo/evidence/m3-low-speed-shared.json"}
 host=${M3_PI_HOST:-192.168.2.2}
 peer=${M3_PI_USER:-pi5}@$host
 socket=${M3_SSH_SOCKET:-"/tmp/jjy-m3-$UID-$ROS_DOMAIN_ID-$host"}
-export M2B_OPENVO=${M2B_OPENVO:-"$HOME/xyc-auto/new_bases_round2_20261121/openvo"}
-export M2B_LIGHTNAV_MODEL=${M2B_LIGHTNAV_MODEL:-"$jjy/models/LightNav-0"}
-export M2B_GPU_ENV=${M2B_GPU_ENV:-"$jjy/envs/lightnav-server"}
+pretrained=$(workspace_path pretrained)
+export M2B_OPENVO=${M2B_OPENVO:-"$pretrained/openvo"}
+export M2B_LIGHTNAV_MODEL=${M2B_LIGHTNAV_MODEL:-"$pretrained/LightNav-0"}
+export M2B_GPU_ENV=${M2B_GPU_ENV:-"${CONDA_BASE:-$HOME/miniconda3}/envs/lightnav-server"}
 export M2B_DEPTH_WIDTH=384
-run=${M3_RUN_DIR:-"$jjy/logs/m3-navigation-$ROS_DOMAIN_ID"}
+run=${M3_RUN_DIR:-"$(workspace_path logs)/navigation/$ROS_DOMAIN_ID"}
 mkdir -p "$run"
 service=/alohamini_lerobot_bridge/command_enable
 ctrl=/alohamini_cerebellum_dry_run
@@ -216,7 +216,7 @@ start|restart)
     if "$session"; then
         # drive handles estop and disable; check the bridge acknowledgement again before teardown.
         trap 'if disable; then cleanup; else echo "Bridge disable unconfirmed. Use physical E-stop and inspect bridge." >&2; exit 1; fi' EXIT
-        bash "$repo/examples/navigation/m3_navigation.sh" drive "trials/free-$(date +%Y%m%d-%H%M%S)-$$"
+        bash "$repo/examples/navigation/m3_navigation.sh" drive "$(workspace_path runs)/navigation/free-$(date +%Y%m%d-%H%M%S)-$$"
     else
         trap - EXIT
     fi

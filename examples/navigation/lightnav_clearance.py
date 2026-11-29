@@ -1,6 +1,7 @@
 """Forward RGB clearance estimate for the indoor AlohaMini camera mount."""
 import json
 import os
+from alohamini.paths import WorkspacePaths
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -146,7 +147,7 @@ def region_evidence(region, nonfloor, contrast):
 class GuardedPrediction:
     def __init__(self, model_dir=None):
         self.detector = FloorDetector(model_dir or os.environ.get(
-            "ALOHAMINI_FLOOR_MODEL", Path.home() / "workspace/jjy/models/segformer-b0-ade"))
+            "ALOHAMINI_FLOOR_MODEL", WorkspacePaths().pretrained / "segformer-b0-ade"))
         self.gate = ClearanceGate()
         self.turn = 0
         self.encounter_ns = None

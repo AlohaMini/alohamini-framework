@@ -27,7 +27,7 @@ alohamini navigate run --instruction "Approach the purple toy and stop." --color
 
 正式 CLI 会从指令里识别唯一的颜色词（purple/紫色、blue/蓝色、green/绿色），并打印启用的近场目标。出现多种颜色时用 `--color` 明确选择。需要只按 LightNav 的航点与 STOP 运行时加 `--no-color-arrival`。
 
-默认使用 ROS 域 181、树莓派 `192.168.2.2` 和部署目录中的低速共享配置。可以传 `--pi-host`、`--ros-domain`、`--config`、`--output-dir`。每次 run 新建一个结果目录，静检和行驶记录分别保存在 `preflight/`、`drive/`。需要绕椅专项验收时加 `--chair`。
+默认使用 ROS 域 181、树莓派 `192.168.2.2` 和部署目录中的低速共享配置。可以传 `--pi-host`、`--ros-domain`、`--config`、`--output-dir`。默认从工作区 pretrained/ 读取 LightNav-0 和 OpenVO，从 calibration/cameras/ 读取相机标定，服务日志位于 logs/navigation/<ROS 域>/。可用 ALOHAMINI_WORKSPACE 指定工作区。每次 run 在 runs/navigation/ 新建一个结果目录，静检和行驶记录分别保存在 `preflight/`、`drive/`。需要绕椅专项验收时加 `--chair`。
 
 ```bash
 alohamini navigate start --instruction "Follow the corridor."
@@ -41,7 +41,7 @@ alohamini navigate restart --instruction "Follow the corridor."
 
 另一个终端可随时执行 `estop` 或 `stop`。若选择了其他 ROS 域，每个终端传同一个 `--ros-domain`。自由模式中临时障碍的避让、制动和清障恢复由 20 Hz 控制器执行；轮速或控制器失联、手动急停、已确认目标过近会中止行驶。共享配置剔除车体凸包内部和光学深度小于 0.20 m 的投票，新栅格在一次曝光达到占据点数门槛后即可入图。
 
-使用仓库的 editable 安装时，`python -m alohamini.cerebellum.cli` 提供同一组命令。独立安装的 CLI 需要 5090 上已部署导航脚本、模型、ROS 环境和签核标定。
+使用仓库的 editable 安装时，`python -m alohamini.apps.navigation` 提供同一组命令。独立安装的 CLI 需要 5090 上已部署导航脚本、模型、ROS 环境和签核标定。
 
 适用于 5090、双摄树莓派和已签核标定。下列命令在 5090 的 Bash 执行。本次部署目录为 `~/workspace/jjy/validation/m3_4-20261125`。所有操作终端使用同一个 ROS 域、SSH 控制套接字和服务日志目录。
 
@@ -72,7 +72,7 @@ ssh -t -S "$M3_SSH_SOCKET" pi5@"$M3_PI_HOST" '~/miniconda3/envs/alohamini_host/b
 bash ~/workspace/jjy/validation/m3_4-20261125/examples/navigation/m3_navigation.sh run "Follow the corridor and stop at the doorway."
 ```
 
-加载模型时按 `Ctrl-C` 会撤销本次启动；行驶中按 `Ctrl-C` 会急停、禁用桥并收尾。每轮的结果、图像和 rosbag 在部署目录的 `trials/free-*` 下。如果已有另一个导航实例，脚本会提示占用。按步骤分别操作时可使用以下命令。
+加载模型时按 `Ctrl-C` 会撤销本次启动；行驶中按 `Ctrl-C` 会急停、禁用桥并收尾。每轮的结果、图像和 rosbag 在工作区的 `runs/navigation/free-*` 下。如果已有另一个导航实例，脚本会提示占用。按步骤分别操作时可使用以下命令。
 
 ```bash
 nav=examples/navigation/m3_navigation.sh

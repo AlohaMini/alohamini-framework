@@ -1,5 +1,6 @@
 """Install the reviewed 2026-11-24 documents for the stationary-pose M2b dry run."""
 import argparse
+from alohamini.paths import WorkspacePaths
 from copy import deepcopy
 import hashlib
 from pathlib import Path
@@ -50,6 +51,6 @@ def install(archive, root):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archive", type=Path)
-    p.add_argument("--root", type=Path, default=Path.home()/"Alohamini_workspace/calibration/cameras")
+    p.add_argument("--root", type=Path, default=WorkspacePaths().calibration / "cameras")
     a = p.parse_args()
     print(*install(a.archive, a.root), sep="\n")

@@ -10,6 +10,8 @@ import sys
 from datetime import datetime
 from uuid import uuid4
 
+from alohamini.paths import WorkspacePaths
+
 
 def parser():
     root = argparse.ArgumentParser(prog="alohamini navigate", description="LightNav 自由导航和底盘桥管理")
@@ -46,13 +48,12 @@ def parser():
 
 def launcher():
     # Editable checkouts use their own scripts. A wheel can operate a deployed checkout.
-    candidates = (Path(__file__).resolve().parents[3], Path.cwd(),
-                  Path.home() / "workspace/jjy/validation/m3_4-20261125")
+    candidates = (Path(__file__).resolve().parents[3], Path.cwd())
     for checkout in candidates:
         path = checkout / "examples/navigation/m3_navigation.sh"
         if path.is_file():
             return path
-    raise FileNotFoundError("请在包含 examples/navigation/m3_navigation.sh 的 5090 部署目录运行")
+    raise FileNotFoundError("请在包含 examples/navigation/m3_navigation.sh 的导航部署目录运行")
 
 
 class Session:
@@ -139,7 +140,7 @@ def execute(args, script):
         env["M3_CONFIG"] = str(args.config.expanduser().resolve())
     flags = ["--chair"] if getattr(args, "chair", False) else []
     if follow:
-        from .state import load_config
+        from alohamini.cerebellum.state import load_config
         config = args.config or script.parents[2] / "evidence/m4-follow-shared.json"
         env["M3_CONFIG"] = str(config.expanduser().resolve())
         if not load_config(env["M3_CONFIG"])["control"]["continuous_follow"]:
@@ -148,7 +149,7 @@ def execute(args, script):
     session = Session(script, env)
     output = getattr(args, "output_dir", None)
     if args.action in ("run", "follow", "drive", "preflight"):
-        output = (output.expanduser().resolve() if output else script.parents[2] / "trials" /
+        output = (output.expanduser().resolve() if output else WorkspacePaths().runs / "navigation" /
                   (args.action + "-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")))
     old = {s: signal.signal(s, session.interrupt) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:

@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from alohamini.cerebellum import cli
+from alohamini.apps import navigation as cli
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process groups and flock")
@@ -50,7 +50,7 @@ class LauncherTests(unittest.TestCase):
             run.mkdir()
             (run / "arrival.pid").write_text("99999999 0")
             ros_log = root / "ros.log"
-            env = dict(os.environ, CONDA_BASE=tmp, M3_CONFIG=str(config), M3_RUN_DIR=str(run),
+            env = dict(os.environ, ALOHAMINI_WORKSPACE=str(root / "workspace"), CONDA_BASE=tmp, M3_CONFIG=str(config), M3_RUN_DIR=str(run),
                        ROS_DOMAIN_ID="181", M3_COLOR="", M3_TARGET_ID="", FAKE_ROS_LOG=str(ros_log),
                        PATH=f"{bin_dir}:{os.environ['PATH']}")
             def wait_until(check):

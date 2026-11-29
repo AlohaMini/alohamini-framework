@@ -39,9 +39,6 @@ def _ensemble_coefficient(value: str) -> float | None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] == ["navigate"]:
-        from alohamini.cerebellum.cli import main as navigate
-        return navigate(argv[1:])
     from alohamini.environment import main as manage_environment
     from alohamini.environment import runtime_environment
 
@@ -57,6 +54,10 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["navigate"]:
+        from alohamini.apps.navigation import main as navigate
+        return navigate(argv[1:])
+
     if argv[:1] == ["inference"]:
         from alohamini.remote.cli import main as remote_inference
 

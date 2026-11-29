@@ -1,5 +1,6 @@
 """Local Metric3D inference. Input and output grids share the signed rectified pixel coordinates."""
 import argparse
+from alohamini.paths import WorkspacePaths
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -55,7 +56,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--width",type=int,choices=(384,518),default=384)
     p.add_argument("--openvo",type=Path,required=True)
-    p.add_argument("--calibration",type=Path,default=Path.home()/"Alohamini_workspace/calibration/cameras")
+    p.add_argument("--calibration",type=Path,default=WorkspacePaths().calibration / "cameras")
     p.add_argument("--port",type=int,default=18642)
     a=p.parse_args()
     focal={c:Rectifier(a.calibration,c).K[0,0] for c in CAMERAS}

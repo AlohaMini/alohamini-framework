@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from alohamini.cerebellum import cli
+from alohamini.apps import navigation as cli
 
 
 class NavigationCLI(unittest.TestCase):
@@ -47,7 +47,7 @@ class NavigationCLI(unittest.TestCase):
             script.write_text('echo "$1 $M3_DRY_RUN $M3_SESSION_TOKEN $M3_STOP_TOKEN" >> "$TRACE"\n'
                               'if [[ "$1" == preflight && "$FAIL" == yes ]]; then exit 17; fi\n'
                               'if [[ "$1" == drive ]]; then exec sleep 60; fi\n')
-            harness = ("import sys; from pathlib import Path; from alohamini.cerebellum import cli; "
+            harness = ("import sys; from pathlib import Path; from alohamini.apps import navigation as cli; "
                        "sys.exit(cli.execute(cli.parser().parse_args(sys.argv[2:]),Path(sys.argv[1])))")
             for idx, sig in enumerate((signal.SIGINT, signal.SIGTERM, None, signal.SIGINT)):
                 trace = root/f"trace-{idx}"
