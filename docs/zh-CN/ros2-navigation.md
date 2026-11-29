@@ -1,5 +1,7 @@
 # Alohamini2 EDU：传感器、建图与导航
 
+RGB 指令导航见[视觉语言导航](vln.md)。
+
 [English](../ros2-navigation.md) | **简体中文**
 
 EDU 按 2 Pro 的机械、电机与运动学配置增加 C1 雷达和幻尔 USB IMU，机型 ID 为 `alohamini2edu`。设备标定独立保存，不自动复用其他机器的零偏和行程。原生遥操／策略与 ROS 运动控制择一运行。

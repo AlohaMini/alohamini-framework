@@ -17,3 +17,8 @@ def finite_number(value: float, name: str) -> None:
 def identifier(value: str, name: str) -> None:
     if not isinstance(value, str) or not value or len(value) > 64 or value.isspace():
         raise ValueError(f"{name} must contain 1 to 64 characters")
+
+
+def finite_float(value: float, name: str) -> float:
+    finite_number(value, name)
+    return float(value)

@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
-from alohamini._validation import finite_number as validate_number
+from alohamini._validation import finite_float as finite_number
 from alohamini.calibration.encoder import (
     EncoderCalibration,
     HostPositionUnits,
@@ -26,11 +26,6 @@ ARM_JOINTS = (
     "wrist_roll",
     "gripper",
 )
-
-
-def finite_number(value: Any, field: str) -> float:
-    validate_number(value, field)
-    return float(value)
 
 
 class JointMapper:

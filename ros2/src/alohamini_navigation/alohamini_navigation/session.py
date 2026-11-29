@@ -1,9 +1,7 @@
 """Keyboard mapping/navigation session with explicit motion enable and ordered exit."""
 
 import argparse
-import os
 import select
-import signal
 import subprocess
 import sys
 import termios
@@ -14,6 +12,7 @@ from datetime import datetime
 from alohamini.paths import WorkspacePaths
 
 from .base_teleop import KEYS
+from .processes import close
 
 
 def launch_command(args):
@@ -40,22 +39,6 @@ def launch_command(args):
     if args.mode == "navigation":
         command.append(f"map:={args.map}")
     return command
-
-
-def close(process, *, process_group=False):
-    if process.poll() is None:
-        # ros2 launch forwards signals to its children; ros2 run requires a group
-        # signal. Signalling launch's group twice can interrupt node destructors.
-        if process_group:
-            os.killpg(process.pid, signal.SIGINT)
-        else:
-            process.send_signal(signal.SIGINT)
-        try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            print("Session process exceeded shutdown timeout; inspect its log", file=sys.stderr)
 
 
 def main(argv=None):

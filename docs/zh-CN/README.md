@@ -7,6 +7,7 @@
 - [客户端接口参考](host-protocol.md)：Python API、通信、时间信息与控制权。
 - [ROS2](ros2.md)：环境、状态、相机、运动控制、MoveIt 与 Gazebo。
 - [EDU 导航](ros2-navigation.md)：雷达、IMU、建图、定位、导航与 ROS 录制。
+- [视觉语言导航](vln.md)：LightNav 指令导航、跟随、停机与回放。
 - [仿真](simulation.md)：MuJoCo、ManiSkill、RoboTwin、场景、回放与采集。
 - [LeRobot 兼容](lerobot.md)：数据集与模型权重的兼容范围。
 - [训练与部署](training.md)：数据整理、策略、训练、评估与本地／云端推理。

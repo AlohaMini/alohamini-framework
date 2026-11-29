@@ -90,6 +90,7 @@ Replace `EXTRA` with a name from the table below.
 | Extension | Purpose |
 | --- | --- |
 | `learning` | Common training dependencies |
+| `navigation` | [AlohaMini2 series vision-language navigation](#vision-language-navigation) |
 | `kinematics` | TCP representations and forward/inverse kinematics |
 | `analysis` | Standalone data analysis and evaluation inspection |
 | `audio-debug` | Microphone diagnostics; requires system PortAudio |
@@ -118,6 +119,24 @@ Register the notebook kernel once in the PC environment:
 conda activate alohamini
 python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 ```
+
+### Vision-language navigation
+
+Install in the PC environment.
+
+```bash
+conda activate alohamini
+python -m pip install --no-build-isolation -e '.[navigation]'
+```
+
+For the ROS backend, run `python -m pip install "websocket-client>=1.8,<2"` in the PC’s `alohamini_ros` environment.
+
+The GPU environment running the model services also needs LightNav's `lightnav-serve` and the Metric3D CUDA dependencies. If you use a separate GPU environment, install `.[navigation]` there as well. Model paths below are relative to the default `~/Alohamini_workspace/` directory.
+
+| Path | Contents |
+|---|---|
+| `pretrained/LightNav-0/` | LightNav weights |
+| `pretrained/openvo/` | OpenVO checkout containing `processor/Metric3D` and `weights/Metric3D/metric_depth_vit_large_800k.pth` |
 
 ## 4. Simulation
 

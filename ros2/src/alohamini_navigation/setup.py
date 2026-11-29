@@ -9,6 +9,7 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/alohamini_navigation"]),
         ("share/alohamini_navigation", ["package.xml"]),
+        ("share/alohamini_navigation/vln", glob("vln/*.py") + glob("vln/*.sh")),
         ("share/alohamini_navigation/launch", glob("launch/*.launch.py")),
         (
             "share/alohamini_navigation/config",

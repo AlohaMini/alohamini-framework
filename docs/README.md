@@ -7,6 +7,7 @@
 - [Client API Reference](host-protocol.md): Python API, transport, timing, and control ownership.
 - [ROS2](ros2.md): Environments, state, cameras, motion control, MoveIt, and Gazebo.
 - [EDU Navigation](ros2-navigation.md): Lidar, IMU, mapping, localization, navigation, and ROS recording.
+- [Vision-language navigation](vln.md) for LightNav instructions, following, stopping and replay.
 - [Simulation](simulation.md): MuJoCo, ManiSkill, RoboTwin, scenes, replay, and collection.
 - [LeRobot Compatibility](lerobot.md): Dataset and checkpoint compatibility.
 - [Training and Deployment](training.md): Data preparation, policies, training, evaluation, and local/cloud inference.

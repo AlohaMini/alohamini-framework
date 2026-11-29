@@ -90,6 +90,7 @@ python -m pip install --no-build-isolation -e ".[${EXTRA}]"
 | 扩展名 | 用途 |
 | --- | --- |
 | `learning` | 通用训练依赖 |
+| `navigation` | [AlohaMini2 系列视觉语言导航](#视觉语言导航) |
 | `kinematics` | TCP 表示、正逆运动学 |
 | `analysis` | 独立数据分析与评估查看 |
 | `audio-debug` | 麦克风调试，系统需安装 PortAudio |
@@ -118,6 +119,24 @@ Notebook 内核在 PC 环境注册一次：
 conda activate alohamini
 python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 ```
+
+### 视觉语言导航
+
+在 PC 环境安装。
+
+```bash
+conda activate alohamini
+python -m pip install --no-build-isolation -e '.[navigation]'
+```
+
+使用 ROS 后端时，在 PC 的 `alohamini_ros` 环境中安装 `python -m pip install "websocket-client>=1.8,<2"`。
+
+运行模型服务的 GPU 环境还需 LightNav 的 `lightnav-serve` 和 Metric3D 的 CUDA 依赖。若使用独立的 GPU 环境，在该环境中也安装 `.[navigation]`。模型文件的默认位置如下，路径相对于 `~/Alohamini_workspace/`。
+
+| 路径 | 内容 |
+|---|---|
+| `pretrained/LightNav-0/` | LightNav 权重 |
+| `pretrained/openvo/` | OpenVO 源码，含 `processor/Metric3D` 和 `weights/Metric3D/metric_depth_vit_large_800k.pth` |
 
 ## 4. 仿真
 

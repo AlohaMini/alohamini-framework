@@ -50,8 +50,8 @@ def recording_topics(cameras):
     ]
 
 
-def record(args):
-    directory = WorkspacePaths().run(args.name)
+def record(args, *, directory=None, topics=None):
+    directory = Path(directory) if directory is not None else WorkspacePaths().run(args.name)
     directory.mkdir(parents=True, exist_ok=False)
     manifest = dict(
         schema_version=2,
@@ -59,7 +59,7 @@ def record(args):
         robot_model=args.robot_model,
         started_at=datetime.now(timezone.utc).isoformat(),
         status="recording",
-        topics=recording_topics(args.cameras),
+        topics=list(dict.fromkeys(recording_topics(args.cameras) if topics is None else topics)),
         format="rosbag2",
         runtime_mode=args.runtime_mode,
         dataset=args.dataset,

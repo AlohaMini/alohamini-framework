@@ -1,5 +1,7 @@
 # Alohamini2 EDU: Sensors, Mapping, and Navigation
 
+For RGB instruction following, see [vision-language navigation](vln.md).
+
 **English** | [简体中文](zh-CN/ros2-navigation.md)
 
 EDU adds a C1 lidar and Hiwonder USB IMU to the 2 Pro mechanical, motor, and kinematic configuration. Its model ID is `alohamini2edu`. Device calibration is saved separately; offsets and travel limits are not reused automatically from other robots. Run either native teleoperation/policies or ROS motion control at a time.
