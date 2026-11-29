@@ -2,6 +2,14 @@
 # Source this file to activate the ROS Conda environment and workspace overlay.
 _alohamini_ros_environment() {
     local workspace distro conda_executable profile ID VERSION_ID
+    local load_overlay=true network=false option
+    for option in "$@"; do
+        case "$option" in
+            --base) load_overlay=false ;;
+            --network) network=true ;;
+            *) echo "Usage: source ros2/env.bash [--base] [--network]" >&2; return 1 ;;
+        esac
+    done
     workspace="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || return
     distro="${ALOHAMINI_ROS_DISTRO:-${ROS_DISTRO:-}}"
     if [[ -z "$distro" ]]; then
@@ -63,8 +71,24 @@ assert Path(rclpy.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
     fi
     export ALOHAMINI_ROS_DISTRO="$distro"
     export ALOHAMINI_ROS_PYTHON="$CONDA_PREFIX/bin/python"
-    if [[ "${1:-}" != --base && -f "$workspace/install/$distro/local_setup.bash" ]]; then
-        source "$workspace/install/$distro/local_setup.bash"
+    if [[ "$load_overlay" == true && -f "$workspace/install/$distro/local_setup.bash" ]]; then
+        source "$workspace/install/$distro/local_setup.bash" || return
+    fi
+    # Apply the selected scope after RoboStack's discovery environment hooks.
+    if [[ "$distro" == humble ]]; then
+        if [[ "$network" == true ]]; then
+            export ROS_LOCALHOST_ONLY=0
+        else
+            export ROS_LOCALHOST_ONLY=1
+        fi
+    else
+        unset ROS_LOCALHOST_ONLY
+        if [[ "$network" == true ]]; then
+            export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+        else
+            unset ROS_STATIC_PEERS
+            export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+        fi
     fi
 }
 

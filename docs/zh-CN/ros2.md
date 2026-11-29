@@ -19,6 +19,9 @@
 source ~/Alohamini/ros2/env.bash
 ```
 
+默认只在本机发现 ROS 节点。PC 通过有线或 Wi-Fi 连接树莓派原生 Host 时均使用此配置。
+需要跨机订阅 ROS 话题时，在参与通信的各个项目终端执行 `source ~/Alohamini/ros2/env.bash --network`，并使用相同的 `ROS_DOMAIN_ID`。
+
 脚本激活 `alohamini_ros` 并加载当前发行版的工作区，默认使用 Cyclone DDS。可通过 `RMW_IMPLEMENTATION` 和 `CYCLONEDDS_URI` 使用自定义通信配置。不要同时加载系统 `/opt/ros` 或 Python venv。Python 与 ROS 依赖的检查命令见[安装](install.md#5-ros2-环境)。
 
 ## 构建
@@ -27,8 +30,7 @@ source ~/Alohamini/ros2/env.bash
 
 ```bash
 cd ~/Alohamini
-bash ros2/build.bash
-source ros2/env.bash
+bash ros2/build.bash && source ros2/env.bash
 ```
 
 在已构建并加载环境的终端中运行仓库测试：

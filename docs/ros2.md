@@ -19,6 +19,9 @@ Complete [ROS2 environment installation](install.md#5-ros2-environment), then lo
 source ~/Alohamini/ros2/env.bash
 ```
 
+ROS nodes discover each other on this PC by default. Use this setting for both wired and Wi-Fi connections to the native Raspberry Pi Host.
+To subscribe to ROS topics across machines, run `source ~/Alohamini/ros2/env.bash --network` in each participating project terminal and use the same `ROS_DOMAIN_ID`.
+
 The script activates `alohamini_ros`, loads the current distribution's workspace, and uses Cyclone DDS by default. Use `RMW_IMPLEMENTATION` and `CYCLONEDDS_URI` for custom communication settings. Do not also source system `/opt/ros` or a Python venv. See [Installation](install.md#5-ros2-environment) for Python and ROS dependency checks.
 
 ## Build
@@ -27,8 +30,7 @@ These paths assume the default clone directory; substitute your actual location 
 
 ```bash
 cd ~/Alohamini
-bash ros2/build.bash
-source ros2/env.bash
+bash ros2/build.bash && source ros2/env.bash
 ```
 
 Run repository tests in a terminal with the workspace built and loaded:

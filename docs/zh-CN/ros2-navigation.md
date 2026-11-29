@@ -29,8 +29,8 @@ PC 使用 [ROS2 安装](install.md#5-ros2-环境) 中的 `alohamini_ros` Conda �
 cd ~/Alohamini
 source ros2/env.bash --base
 bash deploy/edu/build-pc.sh
-source ros2/env.bash
-export ROS_DOMAIN_ID=5 ROS_LOCALHOST_ONLY=0
+source ros2/env.bash --network
+export ROS_DOMAIN_ID=5
 ```
 
 树莓派运行 Host 和传感器驱动。Debian 树莓派使用本文的传感器容器；Ubuntu 树莓派可按匹配的 ROS 发行版构建 `--packages-up-to alohamini_sensors`。容器的 ROS 发行版须与 PC 一致。
