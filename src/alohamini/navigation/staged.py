@@ -86,7 +86,15 @@ def _phase(peer, action, args, directory, stopping, state):
     _reply(peer, "directory", str(output))
     update(action)
     try:
-        outcome = run(args, output, cancelled, update, check_only=check, approval=approved)
+        outcome = run(
+            args,
+            output,
+            cancelled,
+            update,
+            check_only=check,
+            approval=approved,
+            wait_for_release=True,
+        )
         if check and outcome != "preflight_passed":
             raise InterruptedError("Preflight cancelled")
         atomic_json(output / "result.json", {"outcome": outcome})

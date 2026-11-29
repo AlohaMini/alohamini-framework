@@ -217,6 +217,7 @@ def mock_inputs(tmp_path, monkeypatch, mode):
     class FakeHost:
         client_id = "fixture-client"
         ack = {}
+        last_send = 0.0
 
         def __init__(self, *a, **kwargs):
             pass
@@ -238,7 +239,8 @@ def mock_inputs(tmp_path, monkeypatch, mode):
             s = observation(now - 100 - 0.003, now - 0.002, now)
             s.payload["_safety"]["command"] = self.ack
             if self.ack:
-                s.payload["_safety"]["control_owner"] = self.client_id
+                released = mode == "staged" and now - self.last_send >= 0.35
+                s.payload["_safety"]["control_owner"] = None if released else self.client_id
             if include_images:
                 s.images = {"forward": image}
                 if mode != "camera_lost" or not any(cmd["x.vel"] > 0 for cmd in sent):
@@ -249,6 +251,7 @@ def mock_inputs(tmp_path, monkeypatch, mode):
             assert live
             identity = CommandIdentity(self.client_id, len(sent) + 1, "fixture", 0)
             self.ack = asdict(identity)
+            self.last_send = time.monotonic()
             sent.append(targets)
             if mode == "staged" and targets["x.vel"] > 0:
                 (tmp_path / "moving").touch()
@@ -455,5 +458,6 @@ def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
         for events in results:
             last = json.loads(events.read_text().splitlines()[-1])
             assert last["event"] == "shutdown" and last["standstill"] and last["host_ack"]
+            assert last["control_released"] is True
     finally:
         (folder / "stop.request").touch()

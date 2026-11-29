@@ -37,13 +37,15 @@ def wheels_still(velocity, control):
     )
 
 
-def confirm_stop(client, gate, timeline, control, log):
+def confirm_stop(client, gate, timeline, control, log, *, wait_for_release=False):
     gate.finish(client, timeout=1.0)
     diag = gate.diagnostics()
     if diag["stop_pending"] or diag["command_fault"]:
         raise RuntimeError("Host stop unconfirmed; inspect Host watchdog and measured wheels")
     deadline = time.monotonic() + 1.0
     still_since = None
+    awaiting_release = False
+    stop_ack = None
     while time.monotonic() < deadline:
         snapshot = client.read()
         feedback = timeline.feedback(snapshot, time.monotonic())
@@ -60,18 +62,33 @@ def confirm_stop(client, gate, timeline, control, log):
             if still_since is None:
                 still_since = feedback.stamp
             if feedback.stamp - still_since >= control["stop_confirm_s"]:
+                if not awaiting_release:
+                    stop_ack = status["command"]
+                if wait_for_release and status["control_owner"] is not None:
+                    if not awaiting_release:
+                        timeout = status["command_watchdog_timeout_s"]
+                        if not math.isfinite(timeout) or timeout <= 0:
+                            raise ValueError("Invalid Host command watchdog timeout")
+                        deadline = time.monotonic() + timeout + control["feedback_age_s"]
+                        awaiting_release = True
+                    continue
                 log.write(
                     {
                         "event": "shutdown",
                         "stamp": feedback.stamp,
                         "wheel": asdict(feedback.velocity),
-                        "host_ack": status["command"],
+                        "host_ack": stop_ack,
+                        "control_released": status["control_owner"] is None,
                         "standstill": True,
                     }
                 )
                 return
+        elif awaiting_release:
+            raise RuntimeError("Wheels moved while waiting for Host control release")
         else:
             still_since = None
+    if awaiting_release:
+        raise RuntimeError("Host control release unconfirmed after standstill")
     raise RuntimeError("Standstill unconfirmed from fresh wheel feedback")
 
 
@@ -83,7 +100,16 @@ def terminal_approval():
     return True
 
 
-def run(args, directory, stopping, state, *, check_only=False, approval=terminal_approval):
+def run(
+    args,
+    directory,
+    stopping,
+    state,
+    *,
+    check_only=False,
+    approval=terminal_approval,
+    wait_for_release=False,
+):
     observe_only = args.dry_run or check_only
     config = load_config(args.config)
     if config["control"]["continuous_follow"] != (args.action == "follow"):
@@ -265,7 +291,9 @@ def run(args, directory, stopping, state, *, check_only=False, approval=terminal
                         break
             finally:
                 if armed:
-                    confirm_stop(client, gate, timeline, core.c, log)
+                    confirm_stop(
+                        client, gate, timeline, core.c, log, wait_for_release=wait_for_release
+                    )
     finally:
         perception.close()
     return result
