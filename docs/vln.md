@@ -4,30 +4,28 @@
 
 ## Setup
 
-Start the Pro Host on the Raspberry Pi with the `forward` and `chest` cameras at 640 × 480. Fold the arms and set the lift to the height used for camera extrinsic calibration.
-
-On the computer running navigation, install from the repository root and set the Pi address.
+[Install the navigation dependencies and models](install.md#vision-language-navigation). On the Raspberry Pi, start the AlohaMini2 Pro hardware service with the forward and chest cameras enabled.
 
 ```bash
-python -m pip install -e '.[navigation]'
-export HOST=192.168.2.2  # Set to the Pi address
+conda activate alohamini_host
+alohamini host --robot_model alohamini2pro --cameras forward chest
 ```
 
-Install the same platform package, LightNav's `lightnav-serve`, and the Metric3D CUDA dependencies in the GPU environment. Prepare these files under `ALOHAMINI_WORKSPACE` (default `~/Alohamini_workspace`).
+Leave the Host running. Fold the arms and set the lift to the height used for camera extrinsic calibration. On the computer running navigation, prepare the calibration files for both cameras under `ALOHAMINI_WORKSPACE` (default `~/Alohamini_workspace`).
 
 | Path | Required files |
 |---|---|
-| `pretrained/LightNav-0/` | LightNav weights |
-| `pretrained/openvo/` | OpenVO checkout with `processor/Metric3D` and `weights/Metric3D/metric_depth_vit_large_800k.pth` |
 | `calibration/cameras/intrinsics/` | Accepted `<camera>.yaml` for each camera (640 × 480, `plumb_bob`). Optionally supply `<camera>_rectified.yaml`. The default uses the raw camera projection matrix. |
 | `calibration/cameras/extrinsics/` | Accepted `<camera>.yaml` for each camera, with parent frame `base_link` and transform `T_parent_from_camera_optical.matrix` |
 
 ## Run
 
+Run these commands on the computer. Replace `PI_IP` with the IP address of the Raspberry Pi.
+
 ```bash
-alohamini navigate run --host "$HOST" --instruction "Stop at the doorway." --dry-run
-alohamini navigate run --host "$HOST" --instruction "Stop at the doorway."
-alohamini navigate follow --host "$HOST" --instruction "Follow the person ahead."
+alohamini navigate run --host PI_IP --instruction "Stop at the doorway." --dry-run
+alohamini navigate run --host PI_IP --instruction "Stop at the doorway."
+alohamini navigate follow --host PI_IP --instruction "Follow the person ahead."
 ```
 
 Dry-run observes and records. To drive, wait for the stationary preflight to pass and type `GO` in the same terminal. Following may switch subjects after an occlusion.
@@ -37,10 +35,10 @@ Dry-run observes and records. To drive, wait for the stationary preflight to pas
 
 ### Run in stages
 
-On Linux, run these commands from terminals using the same `ALOHAMINI_WORKSPACE`.
+Run these commands on the same Linux computer, either in one terminal or across several. If you set a custom `ALOHAMINI_WORKSPACE`, use that path in each terminal.
 
 ```bash
-alohamini navigate start --host "$HOST" --instruction "Stop at the doorway."
+alohamini navigate start --host PI_IP --instruction "Stop at the doorway."
 alohamini navigate preflight
 alohamini navigate drive
 alohamini navigate stop
@@ -62,11 +60,11 @@ alohamini navigate replay /path/to/session --events control
 
 ## ROS 2 (optional)
 
-For ROS topics or rosbag, [set up ROS](ros2.md), synchronize the computer and Pi clocks, and configure SSH access to the Pi. Use the same `--ros-domain` in each terminal. For staged operation, use the same four commands with `--backend ros` after `navigate`.
+For ROS topics or rosbag, synchronize the computer and Pi clocks and configure SSH access to the Pi. Use the same `--ros-domain` in each terminal. Staged commands also use the `alohamini navigate ros` prefix. See [ROS installation](install.md#5-ros2-environment) for setup.
 
 ```bash
 source ros2/env.bash
-alohamini navigate ros run --pi-host "$HOST" --instruction "Stop at the doorway." --dry-run
+alohamini navigate ros run --pi-host PI_IP --instruction "Stop at the doorway." --dry-run
 alohamini navigate ros status
 alohamini navigate ros estop
 ```
