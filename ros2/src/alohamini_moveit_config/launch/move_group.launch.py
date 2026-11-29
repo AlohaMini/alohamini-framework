@@ -17,11 +17,13 @@ from alohamini.model.joint_spec import ModelJointSpecification
 
 def _nodes(context):
     model = get_robot_model(LaunchConfiguration("robot_model").perform(context))
+    specification = ModelJointSpecification.from_model(model)
+    geometry = specification.geometry_model
     package = Path(get_package_share_directory("alohamini_moveit_config"))
     moveit_config = (
-        MoveItConfigsBuilder(model.model_id, package_name="alohamini_moveit_config")
-        .robot_description(file_path=str(model.description_path("collision")))
-        .robot_description_semantic(file_path=str(model.description_path("semantic")))
+        MoveItConfigsBuilder(geometry.model_id, package_name="alohamini_moveit_config")
+        .robot_description(file_path=str(geometry.description_path("collision")))
+        .robot_description_semantic(file_path=str(geometry.description_path("semantic")))
         .robot_description_kinematics()
         .joint_limits()
         .planning_pipelines(default_planning_pipeline="ompl", pipelines=["ompl"])
@@ -39,18 +41,18 @@ def _nodes(context):
         )
         .to_moveit_configs()
     )
-    moveit_config.robot_description = {"robot_description": model.description_xml("collision")}
+    moveit_config.robot_description = {"robot_description": geometry.description_xml("collision")}
     moveit_config.planning_pipelines["ompl"].update(
         yaml.safe_load((package / "config" / "ompl_groups.yaml").read_text())
     )
-    specification = ModelJointSpecification.from_model(model)
     limits = moveit_config.joint_limits["robot_description_planning"]["joint_limits"]
     for name, joint in specification.joints.items():
+        lower, upper = joint.command_limits
         limits[name] = dict(
             limits.get(name, {}),
             has_position_limits=True,
-            min_position=joint.lower + joint.command_inset,
-            max_position=joint.upper - joint.command_inset,
+            min_position=lower,
+            max_position=upper,
         )
     move_group_parameters = [
         moveit_config.to_dict(),

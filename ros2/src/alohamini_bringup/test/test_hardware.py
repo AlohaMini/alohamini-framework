@@ -3,6 +3,7 @@ import json
 import math
 import os
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -19,6 +20,7 @@ import yaml
 import zmq
 from alohamini_bridge.bridge_node import AlohaMiniBridge, StateReceiver
 from alohamini_bridge.commands import RobotCommands
+from alohamini_bridge.instance import claim_joint_state_topic
 from alohamini_bridge.mapping import ARM_JOINTS, JointMapper
 from alohamini_bridge.trajectory import TerminalState, TrajectorySample
 from ament_index_python.packages import get_package_share_directory
@@ -647,6 +649,100 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
     assert receiver.take()[1] == 0
 
 
+@pytest.mark.parametrize("existing", ["local_reservation", "legacy_publisher"])
+def test_conflicting_bringup_exits_before_reading_host(ros, host, existing):
+    port, state = host
+    owner = Node("alohamini_lerobot_bridge")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as reservation:
+        try:
+            if existing == "local_reservation":
+                claim_joint_state_topic(owner, "/joint_states", reservation, ("other",))
+                expected = "already owns /joint_states"
+            else:
+                owner.create_publisher(JointState, "/joint_states", 10)
+                expected = "already publishes /joint_states"
+            process = subprocess.Popen(
+                [
+                    "ros2", "launch", "alohamini_bringup", "hardware.launch.py",
+                    "host:=127.0.0.1", f"observation_port:={port}",
+                    "enable_cameras:=false", "enable_moveit:=true", "use_rviz:=false",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                output, _ = process.communicate(timeout=15)
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            assert expected in output, output
+            assert not state["tokens"] and not state["commands"]
+        finally:
+            owner.destroy_node()
+
+
+def test_only_idle_same_host_bridge_yields_to_new_launch(ros, host, tmp_path):
+    port, state = host
+    operator = Node("handover_observer")
+    client = operator.create_client(SetBool, "/alohamini_bridge/command_enable")
+    processes = []
+
+    def launch(label, observation_port=port):
+        path = tmp_path / (label + ".log")
+        with path.open("w") as stream:
+            process = subprocess.Popen(
+                ["ros2", "launch", "alohamini_bringup", "hardware.launch.py",
+                 f"observation_port:={observation_port}", f"command_port:={state['command_port']}",
+                 "enable_cameras:=false"],
+                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        processes.append(process)
+        return process, path
+
+    def set_enabled(value):
+        future = client.call_async(SetBool.Request(data=value))
+        rclpy.spin_until_future_complete(operator, future, timeout_sec=3)
+        assert future.done() and future.result().success, future.result()
+
+    try:
+        original, original_log = launch("original")
+        deadline = time.monotonic() + 10
+        while not state["tokens"] or not client.service_is_ready():
+            assert original.poll() is None and time.monotonic() < deadline, original_log.read_text()
+            rclpy.spin_once(operator, timeout_sec=0.05)
+        # Another Host in the same ROS graph must not evict this robot.
+        different, log = launch("different", port + 1)
+        different.wait(timeout=12)
+        assert "different Host or robot configuration" in log.read_text()
+        set_enabled(True)
+        busy, log = launch("busy")
+        busy.wait(timeout=12)
+        assert "commands enabled or stop pending" in log.read_text()
+        assert original.poll() is None
+        set_enabled(False)
+        replacement, log = launch("replacement")
+        assert original.wait(timeout=15) == 0, original_log.read_text()
+        deadline = time.monotonic() + 10
+        count = state["count"]
+        while state["count"] <= count or "Host bridge; commands disabled" not in log.read_text():
+            assert replacement.poll() is None and time.monotonic() < deadline, log.read_text()
+            rclpy.spin_once(operator, timeout_sec=0.05)
+        assert "Idle Bridge yielding" in original_log.read_text()
+    finally:
+        operator.destroy_node()
+        for process in processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGINT)
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+
+
 def test_hardware_launch_publishes_state_and_tf_without_commands(ros, host, tmp_path):
     port, state = host
     observer = Node("hardware_test_observer")
@@ -876,7 +972,7 @@ def test_configured_bridge_parameters_reach_consumers(ros, tmp_path):
 
 def test_packaged_bridge_yaml_matches_declared_defaults(bridge):
     path = Path(get_package_share_directory("alohamini_bridge")) / "config/bridge.yaml"
-    config = yaml.safe_load(path.read_text())["alohamini_lerobot_bridge"]["ros__parameters"]
+    config = yaml.safe_load(path.read_text())["alohamini_bridge"]["ros__parameters"]
     for name, value in config.items():
         assert bridge.has_parameter(name), name
         assert bridge.get_parameter(name).value == value, name
@@ -1313,7 +1409,7 @@ def test_ros_service_and_cmd_vel_use_native_client_and_stop_on_shutdown(ros, hos
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     executor.add_node(operator)
-    service = operator.create_client(SetBool, "/alohamini_lerobot_bridge/command_enable")
+    service = operator.create_client(SetBool, "/alohamini_bridge/command_enable")
     publisher = operator.create_publisher(Twist, "/cmd_vel", 1)
 
     def until(predicate):

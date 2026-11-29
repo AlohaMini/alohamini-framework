@@ -40,7 +40,6 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription(
         [
             DeclareLaunchArgument("host", default_value="127.0.0.1"),
-            DeclareLaunchArgument("robot_model", default_value="alohamini2pro"),
             DeclareLaunchArgument(
                 "robot_model",
                 default_value="alohamini2pro",

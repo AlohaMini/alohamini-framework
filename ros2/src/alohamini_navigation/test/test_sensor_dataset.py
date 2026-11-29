@@ -94,7 +94,8 @@ def test_camera_recording_includes_capture_clock_without_raw_image_duplication(c
     assert "/alohamini/camera_clock" in topics
 
 
-def test_real_rosbag_reader_preserves_sensor_values_and_host_clock(tmp_path):
+@pytest.mark.parametrize("bridge", ["alohamini_bridge", "alohamini_lerobot_bridge"])
+def test_real_rosbag_reader_preserves_sensor_values_and_host_clock(tmp_path, bridge):
     import rosbag2_py
     from rclpy.serialization import serialize_message
 
@@ -103,7 +104,15 @@ def test_real_rosbag_reader_preserves_sensor_values_and_host_clock(tmp_path):
         rosbag2_py.StorageOptions(uri=str(tmp_path / "bag"), storage_id="sqlite3"),
         rosbag2_py.ConverterOptions("cdr", "cdr"),
     )
-    for index, (topic, message) in enumerate(messages()):
+    state = String(data=json.dumps({
+        "_safety": {"host_session_id": "host-a"},
+        "_host_timing": {
+            "state_sample_finished_monotonic_s": 10.0,
+            "state_sample_unix_ns": 1000_000_000_000,
+        },
+    }))
+    scan, imu, _ = messages()
+    for index, (topic, message) in enumerate([scan, imu, (f"/{bridge}/state_json", state)]):
         kind = type(message).__name__
         package = "std_msgs" if kind == "String" else "sensor_msgs"
         fields = dict(name=topic, type=f"{package}/msg/{kind}", serialization_format="cdr")

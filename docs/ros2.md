@@ -56,8 +56,8 @@ ros2 launch alohamini_bringup hardware.launch.py host:=<PI_IP> robot_model:=<MOD
 Cameras enabled on the Host are subscribed by default; add `enable_cameras:=false` for state-only inspection. The command channel starts disabled and sends no motion commands.
 
 - `/joint_states`, `/tf`, `/tf_static`: model joints and frame tree; joint positions use rad or m.
-- `/alohamini_lerobot_bridge/measured_joint_states`: dual-arm positions and lift position derived from its encoder. No height sensor or joint torque is provided.
-- `/alohamini_lerobot_bridge/derived_wheel_states`: wheel angles integrated from velocity; these are not localization or measured odometry.
+- `/alohamini_bridge/measured_joint_states`: dual-arm positions and lift position derived from its encoder. No height sensor or joint torque is provided.
+- `/alohamini_bridge/derived_wheel_states`: wheel angles integrated from velocity; these are not localization or measured odometry.
 - `/alohamini/base_velocity`: base velocity in m/s and rad/s; `/diagnostics`: connection and state validity.
 
 State updates stop when disconnected or feedback is invalid. With the default `receipt`, `header.stamp` carries workstation processing time. For sensor fusion, synchronize both machines and select `state_timestamp_mode:=host_wall` and `camera_timestamp_mode:=host_wall` to stamp the state sample midpoint and camera exposure. Request timing bounds feedback age.
@@ -75,7 +75,7 @@ See `ros2/src/alohamini_bridge/config/bridge.yaml` for request-window, timeout, 
 Ensure the robot's surroundings are safe, the Host is ready, and no teleoperation or other client owns control, then enable:
 
 ```bash
-ros2 service call /alohamini_lerobot_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
+ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
 ```
 
 Then publish `geometry_msgs/msg/Twist` to `/cmd_vel`: `linear.x/y` use m/s in the base frame; `angular.z` uses rad/s. Default limits are 0.25, 0.25, and 1.0, respectively. Inputs received before enabling are not executed; sending begins only on fresh input. Without new input for 0.5 s, measured from callback reception, the base stops without interrupting arms or lift. Fresh velocity input can resume base control.
@@ -83,7 +83,7 @@ Then publish `geometry_msgs/msg/Twist` to `/cmd_vel`: `linear.x/y` use m/s in th
 Stop control:
 
 ```bash
-ros2 service call /alohamini_lerobot_bridge/command_enable std_srvs/srv/SetBool '{data: false}'
+ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: false}'
 ```
 
 Inspect `stop_pending` and `command_status` in `/diagnostics` for stop-request status, and still confirm the physical robot has stopped. Brief response gaps use the same bounded feedback cache as native teleoperation; commands pause when the Host feedback budget expires. A watchdog stop on the same calibrated Host recovers with new input. Host faults, protection, calibration changes, and another client taking control still require re-enabling. State publication and trajectory completion require fresh measurements.

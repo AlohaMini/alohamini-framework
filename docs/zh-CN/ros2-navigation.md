@@ -98,7 +98,7 @@ ros2 launch alohamini_navigation mapping.launch.py host:=192.168.44.4
 确认状态与方向后启用 ROS 控制：
 
 ```bash
-ros2 service call /alohamini_lerobot_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
+ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
 ros2 run alohamini_navigation base_teleop
 ```
 

@@ -56,8 +56,8 @@ ros2 launch alohamini_bringup hardware.launch.py host:=<PI_IP> robot_model:=<型
 默认同时订阅 Host 已开启的相机；只查看状态时追加 `enable_cameras:=false`。启动时命令通道关闭，不发送运动命令。
 
 - `/joint_states`、`/tf`、`/tf_static`：模型关节与坐标树，关节位置使用 rad 或 m。
-- `/alohamini_lerobot_bridge/measured_joint_states`：双臂位置与升降编码器推算位置。没有高度传感器，不提供关节力矩。
-- `/alohamini_lerobot_bridge/derived_wheel_states`：速度积分的车轮角度，不代表定位或实测里程计。
+- `/alohamini_bridge/measured_joint_states`：双臂位置与升降编码器推算位置。没有高度传感器，不提供关节力矩。
+- `/alohamini_bridge/derived_wheel_states`：速度积分的车轮角度，不代表定位或实测里程计。
 - `/alohamini/base_velocity`：底盘速度，m/s 和 rad/s；`/diagnostics`：连接与状态有效性。
 
 失联或反馈无效时停止刷新状态。桥默认以 `receipt` 填写 `header.stamp`，取工作站处理消息的时间。跨传感器融合使用 `state_timestamp_mode:=host_wall` 和 `camera_timestamp_mode:=host_wall`，分别取 Host 状态采样区间中点和相机曝光时间；先同步两端系统时钟。请求耗时用于估计反馈年龄上界。
@@ -75,7 +75,7 @@ ros2 launch alohamini_bridge bridge.launch.py host:=<PI_IP> params_file:=/绝对
 确认机器人周围安全、Host 就绪且未被遥操或其他客户端占用后启用：
 
 ```bash
-ros2 service call /alohamini_lerobot_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
+ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: true}'
 ```
 
 然后向 `/cmd_vel` 发布 `geometry_msgs/msg/Twist`：`linear.x/y` 为底盘坐标系的 m/s，`angular.z` 为 rad/s。默认上限分别为 0.25、0.25、1.0。启用前的输入不执行；收到新输入才开始发送。按回调接收时间计，0.5 秒没有新输入即停止底盘，不中断双臂或升降；新的速度输入可继续控制底盘。
@@ -83,7 +83,7 @@ ros2 service call /alohamini_lerobot_bridge/command_enable std_srvs/srv/SetBool 
 停止控制：
 
 ```bash
-ros2 service call /alohamini_lerobot_bridge/command_enable std_srvs/srv/SetBool '{data: false}'
+ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: false}'
 ```
 
 停止请求状态见 `/diagnostics` 的 `stop_pending`、`command_status`，仍须确认实物停止。短时缺帧与原生遥操共用有时限的反馈缓存，超过 Host 反馈有效期才暂停发送。同一标定的 Host 看门狗停止后可用新输入恢复；Host 故障、保护、标定变化或其他客户端接管后仍须重新启用。状态发布和轨迹完成判定只使用新测量。

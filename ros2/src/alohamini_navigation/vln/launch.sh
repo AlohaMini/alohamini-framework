@@ -29,7 +29,7 @@ export ALOHAMINI_VLN_GPU_ENV=${ALOHAMINI_VLN_GPU_ENV:-"$(python3 -c 'import sys;
 export ALOHAMINI_VLN_DEPTH_WIDTH=384
 run=${ALOHAMINI_VLN_RUN_DIR:-"$(workspace_path logs)/navigation/$ROS_DOMAIN_ID"}
 if [[ ${1:-status} != status ]]; then mkdir -p "$run"; fi
-service=/alohamini_lerobot_bridge/command_enable
+service=/alohamini_bridge/command_enable
 ctrl=/alohamini_local_controller
 launch() {
     local role=$1

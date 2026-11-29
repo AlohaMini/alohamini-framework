@@ -1,7 +1,6 @@
 """Expand the real launch graph without starting ROS, HID, or Host processes."""
 
 import importlib.util
-import math
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -13,6 +12,8 @@ from launch.actions import ExecuteProcess
 from launch.utilities import normalize_to_list_of_substitutions, perform_substitutions
 from launch_ros.actions import Node
 from launch_ros.utilities import evaluate_parameters
+
+from alohamini.model.joint_spec import ModelJointSpecification
 
 SOURCE = Path(__file__).resolve().parents[2]
 
@@ -95,7 +96,7 @@ def test_hardware_mode_matrix(cameras, moveit, joycon, rviz):
         assert params["hardware_mode"] is True
         assert params["input_endpoint"] == "tcp://127.0.0.1:5567"
         assert params["measured_joint_states_topic"] == (
-            "/alohamini_lerobot_bridge/measured_joint_states"
+            "/alohamini_bridge/measured_joint_states"
         )
 
 
@@ -289,22 +290,18 @@ def test_moveit_pipeline_uses_the_installed_distributions_adapters(filename):
         assert list(params[f"ompl.{group}.planner_configs"]) == ["RRTConnect"]
 
 
-def test_hardware_planning_goals_respect_factory_travel_and_execution_margin():
-    nodes, _ = launch_graph("alohamini_moveit_config", "move_group.launch.py", use_rviz="false")
-    params = next(params for package, _, params in nodes if package == "moveit_ros_move_group")
-    for side in ("left", "right"):
-        for suffix, endpoints in (
-            ("shoulder_pan", (-123, 123)),
-            ("shoulder_lift", (-197, -2)),
-            ("elbow_flex", (2, 184)),
-            ("wrist_flex", (-93, 85)),
-            ("wrist_yaw_joint", (-80, 80)),
-            ("wrist_roll", (-178, 178)),
-        ):
-            key = f"robot_description_planning.joint_limits.{side}_{suffix}"
-            assert params[f"{key}.has_position_limits"] is True
-            assert params[f"{key}.min_position"] == pytest.approx(math.radians(endpoints[0]))
-            assert params[f"{key}.max_position"] == pytest.approx(math.radians(endpoints[1]))
+@pytest.mark.parametrize("model", ["alohamini2", "alohamini2pro", "alohamini2edu"])
+def test_hardware_planner_uses_served_geometry_and_host_command_limits(model):
+    nodes, _ = hardware_graph(robot_model=model, enable_moveit="true")
+    params = next(p for package, _, p in nodes if package == "moveit_ros_move_group")
+    publisher = next(p for package, _, p in nodes if package == "robot_state_publisher")
+    assert params["robot_description"] == publisher["robot_description"]
+    for name, joint in ModelJointSpecification.from_model(model).joints.items():
+        key = f"robot_description_planning.joint_limits.{name}"
+        assert params[f"{key}.has_position_limits"] is True
+        assert (params[f"{key}.min_position"], params[f"{key}.max_position"]) == pytest.approx(
+            joint.command_limits
+        )
 
 
 @pytest.mark.parametrize(

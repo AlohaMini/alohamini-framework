@@ -82,6 +82,7 @@ class LauncherTests(unittest.TestCase):
             self.assertIn("Type GO", result.stdout)
             self.assertEqual((run / "instruction").read_text(), cmd[-1])
             self.assertNotIn("data: true", ros_log.read_text())
+            self.assertIn("/alohamini_bridge/command_enable", ros_log.read_text())
             assert_clean()
             for op in ("start", "restart", "stop"):
                 result=subprocess.run(["bash", str(launcher), op], env=dict(env, READY="yes", ALOHAMINI_VLN_DRY_RUN="true"),

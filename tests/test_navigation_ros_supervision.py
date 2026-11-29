@@ -41,7 +41,7 @@ class FreeDriveSmoke(unittest.TestCase):
             self.addCleanup(cleanup)
             time.sleep(.4)
             self.assertEqual(fixture.count_publishers("/cmd_vel"),0)
-            self.assertNotIn("/alohamini_lerobot_bridge/command_enable",
+            self.assertNotIn("/alohamini_bridge/command_enable",
                              dict(fixture.get_service_names_and_types()))
             ctrl=node("alohamini_local_controller")
             brain=node("lightnav_reference_node")
@@ -63,7 +63,7 @@ class FreeDriveSmoke(unittest.TestCase):
             fixture.create_subscription(Bool,ns+"estop",lambda m:trips.append(m.data),10)
             def service(req,res):
                 calls.append(req.data);res.success=True;return res
-            fixture.create_service(SetBool,"/alohamini_lerobot_bridge/command_enable",service)
+            fixture.create_service(SetBool,"/alohamini_bridge/command_enable",service)
             def run(case):
                 calls.clear();trips.clear()
                 out=Path(tmp)/case

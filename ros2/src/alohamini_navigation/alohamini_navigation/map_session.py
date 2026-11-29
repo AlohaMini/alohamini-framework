@@ -36,7 +36,7 @@ def stop_and_wait(node, model, timeout, runtime_mode="hardware"):
 
     if runtime_mode == "replay":
         return "replay"
-    prefix = "/alohamini_lerobot_bridge" if runtime_mode == "hardware" else "/alohamini_nav_sim"
+    prefix = "/alohamini_bridge" if runtime_mode == "hardware" else "/alohamini_nav_sim"
     response = call(
         node,
         SetBool,

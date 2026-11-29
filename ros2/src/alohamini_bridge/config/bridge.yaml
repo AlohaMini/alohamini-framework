@@ -1,4 +1,4 @@
-alohamini_lerobot_bridge:
+alohamini_bridge:
   ros__parameters:
     host: 127.0.0.1
     command_port: 5555

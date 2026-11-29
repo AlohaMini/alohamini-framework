@@ -91,9 +91,9 @@ def test_hardware_subscribes_to_measured_not_mixed_joint_state_topic():
     node = JoyConTeleop()
     try:
         topics = {subscription.topic_name for subscription in node.subscriptions}
-        assert "/alohamini_lerobot_bridge/measured_joint_states" in topics
+        assert "/alohamini_bridge/measured_joint_states" in topics
         assert "/joint_states" not in topics
-        assert "/alohamini_lerobot_bridge/derived_wheel_states" not in topics
+        assert "/alohamini_bridge/derived_wheel_states" not in topics
     finally:
         node.destroy_node()
         rclpy.shutdown()

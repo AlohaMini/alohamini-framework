@@ -171,10 +171,10 @@ def main():
                 if actual!=expected and (strict or topic=='/cmd_vel' or actual):
                     raise RuntimeError(f'unexpected publisher on {topic}')
             seen['graph']=now
-    service=n.create_client(SetBool,'/alohamini_lerobot_bridge/command_enable')
+    service=n.create_client(SetBool,'/alohamini_bridge/command_enable')
     def enable(on):
         req=SetBool.Request();req.data=on
-        result=call(n,SetBool,'/alohamini_lerobot_bridge/command_enable',req,1.2)
+        result=call(n,SetBool,'/alohamini_bridge/command_enable',req,1.2)
         log('bridge',[on, None if not result else result.success,None if not result else result.message])
         if not result or not result.success:raise RuntimeError('bridge enable/disable unacknowledged')
     def spin(dt):
@@ -196,7 +196,7 @@ def main():
         check_health(time.monotonic(), startup=True)
         control=cfg['control']
         if (diag.get('command_enabled')!='false' or not service.service_is_ready()
-                or any(i.node_name=='alohamini_lerobot_bridge' for i in n.get_subscriptions_info_by_topic('/cmd_vel'))):
+                or any(i.node_name=='alohamini_bridge' for i in n.get_subscriptions_info_by_topic('/cmd_vel'))):
             raise RuntimeError('native bridge must be connected and disabled at startup')
         if math.hypot(*wheel[:2])>control['still_linear_m_s'] or abs(wheel[2])>control['still_angular_rad_s']:
             raise RuntimeError('base must be stationary at startup')
