@@ -69,7 +69,7 @@ class OpenWAMPolicy(ChunkPolicy):
                 mot_checkpoint_mixed_attn=config.gradient_checkpointing,
             )
         )
-        self.network.to(dtype=torch.bfloat16)
+        self.network.to(dtype=getattr(torch, config.dtype))
         for module in (self.network.video_backbone.vae, self.network.video_backbone.text_encoder):
             module.requires_grad_(False).eval()
         self.network.init_training_schedulers()

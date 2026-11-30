@@ -69,3 +69,5 @@ for example, all-zero base labels prevent denoising residuals from becoming base
 Checkpoints save slots, statistics, calibration, and FK/IK geometry. Deployment denormalizes automatically and solves IK continuously from current joint feedback,
 restoring Host action order/units, with base/lift restored directly. Degenerate rotations, unreachable poses, or joint-limit violations reject the chunk.
 An 18-dimensional `recorded` checkpoint cannot become `alpha80` by toggling a flag; fine-tune again from the official base.
+
+CPU FP32 training uses `--policy.dtype float32 --mixed_precision none`. The default weight dtype is `bfloat16`.
