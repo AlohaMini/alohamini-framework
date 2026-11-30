@@ -370,6 +370,13 @@ def _main(argv: list[str] | None = None) -> int:
         choices=("so-arm-5dof", "am-leader-6dof"),
         help="可省略，按整机型号选择；显式指定时核对是否匹配",
     )
+    preview = commands.add_parser("preview", help="查看或配置本机 Rerun 预览驱动")
+    preview_options = preview.add_mutually_exclusive_group()
+    preview_options.add_argument(
+        "--intel", action="store_true", help="在 Linux 查找并使用 Intel Vulkan"
+    )
+    preview_options.add_argument("--vulkan-driver-file", help="保存 Vulkan 驱动清单的绝对路径")
+    preview_options.add_argument("--reset", action="store_true", help="恢复自动选择驱动")
     inspect = commands.add_parser("inspect", help="只读查询现有 Host 状态，不发送运动命令")
     inspect.add_argument("--host", required=True, help="Host 的 IPv4 地址或主机名")
     inspect.add_argument("--port", type=int, default=5556, help="状态端口，默认 5556")
@@ -540,6 +547,26 @@ def _main(argv: list[str] | None = None) -> int:
                 arm_profile=args.arm_profile,
                 tracking=args.tracking,
             )
+            return 0
+        if args.command == "preview":
+            from alohamini.apps.preview_config import (
+                find_intel_vulkan_driver,
+                preview_config_path,
+                read_vulkan_driver,
+                save_vulkan_driver,
+            )
+
+            config = preview_config_path()
+            if args.reset:
+                config.unlink(missing_ok=True)
+                driver = None
+            elif args.intel:
+                driver = save_vulkan_driver(config, find_intel_vulkan_driver())
+            elif args.vulkan_driver_file is not None:
+                driver = save_vulkan_driver(config, args.vulkan_driver_file)
+            else:
+                driver = read_vulkan_driver(config)
+            print(f"Rerun Viewer Vulkan driver: {driver or 'automatic'} ({config})")
             return 0
         with HostClient(
             args.host, port=args.port, expected_model=args.model, timeout_s=args.timeout

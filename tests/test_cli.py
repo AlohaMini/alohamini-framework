@@ -2,7 +2,9 @@ import contextlib
 import io
 import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from support import state_payload
@@ -13,6 +15,70 @@ from alohamini.protocol import HostSnapshot
 
 
 class CliTests(unittest.TestCase):
+    def test_preview_can_create_check_and_reset_a_new_users_vulkan_preference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "alohamini" / "rerun.json"
+            driver = Path(directory) / "driver.json"
+            driver.write_text("{}", encoding="utf-8")
+            expected = {"vulkan_driver_file": str(driver)}
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}),
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(output),
+            ):
+                self.assertEqual(main(["preview"]), 0)
+                self.assertIn("automatic", output.getvalue())
+                self.assertFalse(config.exists())
+                self.assertEqual(main(["preview", "--vulkan-driver-file", str(driver)]), 0)
+                self.assertEqual(json.loads(config.read_text()), expected)
+                output.seek(0)
+                output.truncate()
+                self.assertEqual(main(["preview"]), 0)
+                self.assertIn(str(driver), output.getvalue())
+                self.assertEqual(main(["preview", "--vulkan-driver-file", "bad.json"]), 1)
+                self.assertEqual(json.loads(config.read_text()), expected)
+                self.assertEqual(main(["preview", "--reset"]), 0)
+                self.assertFalse(config.exists())
+
+    def test_preview_intel_checks_hardware_and_finds_native_mesa_driver(self):
+        from alohamini.apps import preview_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "alohamini/rerun.json"
+            vendor = root / "drm/renderD128/device/vendor"
+            vendor.parent.mkdir(parents=True)
+            manifests = root / "vulkan/icd.d"
+            manifests.mkdir(parents=True)
+            good = manifests / "intel_icd.x86_64.json"
+            good.write_text('{"ICD":{"library_path":"libvulkan_intel.so"}}')
+            (manifests / "intel_hasvk_icd.json").write_text(
+                '{"ICD":{"library_path":"libvulkan_intel_hasvk.so"}}'
+            )
+            (manifests / "intel_icd.json").write_text(
+                '{"ICD":{"library_path":"libvulkan_intel.so","library_arch":"32"}}'
+            )
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}),
+                patch.object(preview_config, "_DRM_ROOT", root / "drm"),
+                patch.object(preview_config, "_vulkan_manifest_dirs", return_value=[manifests]),
+                patch.object(preview_config.platform, "machine", return_value="x86_64"),
+                patch.object(preview_config.sys, "platform", "linux"),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                vendor.write_text("0x10de\n")
+                self.assertEqual(main(["preview", "--intel"]), 1)
+                self.assertFalse(config.exists())
+                vendor.write_text("0x8086\n")
+                self.assertEqual(main(["preview", "--intel"]), 0)
+                expected = {"vulkan_driver_file": str(good)}
+                self.assertEqual(json.loads(config.read_text()), expected)
+                good.unlink()
+                self.assertEqual(main(["preview", "--intel"]), 1)
+                self.assertEqual(json.loads(config.read_text()), expected)
+
     def test_dataset_format_name_preserves_existing_export_commands(self):
         for options in ([], ["--format", "alohamini"], ["--format", "native"]):
             with (

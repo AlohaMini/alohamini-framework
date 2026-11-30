@@ -208,6 +208,16 @@ alohamini teleoperate \
 
 仅用主臂加 `--no_keyboard`；仅用键盘加 `--no_leader`；关闭预览加 `--no_preview`。
 
+实时预览只显示每路相机的最新画面，时间轴仍可查看状态和动作曲线。
+
+预览默认自动选择显卡。使用 Intel 显卡和 Mesa Vulkan 的 Linux PC 若遇到预览卡顿，可运行下面的命令设置一次，之后继续使用原遥操命令。
+
+```bash
+alohamini preview --intel
+```
+
+`alohamini preview` 查看本机设置，`alohamini preview --reset` 恢复自动选择。自定义驱动清单可用 `--vulkan-driver-file <绝对路径>`。
+
 PC 终端显示遥操状态和跟踪信息，树莓派终端显示 Host 的 Hz、耗时与硬件故障。同一时间只运行一个运动控制客户端；**退出遥操后再启动数采**。
 
 ## 7. PC 本地数采

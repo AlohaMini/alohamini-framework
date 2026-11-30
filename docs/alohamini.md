@@ -208,6 +208,16 @@ Use the same `--teleop.id` as calibration. Defaults are 50 Hz control, 30 Hz ima
 
 Add `--no_keyboard` for leaders only, `--no_leader` for keyboard only, or `--no_preview` to disable preview.
 
+The live preview shows each camera's latest image. The timeline still shows observation and action curves.
+
+The preview selects a graphics adapter automatically. If preview stalls on a Linux PC with Intel graphics and Mesa Vulkan, run the command below once, then use your usual teleoperation command.
+
+```bash
+alohamini preview --intel
+```
+
+Use `alohamini preview` to inspect the saved preference and `alohamini preview --reset` to restore automatic selection. `--vulkan-driver-file <ABSOLUTE_PATH>` accepts a custom driver manifest.
+
 The PC terminal shows teleoperation state and tracking; the Raspberry Pi terminal reports Host rates, timings, and hardware faults. Run only one motion-control client at a time. **Exit teleoperation before starting data collection.**
 
 ## 7. Local data collection on the PC

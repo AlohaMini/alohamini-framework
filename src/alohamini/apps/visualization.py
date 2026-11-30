@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from alohamini._validation import finite_number
+from alohamini.apps.preview_config import preview_config_path, read_vulkan_driver
 from alohamini.protocol import HostSnapshot, parse_camera_message
 
 # Wire/view names and depth-unit inference retained from the source constants/config.
@@ -77,13 +78,25 @@ def _wait_for_viewer(process: subprocess.Popen, port: int) -> None:
             time.sleep(min(0.02, remaining))
 
 
+def _viewer_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    environment["RERUN_APP_ONLY"] = "true"
+    environment.setdefault("RUST_LOG", "warn")
+    # GPU preferences belong to this workstation and to the Viewer child only.
+    # Honor explicit Vulkan loader settings for diagnostics and custom launchers.
+    if {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"} & environment.keys():
+        return environment
+    driver = read_vulkan_driver(preview_config_path())
+    if driver is not None:
+        environment["VK_DRIVER_FILES"] = str(driver)
+        environment.setdefault("WGPU_BACKEND", "vulkan")
+    return environment
+
+
 def _start_local_viewer(memory_limit: str) -> str:
     global _viewer_process
     executable = _viewer_executable()
     port = _unused_local_port()
-    environment = os.environ.copy()
-    environment["RERUN_APP_ONLY"] = "true"
-    environment.setdefault("RUST_LOG", "warn")
     # Launch the native binary directly: the rerun_cli Python entry point creates
     # another child, which would survive termination of its wrapper process.
     _viewer_process = subprocess.Popen(
@@ -96,7 +109,7 @@ def _start_local_viewer(memory_limit: str) -> str:
             "--expect-data-soon",
         ],
         stdin=subprocess.DEVNULL,
-        env=environment,
+        env=_viewer_environment(),
         start_new_session=True,
     )
     _wait_for_viewer(_viewer_process, port)
@@ -326,18 +339,18 @@ def log_rerun_data(
 
 
 def _log_camera_jpegs(images: dict[str, bytes]) -> None:
-    """Forward standard 5557 JPEGs unchanged; the Viewer owns image decoding.
+    """Replace each live camera's image with its latest standard 5557 JPEG.
 
     Legacy 5556 snapshot JPEGs have different channel semantics and continue
-    through log_snapshot. Keeping stream frames encoded avoids expanding each
-    camera into an RGB array in the SDK transport and recording history.
+    through log_snapshot. The Viewer decodes the JPEG, while static logging
+    replaces the previous image instead of appending it to a timeline.
     """
     import rerun as rr
 
     image_paths = set()
     for name, jpeg in images.items():
         key = f"{OBS_PREFIX}{name}"
-        rr.log(key, rr.EncodedImage(contents=jpeg, media_type="image/jpeg"))
+        rr.log(key, rr.EncodedImage(contents=jpeg, media_type="image/jpeg"), static=True)
         image_paths.add(key)
     _ensure_blueprint(set(), set(), image_paths)
 

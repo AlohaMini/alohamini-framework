@@ -238,7 +238,7 @@ class VisualizationTests(unittest.TestCase):
         self.assertGreater(int(image[0, 0, 0]), 240)
         self.assertLess(int(image[0, 0, 2]), 10)
         self.rr.log.assert_called_once_with(
-            "observation.forward", self.rr.EncodedImage.return_value
+            "observation.forward", self.rr.EncodedImage.return_value, static=True
         )
         socket.close.assert_called_once_with(linger=0)
         context.term.assert_called_once()
@@ -255,9 +255,8 @@ class VisualizationTests(unittest.TestCase):
         self.assertEqual(self.rr.send_blueprint.call_count, 3)
         self.viz._log_camera_jpegs(cameras)
         self.assertEqual(self.rr.send_blueprint.call_count, 3)
-        self.assertTrue(
-            all(not call.kwargs.get("static", False) for call in self.rr.log.call_args_list)
-        )
+        for call in self.rr.log.call_args_list:
+            self.assertEqual(call.kwargs.get("static", False), call.args[0] in images)
 
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "PC image dependencies unavailable")
@@ -281,7 +280,10 @@ class ViewerLifecycleTests(unittest.TestCase):
         self.process.poll.return_value = None
         self.process.wait.return_value = 0
         self.popen = Mock(return_value=self.process)
+        config_home = tempfile.TemporaryDirectory()
+        self.addCleanup(config_home.cleanup)
         patches = (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": config_home.name}),
             patch.object(self.viz, "_viewer_process", None),
             patch.object(self.viz, "_viewer_executable", return_value="/opt/rerun-native"),
             patch.object(self.viz, "_unused_local_port", return_value=43210),
@@ -329,6 +331,39 @@ class ViewerLifecycleTests(unittest.TestCase):
             self.viz.init_rerun()
         self.assertEqual(self.popen.call_args.kwargs["env"]["RUST_LOG"], "error")
         self.viz.shutdown_rerun()
+
+    def test_local_vulkan_preference_only_reaches_the_viewer_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_home = Path(directory)
+            manifest = config_home / "intel.json"
+            manifest.write_text("{}", encoding="utf-8")
+            config = config_home / "alohamini" / "rerun.json"
+            config.parent.mkdir()
+            config.write_text(json.dumps({"vulkan_driver_file": str(manifest)}), encoding="utf-8")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True):
+                self.viz.init_rerun()
+                environment = self.popen.call_args.kwargs["env"]
+                self.assertEqual(environment["VK_DRIVER_FILES"], str(manifest))
+                self.assertEqual(environment["WGPU_BACKEND"], "vulkan")
+                self.assertNotIn("VK_DRIVER_FILES", os.environ)
+                self.assertNotIn("WGPU_BACKEND", os.environ)
+                self.viz.shutdown_rerun()
+
+    def test_explicit_vulkan_loader_setting_overrides_local_viewer_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "alohamini" / "rerun.json"
+            config.parent.mkdir()
+            config.write_text('{"vulkan_driver_file": "missing.json"}', encoding="utf-8")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True):
+                with self.assertRaisesRegex(ValueError, "vulkan_driver_file"):
+                    self.viz.init_rerun()
+                self.popen.assert_not_called()
+                with patch.dict(os.environ, {"VK_ICD_FILENAMES": "/custom/driver.json"}):
+                    self.viz.init_rerun()
+            environment = self.popen.call_args.kwargs["env"]
+            self.assertNotIn("VK_DRIVER_FILES", environment)
+            self.assertEqual(environment["VK_ICD_FILENAMES"], "/custom/driver.json")
+            self.viz.shutdown_rerun()
 
     def test_external_viewer_is_not_spawned_or_owned(self):
         self.viz.init_rerun(ip="192.0.2.10", port=9876)
