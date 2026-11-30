@@ -62,7 +62,7 @@ alohamini-mujoco view --paused \
   --actuator-profile models/alohamini2pro/config/actuators/arm_stock.json
 ```
 
-双臂按对应关节复用右臂实测响应，含夹爪。测量工况为空载、低速、小角度运动，使用测试时原有的舵机设置。速度和加速度上限沿用测试指令，各关节行程沿用各自的 URDF 限位。其他工况可用 `--actuator-profile` 加载自定义 JSON。
+双臂按对应关节复用右臂空载、低速、小角度实测的响应。参考轨迹按 Host 默认速度和加速度生成，臂关节为 `2400` 和 `120`，夹爪为 `2000` 和 `100`。关节行程沿用 URDF 限位。其他工况可用 `--actuator-profile` 加载自定义 JSON。
 
 参数文件使用 `alohamini-actuators-v1` 格式，包含 `robot_model`、按 URDF 关节名索引的 `joints` 和记录测量条件、适用范围的 `provenance`。
 

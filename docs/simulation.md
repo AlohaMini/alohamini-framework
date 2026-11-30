@@ -62,7 +62,7 @@ alohamini-mujoco view --paused \
   --actuator-profile models/alohamini2pro/config/actuators/arm_stock.json
 ```
 
-Both arms share the right arm's measured response by joint, including the grippers. Measurements used low-speed, small-angle motions with an empty gripper and baseline servo settings. The profile uses the reference speed and acceleration from those tests and each joint's travel limits from the URDF. For other setups, `--actuator-profile` accepts a custom JSON file.
+Both arms share the right arm's response fitted from low-speed, small-angle tests with an empty gripper. Reference motion uses the default Host speed and acceleration settings, `2400` and `120` for arm joints and `2000` and `100` for grippers. Joint travel follows the URDF. For other setups, `--actuator-profile` accepts a custom JSON file.
 
 The `alohamini-actuators-v1` format includes `robot_model`, `joints` keyed by URDF joint name, and `provenance` documenting measurement conditions and applicability. Revolute-joint parameters are listed below.
 
