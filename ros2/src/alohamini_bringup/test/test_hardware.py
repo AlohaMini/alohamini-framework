@@ -624,7 +624,7 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
     receiver._lock = threading.Lock()
     receiver._result = None
     receiver.commands = Mock()
-    receiver.commands.status.return_value = True, False, "enabled"
+    receiver.commands.status.return_value = False, False, ""
     snapshot = observation()
     calls = 0
 
@@ -632,6 +632,10 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
         nonlocal calls
         calls += 1
         if calls == 1:
+            client.connect_control.assert_not_called()
+            receiver.commands.status.return_value = True, False, "enabled"
+            return snapshot
+        if calls == 2:
             raise ResponseTimeoutError("request timed out")
         receiver._stop.set()
         return snapshot
@@ -643,7 +647,7 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
         receiver._run("localhost", 5556, "alohamini2pro", 0.05, 50, 5555)
         assert factory.call_args.kwargs["request_window"] == 3
         client.connect_control.assert_called_once()
-        assert client.read.call_count == 2
+        assert client.read.call_count == 3
     receiver.commands.step.assert_any_call(client, None)
     receiver.commands.fail.assert_not_called()
     assert receiver.take()[1] == 0

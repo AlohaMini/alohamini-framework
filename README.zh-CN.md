@@ -10,13 +10,19 @@ AlohaMini 双臂移动机器人的控制、数据采集与算法开发平台。�
 
 - [安装](docs/zh-CN/install.md)：PC、树莓派、策略扩展与仿真环境。
 - [AlohaMini 使用手册](docs/zh-CN/alohamini.md)：型号、接线、标定、Host、遥操与本地数采。
-- [客户端接口参考](docs/zh-CN/host-protocol.md)：供自定义客户端与策略开发使用的 Python API 和通信约定。
+- [训练与部署](docs/zh-CN/training.md)：数据选择与转换、策略训练、离线检查、云端推理与真机评估。
 - [ROS2](docs/zh-CN/ros2.md)：整机状态、相机、运动控制与 MoveIt。
 - [EDU 导航](docs/zh-CN/ros2-navigation.md)：雷达、IMU、建图与自主导航。
 - [仿真](docs/zh-CN/simulation.md)：MuJoCo、ManiSkill、RoboTwin 的查看、场景与回放命令。
-- [LeRobot](docs/zh-CN/lerobot.md)：数据与模型兼容范围。
-- [训练与部署](docs/zh-CN/training.md)：数据选择与转换、策略训练、离线检查、云端推理与真机评估。
-- [Notebook](docs/zh-CN/notebook.md)：可选的数据分析与实验入口。
+- [LeRobot](docs/zh-CN/lerobot.md)：AlohaMini 的 LeRobot 支持。
+
+## Notebook
+
+在 VS Code 或 JupyterLab 中打开示例，选择 [AlohaMini 内核](docs/zh-CN/install.md#3-可选扩展)。
+
+- [数据检查与统计分布](examples/notebooks/inspect_dataset.ipynb) — 浏览回合时长、逐维 state/action 分布、相机画面与反馈。
+- [启动训练](examples/notebooks/launch_training.ipynb) — 选择训练配置与回合，启动后台任务并查看日志。
+- [一次 ACT 训练更新](examples/notebooks/training_step.ipynb) — 从一个样本跟到归一化、动作预测、损失、梯度和参数更新。
 
 ## 日常启动
 

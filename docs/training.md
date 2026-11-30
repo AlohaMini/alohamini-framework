@@ -75,6 +75,7 @@ Datasets use the LeRobot v3 format:
 
 For external v3 data lacking platform calibration and safety records, train with `--dataset.allow_unannotated=true`.
 Use `--state=recorded` to read the original state vector with field order and values preserved, or `--state=none` for vision-only tasks.
+External data retains the recorded episode pairing of images, tasks, and numeric fields. Verify action fields, units, and calibration for the target robot before deployment. Each policy README lists its supported external checkpoint formats.
 
 ### Export and vision-only copies
 
@@ -601,7 +602,7 @@ Inference latency limits the actual execution rate.
 
 When moving between machines, copy the complete checkpoint directory, not only symbolic links.
 See [Client API](host-protocol.md#python-policy-evaluation) for custom policies and `examples/learning/custom_policy.py` for an example.
-See [Notebooks](notebook.md) for notebooks and [LeRobot](lerobot.md) for LeRobot weights.
+See the [notebook examples on the project home page](../README.md#notebooks) for data inspection and training.
 
 See [Policy Post-Training](post-training.md) for correction-based fine-tuning, scored collection and offline RL with RLT.
 

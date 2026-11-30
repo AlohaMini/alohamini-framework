@@ -10,13 +10,19 @@ Control, data collection, and algorithm development for AlohaMini dual-arm mobil
 
 - [Installation](docs/install.md): PC, Raspberry Pi, policy extensions, and simulation environments.
 - [AlohaMini user guide](docs/alohamini.md): models, wiring, calibration, Host startup, teleoperation, and local data collection.
-- [Client API reference](docs/host-protocol.md): Python APIs and communication contracts for custom clients and policies.
+- [Training and deployment](docs/training.md): dataset selection and conversion, policy training, offline checks, remote inference, and hardware evaluation.
 - [ROS 2](docs/ros2.md): robot state, cameras, motion control, and MoveIt.
 - [EDU navigation](docs/ros2-navigation.md): Lidar, IMU, mapping, and autonomous navigation.
 - [Simulation](docs/simulation.md): viewing, scenes, and replay with MuJoCo, ManiSkill, and RoboTwin.
-- [LeRobot](docs/lerobot.md): dataset and model compatibility.
-- [Training and deployment](docs/training.md): dataset selection and conversion, policy training, offline checks, remote inference, and hardware evaluation.
-- [Notebooks](docs/notebook.md): optional data analysis and experiment tools.
+- [LeRobot](docs/lerobot.md): LeRobot support for AlohaMini.
+
+## Notebooks
+
+Open an example in VS Code or JupyterLab and select the [AlohaMini kernel](docs/install.md#3-optional-extensions).
+
+- [Inspect a dataset](examples/notebooks/inspect_dataset.ipynb) — explore episode durations, state and action distributions, camera frames, and feedback.
+- [Launch training](examples/notebooks/launch_training.ipynb) — choose a configuration and episode splits, start a background job, and follow its log.
+- [Walk through one ACT training step](examples/notebooks/training_step.ipynb) — follow a sample through normalization, action prediction, loss, gradients, and a parameter update.
 
 ## Daily startup
 

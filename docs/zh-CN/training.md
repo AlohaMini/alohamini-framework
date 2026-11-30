@@ -75,6 +75,7 @@ alohamini dataset check /path/to/dataset_repaired --decode-images --decode-video
 
 缺少平台标定和安全记录的外部 v3 数据，训练时加 `--dataset.allow_unannotated=true`。
 有 state 时可用 `--state=recorded` 读取原向量，保留字段顺序和数值；纯视觉任务使用 `--state=none`。
+外部数据保留原回合的图像、任务与数值配对。真机部署前须核对目标机器的动作字段、单位和标定。外部权重的加载格式见各策略 README。
 
 ### 导出与纯视觉副本
 
@@ -601,7 +602,7 @@ SmolVLA／π0.5／FastWAM／Spirit 评估须增加 `--task "拿起物体"`。Dif
 
 跨机器使用时复制完整 checkpoint 目录，勿只复制符号链接。
 自定义策略接口见 [客户端接口](host-protocol.md#python-策略评估)，示例为 `examples/learning/custom_policy.py`。
-Notebook 入口见 [Notebook](notebook.md)，LeRobot 权重使用见 [LeRobot](lerobot.md)。
+数据检查和训练示例见[项目首页的 Notebook](../../README.zh-CN.md#notebook)。
 
 人工纠错微调、完整回合评分和 RLT 离线强化学习的操作见[策略后训练](post-training.md)。
 

@@ -7,7 +7,7 @@ After updating the Pro model or nominal lidar mount, synchronize and check from 
 ```bash
 conda activate alohamini
 python scripts/sync_edu_model.py
-python -m pytest tests/test_edu_model.py -q
+python -m pytest tests/robots/test_edu_model.py -q
 ```
 
 Then rebuild the ROS workspace. Device Home calibration and measured sensor extrinsics stay in each machine's workspace.

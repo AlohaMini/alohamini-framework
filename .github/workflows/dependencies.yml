@@ -90,17 +90,17 @@ jobs:
         id: regression
         run: |
           python -m pytest -q --tb=short --junitxml=reports/cpu.xml \
-            tests/test_dependencies.py tests/test_environment_manifests.py tests/test_environment_sync.py \
-            tests/test_model.py tests/test_model_assets.py tests/test_model_views.py \
-            tests/test_navigation_install.py tests/test_navigation_native.py \
-            tests/test_kinematic_reference.py tests/test_standard_joint_space.py \
-            tests/test_dependency_maintenance.py tests/test_checkpoint_probe.py tests/test_transformers_compat.py tests/test_policy_assets.py \
-            tests/test_lerobot_algorithms.py tests/test_training_precision.py \
-            tests/test_distributed_validation.py tests/test_validation_loading.py \
-            tests/test_checkpoint_analysis.py tests/test_evaluation_analysis.py \
-            tests/test_checkpoint_retention.py tests/test_resume_paths.py \
-            tests/test_acdit_training.py tests/test_xiaomi_lingbot.py tests/test_online_sac.py \
-            tests/test_hyvla_openwam.py::test_openwam_bfloat16_patch_embedding_matches_convolution
+            tests/platform/test_dependencies.py tests/platform/test_environment_sync.py \
+            tests/robots/test_model.py tests/robots/test_model_assets.py tests/robots/test_model_views.py \
+            tests/navigation/test_navigation_install.py tests/navigation/test_navigation_native.py \
+            tests/robots/test_kinematic_reference.py tests/robots/test_standard_joint_space.py \
+            tests/platform/test_dependency_maintenance.py tests/analysis/test_checkpoint_probe.py tests/platform/test_transformers_compat.py tests/policies/test_policy_assets.py \
+            tests/policies/test_lerobot_algorithms.py tests/training/test_training_precision.py \
+            tests/training/test_distributed_validation.py tests/training/test_validation_loading.py \
+            tests/analysis/test_checkpoint_analysis.py tests/analysis/test_evaluation_analysis.py \
+            tests/training/test_checkpoint_retention.py \
+            tests/policies/test_acdit_training.py tests/policies/test_xiaomi_lingbot.py tests/post_training/test_online_sac.py \
+            tests/policies/test_hyvla_openwam.py::test_openwam_bfloat16_patch_embedding_matches_convolution
       - name: Summarize compatibility results
         if: always() && steps.regression.outcome != 'skipped'
         run: python env/ci_summary.py reports/cpu.xml >> "$GITHUB_STEP_SUMMARY"
