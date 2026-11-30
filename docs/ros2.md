@@ -64,13 +64,7 @@ Cameras enabled on the Host are subscribed by default; add `enable_cameras:=fals
 
 State updates stop when disconnected or feedback is invalid. With the default `receipt`, `header.stamp` carries the time the bridge processes the message. For sensor fusion, synchronize both machines and select `state_timestamp_mode:=host_wall` and `camera_timestamp_mode:=host_wall` to stamp the state sample midpoint and camera exposure. Request timing bounds feedback age.
 
-Start the Bridge alone with a parameter file:
-
-```bash
-ros2 launch alohamini_bridge bridge.launch.py host:=<PI_IP> params_file:=/absolute/path/bridge.yaml
-```
-
-See `ros2/src/alohamini_bridge/config/bridge.yaml` for request-window, timeout, trajectory-tolerance, and base-frame-transform settings. Launch arguments override matching parameter-file entries. `alohamini_bridge runtime.launch.py` starts the model, Bridge, and cameras, without MoveIt or Joy-Con.
+For custom Bridge settings, append `params_file:=/absolute/path/bridge.yaml` to the hardware launch command. Use `ros2/src/alohamini_bridge/config/bridge.yaml` as a template. Explicit launch arguments override the corresponding file settings.
 
 ## Enable/disable commands and control the base
 
@@ -145,7 +139,7 @@ source ~/Alohamini/ros2/env.bash
 ros2 launch alohamini_joycon_teleop preview.launch.py
 ```
 
-Keep controllers still for about two seconds after startup for IMU calibration. The reader runs separately in `alohamini`; ROS nodes use `alohamini_ros`. Preview needs no Host and also starts planning-only MoveIt; state, TF, and FK/IK services use `/alohamini_plan_only`. Do not start `plan_only.launch.py` separately. Add `start_native_reader:=false` without controllers or `use_rviz:=false` without a desktop.
+Keep controllers still for about two seconds after startup for IMU calibration. The reader runs separately in `alohamini`; ROS nodes use `alohamini_ros`. Preview needs no Host and also starts planning-only MoveIt; state, TF, and FK/IK services use `/alohamini_plan_only`. RViz tracks base motion in the `preview_world` frame via `/alohamini_plan_only/tf`. Do not start `plan_only.launch.py` separately. Add `start_native_reader:=false` without controllers or `use_rviz:=false` without a desktop.
 
 Pink IK starts with `conda run -n alohamini python` by default. Select a custom interpreter with `ik_python:=/absolute/path/python` and install the `kinematics` extension in it. An unexpected IK-process exit terminates launch.
 

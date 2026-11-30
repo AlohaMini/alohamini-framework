@@ -16,13 +16,14 @@ from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory, GripperCommand
 from control_msgs.msg import JointJog
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from geometry_msgs.msg import Point, Twist
+from geometry_msgs.msg import Point, TransformStamped, Twist
 from moveit_msgs.srv import GetPositionFK, GetPositionIK
 from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
+from tf2_msgs.msg import TFMessage
 from trajectory_msgs.msg import JointTrajectoryPoint
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -57,11 +58,6 @@ ARM_SUFFIXES = (
     "wrist_flex",
     "wrist_yaw_joint",
     "wrist_roll",
-)
-ROOT_JOINTS = (
-    "root_x_axis_joint",
-    "root_y_axis_joint",
-    "root_z_rotation_joint",
 )
 
 
@@ -199,9 +195,9 @@ class JoyConTeleop(Node):
 
         self.robot_model = str(self.get_parameter("robot_model").value)
         model = get_robot_model(self.robot_model)
-        description_name = "collision" if self.hardware_mode else "planning"
-        semantic_name = "semantic" if self.hardware_mode else "semantic_planning"
-        description = model.description_tree(description_name)
+        if not model.descriptions:
+            model = ModelJointSpecification.from_model(model).geometry_model
+        description = model.description_tree("collision")
         self.state_joint_names = tuple(
             joint.attrib["name"]
             for joint in description.findall("joint")
@@ -213,15 +209,14 @@ class JoyConTeleop(Node):
             "left_gripper",
             "right_gripper",
             "vertical_move",
-            *(ROOT_JOINTS if not self.hardware_mode else ()),
         }
         missing = required - set(self.state_joint_names)
         if missing:
             raise ValueError(
-                f"Teleop joints absent from {description_name} model: {sorted(missing)}"
+                f"Teleop joints absent from physical model: {sorted(missing)}"
             )
         self.positions = dict.fromkeys(self.state_joint_names, 0.0)
-        semantic = ET.parse(model.description_path(semantic_name))
+        semantic = ET.parse(model.description_path("semantic"))
         initial_positions = {
             joint.attrib["name"]: float(joint.attrib["value"])
             for group in semantic.findall("group_state")
@@ -317,6 +312,8 @@ class JoyConTeleop(Node):
         if self.hardware_mode:
             self.create_subscription(JointState, measured_topic, self.on_joint_state, 1)
             self.create_subscription(DiagnosticArray, "/diagnostics", self.on_bridge_status, 1)
+        if not self.hardware_mode:
+            self.preview_tf_pub = self.create_publisher(TFMessage, prefix + "/tf", 10)
         self.preview_pub = self.create_publisher(
             JointState,
             str(self.get_parameter("preview_joint_states_topic").value),
@@ -1451,8 +1448,6 @@ class JoyConTeleop(Node):
                 self.cmd_vel_pub.publish(message)
             else:
                 self.preview_base = integrate_base_preview(self.preview_base, vx, vy, yaw, dt)
-                for name, value in zip(ROOT_JOINTS, self.preview_base, strict=True):
-                    self.positions[name] = value
             self.base_was_active = True
         elif self.base_was_active:
             if self.hardware_mode:
@@ -1516,6 +1511,17 @@ class JoyConTeleop(Node):
         message.name = list(self.positions)
         message.position = list(self.positions.values())
         self.preview_pub.publish(message)
+
+        x, y, yaw = self.preview_base
+        pose = TransformStamped()
+        pose.header.stamp = message.header.stamp
+        pose.header.frame_id = "preview_world"
+        pose.child_frame_id = "base_link"
+        pose.transform.translation.x = x
+        pose.transform.translation.y = y
+        pose.transform.rotation.z = math.sin(yaw / 2)
+        pose.transform.rotation.w = math.cos(yaw / 2)
+        self.preview_tf_pub.publish(TFMessage(transforms=[pose]))
 
     def publish_markers(self, side: str, pose: dict) -> None:
         marker = Marker()

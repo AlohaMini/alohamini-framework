@@ -64,13 +64,7 @@ ros2 launch alohamini_bringup hardware.launch.py host:=<PI_IP> robot_model:=<型
 
 失联或反馈无效时停止刷新状态。桥默认以 `receipt` 填写 `header.stamp`，取桥节点处理消息的时间。跨传感器融合使用 `state_timestamp_mode:=host_wall` 和 `camera_timestamp_mode:=host_wall`，分别取 Host 状态采样区间中点和相机曝光时间；先同步两端系统时钟。请求耗时用于估计反馈年龄上界。
 
-单独启动 Bridge 并指定参数文件：
-
-```bash
-ros2 launch alohamini_bridge bridge.launch.py host:=<PI_IP> params_file:=/绝对路径/bridge.yaml
-```
-
-参数模板见 `ros2/src/alohamini_bridge/config/bridge.yaml`，可配置请求窗口、超时、轨迹容差和底盘坐标变换；启动参数覆盖参数文件中的同名项。`alohamini_bridge runtime.launch.py` 同时启动模型、Bridge 和相机，不启动 MoveIt 或 Joy-Con。
+自定义 Bridge 参数时，在整机启动命令后追加 `params_file:=/绝对路径/bridge.yaml`。模板见 `ros2/src/alohamini_bridge/config/bridge.yaml`。启动参数覆盖文件中的同名项。
 
 ## 命令启停与底盘控制
 
@@ -145,7 +139,7 @@ source ~/Alohamini/ros2/env.bash
 ros2 launch alohamini_joycon_teleop preview.launch.py
 ```
 
-启动后保持手柄静止约两秒完成 IMU 校准。读取器独立运行于 `alohamini` 环境；ROS 节点使用 `alohamini_ros` 环境。预览无需 Host，同时启动只规划的 MoveIt，状态、TF 和 FK/IK 服务位于 `/alohamini_plan_only`。不要再单独启动 `plan_only.launch.py`。不接手柄时可加 `start_native_reader:=false`，无桌面时加 `use_rviz:=false`。
+启动后保持手柄静止约两秒完成 IMU 校准。读取器独立运行于 `alohamini` 环境；ROS 节点使用 `alohamini_ros` 环境。预览无需 Host，同时启动只规划的 MoveIt，状态、TF 和 FK/IK 服务位于 `/alohamini_plan_only`。RViz 通过 `/alohamini_plan_only/tf` 在 `preview_world` 坐标系中显示底盘运动。不要再单独启动 `plan_only.launch.py`。不接手柄时可加 `start_native_reader:=false`，无桌面时加 `use_rviz:=false`。
 
 Pink IK 默认由 `conda run -n alohamini python` 启动；自定义解释器用 `ik_python:=/绝对路径/python`，并安装 `kinematics` 扩展。IK 进程异常退出会结束 launch。
 

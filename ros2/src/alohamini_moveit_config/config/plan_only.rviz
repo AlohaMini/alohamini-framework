@@ -4,7 +4,7 @@ Panels:
 Visualization Manager:
   Class: ""
   Global Options:
-    Fixed Frame: root
+    Fixed Frame: base_link
     Frame Rate: 30
   Displays:
     - Class: rviz_default_plugins/Grid

@@ -66,10 +66,8 @@ def test_hardware_ik_uses_shared_ranges_and_the_host_execution_margin(teleop_fac
 
 @pytest.mark.parametrize("hardware_mode", [False, True], ids=["preview", "hardware"])
 def test_fk_and_ik_requests_use_only_the_selected_model_joints(teleop_factory, hardware_mode):
-    from alohamini_joycon_teleop.teleop_node import ROOT_JOINTS
-
     model = get_robot_model("alohamini2pro")
-    description = "collision" if hardware_mode else "planning"
+    description = "collision"
     expected = {
         joint.attrib["name"]
         for joint in model.description_tree(description).findall("joint")
@@ -80,11 +78,22 @@ def test_fk_and_ik_requests_use_only_the_selected_model_joints(teleop_factory, h
         assert node.positions["vertical_move"] == node.lift_target == 0.0
         node.positions["vertical_move"] = 0.17
         if hardware_mode:
-            assert not set(ROOT_JOINTS) & node.positions.keys()
+            assert not hasattr(node, "preview_tf_pub")
         else:
             node.update_base(None, {"buttons": _buttons(), "stick": [2000.0, 4095.0]}, False, 0.1)
             assert node.preview_base[0] > 0.0
-            assert [node.positions[name] for name in ROOT_JOINTS] == node.preview_base
+            node.update_base(
+                None, {"buttons": _buttons(shoulder=True), "stick": [4095, 2000]}, False, 0.1
+            )
+            assert node.preview_base[2] < 0
+            assert node.preview_tf_pub.topic_name == "/alohamini_plan_only/tf"
+            node.preview_tf_pub = Mock()
+            node.publish_preview()
+            (pose,) = node.preview_tf_pub.publish.call_args.args[0].transforms
+            assert (pose.header.frame_id, pose.child_frame_id) == ("preview_world", "base_link")
+            assert pose.transform.translation.x == pytest.approx(node.preview_base[0])
+            q = pose.transform.rotation
+            assert 2 * math.atan2(q.z, q.w) == pytest.approx(node.preview_base[2])
         node.fk_client = Mock()
         node.ik_client = Mock()
         node.request_fk("left")
@@ -129,8 +138,7 @@ def test_initial_pose_uses_the_selected_models_semantic_pair(
     selected_model.description_tree.side_effect = model.description_tree
     monkeypatch.setattr(teleop_node, "get_robot_model", lambda _model_id: selected_model)
     with teleop_factory(hardware_mode) as node:
-        semantic_name = "semantic" if hardware_mode else "semantic_planning"
-        assert node.positions["left_wrist_flex"] == expected_home[semantic_name]
+        assert node.positions["left_wrist_flex"] == expected_home["semantic"]
 
 
 @pytest.mark.parametrize("hardware_mode", [False, True], ids=["preview", "hardware"])
@@ -229,8 +237,8 @@ def test_base_command_translation():
 
 
 def test_base_preview_uses_rep103_axes():
-    assert integrate_base_preview([1.0, 2.0, 0.25], 0.4, -0.2, 0.5, 0.5) == pytest.approx(
-        [1.2, 1.9, 0.5]
+    assert integrate_base_preview([1.0, 2.0, math.pi / 2], 0.4, -0.2, 0.5, 0.5) == pytest.approx(
+        [1.1, 2.2, math.pi / 2 + 0.25]
     )
 
 

@@ -25,6 +25,7 @@ from test_hardware import host as host
 from test_hardware import ros as ros
 from test_trajectory import robot as robot
 from tf2_msgs.msg import TFMessage
+from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from alohamini.model import get_robot_model
@@ -196,6 +197,13 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
 @pytest.mark.parametrize("joycon_preview", [False, True])
 def test_offline_moveit_plans_without_publishing_hardware_state(ros, tmp_path, joycon_preview):
     node = Node("moveit_migration_test")
+    preview_tf = Buffer()
+    # Only the listener uses the preview namespace; the global leak probes stay on /tf.
+    listener_node = Node("preview_tf_observer", cli_args=[
+        "--ros-args", "-r", "/tf:=/alohamini_plan_only/tf",
+        "-r", "/tf_static:=/alohamini_plan_only/tf_static",
+    ])
+    listener = TransformListener(preview_tf, listener_node)
     states, hardware_states, hardware_tf = [], [], []
     node.create_subscription(JointState, "/alohamini_plan_only/joint_states", states.append, 10)
     node.create_subscription(JointState, "/joint_states", hardware_states.append, 10)
@@ -233,7 +241,8 @@ def test_offline_moveit_plans_without_publishing_hardware_state(ros, tmp_path, j
             while time.monotonic() < deadline and process.poll() is None:
                 if predicate():
                     return
-                rclpy.spin_once(node, timeout_sec=0.05)
+                rclpy.spin_once(node, timeout_sec=0.02)
+                rclpy.spin_once(listener_node, timeout_sec=0.01)
             pytest.fail(log_path.read_text())
 
         try:
@@ -244,6 +253,9 @@ def test_offline_moveit_plans_without_publishing_hardware_state(ros, tmp_path, j
             until(setting.done)
             assert setting.result().values[0].bool_value is False
             state = states[-1]
+            assert not any(name.startswith("root_") for name in state.name)
+            frame = "preview_world" if joycon_preview else "base_link"
+            until(lambda: preview_tf.can_transform(frame, "left_tcp", rclpy.time.Time()))
             until(lambda: fk.service_is_ready() and ik.service_is_ready())
             fk_request = GetPositionFK.Request()
             fk_request.header.frame_id = "base_link"
@@ -315,5 +327,7 @@ def test_offline_moveit_plans_without_publishing_hardware_state(ros, tmp_path, j
                 process.wait(timeout=2)
                 pytest.fail(f"MoveIt launch did not stop: {log_path.read_text()}")
             finally:
+                listener.unregister()
+                listener_node.destroy_node()
                 node.destroy_node()
     assert process.returncode == 0, log_path.read_text()
