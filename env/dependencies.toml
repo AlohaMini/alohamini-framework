@@ -3,6 +3,7 @@
 python = "3.12"
 uv = "0.11.30"
 cooldown_days = 7
+ci_extras = ["online-rl"]
 pc_extras = ["pc", "analysis", "kinematics", "acdit", "hyvla05", "openwam", "gr00t_n17", "xiaomi_robotics1", "lingbot_vla_v2"]
 pins = [
   "torch==2.15.0", "torchvision==0.29.2", "numpy==2.2.6",

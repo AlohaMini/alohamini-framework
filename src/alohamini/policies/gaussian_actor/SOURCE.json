@@ -1,0 +1,10 @@
+{
+  "preset": "sac-applications-state-v1",
+  "papers": ["https://proceedings.mlr.press/v80/haarnoja18b.html", "https://arxiv.org/abs/1812.05905v2"],
+  "reference_implementation": "https://github.com/rail-berkeley/softlearning",
+  "platform_reference": "https://github.com/huggingface/lerobot/tree/c5a8bed13f67c192f84d2b00e8429afd85745e1a/src/lerobot/rl",
+  "reference_recipe": "SAC Algorithms and Applications, Algorithm 1 and Appendix D. Two 256-unit ReLU layers, batch 256, Adam 0.0003, gamma 0.99, tau 0.005, replay capacity 1000000, one gradient step per transition, entropy target minus action dimension.",
+  "inputs": "One native floating-point state vector per step in the environment's declared order and units. No image, language, history or state normalization.",
+  "actions": "One tanh-squashed diagonal Gaussian action per step. Actor, entropy and critics use [-1,1]. Environment adapter maps each coordinate to its declared Box bounds.",
+  "platform_adaptations": "One synchronous actor/learner, configurable random warm-up, native environment rewards with unit scaling, bootstrap through time-limit truncations. No hardware action semantics inferred."
+}

@@ -2,13 +2,14 @@
 
 [English](../post-training.md) | **简体中文**
 
-在 PC 上激活 `alohamini` 环境，准备好已训练的原生策略 checkpoint，并启动机器人 Host。采集期间策略权重固定，每轮训练结束后加载新 checkpoint 再部署。
+激活 `alohamini` 环境。上机采集需准备原生策略 checkpoint 并启动机器人 Host。在线 SAC 可直接在仿真环境中从头训练。
 
 | 目标 | 采集入口 | 下一步 |
 |---|---|---|
 | 用人工纠错改进现有策略 | `alohamini collect dagger` | 合并原始示范与纠错片段，从原 checkpoint 监督微调 |
 | 用成功／失败奖励训练 π0.5 残差策略 | `alohamini collect rlt` | 用 RLT 评分回合离线训练 Actor/Critic |
 | 记录普通策略的完整交互与评分 | `alohamini collect scored` | 生成含执行回执和奖励的 v3 数据集 |
+| 在连续控制环境边交互边训练 | `alohamini train sac` | 从在线回放更新 SAC，再用 `alohamini evaluate sac` 评估 |
 
 ## DAgger 纠错与微调
 
@@ -95,3 +96,15 @@ Space 暂停或继续。加 `--intervention` 可用 H 进行主臂相对接管�
 已评分回合自动导出到 `lerobot_v3/`。每步记录控制来源、请求目标和 Host 回执，`experience.applied_mask` 标明有回执的动作维度。终点观测的前一步用 `next.done` 标记回合结束，`next.terminated` 和 `next.truncated` 区分任务结束和提前截断。追加采集用 `collect scored --resume`，重试导出用 `dataset export DIR --format lerobot-v3 --output DIR/lerobot_v3`。
 
 标准动作训练只读取全部动作维度均有回执的窗口。仅回报手臂目标的 Host 会将底盘和升降标记为未确认。已封存回合可用 `alohamini collect score --output-dir DIR --episode ID --reward 0` 补交评分，成功填 `1`。
+
+## 在线 SAC
+
+单环境同步采样和更新。环境提供状态向量、连续动作边界和每步奖励。训练使用随机策略，评估使用确定性动作。
+
+```bash
+python -m pip install -e '.[online-rl]'
+alohamini train sac --env Pendulum-v1 --steps 30000 --output_dir runs/sac
+alohamini evaluate sac --policy.path runs/sac/checkpoint --episodes 10
+```
+
+回放参数、checkpoint 和续训见 [SAC 使用说明](../../src/alohamini/policies/gaussian_actor/README.md)。

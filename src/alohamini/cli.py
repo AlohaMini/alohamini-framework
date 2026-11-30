@@ -60,6 +60,10 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.apps.collection.cli import main as collect_main
 
         return collect_main(argv[1:])
+    if argv[:2] in (["train", "sac"], ["evaluate", "sac"]):
+        from alohamini.rl.sac.cli import main as sac_main
+
+        return sac_main(argv[2:], evaluate=argv[0] == "evaluate")
     if argv[:2] == ["train", "rlt"]:
         from alohamini.rl.rlt.cli import main as rlt_main
 
@@ -106,7 +110,7 @@ def _main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("collect", help="策略交互采集、人工纠错和回合评分")
     commands.add_parser("env", help="检查或同步当前代码要求的环境依赖")
-    commands.add_parser("train", help="训练策略、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）")
+    commands.add_parser("train", help="训练策略、在线 SAC（sac）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）")
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
     commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")
     commands.add_parser("paths", help="显示工作文件保存路径，不创建目录或移动文件")
@@ -182,7 +186,9 @@ def _main(argv: list[str] | None = None) -> int:
     replayer.add_argument("--fps", "--replay.fps", dest="fps", type=float)
     replayer.add_argument("--speed", "--replay.speed", dest="speed", type=float, default=1.0)
     replayer.add_argument("--verbose-actions", action="store_true")
-    evaluator = commands.add_parser("evaluate", help="运行本地策略并可选录制评估数据")
+    evaluator = commands.add_parser(
+        "evaluate", help="运行本地策略并可选录制评估数据", epilog="仿真 SAC：alohamini evaluate sac --help"
+    )
     from alohamini.apps.policy_cli import add_policy_arguments
 
     add_policy_arguments(evaluator)

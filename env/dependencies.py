@@ -109,9 +109,9 @@ def declared(root, extras, *, architecture="x86_64"):
     return result
 
 
-def pc_input(root):
+def pc_input(root, *, extra_groups=()):
     config = policy(root)
-    deps = declared(root, config["pc_extras"])
+    deps = declared(root, [*config["pc_extras"], *extra_groups])
     pins = {canonicalize_name(r.name): r for r in map(Requirement, config["pins"])}
     lines = []
     for name in sorted(deps.keys() | pins.keys()):
@@ -417,13 +417,12 @@ def main(argv=None):
         if args.output is None:
             parser.error("ci-lock requires --output")
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        compile_lock(
-            root,
-            root / "env/pc-linux-64.in",
-            args.output,
-            cpu=True,
-            constraint=root / "env/pc-linux-64.lock",
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "ci.in"
+            source.write_text(pc_input(root, extra_groups=policy(root).get("ci_extras", [])))
+            compile_lock(
+                root, source, args.output, cpu=True, constraint=root / "env/pc-linux-64.lock"
+            )
     else:
         before = requirements(root / "env/pc-linux-64.lock")
         refresh(root, group=args.group)

@@ -104,6 +104,8 @@ def command_packages(argv):
     if not argv or "--help" in argv or "-h" in argv or argv[0] in {"env", "paths", "inspect"}:
         return set()
     command = argv[0]
+    if argv[:2] in (["train", "sac"], ["evaluate", "sac"]):
+        return {"numpy", "torch", "safetensors"}
     if command == "collect":
         if argv[1:2] == ["score"]:
             return command_packages(["dataset", "export"])

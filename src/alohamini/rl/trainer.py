@@ -39,6 +39,14 @@ class RLTrainer(Generic[Batch]):
         self.data_source = data_source
         self.batch_size = batch_size
 
+    def update_once(self, *, step=None):
+        """Apply one learner update on a fresh batch from the current replay."""
+        metrics = dict(self.algorithm.update(self.data_source.sample(self.batch_size)))
+        if not all(math.isfinite(value) for value in metrics.values()):
+            where = "" if step is None else f" at update {step}"
+            raise ValueError(f"Non-finite RL metric{where}")
+        return metrics
+
     def fit(
         self,
         steps: int,
@@ -66,12 +74,11 @@ class RLTrainer(Generic[Batch]):
                 raise ValueError(f"{name} requires a positive integer and its callback")
 
         for step in range(start_step + 1, steps + 1):
-            batch = self.data_source.sample(self.batch_size)
-            metrics = dict(self.algorithm.update(batch))
+            metrics = self.update_once(step=step)
             if evaluate is not None and (step == steps or (eval_freq and step % eval_freq == 0)):
                 metrics.update(evaluate())
-            if not all(math.isfinite(value) for value in metrics.values()):
-                raise ValueError(f"Non-finite RL metric at update {step}")
+                if not all(math.isfinite(value) for value in metrics.values()):
+                    raise ValueError(f"Non-finite RL metric at update {step}")
             if on_step is not None:
                 on_step(step, metrics)
             if save_checkpoint is not None and (

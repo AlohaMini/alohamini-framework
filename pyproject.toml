@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
+online-rl = ["alohamini-platform[learning]", "gymnasium==1.2.3"]
 navigation = ["numpy>=2,<3", "opencv-python-headless==4.13.0.92", "pyyaml>=6", "pyzmq>=26", "websocket-client>=1.8,<2"]
 simulation = ["numpy>=1.26,<3"]
 simulation-assets = ["numpy>=1.26,<3", "scipy>=1.14,<2"]
@@ -88,6 +89,7 @@ alohamini = "alohamini.cli:main"
 
 [tool.setuptools.package-data]
 "alohamini.monitor" = ["static/*.html", "static/*.css", "static/*.js"]
+"alohamini.policies.gaussian_actor" = ["README.md", "SOURCE.json"]
 "alohamini.policies.rlt" = ["README.md"]
 "alohamini.navigation" = ["config.json"]
 "alohamini.policies.pi0" = ["LICENSE.pi0", "SOURCE.json", "README.md"]

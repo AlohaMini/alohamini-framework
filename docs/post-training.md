@@ -2,13 +2,14 @@
 
 **English** | [简体中文](zh-CN/post-training.md)
 
-Activate the `alohamini` environment on the PC, prepare a trained native policy checkpoint and start the robot Host. Each collection run uses fixed policy weights. Load the new checkpoint after training to start the next round.
+Activate the `alohamini` environment. For robot collection, prepare a native checkpoint and start the Host. Online SAC can start from scratch in simulation.
 
 | Objective | Collection command | Next step |
 |---|---|---|
 | Improve a policy with human corrections | `alohamini collect dagger` | Merge corrections with the original demonstrations and fine-tune from the original checkpoint |
 | Train a residual policy for π0.5 using success or failure rewards | `alohamini collect rlt` | Train the actor and critic offline on scored RLT episodes |
 | Record complete, scored interactions from a native policy | `alohamini collect scored` | Publish a v3 dataset with command receipts and rewards |
+| Learn online in a continuous control environment | `alohamini train sac` | Update SAC from replay and evaluate with `alohamini evaluate sac` |
 
 ## DAgger corrections and fine-tuning
 
@@ -95,3 +96,15 @@ Use Space to pause or resume. Add `--intervention` to enable relative leader tak
 Scored episodes are published under `lerobot_v3/`. Each control step records its source, requested target and Host receipt. `experience.applied_mask` identifies acknowledged action coordinates. On the step preceding the final observation, `next.done` marks the boundary and `next.terminated` or `next.truncated` identifies the reason. Use `collect scored --resume` to append or `dataset export DIR --format lerobot-v3 --output DIR/lerobot_v3` to retry publication.
 
 Each supervised action window requires receipts for every action coordinate used by the standard reader. A Host that reports only arm targets leaves base and lift coordinates unconfirmed. For a sealed episode awaiting a score, run `alohamini collect score --output-dir DIR --episode ID --reward 0` (or `1`).
+
+## Online SAC
+
+One actor collects state-vector transitions with continuous actions and environment rewards. The learner updates after collection. Evaluation uses deterministic actions.
+
+```bash
+python -m pip install -e '.[online-rl]'
+alohamini train sac --env Pendulum-v1 --steps 30000 --output_dir runs/sac
+alohamini evaluate sac --policy.path runs/sac/checkpoint --episodes 10
+```
+
+See the [SAC guide](../src/alohamini/policies/gaussian_actor/README.md) for replay settings, checkpoints and resume.
