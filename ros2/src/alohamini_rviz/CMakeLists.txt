@@ -4,6 +4,13 @@ project(alohamini_rviz)
 find_package(ament_cmake REQUIRED)
 find_package(rviz_default_plugins REQUIRED)
 find_package(pluginlib REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rviz_common REQUIRED)
+
+add_executable(rviz src/rviz.cpp)
+target_compile_features(rviz PRIVATE cxx_std_17)
+ament_target_dependencies(rviz rclcpp rviz_common)
+install(TARGETS rviz RUNTIME DESTINATION lib/${PROJECT_NAME})
 
 add_library(${PROJECT_NAME} SHARED src/image_display.cpp)
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)

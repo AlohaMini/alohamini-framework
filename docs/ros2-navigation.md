@@ -104,7 +104,7 @@ ros2 run alohamini_navigation base_teleop
 
 `w/s`: forward/backward; `a/d`: rotation; `z/x`: lateral motion; Space: stop; `q`: exit. Velocity returns to zero 0.35 s after the last repeated key event; the Bridge separately enforces a 0.5 s `/cmd_vel` timeout. The keyboard does not automatically enable control or depend on leader-arm teleoperation.
 
-SLAM defaults to 5 cm resolution, 8 m maximum range, and loop closure. Its `/scan_slam` input updates after 5 cm translation or 0.05 rad rotation. Collision monitoring uses full-rate `/scan_filtered`. Configuration is in the model's `config/navigation/slam.yaml`; retain `/scan_slam` input and a zero internal translation threshold in custom configurations. Set the RViz fixed frame to `map`.
+SLAM defaults to 5 cm resolution, 8 m maximum range, and loop closure. Its `/scan_slam` input updates after 5 cm translation or 0.05 rad rotation. Collision monitoring uses full-rate `/scan_filtered`. Configuration is in the model's `config/navigation/slam.yaml`; retain `/scan_slam` input, a zero internal translation threshold, and `restamp_tf: true` in custom configurations. Set the RViz fixed frame to `map`.
 
 ## Save, resume, and use maps
 
@@ -144,9 +144,11 @@ ros2 launch alohamini_navigation navigation.launch.py host:=192.168.44.4 \
   map:=/absolute/path/maps/office/REVISION/map.yaml
 ```
 
-Set the initial pose in RViz, then enable the Bridge and send a navigation goal. Do not run `mapping.launch.py`, `navigation.launch.py`, or another full-robot bringup simultaneously.
+Set the initial pose in RViz and confirm the map covers the current base position and goal, then enable the Bridge and send a navigation goal. When a forward-facing 180° lidar scans only from a stationary position, the map boundary may lie ahead of the base. Drive manually to extend the map first; a single static scan is not a navigable map. Do not run `mapping.launch.py`, `navigation.launch.py`, or another full-robot bringup simultaneously.
 
 Navigation velocity commands pass through collision monitoring. The forward 180° scan preset permits only forward automatic translation and disables reverse recovery. Observe the surroundings manually during reverse/lateral keyboard motion. The footprint in `config/navigation/nav2.yaml` covers only the nominal folded base, excluding extended arms. After expanding lidar coverage and verifying the hardware footprint, enable corresponding omnidirectional velocities in custom `nav2_params:=/path/to/nav2.yaml` and configure matching collision-monitor coverage with `collision_params:=/path/to/collision.yaml`.
+
+Forward collision monitoring has slowdown and stop zones measured in `base_link`, not as distances from the lidar. After stopping, `/cmd_vel_safe` repeats zero velocity for only 1 s, then stops publishing. Confirm a stop using wheel velocity, lidar, and `/collision_monitor_state` together; missing new topic messages alone do not establish a fault.
 
 ## ROS recording and dual arms
 
@@ -164,15 +166,15 @@ The PC uses the Conda ROS environment. If the Raspberry Pi already has matching 
 
 ```bash
 cd ~/Alohamini
-python3 deploy/edu/sensors-container build --ros-distro humble
-python3 deploy/edu/sensors-container run --ros-distro humble --domain 5 \
+sudo python3 deploy/edu/sensors-container build --ros-distro humble
+sudo python3 deploy/edu/sensors-container run --ros-distro humble --domain 5 \
   --lidar /dev/serial/by-id/ACTUAL_LIDAR_DEVICE \
   --imu /dev/serial/by-path/ACTUAL_IMU_DEVICE
 ```
 
-If the PC uses Jazzy, replace `humble` with `jazzy` in both commands above. Both machines use Cyclone DDS by default.
+If the PC uses Jazzy, replace `humble` with `jazzy` in both commands above. Both machines use Cyclone DDS by default. These commands use `sudo` for Docker; omit it if your user already has Docker permissions.
 
-The container runs sensors only: it installs no SLAM/Nav2, starts no Host, and maps no motor serial ports. It uses host networking and IPC. The native Host continues in its existing environment, enabling both front cameras and the right wrist by default on EDU; use `--cameras` to select other configured cameras. Preview the container command with `--dry-run`; stop it from another terminal with `python3 deploy/edu/sensors-container stop`.
+The container runs sensors only: it installs no SLAM/Nav2, starts no Host, and maps no motor serial ports. It uses host networking and IPC. The native Host continues in its existing environment, enabling both front cameras and the right wrist by default on EDU; use `--cameras` to select other configured cameras. Preview the container command with `--dry-run`; stop it from another terminal with `sudo python3 deploy/edu/sensors-container stop`.
 
 Build the image on the machine running the USB drivers; PC x86-64 binaries cannot run directly on Raspberry Pi ARM64. Only selected devices are mapped. If reconnection changes a device node, restart the container to refresh mappings. Mount measured installation settings with `--profile /absolute/path/sensors.yaml`.
 
@@ -214,7 +216,7 @@ ros2 run alohamini_navigation edu_session --mode navigation \
   --host 192.168.44.4 --map /absolute/path/maps/office/REVISION/map.yaml
 ```
 
-RViz includes map, scan, coverage, global/local paths, global/local costmaps, TF, robot, and front camera displays. Set the initial pose with **2D Pose Estimate**, check map/scan alignment, press `e`, then send a goal with **Nav2 Goal**. Navigation topics not yet produced during mapping show no data.
+RViz includes map, scan, coverage, global/local paths, global/local costmaps, TF, robot, and front-left camera displays. The `Head Camera` Topic defaults to `/alohamini/cameras/forward_left/image_raw/compressed`; for a single front camera or another camera, select a topic actually published by the Host. Set the initial pose with **2D Pose Estimate**, check map/scan alignment, press `e`, then send a goal with **Nav2 Goal**. Navigation topics not yet produced during mapping show no data.
 
 In navigation mode, Nav2 publishes velocity and directional keyboard input is disabled. Space/`0` disables motion and cancels the navigation goal. Manual driving and save shortcuts apply to mapping mode to avoid competing velocity publishers.
 
@@ -283,19 +285,23 @@ Replay consistently uses `/clock` and never republishes motion commands. Remappi
 Offline integration check:
 
 ```bash
-ROS_DOMAIN_ID=43 ROS_LOCALHOST_ONLY=1 /usr/bin/python3 \
+ROS_DOMAIN_ID=43 ROS_LOCALHOST_ONLY=1 python \
   simulation/navigation/test/stack_check.py \
   --output ~/Alohamini_workspace/logs/edu-navigation-check-NEW_DIRECTORY
 ```
 
 Use `simulation/navigation/test/session_check.py` to check terminal shortcuts and shutdown, providing a new `--output` and the `--navigation-map /path/to/workspace/maps/room/v1/map.yaml` produced by the previous check. Add `--screenshot` with an X display to inspect RViz. Camera frames are labeled offline test images.
 
-Standalone RViz shutdown checks require `xvfb` and `python3-xlib`. They cover SIGINT, SIGTERM, and window close, repeating each three times:
+Run these checks in a terminal that has sourced `ros2/env.bash`, using Python from `alohamini_ros`.
+
+Standalone RViz shutdown checks require an X display and importable `Xlib` in `alohamini_ros`. They cover SIGINT, SIGTERM, and window close, repeating each three times. With a desktop, run directly:
 
 ```bash
-ROS_DOMAIN_ID=52 ROS_LOCALHOST_ONLY=1 xvfb-run -a /usr/bin/python3 \
+ROS_DOMAIN_ID=52 ROS_LOCALHOST_ONLY=1 python \
   simulation/navigation/test/rviz_shutdown_check.py \
   --output ~/Alohamini_workspace/logs/rviz-shutdown-check
 ```
+
+Without a desktop, install system `xvfb` and prefix `python` with `xvfb-run -a`. Add `--bag /path/to/recording/bag` to check shutdown while replaying map, lidar, and camera data. The check replays observation topics only, never motion commands.
 
 Hardware validation must still verify extrinsics, base geometry, stopping distances, fault recovery, and clocks on both machines. Simulation does not replace these measurements.

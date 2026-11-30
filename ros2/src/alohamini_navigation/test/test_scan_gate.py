@@ -8,6 +8,7 @@ def test_initial_scan_is_retried_until_slam_acknowledges_a_map():
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    from nav_msgs.msg import OccupancyGrid
     from sensor_msgs.msg import LaserScan
 
     gate = SimpleNamespace(
@@ -22,10 +23,14 @@ def test_initial_scan_is_retried_until_slam_acknowledges_a_map():
     scan = LaserScan()
     scan.header.stamp.sec = 1
     ScanGate.scan(gate, scan)
+    restored = OccupancyGrid()
+    restored.info.width = restored.info.height = 10
+    ScanGate.map_ready(gate, restored)
     scan.header.stamp.nanosec = 20_000_000
     ScanGate.scan(gate, scan)
     assert gate.publisher.publish.call_count == 2
-    gate.mapping_ready = True
+    restored.header.stamp.sec = 1
+    ScanGate.map_ready(gate, restored)
     scan.header.stamp.nanosec = 40_000_000
     ScanGate.scan(gate, scan)
     assert gate.publisher.publish.call_count == 2

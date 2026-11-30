@@ -15,8 +15,8 @@ def generate_launch_description():
             DeclareLaunchArgument("use_sim_time", default_value="false"),
             DeclareLaunchArgument("rviz_config", default_value=str(config)),
             Node(
-                package="rviz2",
-                executable="rviz2",
+                package="alohamini_rviz",
+                executable="rviz",
                 arguments=["-d", LaunchConfiguration("rviz_config")],
                 parameters=[
                     {

@@ -50,6 +50,9 @@ def ekf_parameters(use_imu, use_sim_time=False):
         frequency=30.0,
         sensor_timeout=0.2,
         two_d_mode=True,
+        # Sensor stamps precede receipt. Predict the filtered state to now so
+        # collision_monitor's current-time TF lookup does not stall callbacks.
+        predict_to_current_time=True,
         transform_time_offset=0.0,
         transform_timeout=0.05,
         print_diagnostics=True,

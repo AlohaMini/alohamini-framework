@@ -43,7 +43,13 @@ class ScanGate(Node):
         )
 
     def map_ready(self, msg):
-        self.mapping_ready = msg.info.width > 0 and msg.info.height > 0
+        # A restored pose graph can publish a map before receiving any live
+        # scan. Its zero stamp is not an acknowledgement of our first scan.
+        self.mapping_ready = (
+            msg.info.width > 0
+            and msg.info.height > 0
+            and (msg.header.stamp.sec > 0 or msg.header.stamp.nanosec > 0)
+        )
 
     def odom(self, msg):
         if msg.child_frame_id != "base_link":

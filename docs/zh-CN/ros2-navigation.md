@@ -104,7 +104,7 @@ ros2 run alohamini_navigation base_teleop
 
 `w/s` 前后、`a/d` 旋转、`z/x` 横移，空格停、`q` 退出。最后一次按键重复后 0.35 s 归零，Bridge 的 `/cmd_vel` 另有 0.5 s 超时。键盘不自动使能控制，也不依赖主臂遥操。
 
-SLAM 默认使用 5 cm 分辨率、8 m 最大范围并启用回环；输入为 `/scan_slam`，底盘移动达到 5 cm 或转动达到 0.05 rad 时更新。碰撞监测使用完整频率的 `/scan_filtered`。配置位于模型的 `config/navigation/slam.yaml`；自定义配置须保留 `/scan_slam` 输入和为零的内部平移门限。RViz 固定坐标系选 `map`。
+SLAM 默认使用 5 cm 分辨率、8 m 最大范围并启用回环；输入为 `/scan_slam`，底盘移动达到 5 cm 或转动达到 0.05 rad 时更新。碰撞监测使用完整频率的 `/scan_filtered`。配置位于模型的 `config/navigation/slam.yaml`；自定义配置须保留 `/scan_slam` 输入、为零的内部平移门限和 `restamp_tf: true`。RViz 固定坐标系选 `map`。
 
 ## 保存、继续建图与使用地图
 
@@ -144,9 +144,11 @@ ros2 launch alohamini_navigation navigation.launch.py host:=192.168.44.4 \
   map:=/绝对路径/maps/office/版本/map.yaml
 ```
 
-在 RViz 设置初始位姿，再启用 Bridge 并发送导航目标。不要同时启动 `mapping.launch.py`、`navigation.launch.py` 或另一个整机 Bringup。
+在 RViz 设置初始位姿，确认地图覆盖当前底盘位置及目标，再启用 Bridge 并发送导航目标。前向 180° 雷达仅原地扫描时，地图边界可能位于底盘前方；须先手动行驶补图，不能直接将单次静态扫描作为可导航地图。不要同时启动 `mapping.launch.py`、`navigation.launch.py` 或另一个整机 Bringup。
 
 导航速度指令经碰撞监测后发送。前方 180° 扫描预设限制自动平移为前进，恢复行为不倒车；键盘反向／横移需人工观察。`config/navigation/nav2.yaml` 的轮廓仅描述名义收拢底盘，不包含伸展双臂。扩大雷达覆盖并核对实机轮廓后，在自定义 `nav2_params:=/路径/nav2.yaml` 中启用相应全向速度，并以 `collision_params:=/路径/collision.yaml` 配置对应的碰撞监测范围。
+
+前方碰撞监测分为减速区与停车区，范围以 `base_link` 为准，不是距雷达的距离。停车后 `/cmd_vel_safe` 只重复发布零速度 1 s，随后停止发布；确认停车须同时检查轮速、雷达和 `/collision_monitor_state`，不能仅凭话题没有新消息判断故障。
 
 ## ROS 数据录制与双臂
 
@@ -164,15 +166,15 @@ PC 使用 Conda ROS 环境。树莓派已有匹配的 ROS 时可直接构建传�
 
 ```bash
 cd ~/Alohamini
-python3 deploy/edu/sensors-container build --ros-distro humble
-python3 deploy/edu/sensors-container run --ros-distro humble --domain 5 \
+sudo python3 deploy/edu/sensors-container build --ros-distro humble
+sudo python3 deploy/edu/sensors-container run --ros-distro humble --domain 5 \
   --lidar /dev/serial/by-id/实际雷达设备 \
   --imu /dev/serial/by-path/实际IMU设备
 ```
 
-PC 使用 Jazzy 时，将上述两个命令的 `humble` 改为 `jazzy`。两端默认使用 Cyclone DDS。
+PC 使用 Jazzy 时，将上述两个命令的 `humble` 改为 `jazzy`。两端默认使用 Cyclone DDS。上述命令使用 `sudo` 访问 Docker；当前用户已有 Docker 权限时可省略。
 
-容器只运行传感器，不安装 SLAM／Nav2，不启动 Host，也不映射电机串口；使用 host 网络和 IPC。原生 Host 继续在现有环境中运行，EDU 默认开启双前视与右腕，也可用 `--cameras` 选择其他已配置的相机。`--dry-run` 查看容器命令；另一个终端用 `python3 deploy/edu/sensors-container stop` 停止。
+容器只运行传感器，不安装 SLAM／Nav2，不启动 Host，也不映射电机串口；使用 host 网络和 IPC。原生 Host 继续在现有环境中运行，EDU 默认开启双前视与右腕，也可用 `--cameras` 选择其他已配置的相机。`--dry-run` 查看容器命令；另一个终端用 `sudo python3 deploy/edu/sensors-container stop` 停止。
 
 镜像在运行 USB 驱动的机器上构建，PC 的 x86-64 程序不能直接作为树莓派 ARM64 程序使用。容器只映射选定设备，拔插后若设备节点改变，须重启容器刷新映射。实际安装配置用 `--profile /绝对路径/sensors.yaml` 挂载。
 
@@ -214,7 +216,7 @@ ros2 run alohamini_navigation edu_session --mode navigation \
   --host 192.168.44.4 --map /绝对路径/maps/office/版本/map.yaml
 ```
 
-RViz 预置地图、扫描、覆盖范围、全局／局部路径、全局／局部代价地图、TF、机器人和前置相机。用 **2D Pose Estimate** 设置初始位姿，检查地图与扫描重合后按 `e`，再用 **Nav2 Goal** 发送目标。建图期间尚未产生的导航话题不会显示数据。
+RViz 预置地图、扫描、覆盖范围、全局／局部路径、全局／局部代价地图、TF、机器人和左前视相机。`Head Camera` 的 Topic 默认选择 `/alohamini/cameras/forward_left/image_raw/compressed`；使用单前视或其他相机时改选 Host 实际发布的话题。用 **2D Pose Estimate** 设置初始位姿，检查地图与扫描重合后按 `e`，再用 **Nav2 Goal** 发送目标。建图期间尚未产生的导航话题不会显示数据。
 
 导航模式由 Nav2 发布速度，不接受键盘方向键；空格／`0` 会禁用运动并取消导航目标。手动驾驶与保存快捷键用于建图模式，避免两个速度发布者互相覆盖。
 
@@ -283,19 +285,23 @@ ros2 run alohamini_navigation map_session stop --runtime-mode replay
 离线集成检查：
 
 ```bash
-ROS_DOMAIN_ID=43 ROS_LOCALHOST_ONLY=1 /usr/bin/python3 \
+ROS_DOMAIN_ID=43 ROS_LOCALHOST_ONLY=1 python \
   simulation/navigation/test/stack_check.py \
   --output ~/Alohamini_workspace/logs/edu-navigation-check-新目录
 ```
 
 终端快捷键与退出检查使用 `simulation/navigation/test/session_check.py`，指定新的 `--output` 和上一检查生成的 `--navigation-map /路径/workspace/maps/room/v1/map.yaml`；有 X 显示环境时增加 `--screenshot` 检查 RViz。相机画面为带标识的离线测试图。
 
-RViz 独立退出检查需要 `xvfb`、`python3-xlib`，覆盖 SIGINT、SIGTERM 和窗口关闭，每种重复三次：
+上述检查均在已加载 `ros2/env.bash` 的终端中运行，使用 `alohamini_ros` 环境的 Python。
+
+RViz 独立退出检查需要 X 显示环境，且 `alohamini_ros` 环境中可以导入 `Xlib`，覆盖 SIGINT、SIGTERM 和窗口关闭，每种重复三次。有桌面时直接执行：
 
 ```bash
-ROS_DOMAIN_ID=52 ROS_LOCALHOST_ONLY=1 xvfb-run -a /usr/bin/python3 \
+ROS_DOMAIN_ID=52 ROS_LOCALHOST_ONLY=1 python \
   simulation/navigation/test/rviz_shutdown_check.py \
   --output ~/Alohamini_workspace/logs/rviz-shutdown-check
 ```
+
+无桌面时安装系统 `xvfb` 并在 `python` 前加 `xvfb-run -a`。可追加 `--bag /路径/记录/bag`，在回放地图、雷达和相机时检查退出；检查仅回放观测话题，不回放运动指令。
 
 实机验收仍须核对外参、底盘几何、停止距离、异常恢复和双机时钟；仿真结果不替代这些测量。

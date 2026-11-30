@@ -46,7 +46,7 @@ def main():
     )
     initial = node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 1)
     camera = node.create_publisher(
-        CompressedImage, "/alohamini/cameras/forward/image_raw/compressed", 1
+        CompressedImage, "/alohamini/cameras/forward_left/image_raw/compressed", 1
     )
     picture = Image.new("RGB", (480, 270), (30, 65, 100))
     draw = ImageDraw.Draw(picture)

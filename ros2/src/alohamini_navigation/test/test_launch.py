@@ -100,7 +100,7 @@ def test_camera_and_navigation_rviz_are_composed_without_another_bridge():
     packages = [p for p, _, _ in nodes]
     assert packages.count("alohamini_bridge") == 1
     assert packages.count("alohamini_camera") == 1
-    assert packages.count("rviz2") == 1
+    assert packages.count("alohamini_rviz") == 1
     camera = next(params for package, _, params in nodes if package == "alohamini_camera")
     assert camera["timestamp_mode"] == "host_wall" and not camera["publish_raw"]
 

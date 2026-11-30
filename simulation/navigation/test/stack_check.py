@@ -17,7 +17,9 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.action import ActionClient
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.time import Time
 from std_srvs.srv import SetBool
+from tf2_ros import Buffer, TransformListener
 
 
 def main():
@@ -87,6 +89,15 @@ def main():
             ["ros2", "launch", "alohamini_nav_sim", "simulation.launch.py"], "mapping.log"
         )
         assert spin(lambda: bool(maps) and bool(poses), 40), "mapping produced no map/pose"
+        # A late subscriber must resolve the whole TF chain even when scan_gate
+        # has suppressed stationary scans since the first map was created.
+        spin(lambda: False, 1.0)
+        tf_buffer = Buffer()
+        tf_listener = TransformListener(tf_buffer, node)
+        assert spin(
+            lambda: tf_buffer.can_transform("map", "base_link", Time()), 4
+        ), "Stationary mapping TF is unavailable to a new subscriber"
+        tf_listener.unregister()
         assert service(
             SetBool, "/alohamini_nav_sim/command_enable", SetBool.Request(data=True)
         ).success

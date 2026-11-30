@@ -131,9 +131,11 @@ controller_server:
       vx_samples: 8
       vy_samples: 1
       vtheta_samples: 10
-      sim_time: 1.2
-      linear_granularity: 0.05
-      angular_granularity: 0.025
+      # At 0.03 m/s, 1.2 s stays within one 5 cm costmap cell and can
+      # leave forward candidates indistinguishable from standing still.
+      sim_time: 4.0
+      linear_granularity: 0.01
+      angular_granularity: 0.01
       transform_tolerance: 0.2
       xy_goal_tolerance: 0.15
       trans_stopped_velocity: 0.02
