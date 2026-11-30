@@ -182,7 +182,7 @@ Architecture options depend on the policy. Unsupported options raise an error. S
 | `--scheduler.start_step`, `--scheduler.before_start` | Stage start step and per-group learning-rate multipliers before that step. |
 | `--ema.enable`, `--ema.use_for_eval`, `--ema.update_after_step` | Enable weight averaging, use averaged weights for evaluation, and delay updates. |
 | `--ema.decay`, `--ema.schedule`, `--ema.inv_gamma`, `--ema.power`, `--ema.min_decay`, `--ema.max_decay` | Fixed EMA decay or the decay schedule, shape, and bounds. |
-| `--mixed_precision`, `--trainable_dtype`, `--tf32` | Mixed-precision computation, trainable parameter storage, and TF32 for CUDA FP32 operations. |
+| `--policy.dtype`, `--mixed_precision`, `--trainable_dtype`, `--tf32` | Model weight dtype, mixed-precision computation, trainable parameter storage, and TF32 for CUDA FP32 operations. |
 | `--num_processes`, `--distributed_backend`, `--dataset_preparation_timeout_s` | Local process count, DDP or FSDP2 backend, and dataset preparation timeout in seconds. |
 | `--eval_steps`, `--eval_batch_size`, `--eval_log_freq` | Optimizer updates between validations, validation batch size, and validation logging interval. |
 | `--eval_num_workers`, `--eval_prefetch_factor`, `--eval_persistent_workers` | Validation loader workers, prefetched batches, and persistent workers. |
@@ -362,13 +362,16 @@ Policies declare group names. Unlisted groups default to multiplier 1; unknown n
 
 ### Numeric precision
 
-Defaults follow policy presets. Three independent settings control computation, parameter storage, and FP32 acceleration:
+Omitted settings use the policy defaults.
 
 | Setting | Argument | Default |
 | --- | --- | --- |
+| Model weight dtype | `--policy.dtype=float32\|bfloat16` (FastWAM also accepts `float16`) | Policy default; available for policies with configurable weights |
 | Automatic mixed-precision computation | `--mixed_precision=none\|bfloat16\|float16` | Policy preset, or `none` if unspecified |
 | Trainable parameter storage and updates | `--trainable_dtype=preserve\|float32` | Policy preset, or `preserve` if unspecified |
 | Allow TF32 for FP32 matrix multiplication and convolution | `--tf32=true\|false` | `true` |
+
+Each policy applies the weight dtype to its configurable modules. For GR00T N1.7 it controls the vision-language backbone.
 
 Common combinations to append to training commands:
 
@@ -386,7 +389,7 @@ TF32 changes only FP32 computation, not parameter storage, and can be used along
 With `--cudnn_deterministic=true`, TF32 defaults to disabled; explicit `--tf32` takes precedence.
 
 Settings are saved with checkpoints and reused for inference.
-Starting new fine-tuning with `--policy.path` inherits only `trainable_dtype` by default; mixed precision and TF32 follow the new configuration or policy defaults.
+Starting new fine-tuning with `--policy.path` inherits the saved model weight dtype and `trainable_dtype` by default; mixed precision and TF32 follow the new configuration or policy defaults.
 Explicit arguments take precedence; `--resume=true` requires the original settings.
 
 ### Multiple GPUs and gradient accumulation

@@ -60,8 +60,6 @@ class OpenWAMConfig(PolicyConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("OpenWAM dtype must be float32 or bfloat16")
         if not self.assets_path or self.robot_state_feature is None or not self.image_features:
             raise ValueError("OpenWAM requires local assets, state and cameras")
         if self.action_representation not in ("recorded", "alpha80"):

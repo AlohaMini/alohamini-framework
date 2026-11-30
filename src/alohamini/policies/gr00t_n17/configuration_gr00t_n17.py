@@ -7,6 +7,8 @@ from alohamini.policies.configuration import PolicyConfig
 
 @dataclass
 class GR00TN17Config(PolicyConfig):
+    model_dtype_field = "backbone_dtype"
+
     assets_path: str = ""
     backbone_config: dict = field(default_factory=dict)
     network: dict = field(default_factory=dict)
@@ -54,8 +56,6 @@ class GR00TN17Config(PolicyConfig):
                 raise ValueError(f"{key} must be a positive integer")
         if self.n_action_steps > self.chunk_size or not 0 < self.crop_fraction <= 1:
             raise ValueError("Invalid execution horizon or crop_fraction")
-        if self.backbone_dtype not in ("float32", "bfloat16"):
-            raise ValueError("backbone_dtype must be float32 or bfloat16")
         count = self.network.get("max_num_embodiments", 32)
         if type(self.embodiment_id) is not int or not 0 <= self.embodiment_id < count:
             raise ValueError("embodiment_id is outside the checkpoint's projector bank")

@@ -22,6 +22,8 @@ class PI0Config(PI05Config):
 
 @dataclass
 class PI0TrainingConfig(PolicyConfig):
+    model_dtype_field = "network.dtype"
+
     network: dict = field(default_factory=dict)
     tokenizer_path: str = ""
     camera_order: tuple | None = None

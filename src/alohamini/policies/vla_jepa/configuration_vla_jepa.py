@@ -75,8 +75,6 @@ class VLAJEPAConfig(PolicyConfig):
         super().__post_init__()
         if not self.assets_path or not self.qwen_config:
             raise ValueError("VLA-JEPA requires local Qwen assets and saved qwen_config")
-        if self.dtype not in ("bfloat16", "float32"):
-            raise ValueError("VLA-JEPA dtype must be bfloat16 or float32")
         if self.base_weights_mode not in ("backbones", "policy"):
             raise ValueError("VLA-JEPA base_weights_mode must be backbones or policy")
         if self.world_model_context not in ("causal", "shared"):

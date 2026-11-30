@@ -54,8 +54,6 @@ class EO1Config(PolicyConfig):
         super().__post_init__()
         if not self.vlm_config or not self.assets_path:
             raise ValueError("EO-1 requires local Qwen configuration and processor assets")
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("EO-1 dtype must be float32 or bfloat16")
         if (
             self.robot_state_feature is None
             or self.robot_state_feature.shape[0] > self.max_state_dim

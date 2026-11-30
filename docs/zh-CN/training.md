@@ -182,7 +182,7 @@ TCP 数据须保留关节观测，即使模型使用 `--state=none`。TCP 推理
 | `--scheduler.start_step`, `--scheduler.before_start` | 分阶段调度的起始步与开始前各参数组的学习率倍率。 |
 | `--ema.enable`, `--ema.use_for_eval`, `--ema.update_after_step` | 启用参数滑动平均、验证时使用平均权重、开始更新的步数。 |
 | `--ema.decay`, `--ema.schedule`, `--ema.inv_gamma`, `--ema.power`, `--ema.min_decay`, `--ema.max_decay` | 固定衰减率，或设置衰减曲线及其形状和范围。 |
-| `--mixed_precision`, `--trainable_dtype`, `--tf32` | 混合精度计算、可训练参数存储精度、CUDA FP32 运算的 TF32 开关。 |
+| `--policy.dtype`, `--mixed_precision`, `--trainable_dtype`, `--tf32` | 建模权重精度、混合精度计算、可训练参数存储精度、CUDA FP32 运算的 TF32 开关。 |
 | `--num_processes`, `--distributed_backend`, `--dataset_preparation_timeout_s` | 本机训练进程数、DDP 或 FSDP2 后端、等待数据准备的秒数。 |
 | `--eval_steps`, `--eval_batch_size`, `--eval_log_freq` | 每隔多少更新步验证、验证批大小、验证日志间隔。 |
 | `--eval_num_workers`, `--eval_prefetch_factor`, `--eval_persistent_workers` | 验证加载的 worker 数、预取批数和跨轮复用。 |
@@ -362,13 +362,16 @@ Diffusion／FastWAM 使用 `diffusers_cosine`；
 
 ### 数值精度
 
-不指定时沿用策略预设；三项设置分别控制计算、参数存储和 FP32 加速：
+不指定时沿用策略默认值。
 
 | 设置 | 参数 | 默认 |
 | --- | --- | --- |
+| 建模权重精度 | `--policy.dtype=float32\|bfloat16`（FastWAM 也支持 `float16`） | 策略默认值，适用于支持切换权重精度的策略 |
 | 自动混合精度计算 | `--mixed_precision=none\|bfloat16\|float16` | 策略预设，未配置时为 `none` |
 | 可训练参数的存储与更新 | `--trainable_dtype=preserve\|float32` | 策略预设，未配置时为 `preserve` |
 | 允许 FP32 矩阵乘法、卷积使用 TF32 | `--tf32=true\|false` | `true` |
+
+建模权重精度作用于策略支持切换的模块。例如，GR00T N1.7 将它用于视觉语言骨干网络。
 
 常用组合，追加到训练命令：
 
@@ -386,7 +389,7 @@ TF32 不改变参数存储类型，只影响 FP32 运算，可与 BF16/FP16 混�
 `--cudnn_deterministic=true` 时 TF32 默认关闭；显式 `--tf32` 优先。
 
 设置随 checkpoint 保存，推理沿用已保存的设置。
-`--policy.path` 开始新微调时，只默认继承 `trainable_dtype`；混合精度、TF32 使用本次配置或策略默认值。
+`--policy.path` 开始新微调时，默认继承已保存的建模权重精度和 `trainable_dtype`；混合精度、TF32 使用本次配置或策略默认值。
 显式参数优先；`--resume=true` 续训须保持原设置。
 
 ### 多卡与梯度累积

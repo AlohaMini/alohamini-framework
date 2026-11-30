@@ -22,6 +22,8 @@ from .processor_pi05 import ARM_DELTA_DIMS, PI05Processor, fit_statistics, valid
 
 @dataclass
 class PI05TrainingConfig(PolicyConfig):
+    model_dtype_field = "network.dtype"
+
     network: dict = field(default_factory=dict)
     camera_order: tuple[str, ...] | None = None
     tokenizer_path: str = ""

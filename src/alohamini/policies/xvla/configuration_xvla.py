@@ -68,8 +68,6 @@ class XVLAConfig(PolicyConfig):
                 raise ValueError(f"X-VLA {key} must be a positive integer")
         if not math.isfinite(self.learning_coef) or self.learning_coef <= 0:
             raise ValueError("X-VLA learning_coef must be finite and positive")
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("X-VLA dtype must be float32 or bfloat16")
         if not self.florence_config or not self.assets_path:
             raise ValueError("X-VLA requires local Florence configuration, tokenizer and processor")
         if self.action_mode != "auto":

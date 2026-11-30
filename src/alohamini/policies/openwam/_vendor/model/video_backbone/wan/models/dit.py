@@ -8,6 +8,7 @@ from einops import rearrange
 
 from alohamini.policies.openwam._vendor.model.video_backbone.wan.camera_controller import SimpleAdapter
 from alohamini.policies.openwam._vendor.model.video_backbone.wan.shared.core.gradient import gradient_checkpoint_forward
+from alohamini.policies.wan_patch_embedding import WanPatchEmbedding
 
 try:
     import flash_attn_interface
@@ -313,25 +314,6 @@ class Head(nn.Module):
             shift, scale = (self.modulation.to(dtype=t_mod.dtype, device=t_mod.device) + t_mod).chunk(2, dim=1)
             x = self.head(self.norm(x) * (1 + scale) + shift)
         return x
-
-
-class WanPatchEmbedding(nn.Conv3d):
-    """Project non-overlapping video patches using the checkpoint's Conv3d weights."""
-
-    def __init__(self, in_channels, out_channels, patch_size):
-        super().__init__(in_channels, out_channels, kernel_size=patch_size, stride=patch_size)
-
-    def forward(self, x):
-        if x.device.type != "cpu" or (
-            x.dtype != torch.bfloat16 and not torch.is_autocast_enabled("cpu")
-        ):
-            return super().forward(x)
-        # oneDNN BF16 Conv3d can corrupt small patch grids on Xeon. The equivalent
-        # per-patch linear projection preserves weight layout, autocast and gradients.
-        pt, ph, pw = self.kernel_size
-        patches = x.unfold(2, pt, pt).unfold(3, ph, ph).unfold(4, pw, pw)
-        patches = patches.permute(0, 2, 3, 4, 1, 5, 6, 7).flatten(4)
-        return F.linear(patches, self.weight.flatten(1), self.bias).movedim(-1, 1)
 
 
 class WanModel(torch.nn.Module):

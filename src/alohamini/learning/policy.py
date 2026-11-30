@@ -24,13 +24,16 @@ from alohamini.learning.precision import (
     validate_trainable_dtype,
 )
 from alohamini.learning.processor import image_tensor, scale_action
+from alohamini.policies.configuration import model_dtype_options
 from alohamini.policies.registry import algorithm
 
 
 def make_policy(kind, options, stats=None, *, trainable_dtype="preserve"):
     """Instantiate the configured policy model."""
     validate_trainable_dtype(trainable_dtype)
-    return apply_trainable_dtype(algorithm(kind).build(options, stats), trainable_dtype)
+    component = algorithm(kind)
+    options = model_dtype_options(component.config_class, options)
+    return apply_trainable_dtype(component.build(options, stats), trainable_dtype)
 
 
 def make_processor(model, stats, device, *, data_fields=None):

@@ -3,7 +3,7 @@
 import math
 from dataclasses import fields
 
-from alohamini.policies.registry import algorithm
+from alohamini.policies.registry import algorithm, native_model_options
 
 MODEL_PARAMETERS = {
     "chunk_size": "chunk_size",
@@ -45,6 +45,8 @@ def _chunk_length(component, options, future):
 
 def resolve_common_parameters(cfg, kind, *, base_model=None, cli_keys=()):
     """Resolve explicit overrides before applying presets or inheriting native model weights."""
+    if "model" in cfg:
+        cfg["model"] = native_model_options(kind, cfg["model"], cli_keys=cli_keys)
     names = [key for key in (*MODEL_PARAMETERS, "lr", "lr_backbone") if key in cfg]
     if not names:
         return cfg

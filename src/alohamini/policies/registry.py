@@ -45,3 +45,12 @@ def algorithm(name):
     except KeyError as exc:
         raise ValueError(f"Unknown policy: {name}") from exc
     return getattr(import_module(module), cls)()
+
+
+def native_model_options(kind, options, *, cli_keys=()):
+    """Resolve a public model dtype while preserving native and legacy configs."""
+    if "dtype" not in options:
+        return options
+    from alohamini.policies.configuration import model_dtype_options
+
+    return model_dtype_options(algorithm(kind).config_class, options, cli_keys=cli_keys)

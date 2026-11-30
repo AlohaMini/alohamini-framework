@@ -122,8 +122,6 @@ class LingBotConfig(PolicyConfig):
             raise ValueError("Use the saved named layout for LingBot relative-action coordinates")
         if not 1 <= self.n_action_steps <= self.chunk_size:
             raise ValueError("Require 1 <= n_action_steps <= chunk_size")
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("dtype must be float32 or bfloat16")
         if self.rtc_config is not None:
             raise ValueError("RTC guidance is not yet part of the platform LingBot executor")
         if self.attention_implementation not in ("sdpa", "eager"):

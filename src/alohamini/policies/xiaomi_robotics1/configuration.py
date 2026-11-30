@@ -46,7 +46,5 @@ class XiaomiConfig(PolicyConfig):
             raise ValueError(
                 "Xiaomi requires local Qwen assets, model config and calibrated kinematic fields"
             )
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("dtype must be float32 or bfloat16")
         if len(self.image_features) != 3:
             raise ValueError("Xiaomi requires ordered ego, left wrist and right wrist cameras")

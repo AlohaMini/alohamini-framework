@@ -32,6 +32,8 @@ from alohamini.learning.checkpoint import rebind_checkpoint_assets
 from alohamini.learning.ema import EMAConfig
 from alohamini.learning.policy import save_checkpoint
 from alohamini.learning.train_config import resolve_dataset_options
+from alohamini.policies.configuration import model_dtype_options
+from alohamini.policies.registry import native_model_options
 
 logger = logging.getLogger(__name__)
 
@@ -290,8 +292,11 @@ def save_training_checkpoint(
         training={**training, "weights": "online"} if ema is not None else training,
         model_state=model_state,
     )
+    saved_config = dict(cfg)
+    if "model" in cfg:
+        saved_config["model"] = model_dtype_options(type(model.config), cfg["model"], public=True)
     (stage / "pretrained_model/train_config.json").write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        json.dumps(saved_config, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     )
     if ema is not None:
         from contextlib import nullcontext
@@ -359,6 +364,9 @@ def load_training_checkpoint(path, cfg, samples, validation):
         raise ValueError("Checkpoint has no resumable training state")
     saved = json.loads((path / "pretrained_model/train_config.json").read_text())
     manifest = json.loads((path / "pretrained_model/policy.json").read_text())
+    kind = manifest.get("kind", saved.get("policy"))
+    if "config" in manifest:
+        manifest["config"] = native_model_options(kind, manifest["config"])
     if any(boundary["frame_index"] != 0 for boundary in manifest.get("sample_boundaries", [])):
         raise ValueError(
             "Checkpoint used within-episode sample boundaries; start a new run "
@@ -426,6 +434,8 @@ def load_training_checkpoint(path, cfg, samples, validation):
             return None
         if key == "output_dir" and value is not None:
             return str(Path(value).expanduser().resolve())
+        if key == "model" and value is not None:
+            return native_model_options(kind, value)
         if key == "trainable_dtype":
             return config.get(key, "preserve")
         if key == "tf32":

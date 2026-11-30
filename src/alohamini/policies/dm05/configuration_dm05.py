@@ -42,8 +42,6 @@ class DM05Config(PolicyConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("DM05 dtype must be float32 or bfloat16")
         if self.normalization_recipe not in ("recorded", "opendm"):
             raise ValueError("DM05 normalization_recipe must be recorded or opendm")
         if not self.assets_path or not self.core_config:

@@ -11,6 +11,7 @@ from alohamini.learning.checkpoint import resolve_pretrained
 from alohamini.learning.ema import EMAConfig, validate_ema_setup
 from alohamini.learning.loading import resolve_data_pipeline
 from alohamini.learning.precision import TRAINABLE_DTYPES, resolve_tf32, validate_trainable_dtype
+from alohamini.policies.configuration import ALL_MODEL_DTYPES
 from alohamini.policies.registry import ALGORITHMS, algorithm
 
 
@@ -232,10 +233,17 @@ def parse_training_args(argv=None):
         action="store_false",
         help="Run in the current process and display training output directly",
     )
+    parser.add_argument(
+        "--policy.dtype", choices=ALL_MODEL_DTYPES, default=argparse.SUPPRESS,
+        help="Model weight dtype (supported values and default depend on the policy)",
+    )
     model_fields = {f.name for name in ALGORITHMS for f in fields(algorithm(name).config_class)} - {
         "input_features",
         "output_features",
         "normalization_mapping",
+        "dtype",
+        "torch_dtype",
+        "backbone_dtype",
         "device",
     }
     for name in sorted(model_fields):

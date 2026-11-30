@@ -42,8 +42,6 @@ class WallOSS05Config(PolicyConfig):
         super().__post_init__()
         if not self.core_config or not self.assets_path:
             raise ValueError("WALL requires local processor assets and saved core_config")
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("WALL dtype must be float32 or bfloat16")
         for name in (
             "chunk_size",
             "n_action_steps",

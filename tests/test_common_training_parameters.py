@@ -155,3 +155,41 @@ def test_absolute_backbone_lr_preserves_native_group_options(kind, tmp_path, rec
     vision.requires_grad_(False)
     with pytest.raises(ValueError, match="no trainable visual"):
         groups(0.001, 0.00001)
+
+
+@pytest.mark.parametrize(
+    ("kind", "native_path"),
+    [
+        ("openwam", "dtype"),
+        ("fastwam", "torch_dtype"),
+        ("pi0", "network.dtype"),
+        ("pi05", "network.dtype"),
+        ("fineart_vla", "network.dtype"),
+        ("gr00t_n17", "backbone_dtype"),
+    ],
+)
+def test_public_model_dtype_uses_native_setting(kind, native_path):
+    cfg = parse(f"--policy.type={kind}", "--policy.dtype=float32", "--image_size=[224,224]")
+    value = cfg["model"]
+    for field in native_path.split("."):
+        value = value[field]
+    assert value == "float32"
+
+
+def test_public_model_dtype_validation_and_overrides(tmp_path):
+    cfg = parse("--policy.type=fastwam", "--policy.dtype=float16")
+    assert cfg["model"]["torch_dtype"] == "float16"
+    with pytest.raises(ValueError, match="policy.dtype"):
+        parse("--policy.type=openwam", "--policy.dtype=float16")
+    with pytest.raises(ValueError, match="does not support"):
+        parse("--policy.type=act", "--policy.dtype=bfloat16")
+    with pytest.raises(SystemExit):
+        parse("--policy.type=fastwam", "--policy.torch_dtype=float32")
+    path = tmp_path / "args.json"
+    path.write_text(json.dumps({"policy": "pi05", "model": {"network": {"dtype": "bfloat16"}}}))
+    cfg = parse(f"--config={path}", "--policy.dtype=float32")
+    assert cfg["model"]["network"]["dtype"] == "float32"
+    with pytest.raises(ValueError, match="Conflicting"):
+        parse(
+            "--policy.type=pi05", "--policy.dtype=float32", '--policy.network={"dtype":"bfloat16"}'
+        )

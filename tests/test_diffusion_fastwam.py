@@ -12,6 +12,7 @@ import pytest
 import torch
 from test_native_learning import recording as recording
 
+from alohamini.learning.checkpoint import resolve_pretrained
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.learning.processor import Processor
@@ -377,7 +378,23 @@ def test_fastwam_real_core_loss_sampling_and_checkpoint(
         setattr(model.config, key, str(tmp_path))
     target = tmp_path / "checkpoint"
     save_checkpoint(target, model, stats, data, training={})
+    manifest = json.loads((target / "policy.json").read_text())
+    assert manifest["config"]["dtype"] == precision and "torch_dtype" not in manifest["config"]
+    public_config = json.loads((target / "config.json").read_text())
+    assert public_config["dtype"] == precision
+    if precision == "float32":
+        # Historical layout-2 checkpoints used the native field in both metadata files.
+        manifest["config"]["torch_dtype"] = manifest["config"].pop("dtype")
+        public_config["torch_dtype"] = public_config.pop("dtype")
+        (target / "policy.json").write_text(json.dumps(manifest))
+        (target / "config.json").write_text(json.dumps(public_config))
     loaded = NativePolicy(target)
+    assert loaded.model.model.action_expert.head.weight.dtype == getattr(torch, precision)
+    settings = {"pretrained_path": str(target)}
+    assert resolve_pretrained(settings)["model"]["torch_dtype"] == precision
+    override = "bfloat16" if precision == "float32" else "float32"
+    settings["model"] = {"dtype": override}
+    assert resolve_pretrained(settings)["model"]["torch_dtype"] == override
     check_named_action(loaded, data)
     torch.testing.assert_close(loaded.model.predict_action_chunk(batch), predicted)
     current = dict(batch)
@@ -489,6 +506,13 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
 
     run({**cfg, "output_dir": str(tmp_path / "full")}, "full")
     run({**cfg, "output_dir": str(tmp_path / "resumed")}, "interrupted", stop=True)
+    if kind == "fastwam":
+        # Resume an old run whose saved training arguments use the native field.
+        resume_path = tmp_path / "resumed/checkpoint/train_config.json"
+        saved = json.loads(resume_path.read_text())
+        assert "torch_dtype" not in saved["model"]
+        saved["model"]["torch_dtype"] = saved["model"].pop("dtype")
+        resume_path.write_text(json.dumps(saved))
     resumed_cfg, _ = parse_training_args(
         [
             "--config_path",

@@ -8,6 +8,8 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
+from alohamini.policies.registry import native_model_options
+
 
 def _asset_fields(component):
     """Resource names belong to the registered adapter, not the checkpoint engine."""
@@ -93,6 +95,7 @@ def read_checkpoint(path):
         for filename, expected in checkpoint_sidecars(manifest).items():
             if json.loads((path / filename).read_text()) != expected:
                 raise ValueError(f"Checkpoint {filename} disagrees with policy.json")
+    manifest["config"] = native_model_options(manifest["kind"], manifest["config"])
     return path, manifest
 
 
@@ -119,15 +122,20 @@ def checkpoint_sidecars(manifest):
 
 
 def write_checkpoint_metadata(path, manifest):
+    from alohamini.policies.configuration import model_dtype_options
     from alohamini.policies.registry import algorithm
 
+    component = algorithm(manifest["kind"])
+    manifest["config"] = model_dtype_options(
+        getattr(component, "config_class", None), manifest["config"], public=True
+    )
     manifest["layout_version"] = 2
     manifest["assets"] = {
         key: {
             "path": manifest["config"][key],
             "storage": "external" if Path(manifest["config"][key]).is_absolute() else "bundled",
         }
-        for key in _asset_fields(algorithm(manifest["kind"]))
+        for key in _asset_fields(component)
         if manifest["config"].get(key)
     }
     for filename, content in {"policy.json": manifest, **checkpoint_sidecars(manifest)}.items():

@@ -68,8 +68,6 @@ class LongWAMConfig(PolicyConfig):
             raise ValueError("imagine_sigma must be in [0,1]; COD requires zero")
         if min(self.num_inference_steps, self.imagine_steps, self.flow_shift) <= 0:
             raise ValueError("Sampling steps and flow shift must be positive")
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("Long-WAM dtype must be float32 or bfloat16")
         if not self.camera_keys or list(self.image_features) != list(self.camera_keys):
             raise ValueError("Long-WAM cameras must match their explicit checkpoint order")
         if any(n <= 0 or n % 16 for n in self.camera_size):
