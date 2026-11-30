@@ -7,6 +7,28 @@ import torch
 TRAINABLE_DTYPES = ("preserve", "float32")
 
 
+def resolve_fsdp_gather_config(cfg, *, saved=False):
+    """Resolve the FSDP gather mode for new runs and restore historical checkpoint semantics."""
+    adaptations = (cfg.get("paper_preset") or {}).get("adaptations", {})
+    legacy_suffix = (
+        "; FSDP2 gathers at requested compute precision with FP32 gradient reduction"
+        " and original-dtype optimizer shards"
+    )
+    note = adaptations.get("execution") if isinstance(adaptations, dict) else None
+    if isinstance(note, str) and note.endswith(legacy_suffix):
+        adaptations["execution"] = note.removesuffix(legacy_suffix)
+        if cfg.get("distributed_backend") == "fsdp2":
+            cfg.setdefault("fsdp_gather_dtype", "compute")
+    # Checkpoints predating the explicit mode gathered at storage dtype.
+    if cfg.get("distributed_backend") == "fsdp2":
+        cfg.setdefault("fsdp_gather_dtype", "preserve" if saved or cfg.get("resume") else "compute")
+    mode = cfg.get("fsdp_gather_dtype", "preserve")
+    if mode not in ("compute", "preserve"):
+        raise ValueError("fsdp_gather_dtype must be preserve or compute")
+    if mode == "compute" and cfg.get("distributed_backend") != "fsdp2":
+        raise ValueError("fsdp_gather_dtype=compute requires distributed_backend=fsdp2")
+
+
 def resolve_tf32(settings):
     """Keep legacy defaults while making the matmul/convolution policy explicit."""
     value = settings.get("tf32", not settings.get("cudnn_deterministic", False))

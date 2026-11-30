@@ -66,7 +66,7 @@ def sharding_units(model, preferred=()):
     return units
 
 
-def prepare_sharded_model(model, optimizer, *, preferred=()):
+def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
     """Shard one CPU unit at a time and keep optimizer references and native dtypes."""
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
     from torch.distributed.tensor import Shard
@@ -84,9 +84,8 @@ def prepare_sharded_model(model, optimizer, *, preferred=()):
         raise ValueError("Prepare FSDP before initializing or restoring optimizer state")
     for group in optimizer.param_groups:
         group["params"] = []
-    # Preserve BF16 backbones, FP32 norms/adapters, and batch target dtypes. AMP
-    # remains controlled by Execution.autocast rather than FSDP input casting.
-    precision = MixedPrecisionPolicy(reduce_dtype=torch.float32, cast_forward_inputs=False)
+    if mp_policy is None:
+        mp_policy = MixedPrecisionPolicy(reduce_dtype=torch.float32, cast_forward_inputs=False)
     world_size = torch.distributed.get_world_size()
 
     def placement(parameter):
@@ -102,13 +101,13 @@ def prepare_sharded_model(model, optimizer, *, preferred=()):
         fully_shard(
             module,
             reshard_after_forward=True,
-            mp_policy=precision,
+            mp_policy=mp_policy,
             shard_placement_fn=placement,
         )
     fully_shard(
         model,
         reshard_after_forward=False,
-        mp_policy=precision,
+        mp_policy=mp_policy,
         shard_placement_fn=placement,
     )
     # Parameters are already local CUDA shards. Run normal device hooks as well:

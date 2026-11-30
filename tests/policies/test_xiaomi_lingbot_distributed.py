@@ -11,14 +11,13 @@ import pytest
 import torch
 
 
-def worker(root, kind):
-    from tests.policies.test_xiaomi_lingbot import model_batch, options
-
+def worker(root, kind, precision, gather):
     from alohamini.learning.execution import Execution
     from alohamini.policies.registry import algorithm
+    from tests.policies.test_xiaomi_lingbot import model_batch, options
 
     torch.set_num_threads(2)
-    execution = Execution("cuda", "bfloat16", "fsdp2")
+    execution = Execution("cuda", precision, "fsdp2", fsdp_gather_dtype=gather)
     completed = False
     try:
         torch.manual_seed(42)
@@ -28,6 +27,12 @@ def worker(root, kind):
         model = component.build(cfg)
         optimizer = torch.optim.AdamW(model.get_optim_params(), lr=1e-4)
         model, optimizer = execution.prepare(model, optimizer)
+        forward_dtypes = set()
+        for module in model.modules():
+            if isinstance(module, torch.nn.Linear):
+                module.register_forward_pre_hook(
+                    lambda layer, _: forward_dtypes.add(layer.weight.dtype)
+                )
         raw = model_batch(kind)
 
         def prepare(batch):
@@ -41,11 +46,17 @@ def worker(root, kind):
                 result.pop("action_is_pad")
             return result
 
-        for _ in range(2):
+        for _ in range(3):
             result = execution.update(
                 model, [raw], optimizer, 1.0, prepare, reduction=component.loss_counts
             )
             assert result["optimizer_step"] and result["grad_norm"] > 0
+            assert {p.dtype for p in model.parameters()} == {torch.float32}
+            for state in optimizer.state.values():
+                assert state["exp_avg"].dtype == torch.float32
+                assert state["exp_avg_sq"].dtype == torch.float32
+        cast = (precision, gather) == ("bfloat16", "compute")
+        assert forward_dtypes == {torch.bfloat16 if cast else torch.float32}
         execution.distributed_checkpoint(root / "state", model, optimizer)
         saved = {n: p.to_local().clone() for n, p in model.named_parameters()}
         with torch.no_grad():
@@ -79,8 +90,16 @@ def worker(root, kind):
             execution.close()
 
 
-@pytest.mark.parametrize("kind", ["xiaomi_robotics1", "lingbot_vla_v2"])
-def test_two_gpu_update_export_reload(tmp_path, kind):
+@pytest.mark.parametrize(
+    ("kind", "precision", "gather"),
+    [
+        ("xiaomi_robotics1", "bfloat16", "compute"),
+        ("xiaomi_robotics1", "none", "compute"),
+        ("lingbot_vla_v2", "bfloat16", "compute"),
+        ("lingbot_vla_v2", "bfloat16", "preserve"),
+    ],
+)
+def test_two_gpu_update_export_reload(tmp_path, kind, precision, gather):
     if torch.cuda.device_count() < 2:
         pytest.skip("Requires two idle CUDA GPUs")
     with (tmp_path / "worker.log").open("wb") as log:
@@ -94,6 +113,8 @@ def test_two_gpu_update_export_reload(tmp_path, kind):
                 "-m", "tests.policies.test_xiaomi_lingbot_distributed",
                 str(tmp_path),
                 kind,
+                precision,
+                gather,
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -113,4 +134,4 @@ def test_two_gpu_update_export_reload(tmp_path, kind):
 
 
 if __name__ == "__main__":
-    worker(Path(sys.argv[1]), sys.argv[2])
+    worker(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4])

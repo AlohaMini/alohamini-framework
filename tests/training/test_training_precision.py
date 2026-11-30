@@ -233,3 +233,33 @@ def test_detached_smolvla_fp32_storage_bf16_compute_and_exact_resume(
         slot["exp_avg"].dtype == slot["exp_avg_sq"].dtype == torch.float32
         for slot in state["optimizer"]["state"].values()
     )
+
+
+def test_fsdp_gather_cli_and_legacy_checkpoint(tmp_path):
+    from alohamini.learning.train_config import parse_training_args
+
+    args = ["--dataset.root=/tmp/data", "--output_dir=/tmp/run", "--distributed_backend=fsdp2"]
+    cfg, _ = parse_training_args([*args, "--mixed_precision=bfloat16"])
+    assert cfg["fsdp_gather_dtype"] == "compute"
+    legacy = tmp_path / "train.json"
+    legacy.write_text(json.dumps({
+        "policy": "xiaomi_robotics1",
+        "paper_preset": {
+            "adaptations": {
+                "execution": "platform synchronous chunks; native PyTorch SDPA/RMSNorm"
+                " in place of FlashAttention/Liger; FSDP2 gathers at requested"
+                " compute precision with FP32 gradient reduction and original-dtype optimizer shards"
+            }
+        },
+    }))
+    cfg, _ = parse_training_args([*args, "--config", str(legacy)])
+    assert cfg["fsdp_gather_dtype"] == "compute"
+    cfg, _ = parse_training_args([*args, "--config", str(legacy), "--fsdp_gather_dtype=preserve"])
+    assert cfg["fsdp_gather_dtype"] == "preserve"
+
+
+    checkpoint = tmp_path / "pretrained_model/train_config.json"
+    checkpoint.parent.mkdir()
+    checkpoint.write_text("{}")
+    cfg, _ = parse_training_args([*args, "--config", str(checkpoint), "--resume=true"])
+    assert cfg["fsdp_gather_dtype"] == "preserve"

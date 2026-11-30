@@ -178,8 +178,10 @@ def _merge(base, overrides):
 def resolve_pretrained(settings, *, expected_kind=None, cli_keys=()):
     """Resolve native configs before policy presets, without depending on old sources on resume."""
     from alohamini.learning.common_parameters import resolve_common_parameters
+    from alohamini.learning.precision import resolve_fsdp_gather_config
 
     cfg = deepcopy(settings)
+    resolve_fsdp_gather_config(cfg)
     kind = cfg.get("policy", expected_kind or "act")
     mode = cfg.get("normalization", "dataset")
     if mode not in ("dataset", "checkpoint"):

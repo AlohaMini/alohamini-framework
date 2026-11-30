@@ -343,7 +343,10 @@ def train(settings):
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     backend = settings.get("distributed_backend", "ddp")
     execution = Execution(
-        settings.get("device", "cuda"), settings.get("mixed_precision", "none"), backend
+        settings.get("device", "cuda"),
+        settings.get("mixed_precision", "none"),
+        backend,
+        fsdp_gather_dtype=settings.get("fsdp_gather_dtype"),
     )
     try:
         if settings.get("num_processes", execution.local_world_size) != execution.local_world_size:
@@ -620,6 +623,16 @@ def _train(settings, execution, *, prepared=None):
                 (output / f"metrics{suffix}-resources.json").write_text(
                     json.dumps(prepared.report, ensure_ascii=False, indent=2) + "\n"
                 )
+        fsdp_runtime = {}
+        if execution.sharded:
+            # A null param_dtype gathers each weight at its own storage dtype.
+            gather_dtype = execution.fsdp_precision.param_dtype
+            gathered = {
+                str(gather_dtype or p.dtype).removeprefix("torch.")
+                for p in model.parameters() if p.is_floating_point()
+            }
+            fsdp_runtime["fsdp_gather_dtypes"] = sorted(gathered)
+            logger.info("FSDP2 gathered weight dtype(s): %s", ", ".join(sorted(gathered)))
         logger.info("Creating optimizer and scheduler")
         logger.info(
             "Trainable weight storage: %s; compute mixed_precision: %s", trainable_dtype, precision
@@ -794,6 +807,7 @@ def _train(settings, execution, *, prepared=None):
             "excluded_samples": samples.excluded,
             "torch": str(torch.__version__),
             "execution_backend": "accelerate",
+            **fsdp_runtime,
             "distributed_backend": cfg["distributed_backend"],
             "accelerate": accelerate_version,
             "mixed_precision": precision,
@@ -839,6 +853,7 @@ def _train(settings, execution, *, prepared=None):
                     "excluded_samples": samples.excluded,
                     "validation_samples": len(validation) if validation is not None else 0,
                     "effective_batch_size": effective_batch_size,
+                    **fsdp_runtime,
                     "torch": str(torch.__version__),
                     "accelerate": accelerate_version,
                     "python": fingerprint["python"],

@@ -147,6 +147,10 @@ def parse_training_args(argv=None):
         help="Trainable storage, independent of mixed_precision (default: policy preset)",
     )
     parser.add_argument("--distributed_backend", choices=("ddp", "fsdp2"))
+    parser.add_argument(
+        "--fsdp_gather_dtype", choices=("preserve", "compute"),
+        help="Advanced FSDP2 override: follow mixed_precision (default) or preserve storage dtype",
+    )
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--steps", type=int, help="Total optimizer updates")
     budget.add_argument("--num_epochs", type=int, help="Complete passes over the selected samples")

@@ -31,6 +31,7 @@ import torch
 from alohamini.learning.checkpoint import rebind_checkpoint_assets
 from alohamini.learning.ema import EMAConfig
 from alohamini.learning.policy import save_checkpoint
+from alohamini.learning.precision import resolve_fsdp_gather_config
 from alohamini.learning.train_config import resolve_dataset_options
 from alohamini.policies.configuration import model_dtype_options
 from alohamini.policies.registry import native_model_options
@@ -364,6 +365,7 @@ def load_training_checkpoint(path, cfg, samples, validation):
         raise ValueError("Checkpoint has no resumable training state")
     saved = json.loads((path / "pretrained_model/train_config.json").read_text())
     manifest = json.loads((path / "pretrained_model/policy.json").read_text())
+    resolve_fsdp_gather_config(saved, saved=True)
     kind = manifest.get("kind", saved.get("policy"))
     if "config" in manifest:
         manifest["config"] = native_model_options(kind, manifest["config"])
@@ -436,6 +438,8 @@ def load_training_checkpoint(path, cfg, samples, validation):
             return str(Path(value).expanduser().resolve())
         if key == "model" and value is not None:
             return native_model_options(kind, value)
+        if key == "fsdp_gather_dtype":
+            return config.get(key, "preserve")
         if key == "trainable_dtype":
             return config.get(key, "preserve")
         if key == "tf32":

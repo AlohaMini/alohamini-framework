@@ -412,6 +412,7 @@ DataLoader uses `spawn` by default; switch with `--dataloader_multiprocessing_co
 For multiple nodes, use `torchrun ... -m alohamini.learning.train --config train.json`. Nodes must share the output directory and use identical data and asset paths.
 
 Each process needs enough CPU memory to load the model; the main process also needs room for full inference weights when saving.
+For new FSDP2 runs, gathered weights follow `--mixed_precision`. BF16 and FP16 gather at that dtype; `none` uses each weight’s storage dtype. The startup log and checkpoint training metadata record the effective dtypes. For a precision comparison, `--fsdp_gather_dtype=preserve` keeps storage dtypes during gathering. Resume restores the original mode.
 FSDP2 does not shard input activations; each GPU must still fit the current compute module and its activations. ZeRO and tensor parallelism are unsupported.
 FastWAM's external frozen VAE/text encoder still has one copy on each GPU.
 

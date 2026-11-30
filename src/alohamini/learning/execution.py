@@ -40,12 +40,18 @@ def validate_local_workers(processes, device):
 
 
 class Execution:
-    def __init__(self, device, precision="none", backend="ddp"):
+    def __init__(self, device, precision="none", backend="ddp", *, fsdp_gather_dtype=None):
         if backend not in ("ddp", "fsdp2"):
             raise ValueError("distributed_backend must be ddp or fsdp2")
         self.sharded = backend == "fsdp2"
         if precision not in ("none", "bfloat16", "float16"):
             raise ValueError("mixed_precision must be none, bfloat16 or float16")
+        if fsdp_gather_dtype is None:
+            fsdp_gather_dtype = "compute" if self.sharded else "preserve"
+        if fsdp_gather_dtype not in ("preserve", "compute"):
+            raise ValueError("fsdp_gather_dtype must be preserve or compute")
+        if fsdp_gather_dtype == "compute" and not self.sharded:
+            raise ValueError("fsdp_gather_dtype=compute requires distributed_backend=fsdp2")
         for flag in (
             "ACCELERATE_USE_DEEPSPEED",
             "ACCELERATE_USE_MEGATRON_LM",
@@ -83,6 +89,14 @@ class Execution:
         if self.sharded:
             from torch.distributed.fsdp import MixedPrecisionPolicy
 
+            param_dtype = (
+                {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(precision)
+                if fsdp_gather_dtype == "compute"
+                else None
+            )
+            self.fsdp_precision = MixedPrecisionPolicy(
+                param_dtype=param_dtype, reduce_dtype=torch.float32, cast_forward_inputs=False
+            )
             plugin = FullyShardedDataParallelPlugin(
                 fsdp_version=2,
                 auto_wrap_policy="NO_WRAP",
@@ -90,9 +104,7 @@ class Execution:
                 cpu_offload=False,
                 cpu_ram_efficient_loading=False,
                 activation_checkpointing=False,
-                mixed_precision_policy=MixedPrecisionPolicy(
-                    reduce_dtype=torch.float32, cast_forward_inputs=False
-                ),
+                mixed_precision_policy=self.fsdp_precision,
             )
         # Respect the explicit device, including cuda:N, instead of auto-selecting GPU 0.
         with patch_environment(
@@ -208,8 +220,12 @@ class Execution:
             # All ranks construct on CPU; synchronize rank-zero initialization only
             # after sharding, without materializing the full model on a single GPU.
             initial = model.state_dict() if self.main else {}
+            component = algorithm(model.name)
             model = prepare_sharded_model(
-                model, optimizer, preferred=getattr(algorithm(model.name), "fsdp_classes", ())
+                model,
+                optimizer,
+                preferred=getattr(component, "fsdp_classes", ()),
+                mp_policy=self.fsdp_precision,
             )
             model, optimizer = self.accelerator.prepare(model, optimizer)
             set_model_state_dict(
