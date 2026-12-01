@@ -294,6 +294,8 @@ View live metrics and logs in the browser. Use `--runs-dir PATH` for a specific 
 alohamini train monitor --open
 ```
 
+Hover or focus a chart title to read what the policy measures. Use the metric selector to add diagnostics such as SmolVLA action sequence padding.
+
 For remote training, run `alohamini train monitor` on the training host. Run the following on your computer and open `http://127.0.0.1:7861/`.
 
 ```bash

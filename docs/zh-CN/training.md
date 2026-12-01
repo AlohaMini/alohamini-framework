@@ -294,6 +294,8 @@ python -m alohamini.learning.train --config /path/to/train.json \
 alohamini train monitor --open
 ```
 
+将鼠标悬停在曲线标题上，或用键盘聚焦标题，可查看当前策略的指标含义。在指标选择器中可添加 SmolVLA 动作序列填充等诊断曲线。
+
 云端训练时，在训练机运行 `alohamini train monitor`。在本机执行以下命令，然后打开 `http://127.0.0.1:7861/`。
 
 ```bash

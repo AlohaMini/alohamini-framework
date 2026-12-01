@@ -1,4 +1,4 @@
-import { $, api, btn, describe, disclosure, el, explain, fmt, fmtPct, gapDescription, lang, opt, t, table } from "./ui.js";
+import { $, api, btn, describe, disclosure, el, explain, fmt, fmtPct, gapDescription, lang, metricTitle, opt, t, table } from "./ui.js";
 import { paletteColor } from "./plot.js";
 
 const valid = Number.isFinite;
@@ -75,12 +75,12 @@ function titleBlock(run, runName, compare) {
   return block;
 }
 
-function renderTrendAndStages(block, data) {
+function renderTrendAndStages(block, data, run) {
   const prev = data.previous_window,
     d = data.distribution;
   const head = el("div", "diag-section-heading");
-  const h = el("h3", null, t(data.metric));
-  describe(h, explain(data.metric));
+  const h = el("h3", null, metricTitle(data.metric, [run]));
+  describe(h, explain(data.metric, null, run));
   head.append(h);
   if (valid(prev?.mean) && d) {
     const delta = d.mean - prev.mean;
@@ -135,18 +135,20 @@ function renderComponents(block, data, run) {
     block.append(el("p", "detail", t("noComponents")));
     return;
   }
-  entries.sort(([, a], [, b]) => (b.share_pct ?? b.mean ?? 0) - (a.share_pct ?? a.mean ?? 0));
+  entries.sort(([, a], [, b]) =>
+    Number(valid(b.share_pct)) - Number(valid(a.share_pct)) ||
+    (b.share_pct ?? b.mean ?? 0) - (a.share_pct ?? a.mean ?? 0),
+  );
 
   // Stacked contribution share bar when shares are available
   const shareItems = entries.filter(([, v]) => valid(v.share_pct) && v.share_pct > 0);
   if (shareItems.length >= 2) {
     const bar = el("div", "share-bar");
-    const totalShare = shareItems.reduce((acc, [, v]) => acc + v.share_pct, 0) || 100;
     shareItems.forEach(([k, v], idx) => {
       const seg = el("span");
-      seg.style.width = `${(v.share_pct / totalShare) * 100}%`;
+      seg.style.width = `${v.share_pct}%`;
       seg.style.background = paletteColor(idx);
-      seg.title = `${t(k)}: ${fmtPct(v.share_pct)}`;
+      seg.title = `${metricTitle(k, [run])} · ${fmtPct(v.share_pct)}`;
       bar.append(seg);
     });
     block.append(bar);
@@ -157,8 +159,7 @@ function renderComponents(block, data, run) {
     block,
     ["metric", ...(hasShares ? ["sharePct"] : []), "earlierMean", "currentMean", "change"],
     entries.map(([k, v], idx) => {
-      const name = el("span", null, t(k));
-      name.title = k;
+      const name = el("span", null, metricTitle(k, [run]));
       describe(name, explain(k, null, run));
       const shareCell = el("span");
       if (valid(v.share_pct)) {
@@ -309,7 +310,7 @@ export class Diagnostics {
       metric = $("stat-metric"),
       width = $("stat-window");
     const keys = [...new Set(runs.flatMap((r) => r.phases.train.metrics))];
-    const opts = JSON.stringify([lang, keys, Boolean(range)]);
+    const opts = JSON.stringify([lang, keys, runs.map((r) => r.policy), Boolean(range)]);
     if (this.options !== opts) {
       const oldScope = scope.value || "tail",
         selected = metric.value,
@@ -319,12 +320,15 @@ export class Diagnostics {
         ...(range ? [opt("range", t("scope_range"))] : []),
       );
       scope.value = range && oldScope === "range" ? "range" : "tail";
-      metric.replaceChildren(...keys.map((k) => opt(k, t(k))));
+      metric.replaceChildren(...keys.map((k) => opt(k, metricTitle(k, runs))));
       metric.value = keys.includes(selected) ? selected : keys.includes("loss") ? "loss" : keys[0] || "";
       width.replaceChildren(...[20, 100, 500, 1000].map((n) => opt(n, n + " " + t("recordsUnit"))));
       width.value = oldWidth;
       this.options = opts;
     }
+    const descriptions = [...new Set(runs.filter((r) => r.phases.train.metrics.includes(metric.value))
+      .map((r) => explain(metric.value, null, r)).filter(Boolean))];
+    describe(metric, descriptions.length === 1 ? descriptions[0] : "");
     const useRange = scope.value === "range" && range != null;
     $("stat-window-wrap").hidden = useRange;
     const target = $("stat-target").value;
@@ -395,7 +399,7 @@ export class Diagnostics {
     results.forEach((data, i) => {
       const run = runs[i];
       const b0 = titleBlock(run, runName, compare);
-      renderTrendAndStages(b0, data);
+      renderTrendAndStages(b0, data, run);
       groups[0].append(b0);
 
       const b1 = titleBlock(run, runName, compare);

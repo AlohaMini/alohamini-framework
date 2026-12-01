@@ -1,3 +1,5 @@
+import { canonicalMetric, policyHelp } from "./policyMetrics.js";
+
 // Shared bilingual dictionary, professional metric guidance, theme manager and DOM helpers.
 const words = {
   setting: ["Value", "配置值"],
@@ -185,9 +187,10 @@ const words = {
   scope_tail: ["Recent window", "最近窗口"],
   scope_range: ["Synced chart range", "同步曲线区间"],
   trainMetric: ["Focus metric", "诊断指标"],
-  componentChanges: ["Loss composition & share", "多损失构成与占比"],
-  lossShareTitle: ["Objective loss breakdown (latest window)", "目标损失构成占比（近期窗口）"],
+  componentChanges: ["Loss metrics", "损失指标"],
+  lossShareTitle: ["Weighted loss contributions (latest window)", "总损失各项的加权占比（最近窗口）"],
   sharePct: ["Share", "占比"],
+  weightedMean: ["Weighted mean contribution", "加权后的平均贡献值"],
   targetMax: ["Target ≤", "目标上限 ≤"],
   optional: ["Optional", "选填"],
   currentWindow: ["Current slice mean", "当前区间均值"],
@@ -358,27 +361,31 @@ const words = {
   loss_classification_weighted: ["Weighted classification loss", "加权分类损失"],
   prediction_loss: ["Latent prediction loss", "潜表示预测损失"],
   sigreg_loss: ["SIGReg regularizer", "SIGReg 正则项"],
-  latent_loss: ["Latent loss", "潜表示损失"],
+  latent_loss: ["Video feature flow loss", "视频特征流匹配损失"],
   wm_loss: ["World model loss", "世界模型损失"],
   loss_text: ["Text token loss", "文本词元损失"],
   loss_fast: ["FAST action-token loss", "FAST 动作词元损失"],
   loss_vlm: ["Vision-language token loss", "视觉语言词元损失"],
-  loss_mse: ["Flow MSE", "流预测均方误差"],
-  loss_freq: ["Frequency loss", "频域损失"],
-  loss_score: ["Candidate score loss", "候选评分损失"],
-  joints_loss: ["Joint prediction loss", "关节预测损失"],
+  loss_objective: ["Action objective", "动作预测损失"],
+  loss_mse: ["Time-domain flow MSE", "流速度时域均方误差"],
+  loss_freq: ["Frequency-domain flow loss", "流速度频域损失"],
+  actionFlow: ["Action flow matching loss", "动作流匹配损失"],
+  candidateL1: ["Best candidate action L1", "最佳候选动作 L1 损失"],
+  paddingMetrics: ["Action sequence padding", "动作序列填充"],
+  loss_score: ["Candidate score MSE", "候选评分均方误差"],
+  joints_loss: ["Action coordinate MSE", "动作维度均方误差"],
   seq_wise_loss: ["Router load-balancing loss", "路由负载均衡损失"],
   router_z_loss: ["Router Z-loss", "路由 Z 损失"],
-  depth_loss: ["Depth alignment loss", "深度对齐损失"],
-  future_depth_loss: ["Future depth loss", "未来深度损失"],
-  future_video_loss: ["Future video loss", "未来视频损失"],
-  current_video_loss: ["Current video loss", "当前视频损失"],
-  losses_after_forward: ["Loss including padded steps", "含回合末尾补位的损失"],
-  losses_after_in_ep_bound: ["Loss with padded steps zeroed", "回合末尾补位置零后的损失"],
-  losses_after_rm_padding: ["Loss after action-width trimming", "按动作维数截取后的损失"],
-  active_action_dims: ["Valid action coordinates", "有效动作坐标数"],
+  depth_loss: ["Current depth feature loss", "当前深度特征损失"],
+  future_depth_loss: ["Future depth feature loss", "未来深度特征损失"],
+  future_video_loss: ["Future video feature loss", "未来视频特征损失"],
+  current_video_loss: ["Current video feature loss", "当前视频特征损失"],
+  losses_after_forward: ["Mean error including padded steps", "含填充时间步的平均误差"],
+  losses_after_in_ep_bound: ["Mean after masking padded steps", "填充时间步误差置零后的均值"],
+  losses_after_rm_padding: ["Mean after trimming action dimensions", "截取动作维度后的平均误差"],
+  active_action_dims: ["Valid action values per sample", "每个样本的有效动作值数量"],
   loss_vq_reconstruction: ["Quantizer reconstruction L1", "量化器重建 L1"],
-  loss_vq_commitment: ["Quantizer commitment loss", "量化承诺损失"],
+  loss_vq_commitment: ["Quantizer commitment loss", "量化器承诺损失"],
   loss_code_classification: ["Code classification loss", "编码分类损失"],
   loss_primary_code: ["Primary code focal loss", "一级编码焦点损失"],
   loss_secondary_code: ["Secondary code focal loss", "二级编码焦点损失"],
@@ -387,7 +394,7 @@ const words = {
   equal_secondary_code_rate: ["Secondary code match rate", "二级编码匹配率"],
   mean_batch_distinct_codes: ["Distinct codes / microbatch", "每微批次不同编码数"],
   mean_batch_distinct_combinations: ["Distinct code pairs / microbatch", "每微批次不同编码组合数"],
-  mean_batch_max_action_error: ["Peak action error mean", "微批次最大动作误差均值"],
+  mean_batch_max_action_error: ["Mean maximum action error per microbatch", "各微批次最大动作误差的平均值"],
   vq_action_error: ["Decoded action MAE", "解码动作 MAE"],
   offset_action_error: ["Corrected action MAE", "偏移修正动作 MAE"],
   action_mse_error: ["Action MSE", "动作均方误差"],
@@ -499,26 +506,6 @@ const help = {
     "Peak CUDA tensor memory allocated on the logging rank during this step (GiB).",
     "本步日志进程所在 GPU 的峰值张量显存分配量（GiB）。",
   ],
-  loss_flow: [
-    "Error in the predicted flow velocity at a sampled noise level. Validation measures the same objective on held-out demonstrations.",
-    "给示范动作加入随机噪声后，模型预测的流速度与目标速度之间的误差。验证时在留出的示范上计算这一目标。",
-  ],
-  smolvlaFlow: [
-    "The model predicts the difference between noise and the normalized demonstration action. This is its mean squared error over valid steps and learned action channels. Validation uses held-out demonstrations.\nIn Evaluation, MAE measures how far the generated actions deviate from the demonstrations in each channel’s original unit.",
-    "模型预测噪声与归一化示范动作之差，只在有效时间步和参与训练的动作维上计算均方误差。验证时用留出的示范算同一误差。\n评估页的 MAE 用每个通道自身的单位，显示生成动作平均偏离示范多少。",
-  ],
-  losses_after_forward: [
-    "Average flow error over the whole action window, including positions filled in beyond the end of the episode. The drop after zeroing shows how much those positions contributed.",
-    "对整个动作窗口的流误差取平均，回合结束后补齐的位置也算在内。与补位置零后的损失相减，可以看出这些位置贡献了多少误差。",
-  ],
-  losses_after_in_ep_bound: [
-    "Errors beyond the episode end are set to zero. The average still divides by the full number of positions, so more padding can lower this value.",
-    "超过回合末尾的位置记为零误差，求平均时仍计入总数。即使有效动作上的误差相同，补位多的批次也可能显示更低的值。",
-  ],
-  losses_after_rm_padding: [
-    "Flow error after trimming the action width. This trainer selects the action channels before masking, so this value equals the loss with padded steps zeroed.",
-    "按动作维数截取后再次计算的流误差。本训练器已在处理时间步前选好动作维，所以这个值与补位置零后的损失相同。",
-  ],
   mae_by_action: [
     "Mean absolute difference between generated and recorded actions over valid steps, reported separately in each channel’s original unit. Smaller values mean closer agreement with the demonstrations.",
     "在有效时间步上，将预测动作与示范动作之差取绝对值，再按通道求平均。数值越小，该通道的预测越接近示范，单位沿用数据集。",
@@ -526,46 +513,6 @@ const help = {
   colMae: [
     "Arithmetic mean of the per-channel MAEs in the offline report. Evaluation shows the individual values in their original units.",
     "离线报告中各动作通道 MAE 的算术平均。评估页可按通道查看原单位的误差。",
-  ],
-  loss_diffusion: [
-    "Denoising prediction error at sampled diffusion timesteps.",
-    "采样去噪时间步上的扩散目标预测误差。",
-  ],
-  loss_l1: [
-    "Mean absolute action reconstruction error in the policy's normalized training representation.",
-    "策略归一化表示下的动作 L1 绝对重建误差。",
-  ],
-  loss_kl: [
-    "KL divergence between the latent posterior and its prior, before applying the loss weight.",
-    "潜变量后验分布与先验分布之间的 KL 散度，按乘权重前的数值显示。",
-  ],
-  loss_kl_weighted: [
-    "KL divergence multiplied by its configured objective weight (actual contribution to total loss).",
-    "乘以配置权重后的 KL 项，代表其对总目标损失的实际数值贡献。",
-  ],
-  loss_action: [
-    "The action prediction term in the policy objective. Its scale depends on the loss definition and weight.",
-    "策略目标中衡量动作预测的那一项，大小取决于损失定义和权重。",
-  ],
-  loss_video: [
-    "The term measuring video or world-model prediction error.",
-    "衡量视频或世界模型预测误差的损失项。",
-  ],
-  loss_fast: [
-    "Cross-entropy loss over FAST discrete action tokens.",
-    "FAST 离散动作词元的交叉熵损失。",
-  ],
-  loss_vlm: [
-    "Vision-language token modeling loss.",
-    "视觉-语言词元建模损失。",
-  ],
-  wm_loss: [
-    "World-model latent prediction loss.",
-    "世界模型潜空间预测损失。",
-  ],
-  sigreg_loss: [
-    "SIGReg representation regularization term preventing latent collapse.",
-    "防止潜表示坍缩的 SIGReg 正则化损失。",
   ],
   smoothing: [
     "Exponential moving average of raw records. Zero shows the raw curve. Higher values give earlier records more weight.",
@@ -678,6 +625,8 @@ export function toggleTheme() {
 export function t(key) {
   const zh = lang === "zh";
   if (Object.hasOwn(words, key)) return words[key][zh ? 1 : 0];
+  const canonical = canonicalMetric(key);
+  if (canonical !== key) return t(canonical);
   let m = /^classification_confusion_dim_(\d+)_(\d+)_(\d+)$/.exec(key);
   if (m)
     return zh
@@ -699,6 +648,21 @@ export function t(key) {
     return `${mod} · ${t(qty)}`;
   }
   return key;
+}
+
+export function metricTitle(key, runs) {
+  const sources = runs.length > 1
+    ? runs.filter((r) => Object.values(r.phases || {}).some((p) => p.metrics?.includes(key)))
+    : runs;
+  const names = new Set(sources.map((run) => {
+    const metric = canonicalMetric(key, run);
+    if (run.policy === "smolvla" && metric === "loss") return t("actionFlow");
+    if (run.policy === "xiaomi_robotics1" && metric === "loss_l1") return t("candidateL1");
+    if (["openwam", "fastwam"].includes(run.policy) && ["loss_video", "loss_action"].includes(metric))
+      return t(metric + "_weighted");
+    return t(metric);
+  }));
+  return names.size === 1 ? [...names][0] : t(key);
 }
 
 export function fmt(v, compact = false) {
@@ -737,59 +701,15 @@ export function explain(key, spec, run) {
   const i = lang === "zh" ? 1 : 0;
   if (key === "generalization_gap") return gapDescription("paired");
   if (key === "derived/generalization_gap") return gapDescription();
-  if (run?.policy === "smolvla" && ["loss", "loss_flow"].includes(key)) return help.smolvlaFlow[i];
-  if (key.startsWith("losses_after_") && help[key]) return help[key][i];
-  const alias = {
-    flow_loss: "loss_flow",
-    fm_loss: "loss_flow",
-    loss_flow_matching: "loss_flow",
-    video_loss: "loss_video",
-    action_loss: "loss_action",
-    kld_loss: "loss_kl",
-    l1_loss: "loss_l1",
-    step_s: "derived/step_s",
-    samples_per_s: "derived/samples_per_s",
-  };
+  const definition = policyHelp(key, run);
+  if (definition) {
+    if (Number.isFinite(spec?.scale) && spec.scale !== 1)
+      return definition[i] + (i ? "\n记录使用的权重为 " : "\nRecorded weight is ") + fmt(spec.scale) + (i ? "。" : ".");
+    return definition[i];
+  }
+  const alias = { step_s: "derived/step_s", samples_per_s: "derived/samples_per_s" };
   let text = help[key]?.[i] || help[alias[key]]?.[i] || "";
-  if (run?.policy === "openwam" && ["loss_action", "loss_video"].includes(key))
-    text += ["\nIncludes the configured objective weight.", "\n已包含该项的配置权重。"][i];
-  if (key.endsWith("_macro_recall"))
-    text = [
-      "Mean recall across classes that have observed targets.",
-      "在出现过真实目标的类别上，对各类别召回率取平均。",
-    ][i];
-  else if (key.endsWith("_recall"))
-    text = [
-      "Fraction of observed targets of this class that were correctly predicted.",
-      "该类别的真实目标中被正确预测的比例。",
-    ][i];
-  else if (key.endsWith("_support"))
-    text = ["Number of observed targets of this class.", "该类别出现的有效目标数。"][i];
-  else if (key.startsWith("classification_confusion_"))
-    text = [
-      "Count for the displayed actual and predicted class pair.",
-      "真实类别与预测类别构成的这一组合的出现次数。",
-    ][i];
-
-  if (key === "loss" && run?.policy === "openwam") {
-    text = [
-      "OpenWAM adds weighted video and action losses. The two component curves show how each changes.",
-      "OpenWAM 将视频损失和动作损失按权重相加。两条分项曲线分别显示视频和动作预测的变化。",
-    ][i];
-    const model = run.config?.model;
-    if (Number.isFinite(model?.lambda_video) && Number.isFinite(model?.lambda_action)) {
-      text +=
-        ["\nWeights (video / action): ", "\n权重（视频／动作）："][i] +
-        fmt(model.lambda_video) +
-        " / " +
-        fmt(model.lambda_action);
-    }
-  } else if (key === "loss" && run?.policy === "act") {
-    text = [
-      "ACT objective = Action L1 + β · KL (during CVAE training). Validation reports Action L1.",
-      "ACT 目标损失 = 动作 L1 + β·KL（CVAE 训练期）；验证阶段报告动作 L1。",
-    ][i];
-  } else if (key.startsWith("module/")) {
+  if (key.startsWith("module/")) {
     const quantity = key.split("/")[2];
     text = help[quantity]?.[i] ||
       {
@@ -808,7 +728,7 @@ export function explain(key, spec, run) {
       `本次更新中优化器参数组 ${key.slice(3)} 的实际学习率。`,
     ][i];
   }
-  if (spec) {
+  if (!text && spec) {
     const parts = [
       spec.source !== key && spec.source,
       spec.reduction &&

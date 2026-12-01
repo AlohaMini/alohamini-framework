@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
-from .diagnostics import analyze
+from .diagnostics import analyze, objective_breakdown
 from .evaluation import EvaluationLibrary
 from .files import directories, document, identifier, stamp
 from .history import (
@@ -544,6 +544,14 @@ class Monitor:
                     phases[name]["derived_metrics"] = derived
                 else:
                     phases[name]["best"] = best_val
+        if not brief:
+            index = self.index(chain[-1][0])
+            with index.lock:
+                history = index.phases["train"]
+                stop = len(history.offsets)
+                phases["train"]["objective_breakdown"] = objective_breakdown(
+                    history, cfg, max(0, stop - 100), stop
+                )
         if phases["validation"]["records"] and phases["train"]["records"]:
             if "derived/generalization_gap" not in phases["train"].get("derived_metrics", []):
                 phases["train"].setdefault("derived_metrics", []).append(

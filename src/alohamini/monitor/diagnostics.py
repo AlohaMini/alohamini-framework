@@ -4,22 +4,111 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
-from itertools import pairwise
+from itertools import pairwise, zip_longest
 from statistics import fmean, pstdev
 
 from .history import loss_metric, number, quantile
 
 
-def observations(history, key, start, stop):
+def _iter_observations(history, key, start, stop):
     series = history.series.get(key)
     if series is None:
-        return []
+        return
     rows = series.row_indices()
-    return [
-        (rows[i], series.values[i])
-        for i in range(bisect_left(rows, start), bisect_left(rows, stop))
-        if math.isfinite(series.values[i])
-    ]
+    for i in range(bisect_left(rows, start), bisect_left(rows, stop)):
+        value = series.values[i]
+        if math.isfinite(value):
+            yield rows[i], value
+
+
+def observations(history, key, start, stop):
+    return list(_iter_observations(history, key, start, stop))
+
+
+# Only additive terms enter a contribution chart. Values are already weighted
+# when the multiplier is 1, or are scaled here using the saved run configuration.
+_OBJECTIVE_TERMS = {
+    "act": {"loss_l1": 1, "loss_kl_weighted": 1},
+    "am_act": {"loss_l1": 1, "loss_kl_weighted": 1, "loss_classification_weighted": 1},
+    "cosmos3_nano": {"video_loss": "video_loss_weight", "action_loss": "action_loss_weight"},
+    "fastwam": {"loss_video_weighted": 1, "loss_action_weighted": 1},
+    "fineart_vla": {
+        "loss_flow": "flow_loss_weight",
+        "loss_text": "text_loss_weight",
+        "loss_fast": "fast_action_loss_weight",
+    },
+    "g05": {"fm_loss": 1, "ce_loss": 1},
+    "lewm": {"prediction_loss": 1, "sigreg_loss": "sigreg_weight"},
+    "lingbot_va": {"latent_loss": 1, "action_loss": 1},
+    "longwam": {"loss_video": "loss_lambda_video", "loss_action": "loss_lambda_action"},
+    "openwam": {"loss_video": 1, "loss_action": 1},
+    "pi05": {
+        "loss_flow": "flow_loss_weight",
+        "loss_fast": "fast_loss_weight",
+        "loss_vlm": "vlm_loss_weight",
+    },
+    "vla_jepa": {"action_loss": 1, "wm_loss": "world_model_loss_weight"},
+    "xiaomi_robotics1": {
+        "loss_mse": 0.5,
+        "loss_freq": "freq_coefficient",
+        "loss_l1": 0.5,
+        "loss_score": 0.5,
+    },
+}
+_OBJECTIVE_TERMS["cosmos3_edge"] = _OBJECTIVE_TERMS["cosmos3_nano"]
+
+
+def objective_breakdown(history, config, start, stop):
+    """Reconstruct the objective from aligned records before reporting a share."""
+    policy = config.get("policy")
+    if not isinstance(policy, str) or policy not in _OBJECTIVE_TERMS:
+        return {}
+    specs = _OBJECTIVE_TERMS[policy]
+    if policy not in {"act", "am_act", "g05", "pi05", "vla_jepa"} and not all(
+        key in history.series for key in specs
+    ):
+        return {}
+    model = config.get("model") or {}
+    if not isinstance(model, dict):
+        return {}
+    weights = {}
+    for key, multiplier in specs.items():
+        if key not in history.series:
+            continue
+        if isinstance(multiplier, str):
+            # Historical pi05 runs used unit weights by default.
+            multiplier = model.get(multiplier, 1 if policy == "pi05" else None)
+        if not number(multiplier) or multiplier < 0:
+            return {}
+        weights[key] = multiplier
+    if len(weights) < 2:
+        return {}
+
+    # Stream sparse series in row order even when the diagnostic range is the entire run.
+    columns = [_iter_observations(history, key, start, stop) for key in ("loss", *weights)]
+    sums = dict.fromkeys(weights, 0.0)
+    count = 0
+    for objective, *terms in zip_longest(*columns):
+        if objective is None:
+            return {}
+        row, total = objective
+        weighted_sum = 0.0
+        for (key, weight), term in zip(weights.items(), terms, strict=True):
+            if term is None or term[0] != row or term[1] < 0:
+                return {}
+            weighted = weight * term[1]
+            sums[key] += weighted
+            weighted_sum += weighted
+        if not math.isclose(weighted_sum, total, rel_tol=1e-4, abs_tol=1e-9):
+            return {}
+        count += 1
+    total = sum(sums.values())
+    if total <= 0:
+        return {}
+    return {
+        key: {"weighted_mean": value / count, "share_pct": 100 * value / total}
+        for key, value in sums.items()
+    }
 
 
 def distribution(pairs, steps):
@@ -414,8 +503,7 @@ def analyze(train, validation, config, window, metric, target, *, low=None, high
 
     total_loss_pairs = recent("loss")
     total_loss_mean = fmean(v for _, v in total_loss_pairs) if total_loss_pairs else None
-    # SmolVLA reports several reductions of a single flow objective.
-    show_shares = config.get("policy") != "smolvla" and total_loss_mean and total_loss_mean > 0
+    shares = objective_breakdown(train, config, start, stop)
     components = {}
     for key in train.series:
         if key != "loss" and loss_metric(key):
@@ -425,15 +513,12 @@ def analyze(train, validation, config, window, metric, target, *, low=None, high
                     prior if key == metric else observations(train, key, previous_start, start)
                 )
                 mean_val = fmean(v for _, v in pairs)
-                share = (
-                    (mean_val / total_loss_mean) * 100.0 if show_shares and mean_val >= 0 else None
-                )
                 components[key] = {
                     "mean": mean_val,
                     "n": len(pairs),
                     "previous_mean": fmean(v for _, v in prior_values) if prior_values else None,
                     "previous_n": len(prior_values),
-                    "share_pct": share,
+                    "share_pct": shares.get(key, {}).get("share_pct"),
                 }
     result["components"] = components
     result["objective_mean"] = total_loss_mean

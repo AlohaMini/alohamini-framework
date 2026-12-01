@@ -17,6 +17,130 @@ def write_json(path, data):
     path.write_text(json.dumps(data))
 
 
+def test_registered_policy_metrics_have_bilingual_help():
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    from alohamini.monitor.server import ASSETS
+    from alohamini.policies.registry import ALGORITHMS, algorithm
+    from tests.datasets.test_kinematic_fields import descriptor
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise the browser metric catalog")
+    # Exercise optional heads, VQ stages and teacher losses without loading model weights.
+    cfg = SimpleNamespace(
+        action_feature=SimpleNamespace(shape=(3,)),
+        action_block=2,
+        encoded_action_dim=3,
+        padded_dim=4,
+        chunk_size=4,
+        horizon=4,
+        mask_padding_loss=True,
+        do_mask_loss_for_padding=True,
+        learned_action_indices=[0, 1],
+        fixed_action_dims=[],
+        discrete_action_dims=[2],
+        discrete_action_values=[[0, 1]],
+        discrete_action_loss_weight=2,
+        action_loss_groups={"arm": [0, 1]},
+        use_vae=True,
+        kl_weight=4,
+        latent_kl_warmup_steps=5,
+        objective="flow_matching",
+        training_recipe="ki",
+        vlm_data_path="language",
+        enable_world_model=True,
+        train_flow_actions=True,
+        train_discrete_actions=True,
+        predict_cot=True,
+        layout={"slots": [0, 1, 2]},
+        kinematic_fields=descriptor(),
+        align_params={
+            "depth": {"use_future_depth": True},
+            "use_future_video": True,
+            "video": {"use_current_patch_loss": True},
+        },
+    )
+    inventory = {}
+    for name in ALGORITHMS:
+        recipe = algorithm(name)
+        specs = recipe.metric_specs(cfg)
+        if name == "multi_task_dit":
+            specs += recipe.metric_specs(
+                SimpleNamespace(**(vars(cfg) | {"objective": "diffusion"}))
+            )
+        inventory[name] = sorted(
+            {"loss", "policy/loss"}
+            | {
+                k
+                for spec in specs
+                for k in (
+                    spec.name,
+                    spec.source,
+                    spec.macro_group,
+                    spec.count_source,
+                )
+                if k
+            }
+        )
+    check = """
+        const fs = require('node:fs');
+        const assert = require('node:assert/strict');
+        const source = fs.readFileSync(process.argv[1]).toString('base64');
+        const inventory = JSON.parse(fs.readFileSync(0, 'utf8'));
+        (async () => {
+          const {policyHelp} = await import('data:text/javascript;base64,' + source);
+          for (const [policy, keys] of Object.entries(inventory)) {
+            for (const key of keys) {
+              const help = policyHelp(key, {policy});
+              assert.ok(help?.length === 2 && help[0].includes(' ') && /[一-龥]/u.test(help[1]),
+                        policy + ' / ' + key);
+            }
+          }
+          const tip = (key, policy) => policyHelp(key, {policy})[1];
+          assert.notEqual(tip('loss_l1', 'xiaomi_robotics1'), tip('loss_l1', 'act'));
+          assert.equal(tip('loss_action', 'openwam'), tip('loss_action_weighted', 'fastwam'));
+          assert.notEqual(tip('loss_video', 'openwam'), tip('loss_video', 'longwam'));
+          assert.equal(tip('loss', 'smolvla'), tip('loss_flow', 'smolvla'));
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    """
+    subprocess.run(
+        [node, "-e", check, str(ASSETS / "policyMetrics.js")],
+        input=json.dumps(inventory),
+        text=True,
+        check=True,
+    )
+
+
+def test_weighted_loss_shares_use_the_same_optimizer_records(tmp_path):
+    root = tmp_path / "runs" / "xiaomi"
+    write_json(
+        root / "train.json", {"policy": "xiaomi_robotics1", "model": {"freq_coefficient": 2}}
+    )
+    components = dict(loss_mse=2, loss_freq=4, loss_l1=1, loss_score=1, losses_after_forward=80)
+    first = {"step": 1, "loss": 10, "metrics": components}
+    path = root / "metrics.jsonl"
+    path.write_text(json.dumps(first) + "\n")
+    monitor = Monitor(root.parent, tmp_path / "logs", [])
+    run = monitor.catalog.get(monitor.catalog.discover()[0]["id"])
+    shares = monitor.summary(run)["phases"]["train"]["objective_breakdown"]
+    assert shares["loss_freq"] == {"weighted_mean": 8, "share_pct": 80}
+    assert sum(item["share_pct"] for item in shares.values()) == pytest.approx(100)
+    assert "losses_after_forward" not in shares
+    diagnostic = monitor.diagnostics(run, 20, "loss", None)["components"]
+    assert diagnostic["loss_freq"]["share_pct"] == 80
+    assert diagnostic["losses_after_forward"]["share_pct"] is None
+    # A missing term in just one step must not turn a partial sum into a breakdown.
+    with path.open("a") as stream:
+        stream.write(json.dumps({"step": 2, "loss": 10, "metrics": {"loss_mse": 2}}) + "\n")
+    assert not monitor.summary(run)["phases"]["train"]["objective_breakdown"]
+    assert (
+        monitor.diagnostics(run, 20, "loss", None)["components"]["loss_freq"]["share_pct"] is None
+    )
+
+
 def test_history_cursors_partial_duplicate_resume_and_rotation(tmp_path, monkeypatch):
     path = tmp_path / "metrics.jsonl"
     first = {"step": 9, "loss": 1, "samples": 50, "elapsed_s": 2.25, "metric_totals": {"a": 4}}

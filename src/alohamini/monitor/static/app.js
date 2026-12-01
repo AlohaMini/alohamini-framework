@@ -9,6 +9,7 @@ import {
   fmtPct,
   gapDescription,
   lang,
+  metricTitle,
   modal,
   onThemeChange,
   opt,
@@ -140,16 +141,22 @@ function metricDescription(key) {
       const text = key === "derived/generalization_gap"
         ? gapDescription(snapshots.get(r.id)?.phases?.validation?.gap_source)
         : explain(key, metricSpec(r, key), r);
-      return [runName(r), text || key];
+      return [runName(r), text];
     });
   if (new Set(descriptions.map(([, text]) => text)).size <= 1)
     return descriptions[0]?.[1] || explain(key);
-  return descriptions.map(([name, text]) => name + " · " + text).join("\n");
+  return descriptions.filter(([, text]) => text).map(([name, text]) => name + " · " + text).join("\n");
 }
 
 function defaultMetrics() {
   const available = unionMetrics();
-  const policy = selection().flatMap(policyMetrics);
+  const policy = selection().flatMap((r) => policyMetrics(r).filter((key) => {
+    if (r.policy !== "smolvla") return true;
+    if (key.startsWith("losses_after_")) return false;
+    return key !== "loss_flow" || Object.values(r.phases).some(
+      (p) => p.metrics.includes("loss_flow") && !p.metrics.includes("loss"),
+    );
+  }));
   const groupRates = available.filter((k) => k.startsWith("lr/"));
   const defaults = [
     "loss",
@@ -600,16 +607,23 @@ function metricDialog() {
       input.type = "checkbox";
       input.checked = chosen.has(key);
       input.onchange = () => (input.checked ? chosen.add(key) : chosen.delete(key));
-      label.append(input, document.createTextNode(t(key)));
-      label.dataset.search = (key + " " + t(key)).toLowerCase();
+      const title = metricTitle(key, selection());
+      const description = metricDescription(key);
+      label.append(input, document.createTextNode(title));
+      if (description) {
+        label.dataset.help = description;
+        input.setAttribute("aria-description", description);
+      }
+      label.dataset.search = (key + " " + title).toLowerCase();
       field.append(label);
     }
     options.append(field);
   }
   group(
     "policyMetrics",
-    [...new Set(["loss", ...policy])].filter((k) => all.includes(k)),
+    [...new Set(["loss", ...policy])].filter((k) => all.includes(k) && !k.startsWith("losses_after_")),
   );
+  group("paddingMetrics", [...policy].filter((k) => k.startsWith("losses_after_")));
   group(
     "generalizationGroup",
     all.filter((k) =>
@@ -777,25 +791,16 @@ function seriesLines(key, index, runList, phasesList, opts = {}) {
   return lines;
 }
 
-function renderLossShareStrip(r, policyKeys) {
+function renderLossShareStrip(r) {
   const strip = $("loss-share-strip");
-  if (!r || r.policy === "smolvla" || selection().length > 1 || policyKeys.length < 2) {
+  const items = Object.entries(r?.phases.train?.objective_breakdown || {}).map(
+    ([key, term]) => ({ key, val: term.weighted_mean, pct: term.share_pct }),
+  );
+  if (selection().length !== 1 || items.length < 2) {
     strip.hidden = true;
     return;
   }
-  const trainPhase = r.phases.train || {};
-  const latest = trainPhase.latest || {};
-  const means = trainPhase.tail_component_means || {};
-  const fallbackMap = { ...(latest.metrics || {}), ...latest };
-  const items = policyKeys
-    .map((k) => ({ key: k, val: Number.isFinite(means[k]) ? means[k] : fallbackMap[k] }))
-    .filter((it) => Number.isFinite(it.val) && it.val >= 0);
-  const total = Number.isFinite(trainPhase.tail_mean_loss) ? trainPhase.tail_mean_loss : latest.loss;
-  const sum = Number.isFinite(total) && total > 0 ? total : items.reduce((a, b) => a + b.val, 0);
-  if (items.length < 2 || !(sum > 0)) {
-    strip.hidden = true;
-    return;
-  }
+  const sum = items.reduce((total, item) => total + item.val, 0);
   items.sort((a, b) => b.val - a.val);
   strip.hidden = false;
   strip.replaceChildren();
@@ -805,9 +810,8 @@ function renderLossShareStrip(r, policyKeys) {
   head.append(title, el("span", "detail number", `${t("loss")}: ${fmt(sum, true)}`));
   const bar = el("div", "share-bar");
   const leg = el("div", "share-legend");
-  const normSum = items.reduce((a, b) => a + b.val, 0) || sum;
   items.forEach((it, idx) => {
-    const pct = (100 * it.val) / normSum;
+    const pct = it.pct;
     const seg = el("span");
     seg.style.width = `${pct}%`;
     seg.style.background = paletteColor(idx);
@@ -817,13 +821,16 @@ function renderLossShareStrip(r, policyKeys) {
     dot.style.background = paletteColor(idx);
     dot.style.display = "inline-block";
     dot.style.marginRight = "5px";
-    chip.append(dot, document.createTextNode(`${t(it.key)} `), el("b", null, `${fmtPct(pct)} (${fmt(it.val, true)})`));
+    const mean = t("weightedMean") + " " + fmt(it.val, true);
+    describe(chip, [explain(it.key, metricSpec(r, it.key), r), mean].filter(Boolean).join("\n"));
+    chip.append(dot, document.createTextNode(`${metricTitle(it.key, [r])} `), el("b", null, `${fmtPct(pct)} (${fmt(it.val, true)})`));
     leg.append(chip);
   });
   strip.append(head, bar, leg);
 }
 
 function classifyGroup(key, policySet) {
+  if (key.startsWith("losses_after_")) return "paddingMetrics";
   if (key === "loss" || policySet.has(key)) return "policyMetrics";
   if (
     ["derived/generalization_gap", "generalization_gap", "train_eval_loss", "train_eval_samples"].includes(key)
@@ -843,8 +850,9 @@ function drawCharts(keys) {
   const box = $("charts");
   box.querySelector(".empty-state")?.remove();
   const needle = metricFilter.trim().toLowerCase();
+  const runList = selection();
   const visibleKeys = needle
-    ? keys.filter((k) => (k + " " + t(k)).toLowerCase().includes(needle))
+    ? keys.filter((k) => (k + " " + metricTitle(k, runList)).toLowerCase().includes(needle))
     : keys;
 
   for (const [key, plot] of charts) {
@@ -853,12 +861,12 @@ function drawCharts(keys) {
       charts.delete(key);
     }
   }
-  const runList = selection(),
-    policySet = new Set(runList.flatMap(policyMetrics));
-  renderLossShareStrip(runList[0], [...policySet]);
+  const policySet = new Set(runList.flatMap(policyMetrics));
+  renderLossShareStrip(runList[0]);
 
   const groupOrder = [
     "policyMetrics",
+    "paddingMetrics",
     "generalizationGroup",
     "optimizer",
     "systemGroup",
@@ -968,7 +976,7 @@ function drawCharts(keys) {
           ? primaryEvents
           : primaryEvents.filter((e) => e.type === "resume" || e.type === "warmup_end");
       plot.update({
-        title: t(key),
+        title: metricTitle(key, runList),
         description: metricDescription(key),
         axis,
         lines,

@@ -1,4 +1,4 @@
-import { $, api, btn, el, modal, opt, t } from "./ui.js";
+import { $, api, btn, el, metricTitle, modal, opt, t } from "./ui.js";
 import { Plot } from "./plot.js";
 import { rangeSlider } from "./range.js";
 
@@ -20,7 +20,7 @@ export function inspectChart({
   accent,
 }) {
   if (!bounds) return;
-  const body = modal(t(key)),
+  const body = modal(metricTitle(key, runs)),
     dialog = $("dialog");
   dialog.classList.add("inspector");
   const controls = el("div", "controls"),
@@ -169,7 +169,7 @@ export function inspectChart({
 
   function paint() {
     plot.update({
-      title: t(key),
+      title: metricTitle(key, runs),
       description,
       axis,
       lines,
