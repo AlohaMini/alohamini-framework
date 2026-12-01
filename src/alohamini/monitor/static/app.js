@@ -20,6 +20,7 @@ import {
   translate,
 } from "./ui.js";
 import { colors, paletteColor, Plot } from "./plot.js";
+import { selectablePhases } from "./policyMetrics.js";
 import { Evaluation } from "./evaluation.js";
 import { inspectChart } from "./inspector.js";
 import { rangeSlider } from "./range.js";
@@ -150,13 +151,9 @@ function metricDescription(key) {
 
 function defaultMetrics() {
   const available = unionMetrics();
-  const policy = selection().flatMap((r) => policyMetrics(r).filter((key) => {
-    if (r.policy !== "smolvla") return true;
-    if (key.startsWith("losses_after_")) return false;
-    return key !== "loss_flow" || Object.values(r.phases).some(
-      (p) => p.metrics.includes("loss_flow") && !p.metrics.includes("loss"),
-    );
-  }));
+  const policy = selection().flatMap((r) =>
+    policyMetrics(r).filter((key) => r.policy !== "smolvla" || !key.startsWith("losses_after_")),
+  );
   const groupRates = available.filter((k) => k.startsWith("lr/"));
   const defaults = [
     "loss",
@@ -691,13 +688,16 @@ function metricDialog() {
 async function fetchSeries(r, keys, queryKey, budget, signal) {
   const old = snapshots.get(r.id);
   if (old?.version === r.version && old.key === queryKey) return false;
+  const available = new Set(runAvailableMetrics(r));
+  const requested = keys.filter((key) => available.has(key));
+  if (!requested.length) return snapshots.delete(r.id);
   const params = new URLSearchParams({
     axis,
     points: budget,
     smooth: String(smooth),
     stitch: stitchResumes ? "1" : "0",
   });
-  keys.forEach((k) => params.append("metric", k));
+  requested.forEach((k) => params.append("metric", k));
   if (range) {
     params.set("min", range[0]);
     params.set("max", range[1]);
@@ -753,6 +753,7 @@ async function fetchEvents(r, signal) {
 function seriesLines(key, index, runList, phasesList, opts = {}) {
   const curSmooth = opts.smooth ?? smooth;
   const curShowRaw = opts.showRaw ?? showRaw;
+  const compared = opts.comparedRuns || runList;
   const lines = [];
   for (const [i, r] of runList.entries()) {
     const data = phasesList[i];
@@ -763,8 +764,10 @@ function seriesLines(key, index, runList, phasesList, opts = {}) {
       if (!series?.count) continue;
       const smoothed = curSmooth > 0 ? p.smoothed?.[key] : null;
       const hasSmooth = Boolean(smoothed?.points?.some((pt) => pt[1] != null));
-      const base = runList.length === 1 ? paletteColor(phase === "validation" ? (index + 2) % 6 : index) : paletteColor(i);
-      const prefix = runList.length > 1 ? runName(r) + " · " : "";
+      const base = compared.length === 1
+        ? paletteColor(phase === "validation" ? (index + 2) % 6 : index)
+        : paletteColor(compared.indexOf(r));
+      const prefix = compared.length > 1 ? runName(r) + " · " : "";
       if (!hasSmooth || curShowRaw || phase === "validation") {
         lines.push({
           ...series,
@@ -926,7 +929,8 @@ function drawCharts(keys) {
           chooseRange,
           () => {
             const idx = plot.seriesIndex,
-              curRuns = selection(),
+              comparedRuns = selection(),
+              curRuns = comparedRuns.filter((r) => runAvailableMetrics(r).includes(key)),
               curEvs = eventsCache.get(curRuns[0]?.id)?.events || [],
               curRefs = refsForMetric(key, curRuns);
             inspectChart({
@@ -943,7 +947,7 @@ function drawCharts(keys) {
               stitch: stitchResumes,
               events: curEvs,
               refs: curRefs,
-              linesFor: (phases, opts) => seriesLines(key, idx, curRuns, phases, opts),
+              linesFor: (phases, opts) => seriesLines(key, idx, curRuns, phases, { ...opts, comparedRuns }),
               accent: paletteColor(idx),
             });
           },
@@ -1211,6 +1215,7 @@ async function sync(signal) {
         info.set(id, {
           ...prev,
           ...value,
+          phases: selectablePhases(value),
           version: item.version,
           metadata_version: item.metadata_version,
           _stitched: stitchResumes,

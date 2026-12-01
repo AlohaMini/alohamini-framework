@@ -211,8 +211,9 @@ class History:
     truncation and cache eviction start a new generation. Partial lines wait for LF.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, objective_aliases=()):
         self.path = path
+        self.objective_aliases = objective_aliases
         self._clear()
 
     def _clear(self):
@@ -307,6 +308,13 @@ class History:
                 value, (list, dict)
             ):
                 metrics[key] = value
+        # Older records can have just the policy's name for its training objective.
+        # Keep an explicit trainer loss (including a nonfinite gap) authoritative.
+        if self.objective_aliases and "loss" not in metrics:
+            for alias in self.objective_aliases:
+                if alias in metrics:
+                    metrics["loss"] = metrics[alias]
+                    break
         row = len(self.offsets)
         for key in list(self.axes):
             value = record.get(key)
@@ -333,6 +341,8 @@ class History:
                 self.policy_metrics[key] = None
         self.offsets.append(self.offset)
         self.latest = record.copy()
+        if self.objective_aliases and "loss" in metrics:
+            self.latest.setdefault("loss", metrics["loss"])
         if isinstance(legacy, dict) and isinstance(nested, dict):
             for key in ("loss", "grad_norm", "lr", "gpu_mem_gb"):
                 if key in nested:

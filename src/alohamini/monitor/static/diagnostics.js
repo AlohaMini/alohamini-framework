@@ -129,8 +129,7 @@ function renderTrendAndStages(block, data, run) {
   }
 }
 
-function renderComponents(block, data, run) {
-  const entries = Object.entries(data.components || {});
+function renderComponents(block, entries, run) {
   if (!entries.length) {
     block.append(el("p", "detail", t("noComponents")));
     return;
@@ -305,12 +304,12 @@ export class Diagnostics {
     };
   }
 
-  async render(runs, runName, signal, { axis = "step", range = null, stitch = false } = {}) {
+  async render(selectedRuns, runName, signal, { axis = "step", range = null, stitch = false } = {}) {
     const scope = $("stat-scope"),
       metric = $("stat-metric"),
       width = $("stat-window");
-    const keys = [...new Set(runs.flatMap((r) => r.phases.train.metrics))];
-    const opts = JSON.stringify([lang, keys, runs.map((r) => r.policy), Boolean(range)]);
+    const keys = [...new Set(selectedRuns.flatMap((r) => r.phases.train.metrics))];
+    const opts = JSON.stringify([lang, keys, selectedRuns.map((r) => r.policy), Boolean(range)]);
     if (this.options !== opts) {
       const oldScope = scope.value || "tail",
         selected = metric.value,
@@ -320,12 +319,13 @@ export class Diagnostics {
         ...(range ? [opt("range", t("scope_range"))] : []),
       );
       scope.value = range && oldScope === "range" ? "range" : "tail";
-      metric.replaceChildren(...keys.map((k) => opt(k, metricTitle(k, runs))));
+      metric.replaceChildren(...keys.map((k) => opt(k, metricTitle(k, selectedRuns))));
       metric.value = keys.includes(selected) ? selected : keys.includes("loss") ? "loss" : keys[0] || "";
       width.replaceChildren(...[20, 100, 500, 1000].map((n) => opt(n, n + " " + t("recordsUnit"))));
       width.value = oldWidth;
       this.options = opts;
     }
+    const runs = selectedRuns.filter((r) => !r.objective_aliases?.includes(metric.value));
     const descriptions = [...new Set(runs.filter((r) => r.phases.train.metrics.includes(metric.value))
       .map((r) => explain(metric.value, null, r)).filter(Boolean))];
     describe(metric, descriptions.length === 1 ? descriptions[0] : "");
@@ -395,6 +395,7 @@ export class Diagnostics {
     const deep = $("stat-details");
     const opened = new Set([...deep.querySelectorAll("details[open]")].map((n) => n.dataset.slot));
     const deepFrag = document.createDocumentFragment();
+    let hasComponents = false;
 
     results.forEach((data, i) => {
       const run = runs[i];
@@ -403,7 +404,11 @@ export class Diagnostics {
       groups[0].append(b0);
 
       const b1 = titleBlock(run, runName, compare);
-      renderComponents(b1, data, run);
+      const entries = Object.entries(data.components || {}).filter(
+        ([key]) => !run.objective_aliases?.includes(key),
+      );
+      hasComponents ||= entries.length > 0;
+      renderComponents(b1, entries, run);
       groups[1].append(b1);
 
       const b2 = titleBlock(run, runName, compare);
@@ -510,7 +515,7 @@ export class Diagnostics {
         Object.entries(p.latest.metric_totals || {}).map(([k, v]) => [
           t(phase),
           fmt(p.latest.step),
-          t(k),
+          metricTitle(k, [run]),
           fmt(v.sum),
           fmt(v.count),
         ]),
@@ -525,7 +530,7 @@ export class Diagnostics {
     ["stat-trends", "stat-components", "stat-validation"].forEach((id, j) =>
       $(id).replaceChildren(groups[j]),
     );
-    $("stat-loss-panel").hidden = !results.some((d) => Object.keys(d.components || {}).length);
+    $("stat-loss-panel").hidden = !hasComponents;
     $("stat-target").parentElement.hidden = !results.some((d) => d.validation.latest);
     deep.replaceChildren(deepFrag);
     for (const node of deep.querySelectorAll("details")) {

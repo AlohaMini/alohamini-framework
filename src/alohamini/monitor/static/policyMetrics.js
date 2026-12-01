@@ -392,6 +392,19 @@ const aliases = {
   n_different_combinations: "mean_batch_distinct_combinations",
 };
 
+export function selectablePhases(run) {
+  const aliases = run.objective_aliases || [];
+  if (!aliases.length) return run.phases;
+  return Object.fromEntries(Object.entries(run.phases).map(([name, phase]) => [
+    name,
+    {
+      ...phase,
+      metrics: phase.metrics.filter((key) => !aliases.includes(key)),
+      policy_metrics: phase.policy_metrics.filter((key) => !aliases.includes(key)),
+    },
+  ]));
+}
+
 export function canonicalMetric(key, run) {
   if (key === "classification_loss" && run?.policy === "vqbet") return "loss_code_classification";
   if (key === "objective_loss" && run?.policy === "multi_task_dit") {
@@ -408,6 +421,10 @@ export function policyHelp(key, run) {
   const policy = run?.policy;
   const model = run?.config?.model || {};
   const metric = canonicalMetric(key, run);
+  if (policy === "smolvla" && metric === "policy/loss") return [
+    "Loss reported directly by the policy in older logs. Action flow matching loss shows the trainer's summary for the optimizer step.",
+    "旧日志中策略直接返回的损失。同一步的训练器汇总值可在动作流匹配损失中查看。",
+  ];
   if (metric === "loss" || metric === "policy/loss" || metric === "loss_objective") {
     if (policy === "openwam" && Number.isFinite(model.lambda_video) && Number.isFinite(model.lambda_action))
       return [

@@ -224,14 +224,14 @@ export function inspectChart({
     }
   }
   y.onchange = paint;
-  dialog.addEventListener(
-    "close",
-    () => {
-      controller?.abort();
-      plot.destroy();
-      dialog.classList.remove("inspector");
-    },
-    { once: true },
-  );
+  function closeInspector() {
+    // The shared dialog can reopen before the metric picker's close event arrives.
+    if (dialog.open && plot.card.isConnected) return;
+    controller?.abort();
+    plot.destroy();
+    if (!dialog.open) dialog.classList.remove("inspector");
+    dialog.removeEventListener("close", closeInspector);
+  }
+  dialog.addEventListener("close", closeInspector);
   load();
 }

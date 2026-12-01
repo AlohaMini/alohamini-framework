@@ -267,10 +267,17 @@ class Catalog:
         )
 
 
+def _objective_aliases(policy):
+    return ("loss_flow", "flow_loss") if policy == "smolvla" else ()
+
+
 class IndexedAttempt:
-    def __init__(self, run):
+    def __init__(self, run, objective_aliases):
         self.lock = Lock()
-        self.phases = {p: History(run.metric_path(p)) for p in ("train", "validation")}
+        self.phases = {
+            p: History(run.metric_path(p), objective_aliases=objective_aliases)
+            for p in ("train", "validation")
+        }
 
 
 @lru_cache(maxsize=128)
@@ -376,12 +383,13 @@ class Monitor:
         self.lock = Lock()
 
     def index(self, run):
+        aliases = _objective_aliases(run.config().get("policy"))
         with self.lock:
-            key = run.id
+            key = (run.id, aliases)
             if key not in self.cache:
                 if len(self.cache) >= 24:
                     self.cache.popitem(last=False)
-                self.cache[key] = IndexedAttempt(run)
+                self.cache[key] = IndexedAttempt(run, aliases)
             self.cache.move_to_end(key)
             return self.cache[key]
 
@@ -456,6 +464,7 @@ class Monitor:
         result["has_resumes"] = len(siblings) > 1
         cfg = run.config()
         schema = document(run.schema_path)
+        result["objective_aliases"] = list(_objective_aliases(cfg.get("policy")))
         chain = self.lineage(run) if (stitch and len(siblings) > 1) else [(run, None)]
         phases = {}
         for name in ("train", "validation"):

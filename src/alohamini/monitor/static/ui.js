@@ -656,7 +656,8 @@ export function metricTitle(key, runs) {
     : runs;
   const names = new Set(sources.map((run) => {
     const metric = canonicalMetric(key, run);
-    if (run.policy === "smolvla" && metric === "loss") return t("actionFlow");
+    if (run.policy === "smolvla" && (metric === "loss" || run.objective_aliases?.includes(key)))
+      return t("actionFlow");
     if (run.policy === "xiaomi_robotics1" && metric === "loss_l1") return t("candidateL1");
     if (["openwam", "fastwam"].includes(run.policy) && ["loss_video", "loss_action"].includes(metric))
       return t(metric + "_weighted");

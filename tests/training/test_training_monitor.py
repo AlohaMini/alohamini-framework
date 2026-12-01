@@ -91,7 +91,8 @@ def test_registered_policy_metrics_have_bilingual_help():
         const source = fs.readFileSync(process.argv[1]).toString('base64');
         const inventory = JSON.parse(fs.readFileSync(0, 'utf8'));
         (async () => {
-          const {policyHelp} = await import('data:text/javascript;base64,' + source);
+          const {policyHelp, selectablePhases} =
+            await import('data:text/javascript;base64,' + source);
           for (const [policy, keys] of Object.entries(inventory)) {
             for (const key of keys) {
               const help = policyHelp(key, {policy});
@@ -104,6 +105,15 @@ def test_registered_policy_metrics_have_bilingual_help():
           assert.equal(tip('loss_action', 'openwam'), tip('loss_action_weighted', 'fastwam'));
           assert.notEqual(tip('loss_video', 'openwam'), tip('loss_video', 'longwam'));
           assert.equal(tip('loss', 'smolvla'), tip('loss_flow', 'smolvla'));
+          const phase = {metrics: ['loss', 'loss_flow', 'losses_after_forward'],
+                         policy_metrics: ['loss_flow', 'losses_after_forward']};
+          const phases = {train: phase, validation: phase};
+          const smol = selectablePhases({phases, objective_aliases: ['loss_flow']});
+          for (const p of Object.values(smol)) {
+            assert.deepEqual(p.metrics, ['loss', 'losses_after_forward']);
+            assert.deepEqual(p.policy_metrics, ['losses_after_forward']);
+          }
+          assert.ok(selectablePhases({phases}).train.metrics.includes('loss_flow'));
         })().catch(error => { console.error(error); process.exitCode = 1; });
     """
     subprocess.run(
@@ -444,6 +454,38 @@ def test_archived_and_native_preflight_are_attempt_specific(tmp_path):
             }
             assert "archived.log" in detail["logs"]
         assert "preflight" not in monitor.summary(attempt, brief=True)
+
+
+def test_smolvla_objective_with_component_only_records(tmp_path):
+    root = tmp_path / "runs" / "policy"
+    write_json(root / "train.json", {"policy": "smolvla"})
+    records = [
+        {"step": 1, "metrics": {"loss_flow": 3}},
+        {"step": 2, "loss": 2, "metrics": {"loss_flow": 2.000001}},
+        {"step": 3, "loss": None, "metrics": {"loss_flow": 1.5}},
+        {"step": 4, "metrics": {"flow_loss": 1}},
+    ]
+    (root / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+    (root / "validation-metrics.jsonl").write_text('{"step":4,"metrics":{"loss_flow":1.2}}\n')
+    monitor = Monitor(root.parent, tmp_path / "logs", [])
+    run = monitor.catalog.get(monitor.catalog.discover()[0]["id"])
+    summary = monitor.summary(run, brief=True)
+    assert "loss_flow" in summary["objective_aliases"]
+    assert summary["phases"]["train"]["latest"]["loss"] == 1
+    cursors = {"train": None, "validation": None}
+    chart = monitor.chart(run, ["loss", "loss_flow"], "step", None, None, 16, cursors)
+    series = chart["train"]["series"]
+    assert series["loss"]["points"] == [[1, 3], [2, 2], [3, None], [4, 1]]
+    assert series["loss_flow"]["points"] == [[1, 3], [2, 2.000001], [3, 1.5]]
+    assert chart["validation"]["series"]["loss"]["points"] == [[4, 1.2]]
+    assert monitor.records(run, "train", None, 8, False)["records"] == records
+    assert monitor.diagnostics(run, 8, "loss", None)["distribution"]["n"] == 3
+
+    write_json(root / "train.json", {"policy": "pi05"})
+    assert not monitor.summary(run)["objective_aliases"]
+    chart = monitor.chart(run, ["loss"], "step", None, None, 16, cursors)
+    assert chart["train"]["series"]["loss"]["points"] == [[2, 2], [3, None]]
+    assert "loss" not in chart["validation"]["series"]
 
 
 def test_legacy_policy_outputs_and_sparse_window_observations(tmp_path):
