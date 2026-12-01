@@ -8,7 +8,6 @@ import json
 import logging
 import sys
 
-from alohamini.apps.network import DEFAULT_SUBNET, ROLE_OFFSETS, configure_wired
 from alohamini.client import HostClient
 from alohamini.errors import AlohaMiniError
 from alohamini.model import robot_models
@@ -118,6 +117,9 @@ def _main(argv: list[str] | None = None) -> int:
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
     commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")
     commands.add_parser("paths", help="显示工作文件保存路径，不创建目录或移动文件")
+
+    from alohamini.apps.network import DEFAULT_SUBNET, ROLE_OFFSETS, configure_wired
+
     network = commands.add_parser("network", help="配置 Linux 直连网络")
     network_commands = network.add_subparsers(dest="operation", required=True)
     wired = network_commands.add_parser("wired", help="设置 PC 或树莓派的有线直连地址")
