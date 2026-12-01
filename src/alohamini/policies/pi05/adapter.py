@@ -220,8 +220,8 @@ class PI05BatchProcessor:
         result = self.transform.restore_actions(tensor[:, None] if single else tensor, context)
         return result[:, 0] if single else result
 
-    def action_prefix(self, actions, *, context):
-        return self.transform.encode_actions(actions, context)
+    def action_prefix(self, actions, *, context, fixed_indices=()):
+        return self.transform.encode_actions(actions, context, fixed_indices=fixed_indices)
 
 
 class PI05TrainModel(torch.nn.Module):

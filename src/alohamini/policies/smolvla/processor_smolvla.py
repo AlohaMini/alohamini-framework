@@ -56,7 +56,12 @@ class SmolVLAProcessor:
                     raise ValueError(f"{key}: expected finite RGB in [0, 1]")
         return self.numeric(tensors)
 
-    def action_prefix(self, actions, *, context=None):
+    def action_prefix(self, actions, *, context=None, fixed_indices=()):
+        if fixed_indices:
+            # Map fixed coordinates to the normalization origin before dividing by std.
+            actions = actions.clone()
+            origin = self.numeric.action(torch.zeros_like(actions))
+            actions[..., fixed_indices] = origin[..., fixed_indices]
         return self.numeric({"action": actions})["action"]
 
     def action(self, tensor, *, context=None):

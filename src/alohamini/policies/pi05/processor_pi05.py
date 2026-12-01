@@ -159,7 +159,7 @@ class PI05Processor:
         offset[..., list(self.delta_dims)] = state[..., list(self.delta_dims)]
         return (values + offset.unsqueeze(-2)).float()
 
-    def encode_actions(self, actions, state):
+    def encode_actions(self, actions, state, *, fixed_indices=()):
         """Encode absolute targets relative to a new observation for RTC guidance.
 
         Return only physical coordinates; padded latent dimensions are unconstrained.
@@ -171,7 +171,10 @@ class PI05Processor:
         offset[..., list(self.delta_dims)] = state[..., list(self.delta_dims)]
         low = torch.as_tensor(self.stats["actions"]["q01"], device=actions.device)
         span = torch.as_tensor(self.spans["actions"], device=actions.device)
-        return ((actions.double() - offset.unsqueeze(-2) - low) / span * 2 - 1).float()
+        centered = actions.double() - offset.unsqueeze(-2) - low
+        if fixed_indices:
+            centered[..., fixed_indices] = span[..., fixed_indices] / 2
+        return (centered / span * 2 - 1).float()
 
     def prepare(self, state, images, prompt, actions=None, *, device="cpu"):
         """One physical sample: HWC uint8 RGB, original state and target chunk."""

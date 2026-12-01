@@ -42,15 +42,34 @@ def test_guidance_uses_full_denoiser_vjp_without_parameter_gradients(time):
     assert result.isfinite().all()
 
 
-def test_no_prefix_keeps_original_velocity():
+@pytest.mark.parametrize("fixed_prefix", [False, True])
+def test_no_guided_coordinates_keeps_original_velocity(fixed_prefix):
     latent = torch.randn(1, 4, 3)
     fn = Mock(return_value=latent * 2)
-    actual = RTCGuidance(RTCConfig()).denoise_step(
-        x_t=latent, prev_chunk_left_over=None, inference_delay=2, time=1.0,
+    guidance = RTCGuidance(RTCConfig(), fixed_indices=(0, 1, 2) if fixed_prefix else ())
+    actual = guidance.denoise_step(
+        x_t=latent, prev_chunk_left_over=latent if fixed_prefix else None, inference_delay=2, time=1.0,
         original_denoise_step_partial=fn,
     )
     torch.testing.assert_close(actual, latent * 2)
     fn.assert_called_once_with(latent)
+
+
+def test_fixed_coordinate_residual_cannot_guide_other_coordinates():
+    latent = torch.ones(1, 2, 3)
+    previous = torch.tensor([[[2.0, 1.85e9, 3.0], [2.0, 1.85e9, 3.0]]])
+    guidance = RTCGuidance(RTCConfig(), fixed_indices=(1,))
+    result = guidance.denoise_step(
+        x_t=latent,
+        prev_chunk_left_over=previous,
+        inference_delay=1,
+        time=0.5,
+        original_denoise_step_partial=lambda x: x.roll(1, dims=-1) * 0.25,
+    )
+    # clean = x - 0.125 * roll(x, 1), so its VJP also crosses coordinates.
+    error = torch.tensor([[[1.125, 0.0, 2.125], [0.5625, 0.0, 1.0625]]])
+    expected = 0.25 - 2 * (error - 0.125 * error.roll(-1, dims=-1))
+    torch.testing.assert_close(result, expected)
 
 
 def test_pi05_prefix_is_reencoded_relative_to_new_state():
@@ -66,3 +85,8 @@ def test_pi05_prefix_is_reencoded_relative_to_new_state():
     restored = transform.restore_actions(torch.nn.functional.pad(encoded, (0, 14)), new_state)
     torch.testing.assert_close(restored, absolute, atol=2e-6, rtol=1e-6)
     assert not torch.allclose(encoded, original[..., :18])
+    fixed_indices = (1, 7)
+    masked = transform.encode_actions(absolute, new_state, fixed_indices=fixed_indices)
+    assert not masked[..., fixed_indices].any()
+    active = [i for i in range(18) if i not in fixed_indices]
+    torch.testing.assert_close(masked[..., active], encoded[..., active])
