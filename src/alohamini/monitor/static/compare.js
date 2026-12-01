@@ -402,7 +402,7 @@ export class CompareView {
       const bandPanel = el("section", "diag-panel");
       bandPanel.style.marginBottom = "12px";
       const bh = el("h3", null, t("seedBand"));
-      describe(bh, explain("seed"));
+      describe(bh, explain("seedBand"));
       bandPanel.append(bh);
       if (selectedIds.length < 2) {
         bandPanel.append(el("p", "detail", t("seedBandHint")));
@@ -484,11 +484,22 @@ export class CompareView {
       ["samples_per_s", "colSpeed"],
       ["offline_mae", "colMae"],
     ];
+    const colHelp = {
+      val_loss_best: "colBestVal",
+      train_loss_mean: "colTrainMean",
+      generalization_gap: "derived/generalization_gap",
+      lr: "optimizer.lr",
+      effective_batch_size: "effective_batch_size",
+      grad_clip_norm: "optimizer.grad_clip_norm",
+      seed: "seed",
+      samples_per_s: "derived/samples_per_s",
+      offline_mae: "colMae",
+    };
     const headRow = tbl.createTHead().insertRow();
     for (const [col, labelKey] of columns) {
       const th = el("th", col ? "sortable" : null, labelKey ? t(labelKey) : "");
       if (col) {
-        if (col === "offline_mae") describe(th, explain("colMae"));
+        if (colHelp[col]) describe(th, explain(colHelp[col]));
         if (this.sortCol === col) th.textContent += this.sortAsc ? " ↑" : " ↓";
         th.onclick = () => {
           if (this.sortCol === col) this.sortAsc = !this.sortAsc;

@@ -420,7 +420,7 @@ export class Diagnostics {
       if (d) {
         const distCard = el("section", "diag-panel");
         const h = el("h3", null, (compare ? runName(run) + " · " : "") + t("variation"));
-        describe(h, explain("percentile95"));
+        describe(h, explain("variation"));
         distCard.append(h, el("p", "detail", t(data.metric) + " · " + t("histCount")));
         histogram(distCard, d);
         const peakCell = el("span");
@@ -433,7 +433,7 @@ export class Diagnostics {
         }
         factsList(distCard, [
           ["median", d.p50, "median"],
-          ["percentile90", d.p90, "percentile95"],
+          ["percentile90", d.p90, "percentile90"],
           ["percentile95", d.p95, "percentile95"],
           ["sd", d.sd],
           ["peak", peakCell],
@@ -446,7 +446,7 @@ export class Diagnostics {
       const clip = data.clipping;
       const optCard = el("section", "diag-panel");
       const oh = el("h3", null, (compare ? runName(run) + " · " : "") + t("optimizerTiming"));
-      describe(oh, explain("grad_norm"));
+      describe(oh, explain("optimizerTiming"));
       optCard.append(oh);
       const waitCell =
         data.data_wait_ratio != null
@@ -470,7 +470,7 @@ export class Diagnostics {
             : null,
           "clipping",
         ],
-        ["gradP95", data.gradient?.p95, "grad_norm"],
+        ["gradP95", data.gradient?.p95, "gradP95"],
         ["skipped_updates", data.skipped, "skipped_updates"],
         ["samplesPerS", data.samples_per_s, "derived/samples_per_s"],
         ["dataWait", waitCell, "derived/data_wait_ratio"],

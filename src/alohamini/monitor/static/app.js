@@ -146,7 +146,10 @@ function metricDescription(key) {
     });
   if (new Set(descriptions.map(([, text]) => text)).size <= 1)
     return descriptions[0]?.[1] || explain(key);
-  return descriptions.filter(([, text]) => text).map(([name, text]) => name + " · " + text).join("\n");
+  return descriptions
+    .filter(([, text]) => text)
+    .map(([name, text]) => `H: ${name}\n${text}`)
+    .join("\n");
 }
 
 function defaultMetrics() {
@@ -824,7 +827,7 @@ function renderLossShareStrip(r) {
     dot.style.background = paletteColor(idx);
     dot.style.display = "inline-block";
     dot.style.marginRight = "5px";
-    const mean = t("weightedMean") + " " + fmt(it.val, true);
+    const mean = "N: " + t("weightedMean") + " " + fmt(it.val, true);
     describe(chip, [explain(it.key, metricSpec(r, it.key), r), mean].filter(Boolean).join("\n"));
     chip.append(dot, document.createTextNode(`${metricTitle(it.key, [r])} `), el("b", null, `${fmtPct(pct)} (${fmt(it.val, true)})`));
     leg.append(chip);

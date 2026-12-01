@@ -380,20 +380,193 @@ select {
 #help {
   position: fixed;
   z-index: 40;
-  max-width: min(360px, 92vw);
-  white-space: pre-line;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: min(430px, 92vw);
+  padding: 9px 12px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-weight: 400;
+  line-height: 1.54;
 }
-#help .help-title {
-  font-weight: 650;
-  color: #ffffff;
-  margin-bottom: 2px;
-}
-#help .help-meta {
-  margin-top: 4px;
-  color: var(--tip-muted);
+#help .help-head {
   font-size: 0.74rem;
-  font-family: var(--mono);
+  font-weight: 500;
+  color: #ffffff;
+  letter-spacing: 0.01em;
+}
+#help .help-row {
+  display: grid;
+  grid-template-columns: 3.1em minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: baseline;
+}
+#help .help-sep {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.11);
+}
+#help .help-tag {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  font-size: 0.67rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  line-height: 1.35;
+  padding: 1px 5px;
+  border-radius: 3px;
+  white-space: nowrap;
+  user-select: none;
+}
+#help .help-tag-d {
+  background: rgba(147, 197, 253, 0.16);
+  color: #bfdbfe;
+}
+#help .help-tag-w {
+  background: rgba(110, 231, 183, 0.14);
+  color: #a7f3d0;
+}
+#help .help-tag-n {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--tip-muted);
+}
+#help .help-body,
+#help .help-plain {
+  font-size: 0.785rem;
+  font-weight: 400;
+  color: var(--tip-ink);
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+#help .help-row-n .help-body {
+  font-size: 0.75rem;
+  color: var(--tip-muted);
+}
+#help .math {
+  font-family: "STIX Two Text", "Noto Serif", "DejaVu Serif", Georgia, "Noto Sans Math", serif;
+  font-size: 1.03em;
+  font-style: normal;
+  color: #ffffff;
+  padding: 0 0.05em;
+}
+#help .help-row-n .math {
+  color: var(--tip-ink);
+}
+#help .math var {
+  font-style: italic;
+}
+#help .math .mrm {
+  font-style: normal;
+}
+#help .math .mbf {
+  font-style: normal;
+  font-weight: 600;
+}
+#help .math .msym {
+  font-family: "Noto Sans Math", "STIX Two Math", "Noto Serif", serif;
+  font-style: normal;
+}
+#help .math .mop {
+  font-family: "Noto Sans Math", "STIX Two Math", "Noto Serif", serif;
+  font-style: normal;
+  margin: 0 0.16em;
+}
+#help .math .mop-lead {
+  margin-left: 0;
+}
+#help .math sub,
+#help .math sup {
+  font-size: 0.72em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+#help .math sup {
+  top: -0.4em;
+}
+#help .math sub {
+  bottom: -0.2em;
+}
+#help .math .msubsup {
+  display: inline-flex;
+  flex-direction: column;
+  vertical-align: -0.16em;
+  font-size: 0.68em;
+  line-height: 0.92;
+  margin-left: 0.04em;
+  text-align: left;
+  white-space: nowrap;
+}
+#help .math .mfrac {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  vertical-align: -0.24em;
+  font-size: 0.74em;
+  line-height: 1;
+  margin: 0 0.14em;
+  white-space: nowrap;
+}
+#help .math .mnum {
+  padding: 0 0.14em 0.05em;
+  border-bottom: 1px solid currentColor;
+}
+#help .math .mden {
+  padding: 0.06em 0.14em 0;
+}
+#help .math .msqrt {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+}
+#help .math .msqrt-sign {
+  font-family: "Noto Sans Math", "STIX Two Math", serif;
+  font-size: 1.04em;
+  line-height: 1;
+  margin-right: 0.03em;
+}
+#help .math .msqrt-body {
+  border-top: 1px solid currentColor;
+  padding: 0.1em 0.12em 0 0.06em;
+  line-height: 1.08;
+}
+#help .math .mhat,
+#help .math .mtilde {
+  position: relative;
+  display: inline-block;
+  line-height: 1;
+  white-space: nowrap;
+}
+#help .math .mhat::before {
+  content: "ˆ";
+  position: absolute;
+  left: 56%;
+  top: -0.26em;
+  transform: translateX(-50%);
+  font-style: normal;
+  font-size: 0.88em;
+  line-height: 1;
+  pointer-events: none;
+}
+#help .math .mtilde::before {
+  content: "˜";
+  position: absolute;
+  left: 56%;
+  top: -0.26em;
+  transform: translateX(-50%);
+  font-style: normal;
+  font-size: 0.88em;
+  line-height: 1;
+  pointer-events: none;
+}
+#help .math .mbar {
+  display: inline-block;
+  border-top: 1px solid currentColor;
+  line-height: 1.05;
+  padding-top: 0.05em;
+  white-space: nowrap;
 }
 
 .legend {

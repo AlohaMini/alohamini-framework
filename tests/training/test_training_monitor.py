@@ -124,6 +124,77 @@ def test_registered_policy_metrics_have_bilingual_help():
     )
 
 
+def test_tooltip_math_markup_and_structure_are_valid():
+    import shutil
+    import subprocess
+
+    from alohamini.monitor.server import ASSETS
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to validate tooltip math markup")
+    check = r"""
+        const fs = require('node:fs');
+        const assert = require('node:assert/strict');
+        const uiSrc = fs.readFileSync(process.argv[1], 'utf8');
+        const pmSrc = fs.readFileSync(process.argv[2], 'utf8');
+        const symBlock = uiSrc.match(/const MATH_SYMBOLS = \{([\s\S]*?)\};/)[1];
+        const supported = new Set([
+          ...[...symBlock.matchAll(/(\w+)\s*:/g)].map(m => m[1]),
+          'log', 'exp', 'min', 'max', 'arg', 'sin', 'cos', 'tan',
+          'mathrm', 'text', 'operatorname', 'mathbf', 'mathbb', 'mathcal',
+          'hat', 'bar', 'tilde', 'sqrt', 'frac',
+        ]);
+        const checkString = (label, str) => {
+          assert.ok(!/[\t\f\b\r]/.test(str), label + ': unexpected control char (check escaping)');
+          assert.ok(!str.includes('`'), label + ': unexpected markdown backtick');
+          for (const line of str.split('\n')) {
+            assert.equal(
+              ((line.match(/\$/g) || []).length) % 2,
+              0,
+              label + ': unmatched $ in ' + line,
+            );
+            for (const m of line.matchAll(/\$([^$\n]+)\$/g)) {
+              const expr = m[1];
+              let depth = 0;
+              for (let i = 0; i < expr.length; i++) {
+                if (expr[i] === '\\' && i + 1 < expr.length) { i++; continue; }
+                if (expr[i] === '{') depth++;
+                else if (expr[i] === '}') depth--;
+                assert.ok(depth >= 0, label + ': unbalanced } in ' + expr);
+              }
+              assert.equal(depth, 0, label + ': unbalanced { in ' + expr);
+              for (const cm of expr.matchAll(/\\([A-Za-z]+)/g)) {
+                assert.ok(supported.has(cm[1]), label + ': unsupported \\' + cm[1] + ' in ' + expr);
+              }
+            }
+          }
+        };
+        let checked = 0;
+        for (const [name, src] of [['policyMetrics.js', pmSrc], ['ui.js', uiSrc]]) {
+          for (const m of src.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+            const val = JSON.parse(m[0]);
+            if (val.startsWith('D:') || val.includes('$')) {
+              checked++;
+              checkString(name, val);
+              if (val.startsWith('D: ') && val.length > 4) {
+                assert.ok(
+                  val.includes('\nW: '),
+                  name + ': missing W: purpose line in ' + val.slice(0, 60),
+                );
+              }
+            }
+          }
+        }
+        assert.ok(checked > 200, 'expected >200 tooltip strings, got ' + checked);
+    """
+    subprocess.run(
+        [node, "-e", check, str(ASSETS / "ui.js"), str(ASSETS / "policyMetrics.js")],
+        text=True,
+        check=True,
+    )
+
+
 def test_weighted_loss_shares_use_the_same_optimizer_records(tmp_path):
     root = tmp_path / "runs" / "xiaomi"
     write_json(

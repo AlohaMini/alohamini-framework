@@ -270,10 +270,30 @@ const words = {
   last: ["Latest", "最新值"],
   train_eval_loss: ["Fixed train-subset loss", "固定训练子集误差"],
   generalization_gap: ["Gap vs. fixed training subset", "验证与固定训练子集的损失差"],
-  gapDirection: ["Positive means higher loss on validation data. Negative means higher loss on training data.", "正值表示验证损失更高，负值表示训练损失更高。"],
-  gapPaired: ["The same model evaluates the validation set and a fixed training subset at the same step. The gap is the first loss minus the second.", "在同一步，用同一份模型和相同的评估方式，分别计算验证集和固定训练子集的损失，再用前者减去后者。"],
-  gapWindow: ["Each validation loss minus the mean of up to 50 training records ending at that validation point.", "每次验证的损失减去截至该步最近最多 50 条训练损失的均值。"],
-  gapLatest: ["Latest validation loss minus the mean of the latest 100 training records, which may include updates after validation.", "最近一次验证损失减去最近最多 100 条训练记录的均值。这些记录可能包含验证之后的更新。"],
+  gapDirection: [
+    "Quantifies overfitting: $\\Delta\\mathcal{L} > 0$ widening over steps indicates memorization of training trajectories; $\\Delta\\mathcal{L} < 0$ can occur under strong augmentation or noisy training batches.",
+    "量化过拟合程度：$\\Delta\\mathcal{L} > 0$ 且随训练扩大提示记忆训练轨迹；$\\Delta\\mathcal{L} < 0$ 常源于强数据增强或训练批次噪声。",
+  ],
+  gapPaired: [
+    "Loss difference $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}} - \\mathcal{L}_{\\mathrm{sub}}$ evaluated by the same checkpoint on held-out validation data and a fixed training subset at the same step.",
+    "同一步由同一权重在验证集与固定训练子集上按相同评估口径测得的损失差 $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}} - \\mathcal{L}_{\\mathrm{sub}}$。",
+  ],
+  gapWindow: [
+    "Estimated gap $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}}(t) - \\bar{\\mathcal{L}}_{\\mathrm{train},50}(t)$ against the trailing 50-record training mean ending at validation step $t$.",
+    "验证损失减去截至该验证步 $t$ 最近最多 50 条训练记录均值的估计差 $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}}(t) - \\bar{\\mathcal{L}}_{\\mathrm{train},50}(t)$。",
+  ],
+  gapLatest: [
+    "Estimated gap $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}} - \\bar{\\mathcal{L}}_{\\mathrm{train},100}$ between the latest validation loss and the trailing 100-record training mean.",
+    "最近一次验证损失与最近最多 100 条训练记录均值之差 $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}} - \\bar{\\mathcal{L}}_{\\mathrm{train},100}$。",
+  ],
+  gapGeneric: [
+    "Difference between held-out validation loss and training loss, $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}} - \\mathcal{L}_{\\mathrm{train}}$.",
+    "留出验证集损失与训练损失之差 $\\Delta\\mathcal{L} = \\mathcal{L}_{\\mathrm{val}} - \\mathcal{L}_{\\mathrm{train}}$。",
+  ],
+  gapLatestNote: [
+    "Training window may include optimizer updates logged after the latest validation checkpoint.",
+    "训练均值窗口可能包含最近一次验证之后产生的更新。",
+  ],
   train_eval_samples: ["Train subset size", "训练子集样本数"],
   rawTotals: ["Latest component totals", "最近分项累计量"],
   numerator: ["Numerator", "分子"],
@@ -302,7 +322,10 @@ const words = {
   showAllAttempts: ["Show all resume attempts", "展开全部续训尝试"],
   seedBand: ["Multi-seed Mean ± Std", "多种子均值±标准差带"],
   scatterTitle: ["Hyperparameter vs. outcome", "超参数与训练结果"],
-  scatterHelp: ["Each run contributes one result. A shared parameter value shows the runs side by side. With multiple values, the horizontal axis shows the parameter and the vertical axis shows the outcome.", "每次训练提供一个结果。参数取值相同时逐项对照实验，有多种取值时，散点图的横轴是参数，纵轴是结果。"],
+  scatterHelp: [
+    "D: Mapping from a selected hyperparameter $x$ to a scalar outcome $y$ across runs (rendered as ranked bars when $x$ is constant, or a 2D scatter when $x$ varies).\nW: Isolates hyperparameter sensitivity and identifies Pareto-optimal configurations across experiments.",
+    "D: 跨实验建立所选超参数 $x$ 与标量结果 $y$ 的映射关系（$x$ 相同时以并列条形对照，存在多取值时绘制二维散点）。\nW: 快速识别超参数敏感性与趋势方向，辅助筛选帕累托最优配置。",
+  ],
   scatterCount: ["Runs shown", "已绘实验"],
   scatterMissing: ["Missing axis data", "缺少所选轴数据"],
   scatterShared: ["Runs at this point", "此处的实验"],
@@ -432,155 +455,271 @@ const words = {
   p95: ["P95", "P95"],
 };
 
-// Concise, domain-expert explanations (Definition · What to watch / Pair with)
+// Structured academic metric explanations: "D: <definition>\nW: <purpose>[\nN: <scope/note>]"
 const help = {
   step: [
-    "Number of completed optimizer updates. Resumed training continues from the checkpoint step.",
-    "优化器已完成的更新次数。续训从检查点的步数继续计数。",
+    "D: Cumulative count $t$ of completed optimizer parameter updates (continues from checkpoint step on resume).\nW: Canonical optimization-progress axis for aligning learning-rate schedules, warmup, and checkpoint selection.",
+    "D: 已完成的优化器参数更新步数 $t$（续训从检查点步数延续计数）。\nW: 衡量优化进度的核心横轴，用于对齐学习率调度、预热阶段与检查点选取。",
   ],
   samples: [
-    "Samples processed across all training processes, including batches padded for distributed training.",
-    "所有训练进程累计处理的样本数，含分布式训练补齐的样本。",
+    "D: Cumulative training samples processed across all ranks, $N_t = t \\cdot B_{\\mathrm{eff}}$ (including distributed batch padding).\nW: Normalizes learning curves across runs with different effective batch sizes to compare sample efficiency.",
+    "D: 全部训练进程累计处理的样本总量 $N_t = t \\cdot B_{\\mathrm{eff}}$（含分布式补齐样本）。\nW: 消除不同有效批大小对横轴尺度的影响，用于跨实验公平比较样本效率。",
   ],
   elapsed_s: [
-    "Time since the training loop started, including validation and checkpoint saves.",
-    "从训练循环开始经过的时间，包含验证和保存检查点的耗时。",
+    "D: Wall-clock duration (seconds) elapsed since training loop start, including validation and checkpoint I/O.\nW: Measures end-to-end time-to-convergence and exposes non-compute overhead such as frequent evaluation or checkpoint stalls.",
+    "D: 训练循环启动以来经过的挂钟时间（秒），包含验证评估与检查点写入耗时。\nW: 衡量端到端收敛时间成本，并反映验证频率或磁盘写入造成的非计算开销。",
   ],
   loss: [
-    "The objective the optimizer minimizes. Its components depend on the policy.",
-    "优化器要降低的目标值，具体由哪些损失构成取决于策略。",
+    "D: Scalar empirical objective $\\mathcal{L}(\\theta)$ minimized by the optimizer; exact terms depend on the active policy.\nW: Primary indicator of optimization progress; pair with validation loss and component losses to diagnose overfitting or term dominance.",
+    "D: 优化器最小化的标量训练目标 $\\mathcal{L}(\\theta)$，其具体分项取决于当前策略。\nW: 监控优化收敛的主指标；需与验证损失及分项损失联动，排查过拟合或单分项主导。",
   ],
   trainLoss: [
-    "Mean loss over the latest 100 training records. The value beside it is the latest step.",
-    "最近最多 100 条训练记录的平均损失，旁边的小字是最新一步的值。",
+    "D: Trailing mean of up to 100 latest training-loss records $\\bar{\\mathcal{L}}_{\\mathrm{train},100}$ (with the latest step shown below).\nW: Suppresses mini-batch stochastic variance so genuine optimization trends remain separable from single-step noise.",
+    "D: 最近最多 100 条训练损失的滑动均值 $\\bar{\\mathcal{L}}_{\\mathrm{train},100}$（下方副值为最新单步值）。\nW: 滤除小批次随机采样波动，便于稳定判读当前真实下降趋势。",
   ],
   valLoss: [
-    "Loss on held-out demonstrations. Compare it across checkpoints to see how the model handles unseen examples.",
-    "模型在留出的示范数据上的损失。比较不同检查点的数值，可以看出模型在未见样本上的变化。",
+    "D: Objective evaluated on held-out demonstration episodes not seen during gradient updates, $\\mathcal{L}_{\\mathrm{val}}(\\theta_t)$.\nW: Estimates out-of-sample generalization; sustained rise while training loss falls signals overfitting and guides early stopping.",
+    "D: 模型在未参与梯度更新的留出示范集上的评估损失 $\\mathcal{L}_{\\mathrm{val}}(\\theta_t)$。\nW: 衡量样本外泛化能力；若其持续回升而训练损失继续下降，则提示过拟合并指导早停与选模。",
   ],
   grad_norm: [
-    "L2 norm of the gradient after unscaling and before clipping. A value above the clipping threshold triggers clipping when enabled.",
-    "梯度取消缩放后、裁剪前的 L2 范数。启用裁剪时，超过阈值的梯度会被缩小。",
+    "D: Global $L_2$ norm $\\|g\\|_2 = \\sqrt{\\sum_i \\|\\nabla_{\\theta_i} \\mathcal{L}\\|_2^2}$ computed after AMP unscaling and prior to gradient clipping.\nW: Tracks optimization stability: persistent spikes warn of learning-rate instability or bad batches, while collapse toward $0$ suggests vanishing gradients.",
+    "D: 经混合精度反缩放后、梯度裁剪前的全局梯度 $L_2$ 范数 $\\|g\\|_2 = \\sqrt{\\sum_i \\|\\nabla_{\\theta_i} \\mathcal{L}\\|_2^2}$。\nW: 监控数值与优化稳定性：频繁尖峰提示学习率偏高或异常样本，趋近 $0$ 则提示梯度消失或饱和。",
   ],
   lr: [
-    "Learning rate applied to the first optimizer parameter group at this step.",
-    "这一步更新第一个参数组时使用的学习率。",
+    "D: Effective learning rate $\\eta_t$ applied to the primary optimizer parameter group at step $t$.\nW: Verifies warmup and decay schedule execution and anchors diagnosis of gradient-norm or loss-plateau transitions.",
+    "D: 第 $t$ 步作用于主优化器参数组的实际学习率 $\\eta_t$。\nW: 核验预热与衰减调度是否按预期执行，并辅助解释梯度波动或损失平台期的转折原因。",
   ],
   grad_clipped: [
-    "1 means the gradient was clipped at this step. 0 means it stayed within the threshold.",
-    "1 表示这一步的梯度触发了裁剪，0 表示在阈值以内。",
+    "D: Binary step indicator $\\mathbb{I}(\\|g\\|_2 > C) \\in \\{0, 1\\}$ denoting whether pre-clip gradient norm exceeded threshold $C$.\nW: Pinpoints exact steps where gradient rescaling intervened to bound parameter jump size.",
+    "D: 单步梯度裁剪指示量 $\\mathbb{I}(\\|g\\|_2 > C) \\in \\{0, 1\\}$，表示裁剪前范数是否超出阈值 $C$。\nW: 精确定位触发梯度截断的步数，辅助回溯异常批次或激进更新。",
   ],
   skipped_updates: [
-    "Cumulative optimizer updates skipped due to AMP gradient overflow.\nFrequent skips waste compute and stall effective learning.",
-    "因混合精度梯度溢出而跳过的累计更新次数。\n频繁跳步会拖慢有效学习并提示数值不稳定。",
+    "D: Cumulative count of optimizer steps skipped due to mixed-precision (AMP) gradient overflow ($\\mathrm{Inf}/\\mathrm{NaN}$).\nW: Frequent skips waste compute, shrink the effective step budget, and indicate numerical instability under current precision or LR.",
+    "D: 因混合精度（AMP）梯度溢出（$\\mathrm{Inf}/\\mathrm{NaN}$）而跳过的累计参数更新次数。\nW: 频繁跳步会损耗算力并阻滞有效学习，提示需检查数值缩放、学习率或切换 $\\mathrm{bfloat16}$。",
   ],
   nonfinite_count: [
-    "Number of NaN or infinite values reported at this step.",
-    "这一步记录到的 NaN 或无穷值的数量。",
+    "D: Count of $\\mathrm{NaN}$ or $\\pm\\infty$ scalar entries recorded at step $t$.\nW: Immediate hard-failure indicator of numerical divergence; any nonzero value warrants inspecting preceding gradient norms and inputs.",
+    "D: 第 $t$ 步日志中检测到的 $\\mathrm{NaN}$ 或 $\\pm\\infty$ 标量计数。\nW: 数值发散的硬告警信号；一旦大于 $0$ 应立即回溯此前步数的梯度范数与输入数据。",
   ],
   "derived/clip_fraction": [
-    "Fraction of updates clipped in the last 50 records. A value of 0.2 means one in five updates was clipped.",
-    "最近 50 条记录中触发梯度裁剪的比例。0.2 表示每五次更新约有一次被裁剪。",
+    "D: Rolling 50-record fraction of updates exceeding the clipping threshold, $\\frac{1}{50}\\sum \\mathbb{I}(\\|g\\|_2 > C)$.\nW: Distinguishes isolated batch outliers from chronic gradient saturation where $\\|g\\|_2$ persistently hits $C$ (indicating excessive LR or overly tight $C$).",
+    "D: 最近 50 条记录中触发梯度裁剪的比例 $\\frac{1}{50}\\sum \\mathbb{I}(\\|g\\|_2 > C)$。\nW: 区分偶发异常样本与持续性梯度饱和；长期高位说明学习率偏高或阈值 $C$ 过严。",
   ],
   "derived/samples_per_s": [
-    "Effective batch size divided by the time to load data and update the model for one step.",
-    "一个有效批次的样本数除以该步读取数据和更新模型的总耗时。",
+    "D: End-to-end training throughput $\\frac{B_{\\mathrm{eff}}}{t_{\\mathrm{step}}}$ (samples per second), where $t_{\\mathrm{step}} = t_{\\mathrm{data}} + t_{\\mathrm{update}}$.\nW: Quantifies hardware utilization and detects throughput regressions from I/O stalls, thermal throttling, or synchronization overhead.",
+    "D: 端到端训练吞吐量 $\\frac{B_{\\mathrm{eff}}}{t_{\\mathrm{step}}}$（样本/秒），其中 $t_{\\mathrm{step}} = t_{\\mathrm{data}} + t_{\\mathrm{update}}$。\nW: 评估算力利用效率，及时发现由数据管道阻塞、通信同步或降频导致的吞吐下滑。",
   ],
   "derived/step_s": [
-    "Time to load the batches and update the model for one optimizer step.",
-    "一次优化器更新花在读取批次和更新模型上的总时间。",
+    "D: Total wall-clock duration $t_{\\mathrm{step}} = t_{\\mathrm{data}} + t_{\\mathrm{update}}$ per optimizer update (seconds).\nW: Tracks step latency stability; pair with data-wait share to decompose latency into I/O vs. GPU compute.",
+    "D: 单次优化器更新的总耗时 $t_{\\mathrm{step}} = t_{\\mathrm{data}} + t_{\\mathrm{update}}$（秒）。\nW: 监测单步延迟稳定性；结合数据等待占比可进一步拆分 I/O 与 GPU 计算瓶颈。",
   ],
   "derived/data_wait_ratio": [
-    "Share of step time spent waiting for data. A higher value means more of the step was spent fetching batches.",
-    "每步耗时中等待数据的比例。数值越高，读取批次占用的时间越多。",
-  ],
-  dataloading_s: [
-    "Seconds spent fetching microbatches on the logging rank.\nPair with update_s to distinguish compute-bound vs I/O-bound steps.",
-    "日志进程读取微批次的等待秒数。\n与更新耗时对照，区分计算瓶颈还是数据瓶颈。",
-  ],
-  update_s: [
-    "Forward + backward + optimizer step time after batches are fetched (includes AMP retries).",
-    "取得数据后的前向、反向与参数更新耗时（含溢出重试）。",
-  ],
-  gpu_mem_gb: [
-    "Peak CUDA tensor memory allocated on the logging rank during this step (GiB).",
-    "本步日志进程所在 GPU 的峰值张量显存分配量（GiB）。",
-  ],
-  mae_by_action: [
-    "Mean absolute difference between generated and recorded actions over valid steps, reported separately in each channel’s original unit. Smaller values mean closer agreement with the demonstrations.",
-    "在有效时间步上，将预测动作与示范动作之差取绝对值，再按通道求平均。数值越小，该通道的预测越接近示范，单位沿用数据集。",
-  ],
-  colMae: [
-    "Arithmetic mean of the per-channel MAEs in the offline report. Evaluation shows the individual values in their original units.",
-    "离线报告中各动作通道 MAE 的算术平均。评估页可按通道查看原单位的误差。",
-  ],
-  smoothing: [
-    "Exponential moving average of raw records. Zero shows the raw curve. Higher values give earlier records more weight.",
-    "原始记录的指数移动平均。设为 0 显示原始曲线，调高后曲线更平滑。",
-  ],
-  yScale: [
-    "Auto fit shows the full range. The outlier filter uses the 1st–98th percentiles. A log scale shows orders of magnitude, and including zero gives a common baseline.",
-    "自适应显示完整范围，去离群点按第 1 至第 98 百分位显示。对数轴便于比较数量级，包含零点时可从零比较大小。",
-  ],
-  relative_update: [
-    "Size of a module’s parameter update divided by the size of its parameters before the update, using L2 norms. A value of 0.001 is a 0.1% update.",
-    "模块参数的更新量除以更新前的参数量级，两者都取 L2 范数。0.001 表示这次更新的幅度约为参数量级的 0.1%。",
-  ],
-  clipping: [
-    "Fraction of optimizer updates in this slice whose pre-clip norm exceeded grad_clip_norm.",
-    "当前区间内裁剪前梯度范数超过阈值的更新比例。",
-  ],
-  median: [
-    "50th percentile of raw values in the slice — robust against occasional batch spikes.",
-    "当前区间原始值的中位数（P50），不受偶发极端 batch 尖峰干扰。",
-  ],
-  percentile95: [
-    "95th percentile of raw values — reveals heavy-tail spikes hidden by the mean.",
-    "第 95 百分位，用于暴露被均值掩盖的尾部尖峰和困难样本。",
-  ],
-  slope: [
-    "Average change per optimizer step, estimated by fitting a straight line to the raw values in this interval.",
-    "对区间内的原始记录拟合直线，得到每个优化步的平均变化量。",
-  ],
-  train_eval_loss: [
-    "At each validation step, the same model also evaluates a fixed set of training samples. This is their mean loss.",
-    "每次验证时，用同一份模型和相同的评估方式，再算一遍固定训练样本的平均损失。",
+    "D: Fraction of step wall time spent waiting on batch loading, $\\frac{t_{\\mathrm{data}}}{t_{\\mathrm{step}}} \\in [0, 1]$.\nW: Diagnoses I/O-bound vs. compute-bound regimes: values above $0.2$ indicate DataLoader workers, decoding, or storage are starving the GPU.",
+    "D: 单步总耗时中等待数据加载的占比 $\\frac{t_{\\mathrm{data}}}{t_{\\mathrm{step}}} \\in [0, 1]$。\nW: 判定系统属于数据瓶颈还是计算瓶颈；高于 $0.2$ 通常表明数据解码、进程数或磁盘 I/O 拖慢 GPU。",
   ],
   dataWait: [
-    "Share of step wall time spent waiting on DataLoader vs GPU compute.",
-    "单步总耗时中 DataLoader 等待时间所占比例。",
+    "D: Slice-averaged fraction of step wall time spent waiting on DataLoader I/O, $\\frac{t_{\\mathrm{data}}}{t_{\\mathrm{step}}}$.\nW: Diagnoses whether GPU utilization is throttled by batch fetching, video decoding, or disk bandwidth.",
+    "D: 统计区间内单步耗时中 DataLoader 等待时间所占比例 $\\frac{t_{\\mathrm{data}}}{t_{\\mathrm{step}}}$。\nW: 诊断 GPU 算力是否被批次加载、视频解码或存储带宽阻塞。",
+  ],
+  dataloading_s: [
+    "D: Wall-clock time $t_{\\mathrm{data}}$ (seconds) spent fetching microbatches on the logging rank.\nW: Pair with update time $t_{\\mathrm{update}}$ to isolate DataLoader / decoding bottlenecks from GPU compute.",
+    "D: 日志进程获取微批次数据的等待耗时 $t_{\\mathrm{data}}$（秒）。\nW: 与更新耗时 $t_{\\mathrm{update}}$ 对照，区分数据读取瓶颈与 GPU 计算耗时。",
+  ],
+  update_s: [
+    "D: Compute duration $t_{\\mathrm{update}}$ (seconds) for forward pass, backward pass, and optimizer update after batches arrive (including AMP retries).\nW: Establishes pure GPU compute cost per step and exposes kernel stalls or distributed all-reduce slowdowns.",
+    "D: 批次就绪后的前向、反向传播与参数更新耗时 $t_{\\mathrm{update}}$（秒，含 AMP 溢出重试）。\nW: 反映纯 GPU 计算与通信开销，用于排查算子停顿或分布式同步变慢。",
+  ],
+  gpu_mem_gb: [
+    "D: Peak CUDA tensor memory allocated on the logging rank during step $t$ (GiB).\nW: Tracks memory headroom for batch-size scaling and detects gradual memory leaks across steps or validation cycles.",
+    "D: 第 $t$ 步日志进程所在 GPU 的峰值张量显存分配量（GiB）。\nW: 评估批大小扩容余量，并监控随训练步数或验证周期出现的渐进式显存泄漏。",
+  ],
+  relative_update: [
+    "D: Dimensionless module update-to-weight ratio $\\frac{\\|\\Delta\\theta\\|_2}{\\|\\theta\\|_2}$ between consecutive sampled steps.\nW: Diagnoses per-module learning dynamics: values $\\ll 10^{-5}$ indicate frozen or starved sub-networks, whereas values approaching $10^{-1}$ signal overly aggressive updates.",
+    "D: 模块单步参数更新量与更新前参数尺度的无量纲比值 $\\frac{\\|\\Delta\\theta\\|_2}{\\|\\theta\\|_2}$。\nW: 诊断各子模块优化活性：远低于 $10^{-5}$ 提示更新停滞或梯度断连，接近 $10^{-1}$ 则提示步长过于激进。",
+  ],
+  update_norm: [
+    "D: Euclidean norm $\\|\\Delta\\theta\\|_2 = \\|\\theta_{t+1} - \\theta_t\\|_2$ of a module's trainable parameter change.\nW: Quantifies absolute step displacement; pair with weight norm $\\|\\theta\\|_2$ to interpret update scale consistently across layers.",
+    "D: 模块可训练参数单步变化量的 $L_2$ 范数 $\\|\\Delta\\theta\\|_2 = \\|\\theta_{t+1} - \\theta_t\\|_2$。\nW: 衡量绝对参数位移幅度；需结合参数范数 $\\|\\theta\\|_2$ 判断跨层更新尺度是否均衡。",
+  ],
+  weight_norm: [
+    "D: Pre-update $L_2$ norm $\\|\\theta_t\\|_2$ of sampled trainable parameters in the module.\nW: Tracks weight-decay regularization and guards against unbounded parameter growth or near-zero denominators distorting relative update ratios.",
+    "D: 更新前模块抽样可训练参数的 $L_2$ 范数 $\\|\\theta_t\\|_2$。\nW: 监控权重衰减约束是否生效，排查参数漂移发散或分母趋零导致的更新比失真。",
+  ],
+  clipping: [
+    "D: Empirical clipping rate $\\frac{n_{\\mathrm{clip}}}{n}$ within the analyzed slice where pre-clip $\\|g\\|_2 > C$.\nW: Summarizes gradient saturation across the selected interval to decide whether to lower LR or retune $C$.",
+    "D: 当前分析区间内裁剪前梯度范数超过阈值 $C$ 的更新占比 $\\frac{n_{\\mathrm{clip}}}{n}$。\nW: 概括该区间梯度饱和程度，辅助决定是否下调学习率或调整裁剪阈值 $C$。",
+  ],
+  gradP95: [
+    "D: 95th percentile $P_{95}(\\|g\\|_2)$ of pre-clip gradient norms in the selected slice.\nW: Captures severe upper-tail gradient spikes masked by the mean, directly informing choice of clipping threshold $C$.",
+    "D: 当前区间裁剪前梯度范数的第 95 百分位 $P_{95}(\\|g\\|_2)$。\nW: 捕捉被均值掩盖的尾部梯度尖峰，为设定合理的裁剪阈值 $C$ 提供直接依据。",
+  ],
+  variation: [
+    "D: Empirical value histogram and order-statistic spread ($P_{50}, P_{90}, P_{95}, \\sigma$, peak step, linear slope) over the active slice.\nW: Separates central tendency from heavy-tail batch spikes and non-stationary drift hidden by scalar averages.",
+    "D: 当前区间内原始记录的经验分布直方图与分位离散统计（$P_{50}, P_{90}, P_{95}, \\sigma$、峰值步与斜率）。\nW: 将中心趋势与重尾尖峰、局部漂移解耦，避免仅看均值掩盖训练震荡。",
+  ],
+  optimizerTiming: [
+    "D: Consolidated optimizer stability (clipping rate, $P_{95}(\\|g\\|_2)$, AMP skips, group LRs) and system throughput profile.\nW: Jointly rules out numerical instability, learning-rate misconfiguration, and I/O bottlenecks when diagnosing slow convergence.",
+    "D: 汇总优化稳定性（裁剪率、$P_{95}(\\|g\\|_2)$、AMP 跳步、各组学习率）与系统吞吐耗时画像。\nW: 在定位收敛缓慢时，同步排查梯度失稳、学习率异常与数据 I/O 瓶颈。",
+  ],
+  median: [
+    "D: 50th percentile ($P_{50}$) of raw records in the slice.\nW: Robust estimator of central tendency unaffected by isolated heavy-tail batch spikes.",
+    "D: 当前区间原始记录的第 50 百分位（中位数 $P_{50}$）。\nW: 稳健刻画中心水平，不受偶发极端批次尖峰干扰。",
+  ],
+  percentile90: [
+    "D: 90th percentile ($P_{90}$) of raw records — the threshold exceeded by only 10% of steps in the slice.\nW: Tracks upper-decile dispersion to monitor whether harder batches are converging alongside the median.",
+    "D: 当前区间原始记录的第 90 百分位（$P_{90}$），仅 10% 的记录高于该值。\nW: 监测上十分位波动，判断困难批次是否与中位数同步收敛。",
+  ],
+  percentile95: [
+    "D: 95th percentile ($P_{95}$) of raw records in the slice.\nW: Exposes heavy-tail spikes and worst-case batch variance obscured by mean or median curves.",
+    "D: 当前区间原始记录的第 95 百分位（$P_{95}$）。\nW: 暴露被均值与中位数掩盖的重尾尖峰及困难样本误差。",
+  ],
+  sd: [
+    "D: Sample standard deviation $\\sigma = \\sqrt{(n - 1)^{-1}\\sum_i (x_i - \\bar{x})^2}$ of raw values in the slice.\nW: Quantifies step-to-step stochastic volatility; widening $\\sigma$ at flat mean often precedes divergence or batch-mixing issues.",
+    "D: 当前区间原始记录的样本标准差 $\\sigma = \\sqrt{(n - 1)^{-1}\\sum_i (x_i - \\bar{x})^2}$。\nW: 量化步间随机波动幅度；均值持平而 $\\sigma$ 扩大往往预示振荡或批次异质性增大。",
+  ],
+  slope: [
+    "D: Ordinary least-squares linear trend $\\frac{\\mathrm{d}y}{\\mathrm{d}t}$ fitted to raw records across the slice (change per step).\nW: Quantifies instantaneous descent rate: values approaching $0$ diagnose convergence plateauing; positive values warn of regression.",
+    "D: 对区间原始记录作最小二乘线性拟合得到的每步变化率 $\\frac{\\mathrm{d}y}{\\mathrm{d}t}$。\nW: 量化当前下降速率：趋近 $0$ 提示进入平台期，转正则提示指标回升或退化。",
+  ],
+  peak: [
+    "D: Optimizer step $t^* = \\arg\\max_t y_t$ attaining the maximum raw value within the slice.\nW: Pinpoints the worst spike for one-click jump inspection of concurrent gradient norms, LR, and logs.",
+    "D: 当前区间内原始值达到最大时的优化步数 $t^* = \\arg\\max_t y_t$。\nW: 快速定位最严重尖峰发生时刻，便于一键跳转核查同一步的梯度与日志。",
+  ],
+  previousWindow: [
+    "D: Arithmetic mean of the focus metric over the immediately preceding equal-length window.\nW: Serves as the local baseline for quantifying recent improvement or degradation against the current slice.",
+    "D: 紧邻当前统计窗口之前、等长历史区间内的指标算术均值。\nW: 作为局部对照基线，用于量化近期窗口相较前段的改善或回弹幅度。",
+  ],
+  currentWindow: [
+    "D: Arithmetic mean of the focus metric across all valid records in the active slice.\nW: Summarizes current performance level for direct comparison with the preceding window.",
+    "D: 当前所选统计区间内全部有效记录的算术均值。\nW: 概括当前阶段的整体表现，与前窗均值对照判断趋势方向。",
+  ],
+  lowest: [
+    "D: Global minimum validation loss $\\min_t \\mathcal{L}_{\\mathrm{val}}(t)$ recorded across the run.\nW: Identifies the best-generalizing checkpoint and anchors overfitting drift calculations against the latest evaluation.",
+    "D: 全程记录到的最低验证损失 $\\min_t \\mathcal{L}_{\\mathrm{val}}(t)$。\nW: 标定最优泛化检查点，并作为衡量后续过拟合回弹幅度的基准。",
+  ],
+  train_eval_loss: [
+    "D: Objective evaluated on a fixed training subset using the identical eval forward pass at validation step $t$, $\\mathcal{L}_{\\mathrm{sub}}(\\theta_t)$.\nW: Eliminates batch-sampling and dropout/eval-mode mismatch so $\\mathcal{L}_{\\mathrm{val}} - \\mathcal{L}_{\\mathrm{sub}}$ measures true generalization gap.",
+    "D: 验证步 $t$ 用同一权重与相同评估模式在固定训练子集上测得的损失 $\\mathcal{L}_{\\mathrm{sub}}(\\theta_t)$。\nW: 消除训练批次采样噪声与模式差异，使 $\\mathcal{L}_{\\mathrm{val}} - \\mathcal{L}_{\\mathrm{sub}}$ 精确反映真实泛化差距。",
+  ],
+  train_eval_samples: [
+    "D: Number of demonstration samples in the fixed training subset evaluated alongside validation.\nW: Indicates statistical precision of $\\mathcal{L}_{\\mathrm{sub}}$; very small subsets yield noisier paired gap estimates.",
+    "D: 与验证同步评估的固定训练子集样本数。\nW: 反映 $\\mathcal{L}_{\\mathrm{sub}}$ 的估计方差；样本过少会降低配对泛化差距的信噪比。",
+  ],
+  smoothing: [
+    "D: Exponential moving average $s_t = \\alpha\\,s_{t-1} + (1 - \\alpha)\\,y_t$ with smoothing factor $\\alpha \\in [0, 0.99]$ ($\\alpha = 0$ shows raw points).\nW: Separates low-frequency convergence trend from high-frequency stochastic batch noise without altering logged data.",
+    "D: 指数移动平均 $s_t = \\alpha\\,s_{t-1} + (1 - \\alpha)\\,y_t$（平滑系数 $\\alpha \\in [0, 0.99]$，$\\alpha = 0$ 显示原始点）。\nW: 在不改动原始数据的前提下滤除高频批次噪声，凸显低频收敛趋势。",
+  ],
+  yScale: [
+    "D: Vertical-axis mapping mode: full range (Auto), robust $P_1\\text{–}P_{98}$ clipping (Ignore outliers), $\\log_{10}$ transform, or zero-anchored baseline.\nW: Prevents early-step spikes from compressing late-stage convergence and allows comparing decay across orders of magnitude.",
+    "D: 纵轴映射方式：自适应全范围、去离群点（$P_1\\text{–}P_{98}$）、对数轴（$\\log_{10}$）或强制包含零点。\nW: 避免初期极大尖峰压扁后期收敛细节，并支持跨数量级观察损失衰减率。",
+  ],
+  seedBand: [
+    "D: Point-wise cross-run mean $\\mu(t) \\pm \\sigma(t)$ computed across selected comparable runs at aligned optimizer steps.\nW: Separates systematic algorithmic gains from random-seed variance (standard multi-seed empirical reporting).",
+    "D: 对所选可比实验在对齐步数上逐点聚合的跨种子均值与一倍标准差带 $\\mu(t) \\pm \\sigma(t)$。\nW: 将算法或超参带来的真实收益与随机种子方差解耦，符合多随机种子实验统计规范。",
+  ],
+  colBestVal: [
+    "D: Minimum held-out validation loss $\\min_t \\mathcal{L}_{\\mathrm{val}}(t)$ achieved by each run and the step at which it occurred.\nW: Primary cross-run generalization ranking metric for selecting top checkpoints and configurations.",
+    "D: 各实验全程取得的最低留出验证损失 $\\min_t \\mathcal{L}_{\\mathrm{val}}(t)$ 及其对应步数。\nW: 跨实验泛化性能排序与最优配置筛选的核心依据。",
+  ],
+  colTrainMean: [
+    "D: Trailing 100-record mean training loss $\\bar{\\mathcal{L}}_{\\mathrm{train},100}$ at each run's latest state.\nW: Compares optimization fit across runs while filtering single-step batch variance.",
+    "D: 各实验最新状态下最近最多 100 条训练记录的平均损失 $\\bar{\\mathcal{L}}_{\\mathrm{train},100}$。\nW: 在滤除单步采样波动后横向比较不同实验的训练拟合水平。",
+  ],
+  colMae: [
+    "D: Unweighted arithmetic mean of per-channel offline action MAEs reported for the run.\nW: Single-number cross-run screening metric; inspect per-channel Evaluation tables to compare joints in physical units.",
+    "D: 离线评估报告中各动作通道 MAE 的等权算术平均。\nW: 用于跨实验快速初筛；因各通道量纲可能不同，细粒度对比请查看评估页原单位分通道表。",
+  ],
+  mae_by_action: [
+    "D: Per-channel mean absolute error $\\mathrm{MAE}_d = \\frac{1}{N}\\sum_i |\\hat{a}_{i,d} - a_{i,d}|$ over valid steps in channel $d$'s physical unit.\nW: Quantifies typical action deviation per joint/actuator without quadratic outlier amplification.",
+    "D: 有效时间步上各动作通道的平均绝对误差 $\\mathrm{MAE}_d = \\frac{1}{N}\\sum_i |\\hat{a}_{i,d} - a_{i,d}|$（沿用原物理单位）。\nW: 直观衡量每个关节／执行器的典型跟踪偏差，不被偶发离群帧二次放大。",
+  ],
+  bias_by_action: [
+    "D: Per-channel signed mean error $\\mathrm{Bias}_d = \\frac{1}{N}\\sum_i (\\hat{a}_{i,d} - a_{i,d})$ in physical units.\nW: Detects systematic directional offset (e.g., persistent lag, gravity sag, or calibration drift) hidden by unsigned MAE.",
+    "D: 各动作通道的有符号平均误差 $\\mathrm{Bias}_d = \\frac{1}{N}\\sum_i (\\hat{a}_{i,d} - a_{i,d})$（沿用原物理单位）。\nW: 暴露被无符号 MAE 掩盖的系统性单向偏移（如持续滞后、重力下垂或标定零偏）。",
+  ],
+  rmse_by_action: [
+    "D: Per-channel root mean squared error $\\mathrm{RMSE}_d = \\sqrt{(1/N)\\sum_i (\\hat{a}_{i,d} - a_{i,d})^2}$ in physical units.\nW: Penalizes large action errors more heavily than MAE; a high $\\mathrm{RMSE}/\\mathrm{MAE}$ ratio signals intermittent large spikes.",
+    "D: 各动作通道的均方根误差 $\\mathrm{RMSE}_d = \\sqrt{(1/N)\\sum_i (\\hat{a}_{i,d} - a_{i,d})^2}$（沿用原物理单位）。\nW: 对大误差更敏感；$\\mathrm{RMSE}/\\mathrm{MAE}$ 偏高表明存在间歇性大幅动作偏差。",
+  ],
+  p50_by_action: [
+    "D: Per-channel median absolute error $P_{50}(|\\hat{a}_d - a_d|)$ over valid steps.\nW: Measures typical tracking accuracy under normal frames, insensitive to occasional contact or transition outliers.",
+    "D: 各动作通道绝对误差的中位数 $P_{50}(|\\hat{a}_d - a_d|)$。\nW: 反映常规帧下的典型跟踪精度，不受偶发接触突变或离群帧影响。",
+  ],
+  p90_by_action: [
+    "D: Per-channel 90th-percentile absolute error $P_{90}(|\\hat{a}_d - a_d|)$ over valid steps.\nW: Quantifies upper-decile tracking error during harder task phases (e.g., grasp approach or fine alignment).",
+    "D: 各动作通道绝对误差的第 90 百分位 $P_{90}(|\\hat{a}_d - a_d|)$。\nW: 量化困难任务阶段（如抓取逼近、精细对齐）的尾部误差水平。",
+  ],
+  p95_by_action: [
+    "D: Per-channel 95th-percentile absolute error $P_{95}(|\\hat{a}_d - a_d|)$ over valid steps.\nW: Exposes near-worst-case tracking error per actuator, critical for judging deployment safety and task reliability.",
+    "D: 各动作通道绝对误差的第 95 百分位 $P_{95}(|\\hat{a}_d - a_d|)$。\nW: 揭示各执行器的近最坏跟踪误差，用于评估真机部署的安全性与成功率风险。",
+  ],
+  bias: [
+    "D: Signed temporal mean residual $\\frac{1}{T}\\sum_t (a_t - s_t)$ between commanded action and observed state across the episode.\nW: Reveals persistent directional tracking offset or steady-state actuator lag along the trajectory.",
+    "D: 回合内指令动作与观测状态残差的有符号均值 $\\frac{1}{T}\\sum_t (a_t - s_t)$。\nW: 识别轨迹中持续存在的单向跟踪偏移或执行器稳态滞后。",
+  ],
+  mae: [
+    "D: Episode mean absolute residual $\\frac{1}{T}\\sum_t |a_t - s_t|$ in the channel's recorded unit.\nW: Summarizes average tracking discrepancy between commanded action and realized robot state.",
+    "D: 回合内动作—状态残差的平均绝对值 $\\frac{1}{T}\\sum_t |a_t - s_t|$（沿用通道原单位）。\nW: 概括指令动作与实际执行状态之间的平均跟踪差距。",
+  ],
+  rmse: [
+    "D: Episode root mean squared residual $\\sqrt{(1/T)\\sum_t (a_t - s_t)^2}$.\nW: Emphasizes large transient tracking errors relative to MAE, highlighting abrupt command jumps.",
+    "D: 回合内残差的均方根 $\\sqrt{(1/T)\\sum_t (a_t - s_t)^2}$。\nW: 相较 MAE 放大瞬态大偏差，用于捕捉突发性指令跳变或严重滞后。",
+  ],
+  rms: [
+    "D: Root mean square magnitude $\\sqrt{(1/T)\\sum_t x_t^2}$ of the active kinematic derivative (velocity, acceleration, or jerk).\nW: Quantifies overall trajectory energy and smoothness; excessive RMS jerk indicates mechanical chatter or unsmooth control.",
+    "D: 当前运动学导数（速度、加速度或加加速度 Jerk）的均方根幅值 $\\sqrt{(1/T)\\sum_t x_t^2}$。\nW: 量化轨迹整体能量与平滑度；Jerk 均方根过高提示高频抖振，易损伤电机与传动机构。",
+  ],
+  maxAbs: [
+    "D: Peak absolute magnitude $\\max_t |x_t|$ attained across the episode.\nW: Checks hard physical safety ceilings (maximum residual, velocity, acceleration, or jerk spike).",
+    "D: 回合内序列绝对值的全局峰值 $\\max_t |x_t|$。\nW: 核验最大残差、速度、加速度或 Jerk 尖峰是否触及物理安全与执行器极限。",
+  ],
+  p50: [
+    "D: Median absolute magnitude $P_{50}(|x_t|)$ across frames in the episode.\nW: Captures typical steady-state magnitude without distortion from brief motion transients.",
+    "D: 回合内各帧绝对值的中位数 $P_{50}(|x_t|)$。\nW: 刻画常态运行阶段的典型幅值，不受短暂运动突变影响。",
+  ],
+  p90: [
+    "D: 90th-percentile absolute magnitude $P_{90}(|x_t|)$ across frames in the episode.\nW: Summarizes high-activity tracking error during demanding segments of the trajectory.",
+    "D: 回合内各帧绝对值的第 90 百分位 $P_{90}(|x_t|)$。\nW: 概括轨迹高动态或困难区段的误差上界水平。",
+  ],
+  p95: [
+    "D: 95th-percentile absolute magnitude $P_{95}(|x_t|)$ across frames in the episode.\nW: Quantifies near-peak tail amplitude robustly against single-frame sensor glitches.",
+    "D: 回合内各帧绝对值的第 95 百分位 $P_{95}(|x_t|)$。\nW: 稳健量化近峰值尾部幅度，同时规避单帧采样毛刺带来的误判。",
   ],
   "optimizer.lr": [
-    "Configured peak/base learning rate before scheduler scaling.",
-    "应用学习率调度前配置的基础／峰值学习率。",
+    "D: Configured base/peak learning rate $\\eta_{\\max}$ prior to scheduler warmup and decay.\nW: Primary step-size hyperparameter governing convergence speed vs. optimization stability.",
+    "D: 应用学习率调度前配置的基础／峰值学习率 $\\eta_{\\max}$。\nW: 控制收敛速度与优化稳定性的核心步长超参数。",
   ],
   "optimizer.grad_clip_norm": [
-    "Global L2 gradient clipping threshold C; <= 0 disables clipping. Drawn as a dashed reference line on Gradient norm.",
-    "全局 L2 梯度裁剪阈值 C（非正值关闭）。会在梯度范数曲线上绘制水平参考虚线。",
+    "D: Global $L_2$ gradient clipping threshold $C$ ($C \\le 0$ disables clipping), drawn as a dashed reference on Gradient norm.\nW: Bounds single-step parameter displacement against exploding gradients or corrupted batches.",
+    "D: 全局 $L_2$ 梯度裁剪阈值 $C$（$C \\le 0$ 表示关闭），同步以虚线绘制在梯度范数曲线上。\nW: 抑制梯度爆炸或异常批次导致的失控参数跳变。",
   ],
   "optimizer.weight_decay": [
-    "Decoupled weight decay regularization coefficient.",
-    "优化器使用的权重衰减正则化系数。",
+    "D: Decoupled weight decay coefficient $\\lambda_{\\mathrm{wd}}$ penalizing parameter magnitude.\nW: Regularizes model capacity to curb overfitting and stabilize long-horizon weight norms.",
+    "D: 解耦权重衰减正则化系数 $\\lambda_{\\mathrm{wd}}$。\nW: 约束参数范数增长、缓解过拟合，并维持长周期训练的数值稳定。",
   ],
   "scheduler.warmup_steps": [
-    "Optimizer steps allocated to LR warmup; marked as a vertical event line on charts.",
-    "学习率预热步数，会在曲线上标注为竖向事件参考线。",
+    "D: Number of initial optimizer steps $T_{\\mathrm{warm}}$ ramping $\\eta_t$ from $0$ to $\\eta_{\\max}$ (marked vertically on charts).\nW: Stabilizes early adaptive-optimizer moment estimates before applying full learning rate.",
+    "D: 学习率从 $0$ 爬坡至峰值 $\\eta_{\\max}$ 的初始预热步数 $T_{\\mathrm{warm}}$（在曲线上以竖向事件线标示）。\nW: 在自适应优化器一／二阶矩估计稳定前缓冲初期大梯度冲击。",
   ],
   batch_size: [
-    "Per-device microbatch size. Effective batch = batch_size × grad_accum × world_size.",
-    "单卡单微批次样本数；有效批大小 = batch_size × 梯度累积 × 进程数。",
+    "D: Per-device microbatch size $B$; effective batch size is $B_{\\mathrm{eff}} = B \\times A_{\\mathrm{accum}} \\times W_{\\mathrm{ranks}}$.\nW: Controls per-GPU memory footprint while $B_{\\mathrm{eff}}$ determines gradient noise scale and sample throughput.",
+    "D: 单卡微批次样本数 $B$；有效批大小 $B_{\\mathrm{eff}} = B \\times A_{\\mathrm{accum}} \\times W_{\\mathrm{ranks}}$。\nW: 决定单卡显存占用，并与梯度累积和进程数共同决定梯度估计方差与吞吐。",
+  ],
+  effective_batch_size: [
+    "D: Effective global batch size $B_{\\mathrm{eff}} = B \\times A_{\\mathrm{accum}} \\times W_{\\mathrm{ranks}}$ per optimizer update.\nW: Sets the gradient noise scale; scaling $B_{\\mathrm{eff}}$ generally requires co-tuning learning rate $\\eta_{\\max}$ and step budget.",
+    "D: 单次优化器更新对应的全局有效批大小 $B_{\\mathrm{eff}} = B \\times A_{\\mathrm{accum}} \\times W_{\\mathrm{ranks}}$。\nW: 决定梯度估计的信噪比；调整 $B_{\\mathrm{eff}}$ 时通常需协同缩放学习率 $\\eta_{\\max}$ 与总步数。",
   ],
   seed: [
-    "Starting value for the random number generators used in training.",
-    "训练中随机数生成器的初始值。",
+    "D: Pseudo-random number generator (PRNG) seed initializing parameter weights, data shuffling, and noise sampling.\nW: Controls reproducibility and enables multi-seed evaluation to separate true gains from stochastic variance.",
+    "D: 初始化模型权重、数据打乱与扩散／流采样噪声的伪随机数种子。\nW: 保证实验可复现性，并支持多随机种子对照以区分真实增益与随机方差。",
   ],
   mixed_precision: [
-    "Autocast precision mode (none / bfloat16 / float16).",
-    "混合精度训练模式（none / bfloat16 / float16）。",
+    "D: Autocast numerical precision mode (none / bfloat16 / float16) used for forward and backward passes.\nW: Trades mantissa precision for tensor-core throughput and memory savings; bfloat16 preserves fp32 exponent range to avoid AMP overflows.",
+    "D: 前反向计算采用的自动混合精度模式（none / bfloat16 / float16）。\nW: 以较低尾数位宽换取吞吐与显存收益；bfloat16 保留 fp32 动态范围，可显著减少 AMP 梯度溢出。",
   ],
   frozenParams: [
-    "Parameters with requires_grad=False at startup. Expand to inspect per-module trainable vs frozen breakdown.",
-    "启动时 requires_grad=False 的冻结参数总量及占比；展开可逐模块核对冻结范围。",
+    "D: Count and share of model parameters initialized with requires_grad = False.\nW: Verifies that intended pretrained backbones remain frozen as configured and confirms the active trainable parameter budget.",
+    "D: 启动时冻结（requires_grad = False）的参数总量与占比。\nW: 核验预训练主干是否按预期冻结，明确实际参与微调的可训练参数规模。",
   ],
 };
 
@@ -690,11 +829,19 @@ export function fmtDuration(seconds) {
 
 export function gapDescription(source, validation, training) {
   const method = { paired: "gapPaired", approx_window: "gapWindow", latest_mean: "gapLatest" }[source];
-  const lines = [method ? t(method) : t("derived/generalization_gap"), t("gapDirection")];
+  const lines = [
+    "D: " + t(method || "gapGeneric"),
+    "W: " + t("gapDirection"),
+  ];
+  const notes = [];
   if (Number.isFinite(validation) && Number.isFinite(training)) {
     const diff = validation - training;
-    lines.unshift(`${t("validation")} ${fmt(validation)} − ${t("train")} ${fmt(training)} ≈ ${diff > 0 ? "+" : ""}${fmt(diff)}`);
+    notes.push(
+      `${t("validation")} ${fmt(validation)} − ${t("train")} ${fmt(training)} = ${diff > 0 ? "+" : ""}${fmt(diff)}`,
+    );
   }
+  if (source === "latest_mean") notes.push(t("gapLatestNote"));
+  if (notes.length) lines.push("N: " + notes.join(" · "));
   return lines.join("\n");
 }
 
@@ -705,28 +852,24 @@ export function explain(key, spec, run) {
   const definition = policyHelp(key, run);
   if (definition) {
     if (Number.isFinite(spec?.scale) && spec.scale !== 1)
-      return definition[i] + (i ? "\n记录使用的权重为 " : "\nRecorded weight is ") + fmt(spec.scale) + (i ? "。" : ".");
+      return (
+        definition[i] +
+        (i
+          ? `\nN: 记录权重 $\\lambda = ${fmt(spec.scale)}$。`
+          : `\nN: Recorded weight $\\lambda = ${fmt(spec.scale)}$.`)
+      );
     return definition[i];
   }
   const alias = { step_s: "derived/step_s", samples_per_s: "derived/samples_per_s" };
   let text = help[key]?.[i] || help[alias[key]]?.[i] || "";
   if (key.startsWith("module/")) {
     const quantity = key.split("/")[2];
-    text = help[quantity]?.[i] ||
-      {
-        update_norm: [
-          "L2 norm of post-step minus pre-step trainable parameters.",
-          "抽样更新前后可训练参数差的 L2 范数。",
-        ],
-        weight_norm: [
-          "Pre-update L2 norm of sampled trainable parameters. Pair with update_norm so near-zero norms don't mislead.",
-          "更新前参数 L2 范数；需与更新范数同看，避免分母趋零造成比值失真。",
-        ],
-      }[quantity]?.[i] || "";
+    text = help[quantity]?.[i] || "";
   } else if (key.startsWith("lr/")) {
+    const group = key.slice(3);
     text = [
-      `Actual learning rate applied to optimizer parameter group ${key.slice(3)}.`,
-      `本次更新中优化器参数组 ${key.slice(3)} 的实际学习率。`,
+      `D: Effective learning rate $\\eta_t$ applied to optimizer parameter group ${group} at step $t$.\nW: Verifies differential learning rates (e.g., backbone vs. action head) and scheduler progression.`,
+      `D: 第 $t$ 步作用于优化器参数组 ${group} 的实际学习率 $\\eta_t$。\nW: 核验分组学习率（如主干网络与动作头）及调度曲线是否按配置生效。`,
     ][i];
   }
   if (!text && spec) {
@@ -738,8 +881,8 @@ export function explain(key, spec, run) {
           (spec.reduction === "mean" ? t("mean") : spec.reduction === "sum" ? ["sum", "求和"][i] : spec.reduction),
       spec.denominator && t("denominator") + ": " + spec.denominator,
       spec.scale != null && spec.scale !== 1 && t("scale") + " ×" + spec.scale,
-    ];
-    return [text, parts.filter(Boolean).join(" · ")].filter(Boolean).join("\n");
+    ].filter(Boolean);
+    return parts.length ? "N: " + parts.join(" · ") : "";
   }
   return text;
 }
@@ -759,11 +902,339 @@ export function btn(text, action, cls = "secondary") {
   node.onclick = action;
   return node;
 }
+// Offline, DOM-safe inline math renderer ($...$) and structured tooltip formatter
+const MATH_SYMBOLS = {
+  alpha: ["α", 1], beta: ["β", 1], gamma: ["γ", 1], delta: ["δ", 1],
+  epsilon: ["ε", 1], varepsilon: ["ε", 1], eta: ["η", 1], theta: ["θ", 1],
+  lambda: ["λ", 1], mu: ["μ", 1], nu: ["ν", 1], pi: ["π", 1], rho: ["ρ", 1],
+  sigma: ["σ", 1], tau: ["τ", 1], phi: ["φ", 1], varphi: ["φ", 1], psi: ["ψ", 1], omega: ["ω", 1],
+  Delta: ["Δ", 0], Sigma: ["Σ", 0], Omega: ["Ω", 0], Lambda: ["Λ", 0], Theta: ["Θ", 0], Phi: ["Φ", 0],
+  nabla: ["∇", 0], partial: ["∂", 0], infty: ["∞", 0], sum: ["∑", 0], prod: ["∏", 0], ell: ["ℓ", 0],
+  cdot: ["·", 2], times: ["×", 2], pm: ["±", 2], mp: ["∓", 2],
+  le: ["≤", 2], leq: ["≤", 2], ge: ["≥", 2], geq: ["≥", 2], ll: ["≪", 2], gg: ["≫", 2],
+  ne: ["≠", 2], neq: ["≠", 2], approx: ["≈", 2], sim: ["∼", 2], equiv: ["≡", 2], propto: ["∝", 2],
+  to: ["→", 2], rightarrow: ["→", 2], leftarrow: ["←", 2], leftrightarrow: ["↔", 2], mapsto: ["↦", 2],
+  mid: ["|", 2], parallel: ["‖", 2], in: ["∈", 2], notin: ["∉", 2], subset: ["⊂", 2],
+  vert: ["|", 0], Vert: ["‖", 0], forall: ["∀", 0], exists: ["∃", 0],
+  dots: ["…", 0], ldots: ["…", 0], cdots: ["⋯", 0],
+};
+const MATH_FUNCS = new Set(["log", "exp", "min", "max", "arg", "sin", "cos", "tan"]);
+const MATH_BB = { E: "𝔼", R: "ℝ", N: "ℕ", Z: "ℤ", I: "𝕀", P: "ℙ" };
+const MATH_CAL = { L: "ℒ", N: "𝒩", F: "ℱ", D: "𝒟", B: "ℬ", O: "𝒪", V: "𝒱", X: "𝒳" };
+
+function readMathArg(src, start) {
+  let i = start;
+  while (i < src.length && src[i] === " ") i++;
+  if (i >= src.length) return ["", i];
+  if (src[i] === "{") {
+    let depth = 1, j = i + 1;
+    while (j < src.length && depth > 0) {
+      if (src[j] === "\\" && j + 1 < src.length) {
+        j += 2;
+        continue;
+      }
+      if (src[j] === "{") depth++;
+      else if (src[j] === "}") depth--;
+      j++;
+    }
+    return [src.slice(i + 1, depth === 0 ? j - 1 : j), j];
+  }
+  if (src[i] === "\\") {
+    if (i + 1 >= src.length) return ["\\", i + 1];
+    if (!/[A-Za-z]/.test(src[i + 1])) return [src.slice(i, i + 2), i + 2];
+    let j = i + 1;
+    while (j < src.length && /[A-Za-z]/.test(src[j])) j++;
+    return [src.slice(i, j), j];
+  }
+  return [src[i], i + 1];
+}
+
+function renderMathFrag(src) {
+  const frag = document.createDocumentFragment();
+  let i = 0;
+  let prevKind = "start";
+  const makeOp = (ch) => el("span", prevKind === "start" ? "mop mop-lead" : "mop", ch);
+  const makeSym = (ch) => el("span", "msym", ch);
+
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === " ") {
+      i++;
+      continue;
+    }
+    let node = null;
+    let kind = "atom";
+
+    if (ch === "\\") {
+      if (i + 1 >= src.length) {
+        i++;
+        continue;
+      }
+      const next = src[i + 1];
+      if (!/[A-Za-z]/.test(next)) {
+        i += 2;
+        if (next === "|") {
+          node = makeSym("‖");
+          kind = prevKind === "atom" ? "atom" : "open";
+        } else if (next === ",") {
+          node = document.createTextNode("\u2009");
+          kind = prevKind;
+        } else if (next === ";" || next === " ") {
+          node = document.createTextNode("\u2005");
+          kind = prevKind;
+        } else {
+          node = document.createTextNode(next);
+          kind = next === "{" ? "open" : "atom";
+        }
+      } else {
+        let j = i + 1;
+        while (j < src.length && /[A-Za-z]/.test(src[j])) j++;
+        const cmd = src.slice(i + 1, j);
+        i = j;
+        if (cmd === "mathrm" || cmd === "text" || cmd === "operatorname") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          node = el("span", "mrm", arg.replace(/\\_/g, "_"));
+        } else if (cmd === "mathbf") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          node = el("span", "mbf", arg);
+        } else if (cmd === "mathbb") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          node = makeSym([...arg].map((c) => MATH_BB[c] || c).join(""));
+        } else if (cmd === "mathcal") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          node = makeSym([...arg].map((c) => MATH_CAL[c] || c).join(""));
+        } else if (cmd === "hat" || cmd === "bar" || cmd === "tilde") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          const wrap = el("span", "m" + cmd);
+          wrap.append(renderMathFrag(arg));
+          node = wrap;
+        } else if (cmd === "sqrt") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          const wrap = el("span", "msqrt");
+          const body = el("span", "msqrt-body");
+          body.append(renderMathFrag(arg));
+          wrap.append(el("span", "msqrt-sign", "√"), body);
+          node = wrap;
+        } else if (cmd === "frac") {
+          const [num, n1] = readMathArg(src, i);
+          const [den, n2] = readMathArg(src, n1);
+          i = n2;
+          const wrap = el("span", "mfrac");
+          const top = el("span", "mnum");
+          top.append(renderMathFrag(num));
+          const bot = el("span", "mden");
+          bot.append(renderMathFrag(den));
+          wrap.append(top, bot);
+          node = wrap;
+        } else if (MATH_FUNCS.has(cmd)) {
+          node = el("span", "mrm", cmd);
+        } else if (Object.hasOwn(MATH_SYMBOLS, cmd)) {
+          const [sym, flag] = MATH_SYMBOLS[cmd];
+          if (flag === 1) {
+            node = el("var", "mgreek", sym);
+          } else if (flag === 2) {
+            node = (cmd === "pm" || cmd === "mp") && prevKind !== "atom" ? makeSym(sym) : makeOp(sym);
+            kind = "op";
+          } else {
+            node = makeSym(sym);
+            kind = cmd === "sum" || cmd === "prod" ? "op" : "atom";
+          }
+        } else {
+          node = document.createTextNode(cmd);
+        }
+      }
+    } else if (ch === "{") {
+      const [arg, nextI] = readMathArg(src, i);
+      i = nextI;
+      const span = document.createElement("span");
+      span.append(renderMathFrag(arg));
+      node = span;
+    } else if (ch === "_" || ch === "^") {
+      const [arg, nextI] = readMathArg(src, i + 1);
+      i = nextI;
+      const script = document.createElement(ch === "_" ? "sub" : "sup");
+      script.append(renderMathFrag(arg));
+      frag.append(script);
+      prevKind = "atom";
+      continue;
+    } else if (ch === "-" || ch === "+") {
+      i++;
+      const sym = ch === "-" ? "−" : "+";
+      node = prevKind === "atom" ? makeOp(sym) : document.createTextNode(sym);
+      kind = "op";
+    } else if (ch === "=" || ch === "<" || ch === ">") {
+      i++;
+      node = makeOp(ch);
+      kind = "op";
+    } else if (ch === "," || ch === ";") {
+      i++;
+      node = document.createTextNode(ch + "\u2009");
+      kind = "op";
+    } else if (ch === "(" || ch === "[") {
+      i++;
+      node = document.createTextNode(ch);
+      kind = "open";
+    } else if (ch === ")" || ch === "]" || ch === "|") {
+      i++;
+      node = document.createTextNode(ch);
+      kind = ch === "|" && prevKind !== "atom" ? "open" : "atom";
+    } else if (/[A-Za-z]/.test(ch)) {
+      i++;
+      node = el("var", null, ch);
+    } else {
+      i++;
+      node = document.createTextNode(ch);
+    }
+
+    let subArg = null, supArg = null;
+    while (i < src.length) {
+      let peek = i;
+      while (peek < src.length && src[peek] === " ") peek++;
+      if (src[peek] === "_" && subArg == null) {
+        const [arg, nextI] = readMathArg(src, peek + 1);
+        subArg = arg;
+        i = nextI;
+      } else if (src[peek] === "^" && supArg == null) {
+        const [arg, nextI] = readMathArg(src, peek + 1);
+        supArg = arg;
+        i = nextI;
+      } else {
+        break;
+      }
+    }
+
+    if (node) frag.append(node);
+    if (subArg != null && supArg != null) {
+      const pair = el("span", "msubsup");
+      const sup = el("span", "msup");
+      sup.append(renderMathFrag(supArg));
+      const sub = el("span", "msub");
+      sub.append(renderMathFrag(subArg));
+      pair.append(sup, sub);
+      frag.append(pair);
+      kind = "atom";
+    } else if (subArg != null) {
+      const sub = document.createElement("sub");
+      sub.append(renderMathFrag(subArg));
+      frag.append(sub);
+      kind = "atom";
+    } else if (supArg != null) {
+      const sup = document.createElement("sup");
+      sup.append(renderMathFrag(supArg));
+      frag.append(sup);
+      kind = "atom";
+    }
+    prevKind = kind;
+  }
+  return frag;
+}
+
+function appendMathText(parent, text) {
+  let last = 0;
+  const re = /\$([^$\n]+)\$/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    const span = el("span", "math");
+    span.append(renderMathFrag(m[1]));
+    parent.append(span);
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+function plainMath(src) {
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\\") {
+      if (i + 1 >= src.length) break;
+      const next = src[i + 1];
+      if (!/[A-Za-z]/.test(next)) {
+        i += 2;
+        if (next === "|") out += "‖";
+        else if (next === "," || next === ";" || next === " ") out += " ";
+        else out += next;
+      } else {
+        let j = i + 1;
+        while (j < src.length && /[A-Za-z]/.test(src[j])) j++;
+        const cmd = src.slice(i + 1, j);
+        i = j;
+        if (cmd === "mathrm" || cmd === "text" || cmd === "operatorname" || cmd === "mathbf") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          out += arg;
+        } else if (cmd === "mathbb") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          out += [...arg].map((c) => MATH_BB[c] || c).join("");
+        } else if (cmd === "mathcal") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          out += [...arg].map((c) => MATH_CAL[c] || c).join("");
+        } else if (cmd === "frac") {
+          const [num, n1] = readMathArg(src, i);
+          const [den, n2] = readMathArg(src, n1);
+          i = n2;
+          out += `(${plainMath(num)})/(${plainMath(den)})`;
+        } else if (cmd === "sqrt") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          out += `√(${plainMath(arg)})`;
+        } else if (cmd === "hat" || cmd === "bar" || cmd === "tilde") {
+          const [arg, nextI] = readMathArg(src, i);
+          i = nextI;
+          out += plainMath(arg);
+        } else if (MATH_FUNCS.has(cmd)) {
+          out += cmd;
+        } else if (Object.hasOwn(MATH_SYMBOLS, cmd)) {
+          out += MATH_SYMBOLS[cmd][0];
+        } else {
+          out += cmd;
+        }
+      }
+    } else if (ch === "{" || ch === "}") {
+      i++;
+    } else if (ch === "-") {
+      i++;
+      out += "−";
+    } else {
+      i++;
+      out += ch;
+    }
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
+
+function plainHelpText(raw) {
+  const zh = lang === "zh";
+  const labels = zh
+    ? { D: "定义：", W: "目的：", N: "口径：" }
+    : { D: "Def: ", W: "Why: ", N: "Note: " };
+  return raw
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => {
+      const m = /^([DWNH]):\s*(.*)$/.exec(line);
+      const prefix = m ? (m[1] === "H" ? "" : labels[m[1]]) : "";
+      const body = m ? m[2] : line;
+      return prefix + body.replace(/\$([^$\n]+)\$/g, (_, expr) => plainMath(expr));
+    })
+    .join(" ");
+}
+
 export function describe(node, description) {
   if (description) {
     node.dataset.help = description;
     if (!["BUTTON", "INPUT", "SELECT", "A"].includes(node.tagName)) node.tabIndex = 0;
-    node.setAttribute("aria-description", description);
+    node.setAttribute("aria-description", plainHelpText(description));
   } else {
     delete node.dataset.help;
     node.removeAttribute("aria-description");
@@ -787,7 +1258,12 @@ export function table(parent, headings, rows) {
   const wrap = el("div", "table-wrap"),
     grid = el("table"),
     header = grid.createTHead().insertRow();
-  for (const key of headings) header.append(el("th", null, t(key)));
+  for (const key of headings) {
+    const th = el("th", null, t(key));
+    const h = explain(key);
+    if (h) describe(th, h);
+    header.append(th);
+  }
   const body = grid.createTBody();
   for (const values of rows) {
     const tr = body.insertRow();
@@ -853,13 +1329,46 @@ function showHelp(event) {
   const box = $("help"),
     rect = target.getBoundingClientRect();
   (target.closest("dialog") || document.body).append(box);
-  const parts = target.dataset.help.split("\n");
+  const zh = lang === "zh";
+  const tagLabels = zh
+    ? { D: "定义", W: "目的", N: "口径" }
+    : { D: "Def", W: "Why", N: "Note" };
+  const parts = target.dataset.help.split("\n").filter((line) => line.trim() !== "");
   box.replaceChildren();
-  parts.forEach((line, idx) => {
-    const div = el("div", idx === 0 ? "help-title" : idx === parts.length - 1 && parts.length > 2 ? "help-meta" : "");
-    div.textContent = line;
-    box.append(div);
-  });
+  let seenContent = false;
+  let inNoteSection = false;
+  for (const line of parts) {
+    const m = /^([DWNH]):\s*(.*)$/.exec(line);
+    if (m && m[1] === "H") {
+      const head = el("div", "help-head" + (seenContent ? " help-sep" : ""));
+      appendMathText(head, m[2]);
+      box.append(head);
+      seenContent = true;
+      inNoteSection = false;
+    } else if (m) {
+      const kind = m[1];
+      const cls =
+        "help-row help-row-" +
+        kind.toLowerCase() +
+        (kind === "N" && seenContent && !inNoteSection ? " help-sep" : "");
+      const row = el("div", cls);
+      row.append(el("span", "help-tag help-tag-" + kind.toLowerCase(), tagLabels[kind]));
+      const body = el("div", "help-body");
+      appendMathText(body, m[2]);
+      row.append(body);
+      box.append(row);
+      seenContent = true;
+      inNoteSection = kind === "N";
+    } else {
+      const plain = el("div", "help-plain");
+      appendMathText(plain, line);
+      box.append(plain);
+      seenContent = true;
+      inNoteSection = false;
+    }
+  }
+  box.style.left = "0px";
+  box.style.top = "0px";
   box.hidden = false;
   box.style.left = Math.max(8, Math.min(rect.left, innerWidth - box.offsetWidth - 8)) + "px";
   box.style.top =

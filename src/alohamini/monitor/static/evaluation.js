@@ -436,17 +436,17 @@ export class Evaluation {
         const res = data.summary?.residual;
         const kin = data.summary?.kinematics;
         if (kin) {
-          fact(statsStrip, t("rms"), fmt(kin.rms, true));
-          fact(statsStrip, t("p95"), fmt(kin.p95_abs, true));
-          fact(statsStrip, t("maxAbs"), fmt(kin.max_abs, true));
+          fact(statsStrip, t("rms"), fmt(kin.rms, true), "rms");
+          fact(statsStrip, t("p95"), fmt(kin.p95_abs, true), "p95");
+          fact(statsStrip, t("maxAbs"), fmt(kin.max_abs, true), "maxAbs");
         } else if (res) {
-          fact(statsStrip, t("bias"), (res.bias > 0 ? "+" : "") + fmt(res.bias, true));
-          fact(statsStrip, t("mae"), fmt(res.mae, true));
-          fact(statsStrip, t("rmse"), fmt(res.rmse, true));
-          fact(statsStrip, t("p50"), fmt(res.p50, true));
-          fact(statsStrip, t("p90"), fmt(res.p90, true));
-          fact(statsStrip, t("p95"), fmt(res.p95, true));
-          fact(statsStrip, t("maxAbs"), fmt(res.max_abs, true));
+          fact(statsStrip, t("bias"), (res.bias > 0 ? "+" : "") + fmt(res.bias, true), "bias");
+          fact(statsStrip, t("mae"), fmt(res.mae, true), "mae");
+          fact(statsStrip, t("rmse"), fmt(res.rmse, true), "rmse");
+          fact(statsStrip, t("p50"), fmt(res.p50, true), "p50");
+          fact(statsStrip, t("p90"), fmt(res.p90, true), "p90");
+          fact(statsStrip, t("p95"), fmt(res.p95, true), "p95");
+          fact(statsStrip, t("maxAbs"), fmt(res.max_abs, true), "maxAbs");
         }
         status.textContent = "";
         plot.card.hidden = false;
