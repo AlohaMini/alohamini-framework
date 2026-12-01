@@ -904,6 +904,7 @@ class Monitor:
                     if fin:
                         clip_frac = sum(1 for v in fin if v > clip_thr) / len(fin)
                 gen_gap = vh.latest.get("generalization_gap")
+                gap_source = "paired" if number(gen_gap) else None
             # Inherit stitched lineage validation for resumed attempts with no new eval yet.
             if run.suffix and (best_val is None or not number(latest_val)):
                 for anc, max_step in self.lineage(run)[:-1]:
@@ -919,6 +920,7 @@ class Monitor:
                             latest_val = avh.latest.get("loss")
             if not number(gen_gap) and number(latest_val) and number(train_mean):
                 gen_gap = latest_val - train_mean
+                gap_source = "latest_mean"
             trainability = runtime.get("trainability")
             console_p = console_parameters(run) if not trainability else None
             frozen_pct = None
@@ -964,6 +966,7 @@ class Monitor:
                     "val_loss_best": best_val["loss"] if best_val else None,
                     "val_best_step": best_val["step"] if best_val else None,
                     "generalization_gap": gen_gap if number(gen_gap) else None,
+                    "gap_source": gap_source,
                     "grad_norm_mean": grad_mean,
                     "clip_fraction": clip_frac,
                     "samples": samples,

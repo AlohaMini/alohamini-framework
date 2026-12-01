@@ -178,7 +178,8 @@ const words = {
   systemGroup: ["Throughput & System", "吞吐量与系统耗时"],
   trainingMetrics: ["Other Training Metrics", "其他训练指标"],
   probe: ["Module Update Probes", "模块参数更新探针"],
-  paired: ["Matched evaluation", "同口径评估"],
+  paired: ["Fixed training subset", "固定训练子集"],
+  estimated: ["Estimate", "估算"],
   diagTitle: ["Training diagnostics", "训练诊断工作台"],
   diagScope: ["Scope", "分析范围"],
   scope_tail: ["Recent window", "最近窗口"],
@@ -205,7 +206,7 @@ const words = {
   noValidation: ["No validation loss recorded.", "尚无验证损失记录。"],
   lowest: ["Lowest observed", "全程最低"],
   sincePreviousVal: ["vs prev eval", "较上次验证"],
-  approxGapNote: ["Approx. Val − nearby 50-step train mean", "近似泛化差距（验证 − 邻近50步训练均值）"],
+  approxGapNote: ["Gap estimated from training logs", "从训练日志估算的差距"],
   meanRose: ["Increased", "均值上升"],
   meanFell: ["Decreased", "均值下降"],
   meanUnchanged: ["Unchanged", "均值持平"],
@@ -265,7 +266,11 @@ const words = {
   first: ["First", "起点"],
   last: ["Latest", "最新值"],
   train_eval_loss: ["Fixed train-subset loss", "固定训练子集误差"],
-  generalization_gap: ["Val − train subset", "同口径泛化差距"],
+  generalization_gap: ["Gap vs. fixed training subset", "验证与固定训练子集的损失差"],
+  gapDirection: ["Positive means higher loss on validation data. Negative means higher loss on training data.", "正值表示验证损失更高，负值表示训练损失更高。"],
+  gapPaired: ["The same model evaluates the validation set and a fixed training subset at the same step. The gap is the first loss minus the second.", "在同一步，用同一份模型和相同的评估方式，分别计算验证集和固定训练子集的损失，再用前者减去后者。"],
+  gapWindow: ["Each validation loss minus the mean of up to 50 training records ending at that validation point.", "每次验证的损失减去截至该步最近最多 50 条训练损失的均值。"],
+  gapLatest: ["Latest validation loss minus the mean of the latest 100 training records, which may include updates after validation.", "最近一次验证损失减去最近最多 100 条训练记录的均值。这些记录可能包含验证之后的更新。"],
   train_eval_samples: ["Train subset size", "训练子集样本数"],
   rawTotals: ["Latest component totals", "最近分项累计量"],
   numerator: ["Numerator", "分子"],
@@ -293,7 +298,23 @@ const words = {
   // Compare tab
   showAllAttempts: ["Show all resume attempts", "展开全部续训尝试"],
   seedBand: ["Multi-seed Mean ± Std", "多种子均值±标准差带"],
-  scatterTitle: ["Hyperparameter vs Outcome", "超参数与结果散点图"],
+  scatterTitle: ["Hyperparameter vs. outcome", "超参数与训练结果"],
+  scatterHelp: ["Each run contributes one result. A shared parameter value shows the runs side by side. With multiple values, the horizontal axis shows the parameter and the vertical axis shows the outcome.", "每次训练提供一个结果。参数取值相同时逐项对照实验，有多种取值时，散点图的横轴是参数，纵轴是结果。"],
+  scatterCount: ["Runs shown", "已绘实验"],
+  scatterMissing: ["Missing axis data", "缺少所选轴数据"],
+  scatterShared: ["Runs at this point", "此处的实验"],
+  scatterSpread: ["spread", "相差"],
+  scatterLow: ["Lowest", "最低"],
+  scatterHigh: ["Highest", "最高"],
+  scatterTied: ["runs tied", "次实验取值相同"],
+  scatterParam: ["Parameter", "比较参数"],
+  scatterOutcome: ["Outcome", "结果指标"],
+  outcome_val_loss_best: ["Lowest recorded validation loss per run", "每次实验取验证损失最低的那一步"],
+  outcome_train_loss_mean: ["Mean loss over the latest 100 training records", "取最近最多 100 条训练损失的均值"],
+  outcome_generalization_gap: ["Positive means validation loss is higher", "正值表示验证损失更高"],
+  outcome_offline_mae: ["Lower values mean smaller average action errors", "数值越低，动作平均偏差越小"],
+  outcome_samples_per_s: ["Higher values mean more samples processed per second", "数值越高，每秒处理的样本越多"],
+  outcome_elapsed_s: ["Seconds elapsed at the latest training record", "最新训练记录对应的累计秒数"],
   parallelTitle: ["Parallel Coordinates (HParams)", "超参数平行坐标图"],
   xParam: ["X parameter", "横轴超参"],
   yOutcome: ["Y outcome", "纵轴指标"],
@@ -301,8 +322,8 @@ const words = {
   colPolicy: ["Policy", "算法"],
   colStatus: ["Status", "状态"],
   colProgress: ["Progress", "进度"],
-  colBestVal: ["Best Val", "最佳验证"],
-  colTrainMean: ["Train Mean", "训练均值"],
+  colBestVal: ["Best val. loss", "最佳验证损失"],
+  colTrainMean: ["Mean train loss", "近期训练损失均值"],
   colGap: ["Gen Gap", "泛化差距"],
   colLr: ["LR", "学习率"],
   colBatch: ["Eff Batch", "有效Batch"],
@@ -352,9 +373,9 @@ const words = {
   future_depth_loss: ["Future depth loss", "未来深度损失"],
   future_video_loss: ["Future video loss", "未来视频损失"],
   current_video_loss: ["Current video loss", "当前视频损失"],
-  losses_after_forward: ["Loss before episode masking", "回合掩码前损失"],
-  losses_after_in_ep_bound: ["Loss after episode masking", "回合掩码后损失"],
-  losses_after_rm_padding: ["Loss after action trimming", "裁去填充动作维后损失"],
+  losses_after_forward: ["Loss including padded steps", "含回合末尾补位的损失"],
+  losses_after_in_ep_bound: ["Loss with padded steps zeroed", "回合末尾补位置零后的损失"],
+  losses_after_rm_padding: ["Loss after action-width trimming", "按动作维数截取后的损失"],
   active_action_dims: ["Valid action coordinates", "有效动作坐标数"],
   loss_vq_reconstruction: ["Quantizer reconstruction L1", "量化器重建 L1"],
   loss_vq_commitment: ["Quantizer commitment loss", "量化承诺损失"],
@@ -407,68 +428,64 @@ const words = {
 // Concise, domain-expert explanations (Definition · What to watch / Pair with)
 const help = {
   step: [
-    "Successful global optimizer updates. Resumed runs keep checkpoint step numbering.\nCompare efficiency against Samples and Elapsed time too, not steps alone.",
-    "已执行的全局优化器更新步数；续训沿用 checkpoint 步数。\n比较训练效率时，应同时对照“已处理样本”和“经过时间”。",
+    "Number of completed optimizer updates. Resumed training continues from the checkpoint step.",
+    "优化器已完成的更新次数。续训从检查点的步数继续计数。",
   ],
   samples: [
-    "Cumulative samples processed across all ranks (including distributed padding).\nUse as X-axis when comparing runs with different effective batch sizes.",
-    "所有进程累计处理的样本总数（含分布式补齐）。\n对比不同有效批大小的实验时，应切到此横轴衡量样本效率。",
+    "Samples processed across all training processes, including batches padded for distributed training.",
+    "所有训练进程累计处理的样本数，含分布式训练补齐的样本。",
   ],
   elapsed_s: [
-    "Monotonic wall-clock seconds since training loop started (includes eval & save pauses).\nBest X-axis for judging real time-to-quality.",
-    "训练循环启动后的单调真实耗时（含验证和保存暂停）。\n衡量“达到相同质量所需时间”的首选横轴。",
+    "Time since the training loop started, including validation and checkpoint saves.",
+    "从训练循环开始经过的时间，包含验证和保存检查点的耗时。",
   ],
   loss: [
-    "Total weighted training objective optimized by the policy.\nWatch: pair with Validation loss and sub-loss shares; one dominant term (e.g. video) can mask action improvement.",
-    "策略优化的加权总目标损失。\n观察要点：需结合验证损失和各子损失占比一起看；主导项（如视频项）可能掩盖动作项的真实改善。",
+    "The objective the optimizer minimizes. Its components depend on the policy.",
+    "优化器要降低的目标值，具体由哪些损失构成取决于策略。",
   ],
   trainLoss: [
-    "Mean objective loss over the latest 100 optimizer steps (with latest raw step shown beside it).\nAvoid comparing a single noisy step directly against a full validation mean.",
-    "最近 100 次更新的训练损失均值（右侧附最新单步值）。\n避免用单步随机噪点直接与全验证集均值做过拟合判断。",
+    "Mean loss over the latest 100 training records. The value beside it is the latest step.",
+    "最近最多 100 条训练记录的平均损失，旁边的小字是最新一步的值。",
   ],
   valLoss: [
-    "Held-out validation objective using the policy's evaluation denominators.\nWatch: lowest observed step vs latest; repeated rises while train drops signal overfitting.",
-    "留出验证集上的同口径损失。\n观察要点：对照全程最低值与最新值；若训练持续降而验证连续升，说明出现过拟合。",
+    "Loss on held-out demonstrations. Compare it across checkpoints to see how the model handles unseen examples.",
+    "模型在留出的示范数据上的损失。比较不同检查点的数值，可以看出模型在未见样本上的变化。",
   ],
   grad_norm: [
-    "Global L2 gradient norm before clipping, after AMP unscaling.\nNot 'smaller is always better' — watch spikes relative to the clip threshold C and pair with LR & clip rate.",
-    "混合精度取消缩放后、裁剪前的全局梯度 L2 范数。\n并非越大或越小越好：重点看相对裁剪阈值 C 的尖峰频率，并配合学习率与裁剪率判断稳定性。",
+    "L2 norm of the gradient after unscaling and before clipping. A value above the clipping threshold triggers clipping when enabled.",
+    "梯度取消缩放后、裁剪前的 L2 范数。启用裁剪时，超过阈值的梯度会被缩小。",
   ],
   lr: [
-    "Actual learning rate applied to parameter group 0 before scheduler step.\nVerify warmup slope, decay schedule, and pair sudden loss jumps with LR transitions.",
-    "本次更新第 0 参数组实际使用的学习率（调度器步进前）。\n用于核对预热、衰减曲线，并与损失突变做事件关联。",
+    "Learning rate applied to the first optimizer parameter group at this step.",
+    "这一步更新第一个参数组时使用的学习率。",
   ],
   grad_clipped: [
-    "Per-step indicator (1 if pre-clip grad norm exceeded threshold C, else 0).\nPrefer the rolling clip rate curve for judging persistent gradient saturation.",
-    "单步裁剪标志（裁剪前范数超过阈值 C 记 1，否则 0）。\n建议看“滑动裁剪率”曲线判断是否存在持续饱和。",
+    "1 means the gradient was clipped at this step. 0 means it stayed within the threshold.",
+    "1 表示这一步的梯度触发了裁剪，0 表示在阈值以内。",
   ],
   skipped_updates: [
     "Cumulative optimizer updates skipped due to AMP gradient overflow.\nFrequent skips waste compute and stall effective learning.",
     "因混合精度梯度溢出而跳过的累计更新次数。\n频繁跳步会拖慢有效学习并提示数值不稳定。",
   ],
   nonfinite_count: [
-    "Explicit count of non-finite (NaN/Inf) gradient or metric events per step.\nDo not rely solely on gaps in smoothed curves to detect numeric failure.",
-    "显式记录的非有限值（NaN/Inf）异常次数。\n不要仅凭曲线断开来猜测数值崩溃。",
+    "Number of NaN or infinite values reported at this step.",
+    "这一步记录到的 NaN 或无穷值的数量。",
   ],
   "derived/clip_fraction": [
-    "Rolling 50-step fraction of updates hitting grad_clip_norm.\nWatch: >25% sustained clipping suggests high LR, noisy batches, or tight clip threshold.",
-    "近 50 步触发梯度裁剪的比例。\n观察要点：若长期高于 25%，需检查学习率偏大、异常样本或裁剪阈值偏紧。",
-  ],
-  "derived/generalization_gap": [
-    "Validation loss minus training loss (exact paired train-subset eval if enabled, else nearby 50-step train mean).\nGap widening alone is fine if val still falls; gap widening + val rising = overfitting.",
-    "验证损失减训练损失（开启同口径采样时为固定训练子集差值，否则取验证步邻近 50 步训练均值）。\n差距扩大且验证仍降属正常拟合加深；差距扩大且验证上升则是过拟合信号。",
+    "Fraction of updates clipped in the last 50 records. A value of 0.2 means one in five updates was clipped.",
+    "最近 50 条记录中触发梯度裁剪的比例。0.2 表示每五次更新约有一次被裁剪。",
   ],
   "derived/samples_per_s": [
-    "Effective samples processed per second (effective batch / total step time).\nFaster steps do not guarantee faster time-to-quality — pair with Val vs Elapsed time.",
-    "每秒处理的有效样本数（有效批大小 ÷ 单步总耗时）。\n单步更快不等于更快达标，需结合“验证损失-真实耗时”判断。",
+    "Effective batch size divided by the time to load data and update the model for one step.",
+    "一个有效批次的样本数除以该步读取数据和更新模型的总耗时。",
   ],
   "derived/step_s": [
-    "Total wall time per optimizer step (dataloading_s + update_s).\nWatch for upward drift indicating memory fragmentation or I/O throttling.",
-    "每次优化器更新的总耗时（数据加载 + 前反向与更新）。\n用于发现训练中途掉速或 I/O 抖动。",
+    "Time to load the batches and update the model for one optimizer step.",
+    "一次优化器更新花在读取批次和更新模型上的总时间。",
   ],
   "derived/data_wait_ratio": [
-    "Fraction of step time spent waiting for microbatches: dataloading_s / (dataloading_s + update_s).\nSustained >35% indicates an input pipeline bottleneck (workers / video decode / storage).",
-    "单步中等待数据加载的耗时占比。\n若长期超过 35%，说明存在数据读取或视频解码瓶颈，GPU 在空等。",
+    "Share of step time spent waiting for data. A higher value means more of the step was spent fetching batches.",
+    "每步耗时中等待数据的比例。数值越高，读取批次占用的时间越多。",
   ],
   dataloading_s: [
     "Seconds spent fetching microbatches on the logging rank.\nPair with update_s to distinguish compute-bound vs I/O-bound steps.",
@@ -483,8 +500,32 @@ const help = {
     "本步日志进程所在 GPU 的峰值张量显存分配量（GiB）。",
   ],
   loss_flow: [
-    "Flow matching objective between predicted velocity field and sampled noise-to-action target.\nPair with validation flow loss and offline action MAE.",
-    "采样噪声水平下，预测流场与目标动作流之间的误差。\n需结合验证流损失与离线动作 MAE 共同判断。",
+    "Error in the predicted flow velocity at a sampled noise level. Validation measures the same objective on held-out demonstrations.",
+    "给示范动作加入随机噪声后，模型预测的流速度与目标速度之间的误差。验证时在留出的示范上计算这一目标。",
+  ],
+  smolvlaFlow: [
+    "The model predicts the difference between noise and the normalized demonstration action. This is its mean squared error over valid steps and learned action channels. Validation uses held-out demonstrations.\nIn Evaluation, MAE measures how far the generated actions deviate from the demonstrations in each channel’s original unit.",
+    "模型预测噪声与归一化示范动作之差，只在有效时间步和参与训练的动作维上计算均方误差。验证时用留出的示范算同一误差。\n评估页的 MAE 用每个通道自身的单位，显示生成动作平均偏离示范多少。",
+  ],
+  losses_after_forward: [
+    "Average flow error over the whole action window, including positions filled in beyond the end of the episode. The drop after zeroing shows how much those positions contributed.",
+    "对整个动作窗口的流误差取平均，回合结束后补齐的位置也算在内。与补位置零后的损失相减，可以看出这些位置贡献了多少误差。",
+  ],
+  losses_after_in_ep_bound: [
+    "Errors beyond the episode end are set to zero. The average still divides by the full number of positions, so more padding can lower this value.",
+    "超过回合末尾的位置记为零误差，求平均时仍计入总数。即使有效动作上的误差相同，补位多的批次也可能显示更低的值。",
+  ],
+  losses_after_rm_padding: [
+    "Flow error after trimming the action width. This trainer selects the action channels before masking, so this value equals the loss with padded steps zeroed.",
+    "按动作维数截取后再次计算的流误差。本训练器已在处理时间步前选好动作维，所以这个值与补位置零后的损失相同。",
+  ],
+  mae_by_action: [
+    "Mean absolute difference between generated and recorded actions over valid steps, reported separately in each channel’s original unit. Smaller values mean closer agreement with the demonstrations.",
+    "在有效时间步上，将预测动作与示范动作之差取绝对值，再按通道求平均。数值越小，该通道的预测越接近示范，单位沿用数据集。",
+  ],
+  colMae: [
+    "Arithmetic mean of the per-channel MAEs in the offline report. Evaluation shows the individual values in their original units.",
+    "离线报告中各动作通道 MAE 的算术平均。评估页可按通道查看原单位的误差。",
   ],
   loss_diffusion: [
     "Denoising prediction error at sampled diffusion timesteps.",
@@ -495,20 +536,20 @@ const help = {
     "策略归一化表示下的动作 L1 绝对重建误差。",
   ],
   loss_kl: [
-    "Unweighted KL divergence between CVAE latent posterior and prior.\nWatch for KL collapse (near 0) or runaway growth.",
-    "原始尺度的潜变量 KL 散度（乘权重前）。\n关注是否坍缩趋近 0 或异常发散。",
+    "KL divergence between the latent posterior and its prior, before applying the loss weight.",
+    "潜变量后验分布与先验分布之间的 KL 散度，按乘权重前的数值显示。",
   ],
   loss_kl_weighted: [
     "KL divergence multiplied by its configured objective weight (actual contribution to total loss).",
     "乘以配置权重后的 KL 项，代表其对总目标损失的实际数值贡献。",
   ],
   loss_action: [
-    "Action prediction loss emitted by the policy.\nNote: in multi-modal models (e.g. OpenWAM), action loss may be much smaller in magnitude than video loss — always inspect separately.",
-    "策略输出的动作预测损失项。\n注意：多模态模型（如 OpenWAM）中动作项量级常远小于视频项，务必单独观察其收敛趋势。",
+    "The action prediction term in the policy objective. Its scale depends on the loss definition and weight.",
+    "策略目标中衡量动作预测的那一项，大小取决于损失定义和权重。",
   ],
   loss_video: [
-    "Video / world-model prediction loss emitted by the policy.\nCan dominate total loss numerically; check action loss independently to judge control learning.",
-    "策略输出的视频／世界模型预测损失项。\n数值上常主导总损失，判断控制能力需单独查看动作损失和评估误差。",
+    "The term measuring video or world-model prediction error.",
+    "衡量视频或世界模型预测误差的损失项。",
   ],
   loss_fast: [
     "Cross-entropy loss over FAST discrete action tokens.",
@@ -527,16 +568,16 @@ const help = {
     "防止潜表示坍缩的 SIGReg 正则化损失。",
   ],
   smoothing: [
-    "Debiased Exponential Moving Average applied to raw records across all metrics.\n0 = off; higher = smoother trend. Quantitative diagnostics always use raw unsampled records.",
-    "基于原始记录计算的去偏指数移动平均（支持全部标量曲线）。\n0 为关闭，越大越平滑；定量诊断始终基于原始记录，不对平滑图求导。",
+    "Exponential moving average of raw records. Zero shows the raw curve. Higher values give earlier records more weight.",
+    "原始记录的指数移动平均。设为 0 显示原始曲线，调高后曲线更平滑。",
   ],
   yScale: [
-    "Auto fit: full range · Ignore outliers: P1–P99 raw bounds so spikes don't crush convergence · Log: multi-decade ranges (LR, action loss) · Include zero: true magnitude baseline.",
-    "自适应：全范围 · 去离群点：按原始 P1–P99 定界避免尖峰压扁趋势 · 对数轴：适合跨数量级指标 · 包含零点：看真实绝对量级。",
+    "Auto fit shows the full range. The outlier filter uses the 1st–98th percentiles. A log scale shows orders of magnitude, and including zero gives a common baseline.",
+    "自适应显示完整范围，去离群点按第 1 至第 98 百分位显示。对数轴便于比较数量级，包含零点时可从零比较大小。",
   ],
   relative_update: [
-    "Actual optimizer step magnitude relative to weights: R_l = ||Δθ_l||₂ / ||θ_l||₂.\nCS231n rough order ~1e-3 (not a hard rule); watch for stalled updates (<1e-6) or zero-norm denominator distortion.",
-    "模块实际更新幅度与权重范数之比 R_l = ||Δθ_l||₂ / ||θ_l||₂。\nCS231n 粗参考量级约 1e-3（非硬标准）；关注长期过小（<1e-6）或参数范数趋零导致的放大误导。",
+    "Size of a module’s parameter update divided by the size of its parameters before the update, using L2 norms. A value of 0.001 is a 0.1% update.",
+    "模块参数的更新量除以更新前的参数量级，两者都取 L2 范数。0.001 表示这次更新的幅度约为参数量级的 0.1%。",
   ],
   clipping: [
     "Fraction of optimizer updates in this slice whose pre-clip norm exceeded grad_clip_norm.",
@@ -551,16 +592,12 @@ const help = {
     "第 95 百分位，用于暴露被均值掩盖的尾部尖峰和困难样本。",
   ],
   slope: [
-    "Linear least-squares trend per optimizer step over raw records in the slice.\nNote: curve slope dL/dt is NOT parameter gradient ∇L or Hessian curvature.",
-    "当前区间原始记录按步数线性拟合的斜率。\n注意：曲线斜率 dL/dt 既不是参数梯度 ∇L，二次差分也不是 Hessian 曲率。",
-  ],
-  generalization_gap: [
-    "Same-mode evaluation gap G(t) = L_val(t) − L_train_eval(t) using identical weights & eval mode.",
-    "同权重、同评估模式下的严谨泛化差距 G(t) = L_val(t) − L_train_eval(t)。",
+    "Average change per optimizer step, estimated by fitting a straight line to the raw values in this interval.",
+    "对区间内的原始记录拟合直线，得到每个优化步的平均变化量。",
   ],
   train_eval_loss: [
-    "Evaluation-mode loss on a fixed training subset (without dropout/train-only noise) for apples-to-apples comparison with validation loss.",
-    "固定训练子集在 eval 模式下的损失（消除 dropout 等口径差异），用于与验证损失严谨对比。",
+    "At each validation step, the same model also evaluates a fixed set of training samples. This is their mean loss.",
+    "每次验证时，用同一份模型和相同的评估方式，再算一遍固定训练样本的平均损失。",
   ],
   dataWait: [
     "Share of step wall time spent waiting on DataLoader vs GPU compute.",
@@ -587,8 +624,8 @@ const help = {
     "单卡单微批次样本数；有效批大小 = batch_size × 梯度累积 × 进程数。",
   ],
   seed: [
-    "Random seed for RNG initialization. Same seed does not guarantee bit-exact cross-hardware reproducibility; always record commit & versions too.",
-    "随机种子。相同 seed 不保证跨硬件/版本完全复现，需同时留存代码版本和依赖环境。",
+    "Starting value for the random number generators used in training.",
+    "训练中随机数生成器的初始值。",
   ],
   mixed_precision: [
     "Autocast precision mode (none / bfloat16 / float16).",
@@ -686,8 +723,22 @@ export function fmtDuration(seconds) {
   return `${h}h ${m % 60}m`;
 }
 
+export function gapDescription(source, validation, training) {
+  const method = { paired: "gapPaired", approx_window: "gapWindow", latest_mean: "gapLatest" }[source];
+  const lines = [method ? t(method) : t("derived/generalization_gap"), t("gapDirection")];
+  if (Number.isFinite(validation) && Number.isFinite(training)) {
+    const diff = validation - training;
+    lines.unshift(`${t("validation")} ${fmt(validation)} − ${t("train")} ${fmt(training)} ≈ ${diff > 0 ? "+" : ""}${fmt(diff)}`);
+  }
+  return lines.join("\n");
+}
+
 export function explain(key, spec, run) {
   const i = lang === "zh" ? 1 : 0;
+  if (key === "generalization_gap") return gapDescription("paired");
+  if (key === "derived/generalization_gap") return gapDescription();
+  if (run?.policy === "smolvla" && ["loss", "loss_flow"].includes(key)) return help.smolvlaFlow[i];
+  if (key.startsWith("losses_after_") && help[key]) return help[key][i];
   const alias = {
     flow_loss: "loss_flow",
     fm_loss: "loss_flow",
@@ -722,8 +773,8 @@ export function explain(key, spec, run) {
 
   if (key === "loss" && run?.policy === "openwam") {
     text = [
-      "OpenWAM objective = λ_video · L_video + λ_action · L_action.\nVideo loss is often much larger numerically; check Action loss separately.",
-      "OpenWAM 目标损失 = λ_video·视频损失 + λ_action·动作损失。\n视频项数值常占主导，判断控制精度务必单独看动作损失。",
+      "OpenWAM adds weighted video and action losses. The two component curves show how each changes.",
+      "OpenWAM 将视频损失和动作损失按权重相加。两条分项曲线分别显示视频和动作预测的变化。",
     ][i];
     const model = run.config?.model;
     if (Number.isFinite(model?.lambda_video) && Number.isFinite(model?.lambda_action)) {

@@ -1,4 +1,4 @@
-import { $, api, btn, describe, disclosure, el, explain, fmt, fmtPct, lang, opt, t, table } from "./ui.js";
+import { $, api, btn, describe, disclosure, el, explain, fmt, fmtPct, gapDescription, lang, opt, t, table } from "./ui.js";
 import { paletteColor } from "./plot.js";
 
 const valid = Number.isFinite;
@@ -129,7 +129,7 @@ function renderTrendAndStages(block, data) {
   }
 }
 
-function renderComponents(block, data) {
+function renderComponents(block, data, run) {
   const entries = Object.entries(data.components || {});
   if (!entries.length) {
     block.append(el("p", "detail", t("noComponents")));
@@ -152,13 +152,14 @@ function renderComponents(block, data) {
     block.append(bar);
   }
 
+  const hasShares = entries.some(([, v]) => valid(v.share_pct));
   table(
     block,
-    ["metric", "sharePct", "earlierMean", "currentMean", "change"],
+    ["metric", ...(hasShares ? ["sharePct"] : []), "earlierMean", "currentMean", "change"],
     entries.map(([k, v], idx) => {
       const name = el("span", null, t(k));
       name.title = k;
-      describe(name, explain(k));
+      describe(name, explain(k, null, run));
       const shareCell = el("span");
       if (valid(v.share_pct)) {
         const dot = el("i", "plot-tip-dot");
@@ -171,7 +172,7 @@ function renderComponents(block, data) {
         current = el("span", null, fmt(v.mean, true));
       previous.title = fmt(v.previous_n) + " " + t("observations");
       current.title = fmt(v.n) + " " + t("observations");
-      return [name, shareCell, previous, current, difference(v.mean, v.previous_mean)];
+      return [name, ...(hasShares ? [shareCell] : []), previous, current, difference(v.mean, v.previous_mean)];
     }),
   );
 }
@@ -217,7 +218,7 @@ function renderValidation(block, data, target, onJump) {
     );
   if (data.paired) {
     const h = el("h4", null, t("paired"));
-    describe(h, explain("generalization_gap"));
+    describe(h, gapDescription("paired", data.paired.loss, data.paired.train_eval_loss));
     const info = el("dl", "diag-facts");
     for (const k of ["generalization_gap", "train_eval_loss", "train_eval_samples", "weights", "step"]) {
       const val = data.paired[k];
@@ -231,7 +232,7 @@ function renderValidation(block, data, target, onJump) {
   } else if (data.derived_gap?.latest) {
     const g = data.derived_gap;
     const h = el("h4", null, t("approxGapNote"));
-    describe(h, explain("derived/generalization_gap"));
+    describe(h, gapDescription("approx_window", g.latest.val_loss, g.latest.train_mean));
     const info = el("dl", "diag-facts");
     info.append(
       el("dt", null, t("last")),
@@ -398,7 +399,7 @@ export class Diagnostics {
       groups[0].append(b0);
 
       const b1 = titleBlock(run, runName, compare);
-      renderComponents(b1, data);
+      renderComponents(b1, data, run);
       groups[1].append(b1);
 
       const b2 = titleBlock(run, runName, compare);

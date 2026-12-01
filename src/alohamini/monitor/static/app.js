@@ -7,6 +7,7 @@ import {
   explain,
   fmt,
   fmtPct,
+  gapDescription,
   lang,
   modal,
   onThemeChange,
@@ -82,6 +83,7 @@ function jumpToMetricStep(metricKey, step) {
 
 const diagnostics = new Diagnostics(() => refresh(), jumpToMetricStep);
 const compareView = new CompareView({
+  refresh,
   onSelectRun: (id) => {
     selectRun(id, false);
     switchTab("metrics");
@@ -134,7 +136,12 @@ function metricSpec(r, k) {
 function metricDescription(key) {
   const descriptions = selection()
     .filter((r) => runAvailableMetrics(r).includes(key))
-    .map((r) => [runName(r), [explain(key, metricSpec(r, key), r), key].filter(Boolean).join("\n")]);
+    .map((r) => {
+      const text = key === "derived/generalization_gap"
+        ? gapDescription(snapshots.get(r.id)?.phases?.validation?.gap_source)
+        : explain(key, metricSpec(r, key), r);
+      return [runName(r), text || key];
+    });
   if (new Set(descriptions.map(([, text]) => text)).size <= 1)
     return descriptions[0]?.[1] || explain(key);
   return descriptions.map(([name, text]) => name + " · " + text).join("\n");
@@ -470,22 +477,23 @@ function renderHead(r) {
   let fifthTitle = "gapOrSpeed",
     fifthVal = "—",
     fifthNote = "",
-    fifthHelp = "derived/generalization_gap";
+    fifthHelp = "";
   if (Number.isFinite(val.generalization_gap)) {
     fifthTitle = "generalization_gap";
     fifthVal = (val.generalization_gap > 0 ? "+" : "") + fmt(val.generalization_gap, true);
-    fifthNote = "paired";
-    fifthHelp = "generalization_gap";
+    fifthNote = t("paired");
+    fifthHelp = gapDescription("paired", val.loss, val.train_eval_loss);
   } else if (Number.isFinite(val.loss) && Number.isFinite(tailMean)) {
     const g = val.loss - tailMean;
     fifthTitle = "derived/generalization_gap";
     fifthVal = (g > 0 ? "+" : "") + fmt(g, true);
-    fifthNote = "val − train";
+    fifthNote = t("estimated");
+    fifthHelp = gapDescription("latest_mean", val.loss, tailMean);
   } else if (Number.isFinite(train.samples_per_s)) {
     fifthTitle = "samplesPerS";
     fifthVal = fmt(train.samples_per_s, true);
     fifthNote = "smp/s";
-    fifthHelp = "derived/samples_per_s";
+    fifthHelp = explain("derived/samples_per_s");
   }
 
   const cells = [
@@ -518,7 +526,7 @@ function renderHead(r) {
     },
     {
       title: t(fifthTitle),
-      help: explain(fifthHelp),
+      help: fifthHelp,
       value: fifthVal,
       note: fifthNote,
     },
@@ -771,7 +779,7 @@ function seriesLines(key, index, runList, phasesList, opts = {}) {
 
 function renderLossShareStrip(r, policyKeys) {
   const strip = $("loss-share-strip");
-  if (!r || selection().length > 1 || policyKeys.length < 2) {
+  if (!r || r.policy === "smolvla" || selection().length > 1 || policyKeys.length < 2) {
     strip.hidden = true;
     return;
   }
@@ -1265,7 +1273,7 @@ async function sync(signal) {
   } else if (tab === "diagnostics") {
     await diagnostics.render(selection(), runName, signal, { axis, range, stitch: stitchResumes });
   } else if (tab === "compare") {
-    await compareView.render(selected, signal, { stitch: stitchResumes });
+    await compareView.render(selected, signal, { stitch: stitchResumes, runs });
   } else if (tab === "config") {
     renderConfig();
   } else if (tab === "logs") {

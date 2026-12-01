@@ -414,6 +414,8 @@ def analyze(train, validation, config, window, metric, target, *, low=None, high
 
     total_loss_pairs = recent("loss")
     total_loss_mean = fmean(v for _, v in total_loss_pairs) if total_loss_pairs else None
+    # SmolVLA reports several reductions of a single flow objective.
+    show_shares = config.get("policy") != "smolvla" and total_loss_mean and total_loss_mean > 0
     components = {}
     for key in train.series:
         if key != "loss" and loss_metric(key):
@@ -424,9 +426,7 @@ def analyze(train, validation, config, window, metric, target, *, low=None, high
                 )
                 mean_val = fmean(v for _, v in pairs)
                 share = (
-                    (mean_val / total_loss_mean) * 100.0
-                    if total_loss_mean and total_loss_mean > 0 and mean_val >= 0
-                    else None
+                    (mean_val / total_loss_mean) * 100.0 if show_shares and mean_val >= 0 else None
                 )
                 components[key] = {
                     "mean": mean_val,

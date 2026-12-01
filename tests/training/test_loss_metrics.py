@@ -3,13 +3,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tests.training.test_native_learning import batch, model_options
 
 from alohamini.learning.execution import Execution
 from alohamini.learning.logging import TrainingProgress
 from alohamini.learning.metrics import MetricAccumulator, MetricSpec, loss_count
 from alohamini.learning.policy import make_policy
 from alohamini.policies.registry import algorithm
+from tests.training.test_native_learning import batch, model_options
 
 
 def test_element_means_zero_counts_detachment_and_one_packed_reduction():
@@ -164,7 +164,7 @@ def test_flow_and_fastwam_do_not_inherit_act_padding_or_double_weight():
 
 def test_smolvla_intermediate_means_keep_zero_padding_denominator():
     recipe = algorithm("smolvla")
-    config = SimpleNamespace(action_feature=SimpleNamespace(shape=(18,)), max_action_dim=32)
+    config = recipe.config_class(output_features=model_options()["output_features"])
     accumulator = MetricAccumulator(recipe.metric_specs(config))
     raw = batch()
     outputs = {

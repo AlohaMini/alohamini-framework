@@ -272,8 +272,8 @@ export class Evaluation {
       );
       const hl = el("label", "axis", t("horizon"));
       hl.append(horizon);
-      if (available.length > 1) controls.append(measure);
-      else controls.append(el("span", "detail", t(available[0])));
+      const measureLabel = available.length > 1 ? measure : el("span", "detail", t(available[0]));
+      controls.append(measureLabel);
       if (offsets.length + indices.length) controls.append(hl);
       title.append(controls);
       const wrap = el("div", "table-wrap"),
@@ -309,6 +309,7 @@ export class Evaluation {
       }
       const rows = tbl.createTBody();
       function fill() {
+        describe(measureLabel, explain(measure.value));
         hl.hidden = measure.value !== "mae_by_action";
         const perHorizon = !hl.hidden && horizon.value !== "all";
         const [axis, value] = horizon.value.split(":");

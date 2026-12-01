@@ -286,6 +286,7 @@ def test_raw_trends_and_diagnostics_across_appends(tmp_path):
     assert d["validation"]["first_hit"] == {"step": 50, "samples": 200, "elapsed_s": 100, "loss": 3}
     assert d["validation"]["best"]["step"] == 90 and d["samples_per_s"] == 2
     assert d["paired"]["generalization_gap"] == 0.5
+    assert monitor.compare()["runs"][0]["gap_source"] == "paired"
 
     metrics.write_text('{"step":1,"loss":1}\n{"step":2,"loss":null}\n')
     h.refresh()
@@ -527,6 +528,7 @@ def test_ema_derived_metrics_stitched_resumes_events_compare_and_etag(tmp_path):
                 assert len(comp) == 2
                 res_row = next(r for r in comp if r["id"] == resumed["id"])
                 assert res_row["val_loss_best"] == pytest.approx(0.5)
+                assert res_row["gap_source"] == "latest_mean"
                 assert res_row["hparams"]["effective_batch_size"] == 8.0
 
             with urlopen(
