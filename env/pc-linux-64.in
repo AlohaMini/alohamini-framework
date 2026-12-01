@@ -28,7 +28,7 @@ pytest==8.4.2
 pyyaml>=6
 pyzmq==27.1.0
 qpsolvers[daqp]==4.12.0
-rerun-sdk==0.33.1
+rerun-sdk==0.43.1
 ruff==0.15.20
 safetensors==0.8.0
 scipy<2,>=1.14,<2,>=1.15,==1.18.0

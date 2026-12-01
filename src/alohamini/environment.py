@@ -99,6 +99,18 @@ def inspect_environment(root, role, names=None):
     }
 
 
+def _record_preview_enabled(argv):
+    enabled = False
+    for index, arg in enumerate(argv[1:], start=1):
+        option, equals, value = arg.partition("=")
+        if option in {"--display_data", "--display-data"}:
+            if not equals:
+                following = argv[index + 1] if index + 1 < len(argv) else "--"
+                value = "true" if following.startswith("-") else following
+            enabled = value.lower() == "true"
+    return enabled
+
+
 def command_packages(argv):
     """Check only packages used by this entry point; optional policies stay lazy."""
     if not argv or "--help" in argv or "-h" in argv or argv[0] in {"env", "paths", "inspect"}:
@@ -147,6 +159,10 @@ def command_packages(argv):
         packages = {"numpy", "pyzmq", "opencv-python-headless", "pynput"}
         if command == "record":
             packages |= {"pyarrow", "av"}
+            if _record_preview_enabled(argv):
+                packages.add("rerun-sdk")
+        elif command == "teleoperate" and "--no_preview" not in argv:
+            packages.add("rerun-sdk")
         return packages
     if command in {"find-port", "calibrate"}:
         return {"pyserial", "feetech-servo-sdk"}

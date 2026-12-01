@@ -509,6 +509,18 @@ class ViewerLifecycleTests(unittest.TestCase):
             with patch.dict(os.environ, {"RERUN_CLI_PATH": str(executable)}):
                 self.assertEqual(self.original_executable(), str(executable))
 
+    def test_native_path_supports_the_macos_viewer_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            bundle = package / "Rerun.app" / "Contents" / "MacOS" / "Rerun"
+            bundle.parent.mkdir(parents=True)
+            bundle.touch()
+            with (
+                patch.dict(os.environ, {"RERUN_CLI_PATH": ""}),
+                patch.object(self.viz, "files", return_value=package),
+            ):
+                self.assertEqual(self.original_executable(), str(bundle))
+
     def test_readiness_checks_only_selected_local_port_and_child_liveness(self):
         with (
             patch.object(self.viz.socket, "create_connection") as connect,

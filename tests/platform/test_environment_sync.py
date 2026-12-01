@@ -65,6 +65,23 @@ def test_runtime_scope_keeps_optional_models_out_of_recording():
     assert not env.command_packages(["evaluate", "--help"])
 
 
+@pytest.mark.parametrize(
+    ("argv", "preview"),
+    [
+        (["teleoperate"], True),
+        (["teleoperate", "--no_preview"], False),
+        (["record"], False),
+        (["record", "--display_data", "--fps", "30"], True),
+        (["record", "--display-data", "True"], True),
+        (["record", "--display-data=false"], False),
+        (["record", "--display_data", "--display-data", "false"], False),
+        (["host"], False),
+    ],
+)
+def test_runtime_checks_rerun_for_preview_commands(argv, preview):
+    assert ("rerun-sdk" in env.command_packages(argv)) == preview
+
+
 def test_host_launch_does_not_inspect_missing_learning_packages(repository, monkeypatch, capsys):
     monkeypatch.setattr(env, "installed_versions", lambda: {"numpy": "2.2.6"})
     monkeypatch.setattr(env.sys, "prefix", str(repository))

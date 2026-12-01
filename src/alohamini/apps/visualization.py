@@ -44,8 +44,13 @@ _viewer_process: subprocess.Popen | None = None
 
 
 def _viewer_executable() -> str:
-    override = os.environ.get("RERUN_CLI_PATH")
-    executable = override or str(files("rerun_cli").joinpath("rerun"))
+    executable = os.environ.get("RERUN_CLI_PATH")
+    if not executable:
+        package = files("rerun_cli")
+        bundle = package.joinpath("Rerun.app", "Contents", "MacOS", "Rerun")
+        if bundle.is_file():
+            return str(bundle)
+        executable = str(package.joinpath("rerun"))
     if os.name == "nt" and not executable.endswith(".exe"):
         executable += ".exe"
     if not Path(executable).is_file():
