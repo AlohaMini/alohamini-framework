@@ -507,14 +507,64 @@ def test_records_policy_input_not_new_post_inference_state_and_keeps_partial_epi
         assert rows[0]["action"][index] == 0
 
 
-def test_missing_camera_reports_error_instead_of_silently_waiting(setup):
-    _, client, policy, _ = setup
+def test_evaluation_waits_for_initial_policy_camera_frames(setup):
+    clock, client, policy, _ = setup
+    client.state.payload["_robot_metadata"]["cameras"] = ["forward", "wrist_left", "chest"]
+    policy.manifest = {"cameras": ["forward", "wrist_left"]}
+    original = client.read
+    image_reads = []
+
+    def read(*, include_images=False):
+        if include_images:
+            image_reads.append(clock.now)
+            client.state.images["forward"] = b"jpeg"
+            if len(image_reads) == 3:
+                client.state.images["wrist_left"] = b"jpeg"
+        return original(include_images=include_images)
+
+    client.read = read
+    assert run_evaluation(client, policy, "alohamini2pro", fps=30, duration_s=0.2) > 0
+    assert image_reads[1] - image_reads[0] == pytest.approx(1 / 30)
+    assert image_reads[2] - image_reads[1] == pytest.approx(1 / 30)
+    assert client.sent[0][0] == pytest.approx(image_reads[2] + client.read_delay)
+    for call in policy.select_action.call_args_list:
+        assert call.args[0].images == {"forward": b"jpeg", "wrist_left": b"jpeg"}
+
+
+@pytest.mark.parametrize("duration_s", [0.1, 2.0])
+def test_missing_camera_reports_error_instead_of_silently_waiting(setup, duration_s):
+    clock, client, policy, _ = setup
     client.state.payload["_robot_metadata"]["cameras"] = ["forward"]
     client.state.payload["_host_timing"] = {"camera_capture_monotonic_s": {}}
     with pytest.raises(ValueError, match="Missing policy camera: forward"):
-        run_evaluation(client, policy, "alohamini2pro", duration_s=0.1)
+        run_evaluation(client, policy, "alohamini2pro", fps=30, duration_s=duration_s)
+    deadline = client.read_delay + min(duration_s, 1.0)
+    assert deadline - 1 / 30 <= clock.now <= deadline
     policy.select_action.assert_not_called()
     assert not client.sent
+
+
+def test_camera_loss_after_first_policy_action_raises_without_retrying(setup):
+    _, client, policy, _ = setup
+    client.state.payload["_robot_metadata"]["cameras"] = ["forward"]
+    client.state.images["forward"] = b"jpeg"
+    original = client.read
+    image_reads = 0
+
+    def read(*, include_images=False):
+        nonlocal image_reads
+        if include_images:
+            image_reads += 1
+            if image_reads == 2:
+                client.state.images.clear()
+        return original(include_images=include_images)
+
+    client.read = read
+    with pytest.raises(ValueError, match="Missing policy camera: forward"):
+        run_evaluation(client, policy, "alohamini2pro", duration_s=2.0)
+    assert image_reads == 2
+    policy.select_action.assert_called_once()
+    assert len(client.sent) == 1
 
 
 def test_camera_state_skew_warns_but_keeps_advancing_actions(setup, caplog):
