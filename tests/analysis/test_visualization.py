@@ -62,9 +62,9 @@ class VisualizationTests(unittest.TestCase):
         self.blueprint.Spatial2DView.assert_called_with(
             origin="observation.forward", name="observation.forward"
         )
-        self.assertEqual(self.rr.send_blueprint.call_count, 2)
+        self.assertEqual(self.rr.send_blueprint.call_count, 3)
         self.viz.log_rerun_data({"arm_left_gripper.pos": 11.0})
-        self.assertEqual(self.rr.send_blueprint.call_count, 2)
+        self.assertEqual(self.rr.send_blueprint.call_count, 3)
 
     def test_scalar_and_image_names_keep_original_namespaces(self):
         self.viz.log_rerun_data({"joint.pos": 1.0, "observation.other": 2.0}, {"joint.pos": 3.0})
@@ -77,6 +77,7 @@ class VisualizationTests(unittest.TestCase):
         self.rr.init.assert_called_once_with("alohamini_teleop")
         self.start_viewer.assert_called_once_with("10%")
         self.rr.connect_grpc.assert_called_once_with(url="rerun+http://127.0.0.1:43210/proxy")
+        self.rr.send_blueprint.assert_called_once_with(self.blueprint.Blueprint.return_value)
         self.rr.spawn.assert_not_called()
         self.viz.shutdown_rerun()
         self.rr.rerun_shutdown.assert_called_once()
@@ -252,11 +253,33 @@ class VisualizationTests(unittest.TestCase):
         self.assertEqual(observations, {"observation.joint.pos"})
         self.assertEqual(actions, {"action.joint.pos"})
         self.assertEqual(images, {f"observation.{name}" for name in (*cameras, "forward_left")})
-        self.assertEqual(self.rr.send_blueprint.call_count, 3)
+        self.assertEqual(self.rr.send_blueprint.call_count, 4)
         self.viz._log_camera_jpegs(cameras)
-        self.assertEqual(self.rr.send_blueprint.call_count, 3)
+        self.assertEqual(self.rr.send_blueprint.call_count, 4)
         for call in self.rr.log.call_args_list:
             self.assertEqual(call.kwargs.get("static", False), call.args[0] in images)
+
+    def test_local_preview_starts_with_a_fresh_layout_after_five_cameras(self):
+        self.viz._log_camera_jpegs(
+            dict.fromkeys(("forward", "backward", "chest", "wrist_left", "wrist_right"), b"jpeg")
+        )
+        self.viz.shutdown_rerun()
+        self.blueprint.Spatial2DView.reset_mock()
+        self.rr.send_blueprint.reset_mock()
+
+        self.viz.init_rerun()
+        self.blueprint.Grid.assert_called_with()
+        self.blueprint.Blueprint.assert_called_with(
+            self.blueprint.Grid.return_value, auto_layout=False, auto_views=False
+        )
+        self.rr.send_blueprint.assert_called_once_with(self.blueprint.Blueprint.return_value)
+        self.blueprint.Spatial2DView.assert_not_called()
+
+        self.viz._log_camera_jpegs({"forward": b"jpeg"})
+        self.blueprint.Spatial2DView.assert_called_once_with(
+            origin="observation.forward", name="observation.forward"
+        )
+        self.assertEqual(self.viz.log_rerun_data.paths[2], {"observation.forward"})
 
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "PC image dependencies unavailable")
@@ -269,7 +292,7 @@ class ViewerLifecycleTests(unittest.TestCase):
         self.original_wait = visualization._wait_for_viewer
         self.actual_popen = subprocess.Popen
         self.rr = ModuleType("rerun")
-        for name in ("init", "connect_grpc", "rerun_shutdown"):
+        for name in ("init", "connect_grpc", "send_blueprint", "rerun_shutdown"):
             setattr(self.rr, name, Mock())
         if "rerun" in sys.modules:
             self.addCleanup(sys.modules.__setitem__, "rerun", sys.modules["rerun"])
@@ -288,6 +311,7 @@ class ViewerLifecycleTests(unittest.TestCase):
             patch.object(self.viz, "_viewer_executable", return_value="/opt/rerun-native"),
             patch.object(self.viz, "_unused_local_port", return_value=43210),
             patch.object(self.viz, "_wait_for_viewer"),
+            patch.object(self.viz, "_build_blueprint"),
             patch.object(self.viz.subprocess, "Popen", self.popen),
         )
         for patcher in patches:
@@ -368,6 +392,7 @@ class ViewerLifecycleTests(unittest.TestCase):
     def test_external_viewer_is_not_spawned_or_owned(self):
         self.viz.init_rerun(ip="192.0.2.10", port=9876)
         self.rr.connect_grpc.assert_called_once_with(url="rerun+http://192.0.2.10:9876/proxy")
+        self.rr.send_blueprint.assert_not_called()
         self.viz.shutdown_rerun()
         self.popen.assert_not_called()
         self.process.terminate.assert_not_called()

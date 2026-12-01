@@ -176,6 +176,9 @@ def init_rerun(
         if ip and port:
             url = f"rerun+http://{ip}:{port}/proxy"
         else:
+            # Queue the active layout with the opening messages so a layout
+            # saved by an earlier session is replaced before new frames arrive.
+            rr.send_blueprint(_build_blueprint(set(), set(), set()))
             memory_limit = os.getenv("ALOHAMINI_RERUN_MEMORY_LIMIT", "10%")
             url = _start_local_viewer(memory_limit)
         rr.connect_grpc(url=url)
@@ -234,7 +237,7 @@ def _build_blueprint(observation_paths: set[str], action_paths: set[str], image_
     if action_paths:
         views.append(rrb.TimeSeriesView(name="action", contents=sorted(action_paths)))
 
-    return rrb.Blueprint(rrb.Grid(*views))
+    return rrb.Blueprint(rrb.Grid(*views), auto_layout=False, auto_views=False)
 
 
 def _ensure_blueprint(
