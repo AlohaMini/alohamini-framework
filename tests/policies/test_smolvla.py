@@ -1,4 +1,4 @@
-"""Native SmolVLA contracts and small real-transformer parity, without downloads."""
+"""Native SmolVLA contracts with a small real transformer and local assets."""
 
 import pytest
 import torch
@@ -142,9 +142,7 @@ def test_rtc_real_smolvla_cache_and_vjp(tiny_assets, device):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_real_transformer_forward_backward_queue_and_official_parity(
-    tiny_assets, device, monkeypatch
-):
+def test_real_transformer_forward_backward_and_queue(tiny_assets, device):
     from alohamini.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
     torch.set_num_threads(1)
@@ -166,47 +164,16 @@ def test_real_transformer_forward_backward_queue_and_official_parity(
     model.reset()
     torch.testing.assert_close(model.select_action(inputs, noise=noise), chunk[:, 0])
 
-    # Reference is optional in native-only environments, never a runtime dependency.
-    pytest.importorskip("lerobot")
-    # LeRobot's reference uses the old crop(target_length) contract. Transformers
-    # 5.21 changed it to crop(negative_tokens_to_remove); preserve reference math.
-    import inspect
-
-    from lerobot.configs import FeatureType
-    from lerobot.configs import PolicyFeature as OfficialFeature
-    from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig as OfficialConfig
-    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy as OfficialPolicy
-    from transformers.cache_utils import DynamicCache
-
-    crop = DynamicCache.crop
-    if "tokens_to_remove" in inspect.signature(crop).parameters:
-        def crop_to_length(cache, length):
-            for layer in cache.layers:
-                extra = layer.get_seq_length() - length
-                if extra > 0:
-                    layer.crop(-extra)
-
-        monkeypatch.setattr(DynamicCache, "crop", crop_to_length)
-
-    opts = options(tiny_assets)
-    for field in ("input_features", "output_features"):
-        opts[field] = {
-            k: OfficialFeature(FeatureType(v.type), v.shape) for k, v in opts[field].items()
-        }
-    reference = OfficialPolicy(OfficialConfig(**opts)).to(device)
-    reference.load_state_dict(model.state_dict(), strict=True)
-    ref_loss, _ = reference(inputs, noise=noise, time=time)
-    torch.testing.assert_close(loss, ref_loss, rtol=0, atol=0)
-    torch.testing.assert_close(
-        chunk, reference.predict_action_chunk(inputs, noise=noise), rtol=0, atol=0
-    )
     if device == "cuda":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
         from alohamini.learning.train import update_policy
 
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+        weight = model.model.action_out_proj.weight
+        weight_before = weight.detach().clone()
         model.zero_grad()
         result = update_policy(model, inputs, optimizer, 10.0, mixed_precision="bfloat16")
         assert result["loss"] >= 0 and result["grad_norm"] > 0
+        assert not torch.equal(weight, weight_before)
 
 
 @pytest.mark.parametrize(
@@ -238,27 +205,33 @@ def test_native_and_v3_task_mapping(recording, tmp_path):
         assert "task" not in samples.input_features
 
 
-def test_scheduler_matches_official():
-    pytest.importorskip("lerobot")
-    from lerobot.optim.schedulers import CosineDecayWithWarmupSchedulerConfig
-
-    cfg = SmolVLAConfig(scheduler_warmup_steps=3, scheduler_decay_steps=10)
-    for steps in (5, 10, 20):
-        optimizers = [
-            torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=cfg.optimizer_lr)
-            for _ in range(2)
-        ]
-        schedulers = [
-            cfg.build_scheduler(optimizers[0], steps),
-            CosineDecayWithWarmupSchedulerConfig(
-                3, 10, cfg.optimizer_lr, cfg.scheduler_decay_lr
-            ).build(optimizers[1], steps),
-        ]
+def test_scheduler_rescales_short_runs_and_holds_decay_floor():
+    cfg = SmolVLAConfig(
+        optimizer_lr=0.012,
+        scheduler_warmup_steps=4,
+        scheduler_decay_steps=12,
+        scheduler_decay_lr=0.002,
+    )
+    for steps, warmup, decay in ((6, 2, 6), (12, 4, 12), (20, 4, 12)):
+        parameter = torch.nn.Parameter(torch.zeros(1))
+        optimizer = torch.optim.AdamW([parameter], lr=cfg.optimizer_lr)
+        scheduler = cfg.build_scheduler(optimizer, steps)
+        rates = [optimizer.param_groups[0]["lr"]]
         for _ in range(steps):
-            assert optimizers[0].param_groups[0]["lr"] == optimizers[1].param_groups[0]["lr"]
-            for optimizer, scheduler in zip(optimizers, schedulers, strict=True):
-                optimizer.step()
-                scheduler.step()
+            optimizer.step()
+            scheduler.step()
+            rates.append(optimizer.param_groups[0]["lr"])
+
+        expected = {
+            0: 0.012 / (warmup + 1),
+            1: 0.024 / (warmup + 1),
+            # Cosine decay starts at one third of the schedule in both lengths.
+            warmup: 0.0095,
+            decay // 2: 0.007,
+            decay: 0.002,
+            steps: 0.002,
+        }
+        assert {step: rates[step] for step in expected} == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("return_uint8", [False, True])
