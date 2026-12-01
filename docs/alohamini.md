@@ -31,17 +31,30 @@ For EDU sensor naming, driver startup, mapping, and navigation, see [EDU sensors
 
 ### Wired connection (Linux / NetworkManager)
 
-Connect the PC and Raspberry Pi by Ethernet. Choose different static IP addresses with the same subnet and prefix length, separate from Wi-Fi. Run the following on each device, replacing the connection name, local wired IP, prefix length, and interface:
+Connect the PC and Raspberry Pi directly by Ethernet. Run the command for each device in its own terminal. NetworkManager must manage the wired interface on both devices.
 
 ```bash
-nmcli device status
-sudo nmcli connection modify "<CONNECTION>" \
-  connection.autoconnect yes ipv4.method manual ipv4.addresses "<LOCAL_WIRED_IP>/<PREFIX_LENGTH>" \
-  ipv4.gateway "" ipv4.never-default yes
-sudo nmcli device reapply "<INTERFACE>"
+# PC, in the alohamini environment
+alohamini network wired --role pc
+
+# Raspberry Pi, in the alohamini_host environment
+alohamini network wired --role pi
 ```
 
-After changing the saved IP, run the last command again. Use the Pi's wired IP for `<PI_IP>` below.
+The default is `192.168.40.6/24` on the PC and `192.168.40.4/24` on the Pi. The command saves and activates an `alohamini-wired-<interface>` profile. The system may ask for your sudo password. The profile persists across reboots. Activating it switches the connection on the selected port. If configuring over SSH, connect over Wi-Fi.
+
+- Add `--dry-run` to check the selected interface and addresses.
+- If several Ethernet interfaces are available, use `--interface` to select the port connected to the cable, for example `--interface eth0`.
+- If the subnet overlaps an existing network, pass the same unused `--subnet` on both ends. For `--subnet 192.168.54.0/24`, the PC uses `192.168.54.6` and the Pi uses `192.168.54.4`.
+
+Test the Pi's Ethernet address from the PC. The `dev` field from `ip route get` should be the wired interface.
+
+```bash
+ip route get 192.168.40.4
+ping -c 3 192.168.40.4
+```
+
+For teleoperation, recording, or evaluation from the PC, pass the Raspberry Pi's wired address with `--host 192.168.40.4`.
 
 ## 2. Leader and follower calibration
 

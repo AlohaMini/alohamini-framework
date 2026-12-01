@@ -31,17 +31,30 @@ EDU 的传感器设备名配置、驱动启动和建图导航见 [EDU 传感器�
 
 ### 有线直连（Linux / NetworkManager）
 
-用网线连接 PC 与树莓派，两端设置同一网段中不同的静态 IP，使用相同前缀长度，并与 Wi-Fi 网段分开。以下命令在两端分别执行，按实际替换连接名、本端有线 IP、前缀长度和网卡名：
+用网线直接连接 PC 和树莓派。在两端各自的终端执行对应命令。两端都需要由 NetworkManager 管理有线网卡。
 
 ```bash
-nmcli device status
-sudo nmcli connection modify "<连接名>" \
-  connection.autoconnect yes ipv4.method manual ipv4.addresses "<本端有线IP>/<前缀长度>" \
-  ipv4.gateway "" ipv4.never-default yes
-sudo nmcli device reapply "<网卡名>"
+# PC，使用 alohamini 环境
+alohamini network wired --role pc
+
+# 树莓派，使用 alohamini_host 环境
+alohamini network wired --role pi
 ```
 
-以后修改保存的 IP 后，重新执行最后一条命令。下文的 `<树莓派_IP>` 使用树莓派的有线地址。
+默认 PC 使用 `192.168.40.6/24`，树莓派使用 `192.168.40.4/24`。命令保存并启用 `alohamini-wired-<网卡名>` 配置，系统可能会要求输入 sudo 密码。配置在重启后保留。启用时会切换选中网口的连接。经 SSH 配置时，请通过 Wi-Fi 登录。
+
+- 加 `--dry-run` 可先查看选中的网口和地址。
+- 有多个可用网口时，用 `--interface` 指定接网线的网卡，例如 `--interface eth0`。
+- 网段冲突时，两端都加同一个空闲 `--subnet`，例如 `--subnet 192.168.54.0/24`。这个例子中 PC 使用 `192.168.54.6`，树莓派使用 `192.168.54.4`。
+
+在 PC 上测试树莓派的有线地址。`ip route get` 的 `dev` 应显示有线网卡。
+
+```bash
+ip route get 192.168.40.4
+ping -c 3 192.168.40.4
+```
+
+在 PC 上运行遥操、录制或评估时，使用树莓派的有线地址 `--host 192.168.40.4`。
 
 ## 2. 主从臂标定
 

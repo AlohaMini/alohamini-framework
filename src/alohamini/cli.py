@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import sys
 
+from alohamini.apps.network import DEFAULT_SUBNET, ROLE_OFFSETS, configure_wired
 from alohamini.client import HostClient
 from alohamini.errors import AlohaMiniError
 from alohamini.model import robot_models
 from alohamini.model.cameras import CAMERA_NAMES
 from alohamini.paths import WorkspacePaths
+
+_HOST_ADDRESS_HELP = "Host 的 IPv4 地址或主机名。有线直连时填写树莓派的有线地址"
 
 
 def parse_bool(value: str | bool) -> bool:
@@ -114,6 +118,21 @@ def _main(argv: list[str] | None = None) -> int:
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
     commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")
     commands.add_parser("paths", help="显示工作文件保存路径，不创建目录或移动文件")
+    network = commands.add_parser("network", help="配置 Linux 直连网络")
+    network_commands = network.add_subparsers(dest="operation", required=True)
+    wired = network_commands.add_parser("wired", help="设置 PC 或树莓派的有线直连地址")
+    wired.add_argument("--role", choices=("pc", "pi"), required=True, help="本机是 PC 或树莓派")
+    wired.add_argument("--interface", help="有线网卡名，有多张网卡时可指定")
+    wired.add_argument(
+        "--subnet",
+        type=ipaddress.IPv4Network,
+        default=DEFAULT_SUBNET,
+        help=(
+            f"两端使用同一 IPv4 网段，默认 {DEFAULT_SUBNET}。"
+            f"PC 和树莓派分别使用网段内偏移 {ROLE_OFFSETS['pc']} 和 {ROLE_OFFSETS['pi']} 的地址"
+        ),
+    )
+    wired.add_argument("--dry-run", action="store_true", help="显示网卡和地址，无需 sudo")
     commands.add_parser(
         "find-port", help="拔下单个控制板 USB 前后对比串口；先停止遥操、数采或 Host"
     )
@@ -174,7 +193,9 @@ def _main(argv: list[str] | None = None) -> int:
     replayer = commands.add_parser("replay", help="通过 Host 回放本地数据集的动作目标")
     replayer.add_argument("--dataset", "--dataset.repo_id", dest="dataset_name", required=True)
     replayer.add_argument("--root", "--dataset.root", dest="root", help="本地数据集自定义目录")
-    replayer.add_argument("--host", "--robot.remote_ip", dest="host", required=True)
+    replayer.add_argument(
+        "--host", "--robot.remote_ip", dest="host", required=True, help=_HOST_ADDRESS_HELP
+    )
     replayer.add_argument(
         "--robot_model",
         "--robot.robot_model",
@@ -201,7 +222,9 @@ def _main(argv: list[str] | None = None) -> int:
         help="本地数据集名称；用 --root 指定自定义目录",
     )
     recorder.add_argument("--root", "--dataset.root", dest="root")
-    recorder.add_argument("--host", "--robot.remote_ip", dest="host", required=True)
+    recorder.add_argument(
+        "--host", "--robot.remote_ip", dest="host", required=True, help=_HOST_ADDRESS_HELP
+    )
     recorder.add_argument(
         "--robot_model",
         "--robot.robot_model",
@@ -310,7 +333,11 @@ def _main(argv: list[str] | None = None) -> int:
     )
     host.add_argument("--left_port", default="/dev/am_arm_follower_left")
     host.add_argument("--right_port", default="/dev/am_arm_follower_right")
-    host.add_argument("--bind_host", default="0.0.0.0", help="仅在可信机器人网络监听")
+    host.add_argument(
+        "--bind_host",
+        default="0.0.0.0",
+        help="Host 本机的监听地址，默认 0.0.0.0。请在可信的机器人网络中使用",
+    )
     host.add_argument(
         "--profile_timing",
         "--profile-timing",
@@ -336,7 +363,12 @@ def _main(argv: list[str] | None = None) -> int:
     )
     teleop = commands.add_parser("teleoperate", help="双主臂与键盘遥操；使用已有标定")
     teleop.add_argument(
-        "--host", "--robot.remote_ip", "--remote_ip", dest="host", default="127.0.0.1"
+        "--host",
+        "--robot.remote_ip",
+        "--remote_ip",
+        dest="host",
+        default="127.0.0.1",
+        help=_HOST_ADDRESS_HELP,
     )
     teleop.add_argument(
         "--robot_model",
@@ -378,12 +410,17 @@ def _main(argv: list[str] | None = None) -> int:
     preview_options.add_argument("--vulkan-driver-file", help="保存 Vulkan 驱动清单的绝对路径")
     preview_options.add_argument("--reset", action="store_true", help="恢复自动选择驱动")
     inspect = commands.add_parser("inspect", help="只读查询现有 Host 状态，不发送运动命令")
-    inspect.add_argument("--host", required=True, help="Host 的 IPv4 地址或主机名")
+    inspect.add_argument("--host", required=True, help=_HOST_ADDRESS_HELP)
     inspect.add_argument("--port", type=int, default=5556, help="状态端口，默认 5556")
     inspect.add_argument("--model", help="预期型号，不匹配时报告错误")
     inspect.add_argument("--timeout", type=float, default=1.0, help="请求超时秒数，默认 1")
     args = parser.parse_args(argv)
     try:
+        if args.command == "network":
+            configure_wired(
+                role=args.role, interface=args.interface, subnet=args.subnet, dry_run=args.dry_run,
+            )
+            return 0
         if args.command == "find-port":
             from alohamini.hardware.find_port import find_port
 

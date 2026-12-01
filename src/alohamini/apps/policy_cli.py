@@ -8,9 +8,11 @@ from alohamini.model import robot_models
 
 
 def add_policy_arguments(parser, *, dataset_required=False):
-    from alohamini.cli import _ensemble_coefficient
+    from alohamini.cli import _HOST_ADDRESS_HELP, _ensemble_coefficient
 
-    parser.add_argument("--host", "--robot.remote_ip", dest="host", required=True)
+    parser.add_argument(
+        "--host", "--robot.remote_ip", dest="host", required=True, help=_HOST_ADDRESS_HELP
+    )
     parser.add_argument(
         "--robot_model",
         "--robot.robot_model",
