@@ -4,6 +4,10 @@
 
 Complete [simulation environment installation](install.md#4-simulation) first. Run these commands from the repository root in the corresponding environment.
 
+## Video reconstruction
+
+Use [video2sim](../simulation/video2sim/README.md) to reconstruct a scene mesh and collision geometry from a video with LingBot-Map 2.0. The pipeline also supports exporting a Gaussian splat scene for Isaac Sim.
+
 ## MuJoCo
 
 Open the full robot with EGL device 0 for rendering:

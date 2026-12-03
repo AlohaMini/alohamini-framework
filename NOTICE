@@ -590,3 +590,9 @@ The pinned TF core includes the upstream transform callback mutex fix.
 ROS package schemas in nav2_rviz_plugins/schema derive from REP-149,
 which places its specification in the public domain; SOURCE.json records
 the exact source revision.
+
+simulation/video2sim adapts alohamini_sim/video2sim from the Apache-2.0
+lerobot_alohamini repository (https://github.com/liyiteng/lerobot_alohamini)
+at d78dd5c0ee563566266d118538f77ba5bbe5c7c9. Changes add LingBot-Map 2.0
+inference, portable runtime paths, and an optional robot reference in Isaac
+scene assembly. LingBot-Map 2.0 and its checkpoints are external dependencies.
