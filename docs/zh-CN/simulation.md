@@ -4,6 +4,10 @@
 
 先完成[仿真环境安装](install.md#4-仿真)。以下命令在仓库根目录、对应环境中执行。
 
+## 视频场景重建
+
+使用 [video2sim](../../simulation/video2sim/README.md) 从视频生成场景网格和碰撞几何。流程采用 LingBot-Map 2.0，也支持导出供 Isaac Sim 使用的高斯场景。
+
 ## MuJoCo
 
 打开整机并使用 EGL 设备 0 渲染：
