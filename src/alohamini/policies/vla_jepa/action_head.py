@@ -283,7 +283,8 @@ class VLAJEPAActionHead(nn.Module):
         pos_ids = torch.arange(action_features.shape[1], device=actions.device)
         action_features = action_features + self.position_embedding(pos_ids)[None]
 
-        future_tokens = self.future_tokens.weight.unsqueeze(0).expand(actions.shape[0], -1, -1)
+        future_ids = torch.arange(self.future_tokens.num_embeddings, device=actions.device)
+        future_tokens = self.future_tokens(future_ids).unsqueeze(0).expand(actions.shape[0], -1, -1)
         seq = [future_tokens, action_features]
         if state is not None and self.state_encoder is not None:
             if state.ndim == 2:

@@ -19,6 +19,7 @@ class VLAJEPAAlgorithm(ChunkAlgorithm):
     config_class = VLAJEPAConfig
     supports_field_transforms = True
     fsdp_classes = (
+        "Embedding",
         "Qwen3VLTextDecoderLayer",
         "Qwen3VLVisionBlock",
         "BasicTransformerBlock",

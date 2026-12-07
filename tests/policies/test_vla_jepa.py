@@ -85,6 +85,7 @@ def test_native_world_action_backward_and_checkpoint(
     recording, groot_assets, tmp_path, monkeypatch, device, dtype, amp, storage
 ):
     from alohamini.learning.precision import apply_trainable_dtype
+    from alohamini.learning.sharding import sharding_units
     from alohamini.policies import registry
 
     if device == "cuda" and not torch.cuda.is_available():
@@ -93,6 +94,9 @@ def test_native_world_action_backward_and_checkpoint(
     options["dtype"] = dtype
     stats = recipe.statistics(data)
     model = apply_trainable_dtype(recipe.build(options), storage).to(device)
+    units = sharding_units(model, recipe.fsdp_classes)
+    assert model.model.action_model.future_tokens in units
+    assert model.model.action_model.position_embedding in units
     processor = recipe.processor(model, stats, device)
     raw = collate_samples([data[0], data[1]])
     batch = processor(raw)
