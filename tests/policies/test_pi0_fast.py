@@ -76,6 +76,8 @@ def test_fast_ce_codec_checkpoint_and_malformed_prediction(
         pytest.skip("CUDA unavailable")
     recipe = PI0FastAlgorithm()
     options = tiny_options(tmp_path / "assets", monkeypatch)
+    if device == "cuda":
+        options["dtype"] = "bfloat16"
     data = AlohaMiniDataset(
         recording,
         episodes=[0],
@@ -86,6 +88,11 @@ def test_fast_ce_codec_checkpoint_and_malformed_prediction(
     options.update(input_features=data.input_features, output_features=data.output_features)
     stats = recipe.statistics(data, options)
     model = recipe.build(options).to(device)
+    if device == "cuda":
+        from alohamini.learning.sharding import sharding_units
+
+        units = sharding_units(model, recipe.fsdp_classes)
+        assert model.network.paligemma.language_model.norm in units
     processor = recipe.processor(model, stats, device)
     batch = processor(next(iter(torch.utils.data.DataLoader(data, batch_size=2))))
     assert batch["observation"].state.shape[-1] == batch["action"].shape[-1] == 18

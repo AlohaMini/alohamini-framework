@@ -115,6 +115,15 @@ class EO1VisionFlowMatchingModel(nn.Module):
         self.action_time_mlp_out = nn.Linear(
             self.hidden_size, self.hidden_size, dtype=torch.float32
         )
+        if config.force_fp32_autocast:
+            for projection in (
+                self.state_proj,
+                self.action_in_proj,
+                self.action_out_proj,
+                self.action_time_mlp_in,
+                self.action_time_mlp_out,
+            ):
+                projection._fsdp_keep_fp32 = True
         self.gradient_checkpointing_enabled = False
 
     def get_input_embeddings(self):

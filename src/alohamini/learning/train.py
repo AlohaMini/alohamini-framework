@@ -388,6 +388,7 @@ def _train(settings, execution, *, prepared=None):
     torch.manual_seed(seed + execution.rank)
     torch.set_num_threads(cfg.get("cpu_threads", 4))
     device = str(execution.device)
+    construction_device = "cpu" if execution.sharded else device
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable in this environment; select cpu explicitly if needed")
     deterministic = cfg.get("cudnn_deterministic", False)
@@ -540,21 +541,21 @@ def _train(settings, execution, *, prepared=None):
                 # feature contracts and the complete resume configuration.
                 model_path = checkpoint_path / "pretrained_model"
                 restored_options = components.checkpoint_options(
-                    model_path, manifest["config"], device, None, "checkpoint"
+                    model_path, manifest["config"], construction_device, None, "checkpoint"
                 )
                 stats = manifest["stats"]
                 model = make_policy(
                     cfg["policy"], restored_options, stats, trainable_dtype=trainable_dtype
                 )
                 components.load(model_path, model)
-                model.to("cpu" if execution.sharded else device)
+                model.to(construction_device)
                 processor = make_processor(
                     model, stats, device, data_fields=manifest.get("data_fields")
                 )
             else:
                 policy = NativePolicy(
                     checkpoint_path / "pretrained_model",
-                    device="cpu" if execution.sharded else device,
+                    device=construction_device,
                 )
                 model, processor, stats = policy.model, policy.processor, manifest["stats"]
                 del policy
@@ -603,8 +604,13 @@ def _train(settings, execution, *, prepared=None):
                 policy_config = components.config_class(**options)
                 cfg["model"] = asdict(policy_config)
             with log_stage("Creating policy and processors"):
+                # Some policies place weights in their constructor. FSDP2 moves
+                # each CPU unit to its local shard; processors still use the GPU.
+                build_options = options
+                if execution.sharded and "device" in options:
+                    build_options = {**options, "device": construction_device}
                 model = make_policy(
-                    cfg.get("policy", "act"), options, stats, trainable_dtype=trainable_dtype
+                    cfg.get("policy", "act"), build_options, stats, trainable_dtype=trainable_dtype
                 )
                 if not execution.sharded:
                     model = model.to(device)
@@ -628,11 +634,12 @@ def _train(settings, execution, *, prepared=None):
                 )
         fsdp_runtime = {}
         if execution.sharded:
-            # A null param_dtype gathers each weight at its own storage dtype.
+            from alohamini.learning.sharding import gathered_parameter_dtypes
+
             gather_dtype = execution.fsdp_precision.param_dtype
             gathered = {
-                str(gather_dtype or p.dtype).removeprefix("torch.")
-                for p in model.parameters() if p.is_floating_point()
+                str(dtype).removeprefix("torch.")
+                for _, dtype in gathered_parameter_dtypes(model, gather_dtype)
             }
             reduce_dtype = execution.fsdp_precision.reduce_dtype
             reduced = {

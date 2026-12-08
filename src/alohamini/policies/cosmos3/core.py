@@ -731,6 +731,7 @@ class Cosmos3VFMNetwork(nn.Module):
         patch_dim = config.latent_patch_size**2 * self.vae.config.z_dim
         self.time_proj = SinusoidalTimesteps(config.timestep_embedding_dim)
         self.time_embedder = TimestepEmbedding(config.timestep_embedding_dim, hidden_size)
+        self.time_embedder._fsdp_keep_fp32 = True
         self.vae2llm = nn.Linear(patch_dim, hidden_size)
         self.llm2vae = nn.Linear(hidden_size, patch_dim)
         self.action2llm = DomainAwareLinear(
@@ -1175,15 +1176,20 @@ class DomainAwareLinear(nn.Module):
         Returns:
             Outputs `[batch, output_size]` or `[batch, tokens, output_size]`.
         """
+        # grouped_mm requires matching inputs and does not apply autocast to them.
+        # bmm can use AMP or the stored weight dtype for mixed inputs.
+        weight_dtype = self.fc.weight.dtype
         if x.numel() == 0:
             # Preserve the input and parameter autograd edges for an empty batch.
             weight = self.fc.weight[0].view(self.input_size, self.output_size)
-            return x @ weight + self.bias.weight[0]
+            return x.to(weight_dtype) @ weight + self.bias.weight[0]
 
         # Grouped matrix multiplication on PyTorch 2.10 and newer, bmm before.
-        if hasattr(F, "grouped_mm") and x.is_cuda and x.dtype == torch.bfloat16:
+        if hasattr(F, "grouped_mm") and x.is_cuda and x.dtype == weight_dtype == torch.bfloat16:
             return self._grouped_linear(x, domain_id)
 
+        if x.dtype != weight_dtype and not torch.is_autocast_enabled(x.device.type):
+            x = x.to(weight_dtype)
         batch_size = domain_id.shape[0]
         weight = self.fc(domain_id).view(batch_size, self.input_size, self.output_size)
         bias = self.bias(domain_id).view(batch_size, self.output_size)

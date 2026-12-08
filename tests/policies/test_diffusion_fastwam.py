@@ -445,17 +445,23 @@ def test_diffusers_cosine_and_loss_denominators():
     assert algorithm("fastwam").loss_counts(batch) == {"_loss_weight": 2}
 
 
-@pytest.mark.parametrize("kind", ["diffusion", "fastwam"])
-def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize(
+    "kind,sharded", [("diffusion", False), ("fastwam", False), ("fastwam", True)]
+)
+def test_detached_training_resume(recording, tmp_path, monkeypatch, kind, sharded):
     from safetensors.torch import load_file, save_file
 
     from alohamini.learning.train_config import parse_training_args
 
+    if sharded and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
     options = diffusion_options() if kind == "diffusion" else fastwam_options()
     if kind == "diffusion":
         options["use_group_norm"] = False  # Trainer EMA supports the default BN backbone.
     if kind == "fastwam":
         fake_frozen_assets(monkeypatch)
+        if sharded:
+            options["torch_dtype"] = "bfloat16"
         for key in ("vae_model_id", "text_encoder_model_id", "tokenizer_model_id"):
             options[key] = str(tmp_path)
     base = tmp_path / "base"
@@ -487,9 +493,12 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
         config = tmp_path / f"{label}.json"
         log = tmp_path / f"{label}.log"
         config.write_text(json.dumps(settings))
+        launcher = [sys.executable]
+        if sharded:
+            launcher.extend(["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=1"])
         with log.open("wb") as stream:
             process = subprocess.Popen(
-                [sys.executable, "-m", "tests.policies.test_diffusion_fastwam", str(config)],
+                [*launcher, "-m", "tests.policies.test_diffusion_fastwam", str(config)],
                 stdin=subprocess.DEVNULL,
                 cwd=Path(__file__).resolve().parents[2],
                 stdout=stream,
@@ -505,7 +514,18 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
                 process.terminate()
                 process.wait(timeout=5)
 
+    if sharded:
+        cfg.update(
+            device="cuda", distributed_backend="fsdp2", mixed_precision="bfloat16",
+            steps=1, batch_size=2, gradient_accumulation_steps=1, eval_steps=0,
+            val_episodes=[], ema={"enable": False},
+        )
     run({**cfg, "output_dir": str(tmp_path / "full")}, "full")
+    if sharded:
+        step = json.loads((tmp_path / "full/metrics.jsonl").read_text())
+        assert step["step"] == 1 and step["optimizer_step"] and step["grad_norm"] > 0
+        assert (tmp_path / "full/checkpoint/model.safetensors").is_file()
+        return
     run({**cfg, "output_dir": str(tmp_path / "resumed")}, "interrupted", stop=True)
     if kind == "fastwam":
         # Resume an old run whose saved training arguments use the native field.

@@ -103,6 +103,17 @@ def replace_lnorm_with_adanorm(module, hidden_size, cond_dim, final_norm_adanorm
                 replace_lnorm_with_adanorm(child, hidden_size, cond_dim, final_norm_adanorm)
 
 
+class FP32ActionLinear(nn.Linear):
+    """Gather the projection before doing action math in FP32 under AMP."""
+
+    _fsdp_keep_fp32 = True
+
+    def forward(self, value):
+        with torch.autocast(value.device.type, enabled=False):
+            bias = None if self.bias is None else self.bias.float()
+            return F.linear(value.float(), self.weight.float(), bias)
+
+
 class FlowMatching(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -111,13 +122,6 @@ class FlowMatching(nn.Module):
     def set_requires_grad(self):
         for params in self.state_proj.parameters():
             params.requires_grad = self.config.train_state_proj
-
-    @staticmethod
-    def _fp32_linear(module, x):
-        """Compute linear layer in fp32 regardless of module's current parameter dtype."""
-        return F.linear(
-            x.float(), module.weight.float(), module.bias.float() if module.bias is not None else None
-        )
 
     def sample_time(self, bsize, device):
         # Not a true Beta(1.5, 1) (see utils.sample_beta), but it is the released training recipe.
@@ -131,9 +135,8 @@ class FlowMatching(nn.Module):
         bsize = state.shape[0]  # state_bs = img_bs
         device = state.device
         dtype = state.dtype
-        _fp32 = self.config.action_fp32
         # embed state
-        state_emb = self._fp32_linear(self.state_proj, state) if _fp32 else self.state_proj(state)
+        state_emb = self.state_proj(state)
 
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = create_sinusoidal_pos_embedding(  # 1, 1024
@@ -148,27 +151,15 @@ class FlowMatching(nn.Module):
         time_emb_ori = time_emb
 
         # Fuse timestep + action information using an MLP
-        action_emb = (
-            self._fp32_linear(self.action_in_proj, noisy_actions)
-            if _fp32
-            else self.action_in_proj(noisy_actions)
-        )  # torch.Size([1, state_bs*50, 1024])
+        action_emb = self.action_in_proj(noisy_actions)  # torch.Size([1, state_bs*50, 1024])
         time_emb = einops.repeat(
             time_emb, "b d -> b n d", n=action_emb.shape[1]
         )  # [1, 1024] -> [1, state_bs*50, 1024]
         action_time_emb = torch.cat([action_emb, time_emb], dim=-1)  # [1, state_bs*50, 2048]
 
-        action_time_emb = (
-            self._fp32_linear(self.action_time_mlp_in, action_time_emb)
-            if _fp32
-            else self.action_time_mlp_in(action_time_emb)
-        )
+        action_time_emb = self.action_time_mlp_in(action_time_emb)
         action_time_emb = F.silu(action_time_emb)  # swish == silu
-        action_time_emb = (
-            self._fp32_linear(self.action_time_mlp_out, action_time_emb)
-            if _fp32
-            else self.action_time_mlp_out(action_time_emb)
-        )  # [1, state_bs*50, 1024]
+        action_time_emb = self.action_time_mlp_out(action_time_emb)  # [1, state_bs*50, 1024]
         action_time_dim = action_time_emb.shape[1]
 
         embs = torch.cat([state_emb[:, None], action_time_emb], dim=1)

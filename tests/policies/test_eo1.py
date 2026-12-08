@@ -1,11 +1,11 @@
 """Reduced Qwen2.5-VL EO-1 through native datasets and portable checkpoints."""
 
 import torch
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.policies.eo1.adapter import EO1Algorithm
+from tests.training.test_native_learning import recording as recording
 
 
 def tiny_options(tmp_path):
@@ -98,6 +98,8 @@ def tiny_options(tmp_path):
 
 
 def test_eo1_native_backward_and_mixed_prompt_lengths(recording, tmp_path):
+    from alohamini.learning.sharding import sharding_units
+
     recipe = EO1Algorithm()
     options = tiny_options(tmp_path / "assets")
     data = AlohaMiniDataset(
@@ -110,6 +112,15 @@ def test_eo1_native_backward_and_mixed_prompt_lengths(recording, tmp_path):
     options.update(input_features=data.input_features, output_features=data.output_features)
     stats = recipe.statistics(data)
     model = recipe.build(options)
+    fp32 = {
+        p
+        for unit in sharding_units(model, recipe.fsdp_classes)
+        if getattr(unit, "_fsdp_keep_fp32", False)
+        for p in unit.parameters()
+    }
+    assert fp32 == {
+        p for name, p in model.model.named_parameters() if not name.startswith("vlm_backbone.")
+    }
     processor = recipe.processor(model, stats, "cpu")
     raw = next(iter(torch.utils.data.DataLoader(data, batch_size=2)))
     raw["task"] = ["test", "test longer task"]

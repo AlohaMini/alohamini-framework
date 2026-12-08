@@ -253,7 +253,7 @@ class Execution:
             )
             from torch.distributed.fsdp import register_fsdp_forward_method
 
-            from alohamini.learning.sharding import prepare_sharded_model
+            from alohamini.learning.sharding import gathered_parameter_dtypes, prepare_sharded_model
             from alohamini.policies.registry import algorithm
 
             reduce_dtype = self.fsdp_precision.reduce_dtype
@@ -265,8 +265,8 @@ class Execution:
                 and reduce_dtype is not None
                 and Version(torch.__version__) < Version("2.15")
                 and any(
-                    p.requires_grad and (param_dtype or p.dtype) != reduce_dtype
-                    for p in model.parameters()
+                    p.requires_grad and dtype != reduce_dtype
+                    for p, dtype in gathered_parameter_dtypes(model, param_dtype)
                 )
             ):
                 # Older FSDP2 combines accumulated and fresh gradients before casting

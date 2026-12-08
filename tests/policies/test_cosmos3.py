@@ -141,6 +141,7 @@ def test_real_mot_forward_backward_checkpoint(
 ):
     from alohamini.learning.policy import NativePolicy, save_checkpoint
     from alohamini.learning.precision import apply_trainable_dtype
+    from alohamini.learning.sharding import sharding_units
     from alohamini.policies import registry
 
     if device == "cuda" and not torch.cuda.is_available():
@@ -152,6 +153,10 @@ def test_real_mot_forward_backward_checkpoint(
         options["dtype"] = "bfloat16"
         model = recipe.build(options)
     model = apply_trainable_dtype(model, storage).to(device)
+    time_embedder = model.model.network.time_embedder
+    assert time_embedder._fsdp_keep_fp32 and time_embedder in sharding_units(
+        model, recipe.fsdp_classes
+    )
     processor = recipe.processor(model, stats, device)
     batch = processor(collate_samples([data[0], data[1]]))
     model.train()
@@ -318,3 +323,24 @@ def test_compatible_robot_heads_are_still_reset_when_requested(
         for name in network._action_modules
         for value in getattr(network, name).parameters()
     )
+
+
+def test_domain_projection_with_mixed_inputs():
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    from alohamini.policies.cosmos3.core import DomainAwareLinear
+
+    layer = DomainAwareLinear(32, 32, num_domains=2).cuda()
+    domains = torch.tensor([1, 0, 1], device="cuda")
+    x = torch.randn(3, 4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        output = layer(x, domains)
+        reference = torch.stack(
+            [
+                x[i] @ layer.fc.weight[d].view(32, 32) + layer.bias.weight[d]
+                for i, d in enumerate(domains)
+            ]
+        )
+    torch.testing.assert_close(output, reference)
+    output.sum().backward()
+    assert x.grad is not None and layer.fc.weight.grad is not None

@@ -1,9 +1,24 @@
 """FSDP2 placement for native policies, without algorithm-specific execution paths."""
 
 import logging
+from dataclasses import replace
 
 import torch
 from torch import nn
+
+
+def gathered_parameter_dtypes(model, param_dtype):
+    """Yield parameters and their effective all-gather dtype before sharding."""
+    fp32 = {
+        id(p)
+        for module in model.modules()
+        if getattr(module, "_fsdp_keep_fp32", False)
+        for p in module.parameters()
+    }
+    for parameter in model.parameters():
+        if parameter.is_floating_point():
+            dtype = torch.float32 if id(parameter) in fp32 else (param_dtype or parameter.dtype)
+            yield parameter, dtype
 
 
 def sharding_units(model, preferred=()):
@@ -13,6 +28,8 @@ def sharding_units(model, preferred=()):
     their Linear/Conv calls are valid boundaries even without block declarations.
     MultiheadAttention accesses out_proj.weight directly and must stay one unit.
     Shared parameters stay with their common ancestor (normally the policy root).
+    A module that computes explicitly in FP32 can set _fsdp_keep_fp32 on its
+    called forward boundary. Claim it before an enclosing compute-precision block.
     """
     primitive = (
         nn.Linear,
@@ -45,7 +62,21 @@ def sharding_units(model, preferred=()):
         units.append(module)
         claimed.update(id(p) for p in module.parameters())
 
+    fp32_units = set()
+    for module in reversed(list(model.modules())):
+        if module is model or not getattr(module, "_fsdp_keep_fp32", False):
+            continue
+        if not eligible(module):
+            raise ValueError(
+                f"FP32 FSDP2 unit {type(module).__name__} needs locally owned parameters "
+                "with one trainable storage dtype"
+            )
+        add(module)
+        fp32_units.add(module)
+
     def visit(module, *, allow_primitive=True, excluded_dtype=None):
+        if module in fp32_units:
+            return
         declared = type(module).__name__ in preferred
         atomic = isinstance(module, nn.MultiheadAttention)
         if module is not model and (declared or atomic) and eligible(module):
@@ -146,6 +177,9 @@ def prepare_sharded_model(
         group["params"] = []
     if mp_policy is None:
         mp_policy = MixedPrecisionPolicy(reduce_dtype=torch.float32, cast_forward_inputs=False)
+    fp32_policy = replace(mp_policy, param_dtype=torch.float32)
+    if getattr(model, "_fsdp_keep_fp32", False):
+        mp_policy = fp32_policy
     world_size = torch.distributed.get_world_size()
 
     def placement(parameter):
@@ -161,7 +195,7 @@ def prepare_sharded_model(
         fully_shard(
             module,
             reshard_after_forward=reshard_after_forward,
-            mp_policy=mp_policy,
+            mp_policy=fp32_policy if getattr(module, "_fsdp_keep_fp32", False) else mp_policy,
             shard_placement_fn=placement,
         )
     fully_shard(

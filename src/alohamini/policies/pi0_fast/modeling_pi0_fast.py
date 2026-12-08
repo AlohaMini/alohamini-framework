@@ -61,7 +61,14 @@ class PI0FastPolicy(ChunkPolicy):
 
     def _transform(self, embeddings, mask, positions, *, cache=None, use_cache=False):
         dtype = next(self.network.paligemma.language_model.parameters()).dtype
-        additive = torch.where(mask[:, None], 0.0, torch.finfo(torch.float32).min)
+        device_type = embeddings.device.type
+        query_dtype = (
+            torch.get_autocast_dtype(device_type)
+            if torch.is_autocast_enabled(device_type)
+            else dtype
+        )
+        additive = torch.zeros_like(mask[:, None], dtype=query_dtype)
+        additive.masked_fill_(~mask[:, None], torch.finfo(query_dtype).min)
         (hidden, _), cache = self.network(
             inputs_embeds=[embeddings.to(dtype), None],
             attention_mask=additive,

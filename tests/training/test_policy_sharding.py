@@ -65,6 +65,11 @@ def test_sharding_units_preserve_declared_mixed_dtype_blocks():
     units = sharding_units(stacked, preferred=("DeclaredBlock", "CustomNorm"))
     assert [type(u).__name__ for u in units] == ["CustomNorm", "DeclaredBlock"] * 3
     assert all(not isinstance(u, torch.nn.Linear) for u in units)
+    stacked.float()
+    stacked.blocks[1].norm._fsdp_keep_fp32 = True
+    units = sharding_units(stacked, preferred=("DeclaredBlock",))
+    assert set(units) == {stacked.blocks[1].norm, *stacked.blocks}
+    assert units.index(stacked.blocks[1].norm) < units.index(stacked.blocks[1])
 
     class StackedImplicit(torch.nn.Module):
         def __init__(self):
@@ -121,6 +126,16 @@ def test_fsdp_grad_sync_checks_torch_version_before_sharding(
     else:
         with pytest.raises(ReachedSharding):
             execution.prepare(model, None, gradient_accumulation_steps=accumulation)
+
+
+def test_effective_gather_dtypes_include_explicit_fp32_units():
+    from alohamini.learning.sharding import gathered_parameter_dtypes
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+    model[1]._fsdp_keep_fp32 = True
+    dtypes = dict(gathered_parameter_dtypes(model, torch.bfloat16))
+    assert dtypes[model[0].weight] == torch.bfloat16
+    assert dtypes[model[1].weight] == torch.float32
 
 
 def _device(value, device):
@@ -185,7 +200,11 @@ def _model(kind, root, patch, *, recipe="flow", mode="full", dtype="float32"):
         from tests.training.test_native_learning import batch, model_options
 
         return algorithm(kind).build(model_options()), batch()
-    from tests.policies.test_diffusion_fastwam import diffusion_options, fake_frozen_assets, fastwam_options
+    from tests.policies.test_diffusion_fastwam import (
+        diffusion_options,
+        fake_frozen_assets,
+        fastwam_options,
+    )
 
     if kind == "diffusion":
         return algorithm(kind).build(diffusion_options()), {
@@ -477,11 +496,14 @@ def _single_gpu_fsdp_options_worker():
     from alohamini.learning.sharding import prepare_sharded_model
 
     class Norm(torch.nn.Module):
+        _fsdp_keep_fp32 = True
+
         def __init__(self, d):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.ones(d, dtype=torch.float32))
 
         def forward(self, x):
+            assert self.weight.dtype == torch.float32
             return x * self.weight.to(x.dtype)
 
     class Block(torch.nn.Module):

@@ -22,7 +22,7 @@ class PI0FastAlgorithm(PI05Algorithm):
     config_class = PI0FastConfig
     plan_capabilities = PlanCapabilities()
     prediction_arguments = None
-    fsdp_classes = ("GemmaDecoderLayer", "SiglipEncoderLayer", "Embedding")
+    fsdp_classes = ("GemmaDecoderLayer", "GemmaRMSNorm", "SiglipEncoderLayer", "Embedding")
 
     @staticmethod
     def action_horizon(config):
