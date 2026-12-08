@@ -104,9 +104,9 @@ def test_temporal_ensemble_and_reset(kind):
 
 
 @pytest.fixture
-def recording(tmp_path, frames=4):
+def recording(tmp_path, frames=4, cameras=("forward",)):
     root = tmp_path / "dataset"
-    robot_metadata = metadata()
+    robot_metadata = metadata(cameras)
     for motor in robot_metadata["motors"].values():
         motor["drive_mode"] = 0
         motor["range_min"], motor["range_max"] = 0, 4095
@@ -137,11 +137,11 @@ def recording(tmp_path, frames=4):
                 },
                 "host_timing": {
                     "state_sample_monotonic_s": stamp,
-                    "camera_capture_monotonic_s": {"forward": stamp},
+                    "camera_capture_monotonic_s": dict.fromkeys(cameras, stamp),
                 },
                 "requested_action": dict.fromkeys(dataset.names, float(i + 10 * episode)),
             }
-            assert dataset.add_frame(value, {"forward": jpeg()}, record)
+            assert dataset.add_frame(value, dict.fromkeys(cameras, jpeg()), record)
         dataset.save_episode()
     dataset.close()
     return root

@@ -72,12 +72,17 @@ def small_pi05(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("kind", list(ALGORITHMS))
 def test_original_v3_forward_backward_checkpoint_and_offline_inference(
-    recording, tmp_path, monkeypatch, request, kind
+    tmp_path, monkeypatch, request, kind
 ):
     if kind == "fineart_vla":
         from tests.policies.test_fineart_vla import check_native_dataset_checkpoint
 
-        check_native_dataset_checkpoint(recording, tmp_path, monkeypatch)
+        check_native_dataset_checkpoint(request.getfixturevalue("recording"), tmp_path, monkeypatch)
+        return
+    if kind == "dpc_wam":
+        from tests.policies.test_dpc_wam import check_native_dataset_checkpoint
+
+        check_native_dataset_checkpoint(tmp_path, monkeypatch)
         return
     if kind in ("xiaomi_robotics1", "lingbot_vla_v2"):
         # These protocols require three views and named geometry. Exercise the
@@ -87,11 +92,15 @@ def test_original_v3_forward_backward_checkpoint_and_offline_inference(
         check_native_dataset_checkpoint(tmp_path, kind)
         return
     root = tmp_path / "original-v3"
-    if kind in ("lingbot_va", "cosmos3_nano", "cosmos3_edge"):
-        from tests.training.test_native_learning import recording as make_recording
-
-        recording = make_recording.__wrapped__(tmp_path / "long-clips", frames=12)
-    export_lerobot(recording, root)
+    if kind == "dreamzero":
+        source_recording = recording.__wrapped__(
+            tmp_path / "three-views", frames=6, cameras=("forward", "wrist_left", "wrist_right")
+        )
+    elif kind in ("lingbot_va", "cosmos3_nano", "cosmos3_edge"):
+        source_recording = recording.__wrapped__(tmp_path / "long-clips", frames=12)
+    else:
+        source_recording = request.getfixturevalue("recording")
+    export_lerobot(source_recording, root)
     (root / "meta/alohamini.json").unlink()
     for path in (root / "meta/safety").glob("*.jsonl"):
         path.unlink()
@@ -166,9 +175,11 @@ def test_original_v3_forward_backward_checkpoint_and_offline_inference(
             "degree": 3,
             "parameter_cache_dir": str(tmp_path / "bspline-cache"),
         }
-    elif kind == "fastwam":
+    elif kind in ("fastwam", "just_action"):
+        from tests.policies.test_diffusion_fastwam import just_action_options
+
         fake_frozen_assets(monkeypatch)
-        options = fastwam_options()
+        options = fastwam_options() if kind == "fastwam" else just_action_options()
         options.update(
             {
                 k: str(tmp_path)
@@ -199,8 +210,28 @@ def test_original_v3_forward_backward_checkpoint_and_offline_inference(
 
         assets = request.getfixturevalue("groot_assets") if kind == "gr00t_n17" else None
         options = native_options(kind, assets)
-    else:
+    elif kind == "intact":
+        from tests.policies.test_intact import tiny_options
+
+        options = tiny_options()
+    elif kind == "openvla":
+        from tests.policies.test_openvla import tiny_base
+
+        base = tiny_base(tmp_path, monkeypatch)
+        settings = {"pretrained_path": str(base), "model": {"dtype": "float32"}}
+        options = recipe.options(settings, "cpu")
+    elif kind == "jam":
+        from tests.policies.test_jam_validation import tiny_options
+
+        options = tiny_options(tmp_path / "jam-assets")
+    elif kind == "dreamzero":
+        from tests.policies.test_dreamzero import tiny_options
+
+        options = tiny_options(tmp_path, monkeypatch)
+    elif kind == "pi05":
         options = small_pi05(tmp_path, monkeypatch)
+    else:
+        pytest.fail(f"Add an original-v3 test configuration for registered policy {kind!r}")
     cfg = dict(
         dataset=str(root),
         state="auto",
@@ -220,6 +251,8 @@ def test_original_v3_forward_backward_checkpoint_and_offline_inference(
         recipe.prepare_options(options, data)
     stats = recipe.statistics(data, options)
     model = recipe.build(options, stats)
+    if kind == "dreamzero":
+        recipe.initialize(model, {"pretrained_path": str(tmp_path / "dreamzero-base")})
     processor = recipe.processor(model, stats, "cpu")
     batch = next(iter(torch.utils.data.DataLoader(data, batch_size=1)))
     prepared = processor(batch)
@@ -241,7 +274,9 @@ def test_original_v3_forward_backward_checkpoint_and_offline_inference(
     )
     saved = (checkpoint / "policy.json").read_bytes()
     loaded = NativePolicy(checkpoint, offline=True)
-    goals = {"forward": np.zeros((32, 32, 3), dtype=np.uint8)} if kind == "lewm" else None
+    goals = (
+        {"forward": np.zeros((32, 32, 3), dtype=np.uint8)} if kind in ("lewm", "intact") else None
+    )
     if goals is not None:
         loaded.set_goal(goals)
     if kind == "pi0_fast":

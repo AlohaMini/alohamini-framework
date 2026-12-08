@@ -630,9 +630,7 @@ if __name__ == "__main__":
         training.train(json.loads(Path(sys.argv[-1]).read_text()))
 
 
-def test_just_action_uses_future_supervision_and_shares_candidate_context(recording, monkeypatch):
-    fake_frozen_assets(monkeypatch)
-    recipe = algorithm("just_action")
+def just_action_options():
     options = dict(
         fastwam_options(),
         readout_layer=1,
@@ -643,6 +641,13 @@ def test_just_action_uses_future_supervision_and_shares_candidate_context(record
     )
     options["video_dit_config"].update(hidden_dim=32, attn_head_dim=16)
     options["action_dit_config"]["attn_head_dim"] = 16
+    return options
+
+
+def test_just_action_uses_future_supervision_and_shares_candidate_context(recording, monkeypatch):
+    fake_frozen_assets(monkeypatch)
+    recipe = algorithm("just_action")
+    options = just_action_options()
     data = AlohaMiniDataset(
         recording,
         episodes=[0, 1],

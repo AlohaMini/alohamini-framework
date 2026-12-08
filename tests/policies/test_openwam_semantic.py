@@ -143,7 +143,7 @@ def test_endpoint_normalization_constant_base_and_fk_ik_roundtrip():
     np.testing.assert_allclose(restored, targets, atol=2e-3)
 
 
-def semantic_dataset(recording, tmp_path):
+def kinematic_v3(recording, tmp_path):
     root = tmp_path / "joint-radians"
     export_lerobot(recording, root)
     (root / "meta/alohamini.json").unlink()
@@ -165,7 +165,7 @@ def semantic_dataset(recording, tmp_path):
             target = state.copy()
             target[0] += 0.005
             target[7] -= 0.005
-            target[6] += row["frame_index"]
+            target[6] += row["frame_index"] % 4
             row["observation.state"], row["action"] = state.tolist(), target.tolist()
         for key in ("observation.state", "action"):
             table = table.set_column(
@@ -176,6 +176,11 @@ def semantic_dataset(recording, tmp_path):
         pq.write_table(table, path)
     specification = tmp_path / "coordinates.json"
     specification.write_text(json.dumps(spec))
+    return root, specification
+
+
+def semantic_dataset(recording, tmp_path):
+    root, specification = kinematic_v3(recording, tmp_path)
     component = algorithm("openwam")
     assets = tmp_path / "tokenizer"
     tokenizer_assets(assets)

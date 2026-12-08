@@ -5,13 +5,8 @@ from alohamini.learning.observation_history import AppliedActionHistory
 from alohamini.policies.registry import algorithm
 
 
-@pytest.mark.parametrize("weight", [0.0, 0.01])
-def test_goal_policy_training_save_and_direct(tmp_path, weight):
-    component = algorithm("intact")
-    key = "observation.images.forward"
-    opts = dict(
-        input_features={key: dict(type="VISUAL", shape=[3, 16, 16])},
-        output_features={"action": dict(type="ACTION", shape=[2])},
+def tiny_options():
+    return dict(
         action_block=1,
         num_frames=3,
         history_size=2,
@@ -30,6 +25,17 @@ def test_goal_policy_training_save_and_direct(tmp_path, weight):
         actor_hidden_dim=24,
         actor_depth=1,
         sigreg_projections=12,
+    )
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.01])
+def test_goal_policy_training_save_and_direct(tmp_path, weight):
+    component = algorithm("intact")
+    key = "observation.images.forward"
+    opts = dict(
+        **tiny_options(),
+        input_features={key: dict(type="VISUAL", shape=[3, 16, 16])},
+        output_features={"action": dict(type="ACTION", shape=[2])},
         sadl_weight=weight,
     )
     model = component.build(opts)

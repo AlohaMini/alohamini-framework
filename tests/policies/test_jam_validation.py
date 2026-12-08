@@ -10,14 +10,11 @@ from alohamini.policies.jam.adapter import JAMAlgorithm
 from tests.policies.test_jam_distributed import tiny_encoders
 
 
-@pytest.fixture
-def policy_batch(tmp_path):
-    assets = tmp_path / "backbones"
+def tiny_options(path):
+    assets = path / "backbones"
     tiny_encoders(assets)
     (assets / "vision").rename(assets / "dinov3")
     (assets / "text").rename(assets / "siglip")
-    algorithm = JAMAlgorithm()
-    key = "observation.images.forward"
     recipe = dict(
         reference_fps=30,
         train={},
@@ -41,16 +38,24 @@ def policy_batch(tmp_path):
         motion_alignment=dict(hidden_dim=16, rgb_readout=dict(hidden_dim=16, max_pairs=2)),
         transition_loss=dict(type="velocity", reference_dt=1 / 30),
         distribution_regularizer=dict(ddp_gather=True, max_pool_size=16, num_proj=8),
-        loss=dict.fromkeys((*algorithm.loss_terms, "gripper_weight"), 1.0),
+        loss=dict.fromkeys((*JAMAlgorithm.loss_terms, "gripper_weight"), 1.0),
     )
-    model = algorithm.build(
+    return dict(
+        assets_path=str(path),
+        recipe=recipe,
+        history_frames=2,
+        chunk_size=2,
+        n_action_steps=2,
+        observation_stride=1,
+    )
+
+
+@pytest.fixture
+def policy_batch(tmp_path):
+    key = "observation.images.forward"
+    model = JAMAlgorithm().build(
         dict(
-            assets_path=str(tmp_path),
-            recipe=recipe,
-            history_frames=2,
-            chunk_size=2,
-            n_action_steps=2,
-            observation_stride=1,
+            **tiny_options(tmp_path),
             camera_keys=[key],
             input_features={key: dict(type="VISUAL", shape=[3, 16, 16])},
             output_features={"action": dict(type="ACTION", shape=[2])},

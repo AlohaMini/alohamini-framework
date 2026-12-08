@@ -13,7 +13,7 @@ from alohamini.policies.dpc_wam._vendor.lang_cache import write_lang_cache
 from alohamini.policies.dpc_wam.configuration import DPCConfig
 
 
-def compact_policy_batch(tmp_path, monkeypatch):
+def tiny_options(tmp_path, monkeypatch, task):
     class TinyVision(nn.Module):
         def __init__(self):
             super().__init__()
@@ -44,6 +44,20 @@ def compact_policy_batch(tmp_path, monkeypatch):
         return DPCModel(encoder=encoder.DPCEncoder(**enc), **cfg)
 
     monkeypatch.setattr(modeling, "build_core", compact)
+    tokens = np.ones((2, 4096), np.float16)
+    write_lang_cache(
+        tmp_path,
+        keys=[task],
+        tokens=[tokens],
+        pooled=tokens[:1],
+        model="google/umt5-xxl",
+        max_tokens=128,
+    )
+    return dict(assets_path=str(tmp_path), chunk_size=3, n_action_steps=2, num_inference_steps=2)
+
+
+def compact_policy_batch(tmp_path, monkeypatch):
+    options = tiny_options(tmp_path, monkeypatch, "pick")
     key = "observation.images.forward"
     layout = {name: dict(slots=[0, 1, 9]) for name in ("action", "observation.state")}
     cfg = DPCConfig(
@@ -53,19 +67,7 @@ def compact_policy_batch(tmp_path, monkeypatch):
         },
         output_features={"action": dict(type="ACTION", shape=[3])},
         u80_layout=layout,
-        assets_path=str(tmp_path),
-        chunk_size=3,
-        n_action_steps=2,
-        num_inference_steps=2,
-    )
-    tokens = np.ones((2, 4096), np.float16)
-    write_lang_cache(
-        tmp_path,
-        keys=["pick"],
-        tokens=[tokens],
-        pooled=tokens[:1],
-        model="google/umt5-xxl",
-        max_tokens=128,
+        **options,
     )
     model = modeling.DPCPolicy(cfg)
     batch = {
@@ -110,6 +112,61 @@ def test_compact_wam_training_and_causal_sampling(tmp_path, monkeypatch):
     component.load(path, restored)
     torch.manual_seed(912)
     torch.testing.assert_close(pred, restored.predict_action_chunk(batch))
+
+
+def check_native_dataset_checkpoint(tmp_path, monkeypatch):
+    from alohamini.learning.data import AlohaMiniDataset
+    from alohamini.learning.data_fields import prepare_fields
+    from alohamini.learning.policy import NativePolicy, make_processor, save_checkpoint
+    from alohamini.learning.statistics import sample_arguments
+    from alohamini.policies.registry import algorithm
+    from tests.policies.test_openwam_semantic import kinematic_v3
+    from tests.training.test_native_learning import recording
+
+    recorded = recording.__wrapped__(tmp_path / "long-clips", frames=65)
+    root, specification = kinematic_v3(recorded, tmp_path)
+    component = algorithm("dpc_wam")
+    options = tiny_options(tmp_path / "language", monkeypatch, "test")
+    cfg = component.apply_preset(dict(
+        dataset=str(root), allow_unannotated=True, image_size=[32, 32],
+        train_episodes=[0], val_episodes=[1],
+    ))
+    args, train, _ = sample_arguments(cfg, component, options)
+    source = AlohaMiniDataset(**args, episodes=train)
+    assert len(source) == 1 and "robot_metadata" not in source.info
+    with pytest.raises(ValueError, match="Original v3 has no Host metadata"):
+        prepare_fields(source, cfg, component, options=options)
+    cfg["data"]["kinematics"] = {"spec": str(specification)}
+    samples = prepare_fields(source, cfg, component, options=options)
+    options.update(input_features=samples.input_features, output_features=samples.output_features)
+    component.prepare_options(options, samples)
+    stats = component.statistics(samples, options)
+    model = component.build(options, stats)
+    processor = make_processor(model, stats, "cpu", data_fields=cfg["data"])
+    batch = processor(next(iter(torch.utils.data.DataLoader(samples, batch_size=1))))
+    assert batch["action"].shape[1] == 64 and batch["observation.images.forward"].shape[1] == 17
+    loss, metrics = model(batch)
+    assert torch.isfinite(loss) and set(metrics) == set(component.loss_terms)
+    loss.backward()
+    assert model.core.encoder.backbone.conv.weight.grad is not None
+
+    checkpoint = tmp_path / "checkpoint"
+    save_checkpoint(checkpoint, model, stats, samples, training={})
+    restored = NativePolicy(checkpoint, offline=True)
+    assert restored.config.u80_layout == options["u80_layout"]
+    torch.manual_seed(91)
+    with torch.no_grad():
+        expected = model.eval().predict_action_chunk(batch)
+    torch.manual_seed(91)
+    predicted = restored.model.predict_action_chunk(batch)
+    assert predicted.isfinite().all()
+    torch.testing.assert_close(predicted, expected)
+    # Random TCP rotations can be unreachable. Exercise the physical output path
+    # with a reachable three-step target from the same recorded window.
+    monkeypatch.setattr(restored.model, "predict_action_chunk", lambda _: batch["action"][:, :3])
+    torch.testing.assert_close(
+        restored.predict(source[0]), source[0]["action"][:3], atol=2e-3, rtol=0,
+    )
 
 
 @pytest.mark.skipif(

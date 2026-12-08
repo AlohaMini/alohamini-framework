@@ -15,10 +15,8 @@ from alohamini.policies.registry import algorithm
 from tests.training.test_native_learning import recording as recording
 
 
-def test_openvla_recorded_finetune_and_reload(recording, tmp_path, monkeypatch):
-    from alohamini.learning.sharding import sharding_units
-
-    timm = pytest.importorskip("timm")
+def tiny_base(tmp_path, monkeypatch):
+    import timm
     from timm.models.vision_transformer import VisionTransformer
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
     from transformers import PreTrainedTokenizerFast
@@ -37,7 +35,6 @@ def test_openvla_recorded_finetune_and_reload(recording, tmp_path, monkeypatch):
             num_classes=0,
         ),
     )
-    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
     base = tmp_path / "base"
     base.mkdir()
     vocabulary = {
@@ -90,6 +87,14 @@ def test_openvla_recorded_finetune_and_reload(recording, tmp_path, monkeypatch):
             }
         )
     )
+    return base
+
+
+def test_openvla_recorded_finetune_and_reload(recording, tmp_path, monkeypatch):
+    from alohamini.learning.sharding import sharding_units
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+    base = tiny_base(tmp_path, monkeypatch)
     component = algorithm("openvla")
     samples = AlohaMiniDataset(
         recording,
