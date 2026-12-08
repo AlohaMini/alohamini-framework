@@ -291,15 +291,22 @@ def image_shape(episode: Path, camera: str, reference, *, decode=False) -> tuple
     return _host_image_shape(data) if isinstance(reference, str) else _shape(data, "JPEG")
 
 
+def indexed_video_stream(container):
+    stream = container.streams.video[0]
+    # DataLoader workers and camera readers already decode in parallel.
+    stream.codec_context.thread_count = 1
+    if not stream.average_rate or not stream.time_base:
+        raise ValueError("Video must have a fixed frame rate and timestamps")
+    return stream
+
+
 def video_rgb(path: Path, target: int) -> np.ndarray:
     """Read an indexed video frame in RGB, shared by platform and v3 datasets."""
     import av
 
     with av.open(str(path)) as container:
-        stream = container.streams.video[0]
+        stream = indexed_video_stream(container)
         rate = stream.average_rate
-        if not rate or not stream.time_base:
-            raise ValueError("Video must have a fixed frame rate and timestamps")
         container.seek(int(target / rate / stream.time_base), stream=stream, backward=True)
         for frame in container.decode(stream):
             if frame.pts is None:

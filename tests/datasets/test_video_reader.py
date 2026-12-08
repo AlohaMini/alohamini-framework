@@ -55,6 +55,28 @@ def test_exact_sequential_random_repeated_frames_and_bounded_eviction(video, tmp
     assert not cache.entries
 
 
+def test_pyav_decoder_thread_limit_and_pixels_with_and_without_cache(video, monkeypatch):
+    with av.open(str(video)) as reference:
+        expected = next(reference.decode(video=0)).to_ndarray(format="rgb24")
+
+    contexts = []
+    open_container = av.open
+
+    def record_context(path):
+        container = open_container(path)
+        contexts.append(container.streams.video[0].codec_context)
+        return container
+
+    monkeypatch.setattr(av, "open", record_context)
+    for capacity in (0, 1):
+        cache = VideoFrameCache(capacity, backend="pyav")
+        try:
+            np.testing.assert_array_equal(cache.read(video, 0), expected)
+        finally:
+            cache.close()
+    assert [context.thread_count for context in contexts] == [1, 1]
+
+
 def test_errors_invalidate_reader_and_zero_cache_matches_reference(video, tmp_path):
     cache = VideoFrameCache(1)
     with pytest.raises(ValueError, match="Missing video frame 70"):

@@ -10,16 +10,14 @@ class _Reader:
     def __init__(self, path):
         import av
 
+        from alohamini.datasets.images import indexed_video_stream
+
         self.lock = RLock()
         self.path = path
         self.container = av.open(str(path))
         try:
-            self.stream = self.container.streams.video[0]
-            # DataLoader provides process parallelism; avoid a decoder thread pool per camera.
-            self.stream.codec_context.thread_count = 1
+            self.stream = indexed_video_stream(self.container)
             self.rate = self.stream.average_rate
-            if not self.rate or not self.stream.time_base:
-                raise ValueError("Video must have a fixed frame rate and timestamps")
         except Exception:
             self.container.close()
             raise
