@@ -19,6 +19,8 @@ alohamini-video2sim run room.mp4 --workdir runs/room \
 
 默认每秒抽取 8 帧。拍摄时保持相机正立，在场景中移动并拍到地面，抽取的画面至少要有 8 帧。倾斜拍摄时，可将重建坐标系中已知的向上方向填入 `stage_args.refine.world-up`。工作目录中的 `final_mesh.ply` 是对齐地面的网格，`final_align.npz` 保存对齐变换，`collider.npz` 保存静态碰撞体的顶点 `V` 和三角形索引 `F`。
 
+Map 2.0 的竖屏视频可加 `--orientation portrait`，横屏可用 `--orientation landscape`。该选项按方向排列模型输入的宽高，保留配置中的长边和短边。省略时沿用原尺寸。
+
 需要降低分辨率并卸载 KV 缓存时，加上 `--config simulation/video2sim/configs/default.yaml`。通过 wheel 安装时，可用 `python -c "from importlib.resources import files; print(files('video2sim') / 'configs' / 'default.yaml')"` 查询示例路径。
 
 尺度按检测到的天花板高度估算（默认 2.4 米），也可按相机离地高度估算（默认 1.35 米）。若已测量相机离地高度的中位数，可在 YAML 的 `stage_args.refine.camera-height` 中填写米数。做定量仿真前，请用已知距离核对模型尺寸。

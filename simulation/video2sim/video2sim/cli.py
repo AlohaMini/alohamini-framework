@@ -23,6 +23,7 @@ from .artifacts import (
     prerequisites,
     stage_outputs,
 )
+from .lingbot_map2_infer import ORIENTATIONS
 
 TAG = "[cli]"
 
@@ -196,6 +197,8 @@ def build_cmd(
             raise ValueError(
                 f"{stage}: {token} overrides a pipeline path; use the standalone stage"
             )
+    if stage == "lingbot_infer" and cfg.get("orientation") is not None:
+        extra += ["--orientation", str(cfg["orientation"])]
     return cmd + extra
 
 
@@ -280,6 +283,10 @@ def _run(video, workdir, cfg, first, last, gui, force, state_file):
     backend = cfg.get("lingbot_backend", "v2")
     if backend not in ("v1", "v2"):
         raise ValueError("lingbot_backend must be v1 or v2")
+    if cfg.get("orientation") is not None and (
+        backend != "v2" or cfg["orientation"] not in ORIENTATIONS
+    ):
+        raise ValueError("orientation requires LingBot-Map 2.0 and must be landscape or portrait")
     other = (
         any((workdir / "lingbot").glob("pred-*.pt"))
         if backend == "v2"
@@ -464,6 +471,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument(
         "--lingbot-repo", type=Path, default=None, help="LingBot-Map checkout override"
     )
+    run.add_argument(
+        "--orientation",
+        choices=ORIENTATIONS,
+        help="orient the LingBot-Map 2.0 input size (default: use configured dimensions)",
+    )
     run.add_argument("--lingbot-model", type=Path, default=None, help="LingBot checkpoint override")
     run.add_argument(
         "--lingbot-config",
@@ -482,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
         ("nurec_python", args.nurec_python),
         ("isaac_python", args.isaac_python),
         ("lingbot_backend", args.lingbot_backend),
+        ("orientation", args.orientation),
         ("lingbot_repo", args.lingbot_repo),
         ("lingbot_model", args.lingbot_model),
         ("lingbot_config", args.lingbot_config),

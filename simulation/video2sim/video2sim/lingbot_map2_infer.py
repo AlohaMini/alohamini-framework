@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 
 from .artifacts import MAP2_FRAMES, MAP2_OUTPUT, MAP2_PREDICTIONS, ordered_frames
 
+ORIENTATIONS = ("landscape", "portrait")
+
 
 def normalize_predictions(prediction, frame_count: int, height: int, width: int):
     """Convert one streaming result to the shapes and pose convention used by fusion."""
@@ -50,6 +52,7 @@ def infer(
     *,
     width: int | None = None,
     height: int | None = None,
+    orientation: str | None = None,
     keyframe_interval: int | None = None,
     offload_kv: bool = False,
     device: str = "cuda:0",
@@ -79,6 +82,11 @@ def infer(
             model_config = sibling_config
     weights, config = checkpoint_paths(checkpoint, model_config)
     spec = CheckpointConfig.read(config)
+    if orientation is not None:
+        if orientation not in ORIENTATIONS:
+            raise ValueError("orientation must be landscape or portrait")
+        sides = (spec.width if width is None else width, spec.height if height is None else height)
+        width, height = sorted(sides, reverse=orientation == "landscape")
     if len(frames) < spec.scale_frames:
         raise ValueError(f"LingBot-Map 2.0 needs at least {spec.scale_frames} extracted frames")
     keyframes = set(
@@ -170,6 +178,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--width", type=int, help="inference width, a multiple of 16")
     parser.add_argument("--height", type=int, help="inference height, a multiple of 16")
     parser.add_argument(
+        "--orientation", choices=ORIENTATIONS, help="orient the configured input size"
+    )
+    parser.add_argument(
         "--keyframe-interval", type=int, help="persistent frame interval after initialization"
     )
     parser.add_argument("--offload-kv", action="store_true", help="offload KV pages to system RAM")
@@ -184,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
             args.lingbot_repo,
             width=args.width,
             height=args.height,
+            orientation=args.orientation,
             keyframe_interval=args.keyframe_interval,
             offload_kv=args.offload_kv,
             device=args.device,

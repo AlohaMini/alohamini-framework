@@ -19,6 +19,8 @@ alohamini-video2sim run room.mp4 --workdir runs/room \
 
 The pipeline extracts 8 frames/s by default. Capture at least eight frames with the Base Streaming checkpoint. Keep the camera upright, move through the scene and include views of the floor. For a tilted camera, set `stage_args.refine.world-up` to the known up vector in reconstruction coordinates. The work directory contains the floor-aligned mesh `final_mesh.ply`, the alignment transform `final_align.npz` and the static collider `collider.npz` with vertices `V` and triangle indices `F`.
 
+For portrait video, add `--orientation portrait` to the Map 2.0 command. Use `--orientation landscape` for landscape input. This orders the configured long and short sides to match the selected orientation. Omitting the option uses the configured dimensions.
+
 For a lower resolution with KV offloading, add `--config simulation/video2sim/configs/default.yaml`. With a wheel installation, locate the same YAML with `python -c "from importlib.resources import files; print(files('video2sim') / 'configs' / 'default.yaml')"`.
 
 Metric scale is estimated from a detected ceiling (default 2.4 m) or assumed camera height (1.35 m). To use a measured median camera height, set `stage_args.refine.camera-height` in the YAML, in metres. Check dimensions against a known distance before using the collider for quantitative work.
