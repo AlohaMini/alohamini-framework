@@ -197,6 +197,20 @@ def test_multi_node_uses_local_worker_count(monkeypatch):
         training.train({"device": "cpu", "num_processes": 3})
 
 
+def test_npu_checkpoint_restores_rank_local_random_stream():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU unavailable")
+    from alohamini.learning.training_state import restore_rng, rng_state
+
+    device = torch.device("npu", torch.npu.current_device())
+    torch.rand(1, device=device)
+    state = rng_state()
+    expected = torch.rand(16, device=device)
+    restore_rng(state)
+    torch.testing.assert_close(torch.rand(16, device=device), expected, rtol=0, atol=0)
+
+
 def test_nccl_binds_local_not_global_rank(monkeypatch):
     import torch.distributed as dist
     from accelerate.utils import DistributedType
@@ -378,7 +392,7 @@ def test_nonfinite_gradients_do_not_update_without_scaler():
     runtime.close()
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])
 def test_ddp_matches_global_masked_loss(tmp_path, device):
     import subprocess
     import sys
@@ -386,6 +400,10 @@ def test_ddp_matches_global_masked_loss(tmp_path, device):
 
     if device == "cuda" and torch.cuda.device_count() < 2:
         pytest.skip("NCCL verification requires two visible GPUs")
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if torch.npu.device_count() < 2:
+            pytest.skip("HCCL verification requires two visible NPUs")
     log, pid = tmp_path / "ddp.log", tmp_path / "ddp.pid"
     with log.open("wb") as stream:
         process = subprocess.Popen(

@@ -7,6 +7,11 @@ from dataclasses import dataclass
 import torch
 
 
+def accumulation_dtype(device):
+    """Ascend 910B reductions use FP32; retain FP64 on CPU and CUDA."""
+    return torch.float32 if torch.device(device).type == "npu" else torch.float64
+
+
 def loss_count(key, width=1):
     """Reuse the algorithm's already computed loss denominator."""
     return lambda batch, counts: counts[key] * width
@@ -65,7 +70,9 @@ class MetricAccumulator:
         self.specs = tuple(spec for spec in specs if phase in spec.phases)
         if len({s.name for s in self.specs}) != len(self.specs):
             raise ValueError("Metric names must be unique")
-        self.totals = torch.zeros((len(self.specs), 2), device=device, dtype=torch.float64)
+        self.totals = torch.zeros(
+            (len(self.specs), 2), device=device, dtype=accumulation_dtype(device)
+        )
 
     def add(self, outputs, batch, counts):
         with torch.no_grad():
@@ -80,7 +87,7 @@ class MetricAccumulator:
                 if not isinstance(count, torch.Tensor) and (not math.isfinite(count) or count < 0):
                     raise ValueError(f"{spec.name}: invalid metric denominator {count}")
                 value = torch.as_tensor(
-                    outputs[spec.source], device=self.totals.device, dtype=torch.float64
+                    outputs[spec.source], device=self.totals.device, dtype=self.totals.dtype
                 ).detach()
                 if value.numel() != 1:
                     raise ValueError(f"{spec.name}: expected a scalar policy metric")
@@ -92,7 +99,7 @@ class MetricAccumulator:
                         torch.where(count > 0, value.reshape(()) * count * spec.scale, 0)
                     )
                 elif count:
-                    self.totals[index, 0].add_(value.double().reshape(()) * (count * spec.scale))
+                    self.totals[index, 0].add_(value.reshape(()) * (count * spec.scale))
                 self.totals[index, 1].add_(count)
 
     def result(self, reduce=None):

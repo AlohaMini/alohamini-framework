@@ -410,6 +410,13 @@ TF32 不改变参数存储类型，只影响 FP32 运算，可与 BF16/FP16 混�
 | FSDP2 分片 | `--distributed_backend=fsdp2 --num_processes=2 --background` |
 
 指定显卡：`CUDA_VISIBLE_DEVICES=2,5 alohamini train --config train.json --policy.device=cuda --num_processes=2 --background`。
+
+昇腾 910B 使用[独立训练环境](../../env/README.md#ascend-training)。单卡和 HCCL DDP 支持 FP32、BF16 自动混合精度。各进程按可见 NPU 列表的顺序绑定设备。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,5,6,7 alohamini train --config train.json \
+  --policy.device=npu --distributed_backend=ddp --num_processes=4 --mixed_precision=bfloat16 --background
+```
 所选显卡在进程内重新编号为 `cuda:0`、`cuda:1`。
 
 有效 batch 通常为 `batch_size × 进程数 × 累积次数`；`steps` 按成功的优化器更新计数。

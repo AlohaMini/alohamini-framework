@@ -410,6 +410,13 @@ Explicit arguments take precedence; `--resume=true` requires the original settin
 | FSDP2 sharding | `--distributed_backend=fsdp2 --num_processes=2 --background` |
 
 Select GPUs: `CUDA_VISIBLE_DEVICES=2,5 alohamini train --config train.json --policy.device=cuda --num_processes=2 --background`.
+
+For Ascend 910B, install the [Ascend environment](../env/README.md#ascend-training). Single-device and HCCL DDP training support FP32 and BF16 autocast. Each worker uses its local index within the visible NPU list.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,5,6,7 alohamini train --config train.json \
+  --policy.device=npu --distributed_backend=ddp --num_processes=4 --mixed_precision=bfloat16 --background
+```
 Selected GPUs are renumbered within the process as `cuda:0` and `cuda:1`.
 
 Effective batch size is generally `batch_size × process count × accumulation steps`; `steps` counts successful optimizer updates.

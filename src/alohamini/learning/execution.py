@@ -1,5 +1,6 @@
 """Accelerate execution; checkpoints are taken only between complete updates."""
 
+import importlib
 import math
 import os
 from contextlib import nullcontext
@@ -21,7 +22,7 @@ from accelerate.utils import (
 from packaging.version import Version
 
 from alohamini.learning.data_index import batches_per_epoch
-from alohamini.learning.metrics import MetricAccumulator
+from alohamini.learning.metrics import MetricAccumulator, accumulation_dtype
 from alohamini.learning.training_state import EpisodeAwareSampler
 
 
@@ -29,16 +30,26 @@ def validate_local_workers(processes, device):
     """Validate local launch capacity before creating run files or a process group."""
     if type(processes) is not int or processes < 1:
         raise ValueError("num_processes must be a positive integer")
+    if str(device).split(":")[0] == "npu" and not hasattr(torch, "npu"):
+        try:
+            importlib.import_module("torch_npu")
+        except ImportError as exc:
+            raise RuntimeError(
+                "Ascend training requires a matching torch_npu and CANN installation"
+            ) from exc
     device = torch.device(device)
-    if device.type == "cuda":
-        available = torch.cuda.device_count()
-        if not torch.cuda.is_available() or processes > available:
+    if device.type in ("cuda", "npu"):
+        runtime = torch.get_device_module(device)
+        unit = "NPU" if device.type == "npu" else "GPU"
+        available = runtime.device_count()
+        if not runtime.is_available() or processes > available:
             raise ValueError(
-                f"Requested {processes} CUDA worker(s), but only {available} GPU(s) are visible; "
-                "Distributed training requires one visible GPU per local worker"
+                f"Requested {processes} {device.type.upper()} worker(s), "
+                f"but only {available} {unit}(s) are visible; "
+                f"distributed training requires one visible {unit} per local worker"
             )
         if processes == 1 and device.index is not None and device.index >= available:
-            raise ValueError(f"Requested {device}, but only {available} GPU(s) are visible")
+            raise ValueError(f"Requested {device}, but only {available} {unit}(s) are visible")
 
 
 class Execution:
@@ -89,7 +100,7 @@ class Execution:
                 )
         if os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true" and not self.sharded:
             raise ValueError("Use distributed_backend=fsdp2 to enable FSDP training")
-        if self.sharded and (torch.device(device).type != "cuda" or "LOCAL_RANK" not in os.environ):
+        if self.sharded and (str(device).split(":")[0] != "cuda" or "LOCAL_RANK" not in os.environ):
             raise ValueError("FSDP2 requires CUDA and a torchrun launch; use --background")
         self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.rank = int(os.environ.get("RANK", "0"))
@@ -99,14 +110,13 @@ class Execution:
             raise ValueError("Invalid distributed rank configuration")
         validate_local_workers(self.local_world_size, device)
         self.device = torch.device(device)
-        if self.device.type == "cuda":
-            if not torch.cuda.is_available():
-                raise RuntimeError("CUDA unavailable in this environment")
+        if self.device.type in ("cuda", "npu"):
+            runtime = torch.get_device_module(self.device)
             if self.world_size > 1:
-                self.device = torch.device("cuda", local_rank)
+                self.device = torch.device(self.device.type, local_rank)
             elif self.device.index is None:
-                self.device = torch.device("cuda", torch.cuda.current_device())
-            torch.cuda.set_device(self.device)
+                self.device = torch.device(self.device.type, runtime.current_device())
+            runtime.set_device(self.device)
         if precision == "float16" and self.device.type != "cuda":
             raise ValueError("float16 training requires CUDA GradScaler")
         self.precision = precision
@@ -150,7 +160,7 @@ class Execution:
                     DistributedDataParallelKwargs(find_unused_parameters=True),
                     InitProcessGroupKwargs(
                         backend=(
-                            ("nccl" if self.device.type == "cuda" else "gloo")
+                            {"cuda": "nccl", "npu": "hccl"}.get(self.device.type, "gloo")
                             if self.world_size > 1 or self.sharded
                             else None
                         ),
@@ -163,7 +173,12 @@ class Execution:
             not in (
                 (DistributedType.FSDP,)
                 if self.sharded
-                else (DistributedType.NO, DistributedType.MULTI_CPU, DistributedType.MULTI_GPU)
+                else (
+                    DistributedType.NO,
+                    DistributedType.MULTI_CPU,
+                    DistributedType.MULTI_GPU,
+                    DistributedType.MULTI_NPU,
+                )
             )
             or self.accelerator.device != self.device
             or self.accelerator.num_processes != self.world_size
@@ -372,14 +387,14 @@ class Execution:
                 for row in rows
             ]
         else:
-            counts = torch.tensor(rows, device=self.device, dtype=torch.float64)
+            counts = torch.tensor(rows, device=self.device, dtype=accumulation_dtype(self.device))
             totals = self.accelerator.reduce(counts.sum(0), reduction="sum")
             if not (totals > 0).any():
                 raise ValueError("At least one loss term needs a positive global denominator")
             # An optional objective can have no valid targets in an update (e.g. a
             # frequency loss that excludes incomplete chunks). Its contribution is zero.
             weights = (self.world_size * counts / torch.where(totals > 0, totals, 1)).tolist()
-        metrics = torch.zeros((), device=self.device, dtype=torch.float64)
+        metrics = torch.zeros((), device=self.device, dtype=accumulation_dtype(self.device))
         diagnostics = MetricAccumulator(metric_specs, device=self.device)
         finite = torch.ones((), device=self.device, dtype=torch.int32)
         defer_fsdp_sync = (
@@ -406,7 +421,7 @@ class Execution:
                     loss, outputs = model(batch)
                     diagnostics.add(outputs, raw, local_counts[index])
                     finite = finite & torch.isfinite(loss).int()
-                    metrics += loss.detach().double()
+                    metrics += loss.detach().to(metrics.dtype)
                     self.accelerator.backward(loss)
         finally:
             if defer_fsdp_sync:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata as metadata
+import importlib.util
 import json
 import os
 import platform
@@ -31,6 +32,10 @@ def checkout():
 
 def lock_path(root, role):
     arch = {"x86_64": "linux-64", "aarch64": "linux-aarch64"}.get(platform.machine())
+    if role == "ascend" and platform.system() == "Linux" and arch == "linux-aarch64":
+        return root / "env/ascend-linux-aarch64.lock"
+    if role not in {"pc", "host"}:
+        raise ValueError(f"No {role} deployment lock for {platform.system()}/{platform.machine()}")
     if platform.system() != "Linux" or arch is None or (role == "pc" and arch != "linux-64"):
         raise ValueError(f"No {role} deployment lock for {platform.system()}/{platform.machine()}")
     return root / "env" / (f"host-{arch}.lock" if role == "host" else "pc-linux-64.lock")
@@ -70,6 +75,11 @@ def installed_versions():
     return {name: distribution.version for name, distribution in installed_distributions().items()}
 
 
+def _python_version(root, role):
+    config = tomllib.loads((root / "env/dependencies.toml").read_text())
+    return config["ascend"]["python"] if role == "ascend" else config["python"]
+
+
 def inspect_environment(root, role, names=None):
     expected, sources = read_lock(lock_path(root, role))
     installed = installed_versions()
@@ -77,9 +87,10 @@ def inspect_environment(root, role, names=None):
     differences = [
         {"package": name, "installed": installed.get(name), "expected": expected[name]}
         for name in sorted(selected)
-        if installed.get(name, "").split("+", 1)[0] != expected[name]
+        if installed.get(name) != expected[name]
+        and ("+" in expected[name] or installed.get(name, "").split("+", 1)[0] != expected[name])
     ]
-    python_expected = tomllib.loads((root / "env/dependencies.toml").read_text())["python"]
+    python_expected = _python_version(root, role)
     python_actual = f"{sys.version_info.major}.{sys.version_info.minor}"
     if python_actual != python_expected:
         differences.insert(
@@ -174,7 +185,15 @@ def command_packages(argv):
 
 
 def inferred_role():
-    return "host" if Path(sys.prefix).name.endswith("_host") else "pc"
+    if Path(sys.prefix).name.endswith("_host"):
+        return "host"
+    if (
+        platform.system() == "Linux"
+        and platform.machine() == "aarch64"
+        and importlib.util.find_spec("torch_npu") is not None
+    ):
+        return "ascend"
+    return "pc"
 
 
 @contextmanager
@@ -204,6 +223,8 @@ def runtime_environment(argv):
         yield
         return
     role = "host" if argv[0] == "host" else inferred_role()
+    if role == "ascend" and "torch" in names:
+        names = names | {"torch-npu"}
     # Reading metadata does not import optional frameworks or contact a package index.
     with environment_lock():
         report = inspect_environment(root, role, names)
@@ -290,9 +311,9 @@ def sync_environment(root, role, *, dry_run=False):
     prefix = Path(sys.prefix)
     if not (prefix / "conda-meta").is_dir() and sys.prefix == sys.base_prefix:
         raise ValueError("请先激活 Conda 或 venv 环境，不在系统 Python 中同步。")
-    config = tomllib.loads((root / "env/dependencies.toml").read_text())
-    if f"{sys.version_info.major}.{sys.version_info.minor}" != config["python"]:
-        raise ValueError(f"需要 Python {config['python']}；请按安装文档重新创建环境。")
+    python_expected = _python_version(root, role)
+    if f"{sys.version_info.major}.{sys.version_info.minor}" != python_expected:
+        raise ValueError(f"需要 Python {python_expected}；请按安装文档重新创建环境。")
     lock = lock_path(root, role)
     from alohamini.paths import WorkspacePaths
 
@@ -390,7 +411,7 @@ def _logs_directory(paths):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="alohamini env", description="检查和同步当前代码的依赖")
     parser.add_argument("operation", choices=["check", "sync"])
-    parser.add_argument("--role", choices=["pc", "host"], default=inferred_role())
+    parser.add_argument("--role", choices=["pc", "host", "ascend"], default=inferred_role())
     parser.add_argument("--dry-run", action="store_true", help="仅解析同步计划，不安装")
     parser.add_argument("--json", action="store_true", help="输出环境检查 JSON")
     args = parser.parse_args(argv)

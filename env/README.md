@@ -14,6 +14,21 @@ python env/dependencies.py refresh --group models --report /tmp/dependency-chang
 
 A selected group updates only that group and its transitive dependencies, keeping other groups locked, without automatic downgrades or major upgrades. For coordinated group migrations, explicitly change project declarations or deployment constraints first, then run `refresh` without `--group` and run regression checks.
 
+## Ascend training
+
+Linux aarch64, Ascend 910B, CANN 9.1.x and Python 3.11 use the [Ascend training lock](ascend-linux-aarch64.lock). Install in a dedicated environment from the repository root.
+
+```bash
+conda create -n alohamini-npu python=3.11 pip 'setuptools>=77' wheel -y
+conda activate alohamini-npu
+python -m pip install --require-hashes -r env/ascend-linux-aarch64.lock
+python -m pip install --no-deps --no-build-isolation -e '.[ascend]'
+source /usr/local/Ascend/cann/set_env.sh
+alohamini env check --role ascend
+```
+
+The lock pairs the CPU build of PyTorch 2.9.0 with `torch-npu==2.9.0.post8`. Load the site's CANN environment in each training shell. For a different CANN release, select the matching versions from the [Ascend compatibility matrix](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md).
+
 ## GitHub Actions
 
 - `Dependency validation`: runs on relevant PRs, main commits, and manual triggers. It validates manifests, installs CPU equivalents in a new Conda environment, and runs algorithm, checkpoint, resume, precision, and distributed-validation regressions. Separate x86_64/ARM64 runners install the Host lock and check serial libraries, images, and in-process communication. CPU lockfiles are CI artifacts only and do not replace CUDA deployment locks.

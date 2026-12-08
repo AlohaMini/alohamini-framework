@@ -59,7 +59,7 @@ from alohamini.learning.logging import (
     log_stage,
     training_logging,
 )
-from alohamini.learning.metrics import MetricAccumulator, format_metrics
+from alohamini.learning.metrics import MetricAccumulator, accumulation_dtype, format_metrics
 from alohamini.learning.optim import make_optimizer_and_scheduler, resolve_optimization
 from alohamini.learning.policy import NativePolicy, make_policy, make_processor
 from alohamini.learning.precision import resolve_tf32, tf32_context, validate_trainable_dtype
@@ -265,7 +265,7 @@ def _offline_evaluate_chunks(
     if total is None:
         raise ValueError("Evaluation requires at least one batch")
     if reduce is not None:
-        total = reduce(total.to(device), reduction="sum").cpu()
+        total = reduce(total.to(device, dtype=accumulation_dtype(device)), reduction="sum").cpu()
     if not torch.isfinite(total).all():
         raise ValueError("Non-finite residual on a valid action")
     count = int(total[:, -1].sum())
@@ -970,8 +970,10 @@ def _train(settings, execution, *, prepared=None):
                     batches.append(batch)
                     consumed += 1
                 data_s = time.perf_counter() - started
-                if execution.device.type == "cuda":
-                    torch.cuda.reset_peak_memory_stats(execution.device)
+                if execution.device.type in ("cuda", "npu"):
+                    torch.get_device_module(execution.device).reset_peak_memory_stats(
+                        execution.device
+                    )
                 while True:
                     update = execution.update(
                         wrapped,
@@ -1026,9 +1028,10 @@ def _train(settings, execution, *, prepared=None):
                     "update_s": update_s,
                     "step_s": step_s,
                 }
-                if execution.device.type == "cuda":
+                if execution.device.type in ("cuda", "npu"):
                     record["gpu_mem_gb"] = (
-                        torch.cuda.max_memory_allocated(execution.device) / 1024**3
+                        torch.get_device_module(execution.device)
+                        .max_memory_allocated(execution.device) / 1024**3
                     )
                 count = consumed_samples(sampler, consumed)
                 window_count = count - consumed_samples(sampler, previous_consumed)

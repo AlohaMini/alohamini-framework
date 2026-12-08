@@ -202,12 +202,15 @@ def compute_sampler_state(step: int, num_frames: int, batch_size: int, num_proce
 def rng_state():
     """Tensor/primitives only, so training state can be loaded with weights_only=True."""
     numpy = np.random.get_state()
-    return {
+    state = {
         "python": random.getstate(),
         "numpy": (numpy[0], torch.tensor(numpy[1].astype(np.int64)), *numpy[2:]),
         "torch": torch.get_rng_state(),
         "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else [],
     }
+    if hasattr(torch, "npu") and torch.npu.is_initialized():
+        state["npu"] = torch.npu.get_rng_state()
+    return state
 
 
 def restore_rng(state):
@@ -217,6 +220,8 @@ def restore_rng(state):
     torch.set_rng_state(state["torch"])
     if state["cuda"]:
         torch.cuda.set_rng_state_all(state["cuda"])
+    if "npu" in state:
+        torch.npu.set_rng_state(state["npu"])
 
 
 def _link(target, destination):

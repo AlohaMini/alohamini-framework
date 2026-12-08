@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
+ascend = ["alohamini-platform[learning]", "torch-npu==2.9.0.post8", "av==15.1.0", "pandas>=2,<3"]
 online-rl = ["alohamini-platform[learning]", "gymnasium==1.2.3"]
 navigation = ["numpy>=2,<3", "opencv-python-headless==4.13.0.92", "pyyaml>=6", "pyzmq>=26", "websocket-client>=1.8,<2"]
 simulation = ["numpy>=1.26,<3"]
