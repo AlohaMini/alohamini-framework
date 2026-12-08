@@ -252,6 +252,21 @@ const openvlaActionCE = [
   "D: 对量化后的各动作坐标和序列结束词元计算自回归交叉熵。\nW: 衡量模型根据图像和指令预测示范动作的准确程度。",
 ];
 
+const timestepWeightedFlow = [
+  "D: Sum of noise-timestep-weighted flow matching losses for latent video features and actions.\nW: Optimizes coupled visual-action denoising; inspect both branches to attribute changes to vision or control.",
+  "D: 视频潜特征与动作流匹配误差之和（两项均含噪声时间步加权）。\nW: 联合优化时空视觉与动作去噪；对照两项分曲线可定位损失变化源于视觉还是控制分支。",
+];
+
+const timestepWeightedVideo = [
+  "D: Noise-timestep-weighted CFM velocity error on latent video features.\nW: Tracks visual-branch denoising accuracy across sampled noise levels.",
+  "D: 按噪声时间步加权的视频潜特征流速度预测误差。\nW: 监测视觉分支在不同采样噪声水平下的去噪精度。",
+];
+
+const timestepWeightedAction = [
+  "D: Noise-timestep-weighted CFM velocity error over valid action values.\nW: Tracks the action branch's direct denoising contribution to the joint objective.",
+  "D: 在有效动作值上按噪声时间步加权的流速度预测误差。\nW: 衡量动作去噪分支在联合目标中的直接误差贡献。",
+];
+
 const objectives = {
   acdit: acditDiffusion,
   act: [
@@ -269,6 +284,7 @@ const objectives = {
   diffusion,
   dit_policy: ditDiffusion,
   dm05: validFlow,
+  dreamzero: timestepWeightedFlow,
   eo1: [
     "D: Weighted action flow matching objective $\\lambda_{\\mathrm{flow}}\\,\\mathcal{L}_{\\mathrm{flow}}$.\nW: Drives continuous action denoising; compare with the unweighted flow component to separate scale from convergence.",
     "D: 加权动作流匹配总目标 $\\lambda_{\\mathrm{flow}}\\,\\mathcal{L}_{\\mathrm{flow}}$。\nW: 驱动连续动作去噪优化；对照未加权流匹配分项可排除权重系数对误差尺度的影响。",
@@ -285,14 +301,19 @@ const objectives = {
   ],
   gr00t_n17: validFlow,
   hyvla05: perSampleFlow,
+  jam: [
+    "D: Weighted sum of action, transition, motion and representation losses.\nW: Compare the component curves to identify which objective drives the change.",
+    "D: 动作、状态转移、运动对齐和表征正则等损失的加权和。\nW: 对照各分项曲线可判断总损失变化的来源。",
+  ],
+  just_action: [
+    "D: Sum of weighted action denoising and future visual feature losses.\nW: Tracks action learning together with the ability to anticipate visual changes.",
+    "D: 加权动作去噪损失与未来视觉特征预测损失之和。\nW: 同时反映动作学习和视觉变化预测的进展。",
+  ],
   lewm: [
     "D: Latent world-model objective $\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$.\nW: Jointly optimizes next-observation latent prediction while preventing representation collapse via isotropic Gaussian regularization.",
     "D: 潜空间世界模型总目标 $\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$。\nW: 协同优化下一观测潜表示预测与各向同性高斯正则化，避免特征坍塌。",
   ],
-  lingbot_va: [
-    "D: Sum of noise-timestep-weighted flow matching losses for latent video features and actions.\nW: Optimizes coupled visual-action denoising; inspect both branches to attribute changes to vision or control.",
-    "D: 视频潜特征与动作流匹配误差之和（两项均含噪声时间步加权）。\nW: 联合优化时空视觉与动作去噪；对照两项分曲线可定位损失变化源于视觉还是控制分支。",
-  ],
+  lingbot_va: timestepWeightedFlow,
   lingbot_vla_v2: [
     "D: Action flow matching plus MoE router regularizers and enabled depth/video teacher alignment losses.\nW: Jointly tracks motor-control accuracy, sparse-expert routing health, and 3D/temporal representation distillation.",
     "D: 动作流匹配、MoE 路由正则项及已启用深度／视频教师对齐项的联合目标。\nW: 综合监测动作控制拟合、稀疏专家负载均衡及三维／时序视觉蒸馏效果。",
@@ -349,6 +370,40 @@ const overrides = {
   cosmos3_edge: cosmosComponents,
   dit_policy: { loss_diffusion: ditDiffusion },
   dm05: { loss_flow: validFlow },
+  dreamzero: { video: timestepWeightedVideo, action: timestepWeightedAction },
+  jam: {
+    action: [
+      "D: Action-head loss on valid demonstration targets under the selected action protocol.\nW: Tracks how closely predicted commands match the recorded actions.",
+      "D: 按所选动作协议对有效示范目标计算的动作头损失。\nW: 衡量预测指令与记录动作的吻合程度。",
+    ],
+    world_transition: [
+      "D: Latent velocity error between consecutive observations given the recorded actions.\nW: Tracks how well the world model predicts the effect of those actions.",
+      "D: 给定记录动作，相邻观测之间的潜空间速度预测误差。\nW: 衡量世界模型对已执行动作所产生变化的预测精度。",
+    ],
+    policy_transition: [
+      "D: Latent velocity error over the instructed policy's prediction horizon.\nW: Tracks how closely the policy predicts the demonstrated state change.",
+      "D: 指令条件下，策略预测时域内的潜空间速度误差。\nW: 衡量策略对示范状态变化的预测精度。",
+    ],
+    motion_alignment: [
+      "D: Mean squared error between the projected latent displacement and the encoded image difference.\nW: Measures agreement between latent motion and observed visual change.",
+      "D: 潜空间位移经投影后与图像差分特征之间的均方误差。\nW: 衡量潜空间运动与可见画面变化的一致性。",
+    ],
+    state_visreg: [
+      "D: Distribution regularization on visual state embeddings.\nW: Tracks how far sampled state features depart from the target distribution.",
+      "D: 视觉状态特征的分布正则项。\nW: 衡量采样状态特征偏离目标分布的程度。",
+    ],
+    difference_visreg: [
+      "D: Distribution regularization on visual difference embeddings.\nW: Tracks the distribution of features encoding motion between frames.",
+      "D: 图像差分特征的分布正则项。\nW: 衡量帧间运动特征偏离目标分布的程度。",
+    ],
+  },
+  just_action: {
+    loss_action: weightedAction,
+    loss_foresight: [
+      "D: Weighted cosine distance between projected features and future video-latent targets.\nW: Tracks future visual prediction across the configured frame offsets.",
+      "D: 投影特征与未来视频潜特征之间的加权余弦距离。\nW: 衡量模型在指定时间偏移上的视觉预测精度。",
+    ],
+  },
   evo1: { loss_flow: validFlow },
   gr00t_n17: { loss_flow: validFlow },
   hyvla05: { loss_flow: perSampleFlow },
@@ -362,14 +417,8 @@ const overrides = {
     ],
   },
   lingbot_va: {
-    latent_loss: [
-      "D: Noise-timestep-weighted CFM velocity error on latent video features.\nW: Tracks visual-branch denoising accuracy across sampled noise levels.",
-      "D: 按噪声时间步加权的视频潜特征流速度预测误差。\nW: 监测视觉分支在不同采样噪声水平下的去噪精度。",
-    ],
-    loss_action: [
-      "D: Noise-timestep-weighted CFM velocity error over valid action values.\nW: Tracks the action branch's direct denoising contribution to the joint objective.",
-      "D: 在有效动作值上按噪声时间步加权的流速度预测误差。\nW: 衡量动作去噪分支在联合目标中的直接误差贡献。",
-    ],
+    latent_loss: timestepWeightedVideo,
+    loss_action: timestepWeightedAction,
   },
   longwam: {
     loss_video: [
