@@ -128,6 +128,8 @@ class _ActionHeadBase(nn.Module):
         self.final_mod = nn.Sequential(nn.SiLU(), nn.Linear(self.hidden, 2 * self.hidden))
         head_dim = self.action_entity_dim
         self.action_head = nn.Linear(self.hidden, head_dim)
+        # The final continuous action readout runs with autocast disabled.
+        self.action_head._fsdp_keep_fp32 = True
         nn.init.zeros_(self.final_mod[-1].weight)
         nn.init.zeros_(self.final_mod[-1].bias)
         nn.init.normal_(self.action_head.weight, std=max(float(output_init_std), 0.0))

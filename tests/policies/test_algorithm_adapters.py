@@ -65,6 +65,36 @@ def test_feature_config_has_no_act_architecture_assumptions():
     assert cfg.action_feature.shape == (18,)
 
 
+def test_jam_fp32_sharding_includes_both_robotwin_readouts():
+    from alohamini.learning.sharding import sharding_units
+    from alohamini.policies.jam._vendor.action_heads import RoboTwinPoseActionHead
+    from alohamini.policies.jam._vendor.layers import (
+        ActionChunkConditioner,
+        TimeIntervalEmbedding,
+        _ValidSyncBatchNorm,
+    )
+
+    head = RoboTwinPoseActionHead(
+        16,
+        depth=1,
+        action_center=torch.zeros(16),
+        action_scale=torch.ones(16),
+        future_center=[0.0] * 7 + [0.5] + [0.0] * 7 + [0.5],
+        future_scale=[1.0] * 7 + [-0.5] + [1.0] * 7 + [-0.5],
+    )
+    norm = _ValidSyncBatchNorm(16)
+    action = ActionChunkConditioner(16, action_dim=16, action_entity_dim=8)
+    clock = TimeIntervalEmbedding(16, 1 / 30)
+    units = sharding_units(torch.nn.ModuleList([norm, action, clock, head]))
+    assert {unit for unit in units if getattr(unit, "_fsdp_keep_fp32", False)} == {
+        norm,
+        action,
+        clock,
+        head.action_head,
+        head.current_head,
+    }
+
+
 @pytest.mark.parametrize("warmup", [0, 1000])
 def test_pi05_schedule_matches_openpi_pytorch(warmup):
     from alohamini.learning.optim import make_scheduler

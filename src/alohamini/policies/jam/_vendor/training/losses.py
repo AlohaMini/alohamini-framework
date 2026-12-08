@@ -127,7 +127,7 @@ def embedding_gradient_metrics(objectives, embedding):
 
 
 def compute_losses(
-    model, z, batch, regularizer, cfg, *, training, encoder_frozen=False
+    model, z, batch, regularizer, cfg, *, training, encoder_frozen=False, collective_regularizers=True
 ):
     """Supervise both transition branches and align motion over its own time interval."""
     validate_transition_loss(cfg.get("transition_loss"))
@@ -286,14 +286,15 @@ def compute_losses(
     predicted_difference_feature = model.motion_alignment_mlp(
         motion_displacement.float(), motion_valid
     )
+    gather = collective_regularizers and cfg["distribution_regularizer"]["ddp_gather"]
     state_visreg = regularizer.random_pool_components(
         z.float(),
         batch["seq_valid_mask"],
-        ddp_gather=cfg["distribution_regularizer"]["ddp_gather"],
+        ddp_gather=gather,
         max_pool_size=cfg["distribution_regularizer"]["max_pool_size"],
     )
     difference_visreg = model.difference_distribution_regularizer.random_pool_components(
-        difference_feature.float(), motion_valid, ddp_gather=cfg["distribution_regularizer"]["ddp_gather"],
+        difference_feature.float(), motion_valid, ddp_gather=gather,
         max_pool_size=cfg["distribution_regularizer"]["max_pool_size"],
     )
     pixels, pixel_metrics, panels = rgb_readout_losses(

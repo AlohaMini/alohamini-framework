@@ -4,6 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import torch
+from torch.distributed.fsdp import FSDPModule
 
 from alohamini.policies.chunk import ChunkPolicy
 
@@ -180,6 +181,11 @@ class JAMPolicy(ChunkPolicy):
     def forward(self, batch):
         c = self.config
         frames, valid = self._frames(batch)
+        weight = batch.get("_loss_weight", 1.0)
+        if not self.training and isinstance(self, FSDPModule) and weight == 0:
+            # The evaluation sampler supplied a placeholder to participate in
+            # collectives; its frames must contribute to neither global VISReg pool.
+            valid = torch.zeros_like(valid)
         b, t = valid.shape
         stride, horizon = c.observation_stride, c.chunk_size
         device = frames.device
@@ -229,8 +235,10 @@ class JAMPolicy(ChunkPolicy):
             self.state_regularizer,
             self.recipe,
             training=self.training,
+            # Native DDP validates on rank zero. FSDP validates collectively.
+            collective_regularizers=self.training or isinstance(self, FSDPModule),
         )
-        return result["loss"] * batch.get("_loss_weight", 1.0), result["raw"]
+        return result["loss"] * weight, result["raw"]
 
     def predict_action_chunk(self, batch):
         c = self.config

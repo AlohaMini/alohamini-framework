@@ -1,6 +1,7 @@
 """Shared live primitives with checkpoint-stable parameter names and equations."""
 import torch
 import torch.distributed as dist
+from torch.distributed.fsdp import FSDPModule
 from torch import nn
 import torch.nn.functional as F
 
@@ -338,17 +339,34 @@ class FullSelfAttention(nn.Module):
 class _ValidSyncBatchNorm(nn.SyncBatchNorm):
     """FP32 synchronized statistics; empty/singleton global pools keep buffers."""
 
+    _fsdp_keep_fp32 = True
+
     def forward(self, x):
         dtype = x.dtype
         x = x.float()
-        if self.training:
-            count = torch.tensor(x.size(0), device=x.device, dtype=torch.long)
-            if dist.is_available() and dist.is_initialized():
-                dist.all_reduce(count, group=self.process_group)
-            if count.item() < 2:
-                return F.batch_norm(x, self.running_mean, self.running_var,
-                    self.weight, self.bias, training=False, eps=self.eps).to(dtype)
-        return super().forward(x).to(dtype)
+        if not self.training:
+            return super().forward(x).to(dtype)
+        total = x.size(0)
+        empty_ranks = int(total == 0)
+        if dist.is_available() and dist.is_initialized():
+            counts = torch.tensor([total, empty_ranks], device=x.device, dtype=torch.long)
+            dist.all_reduce(counts, group=self.process_group)
+            total, empty_ranks = counts.tolist()
+        if total < 2:
+            result = F.batch_norm(x, self.running_mean, self.running_var,
+                self.weight, self.bias, training=False, eps=self.eps)
+        else:
+            result = super().forward(x)
+        if empty_ranks and isinstance(self, FSDPModule):
+            # SyncBatchNorm participates in the statistics collective for an empty
+            # rank, then returns None for its input and both affine gradients.
+            # Give every rank the same zero-gradient edges so FSDP also visits
+            # the preceding projection and reduces this unit's parameters.
+            zero = x[:0].sum()
+            if self.affine:
+                zero = zero + self.weight[:0].sum() + self.bias[:0].sum()
+            result = result + zero
+        return result.to(dtype)
 
 
 class MLPAggregator(nn.Module):
@@ -441,6 +459,8 @@ class ActionChunkConditioner(nn.Module):
     Missing controls may also be padded by the caller and masked by the
     predictor. No implicit padding changes the current attention reduction.
     """
+
+    _fsdp_keep_fp32 = True
 
     def __init__(self, dim, action_dim=7, action_chunk_size=8, physical_time=True, action_entity_dim=7):
         super().__init__()
@@ -581,6 +601,8 @@ class DiTActionBlock(nn.Module):
 
 class TimeIntervalEmbedding(nn.Module):
     """Relative interval [start, duration] in seconds, using one reference unit."""
+    _fsdp_keep_fp32 = True
+
     def __init__(self, dim, reference_dt):
         super().__init__()
         self.reference_dt = float(reference_dt)

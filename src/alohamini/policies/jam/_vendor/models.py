@@ -5,8 +5,23 @@ and before SyncBN. Raw frames and signed differences share the backbone.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
+import torch.distributed as dist
 from torch import nn
+from torch.distributed.fsdp import FSDPModule
+
+
+def _sharded_call_count(encoder, local_calls, device):
+    """All ranks entering sharded encoder weights must do so equally often."""
+    if (not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1
+            or not any(isinstance(module, FSDPModule) for module in encoder.modules())):
+        return local_calls
+    # prepare_sharded_model uses the default one-dimensional world mesh.
+    count = torch.tensor(local_calls, dtype=torch.int64, device=device)
+    dist.all_reduce(count, op=dist.ReduceOp.MAX)
+    return int(count.item())
 
 
 class DINOv3VisionBackbone(nn.Module):
@@ -47,8 +62,21 @@ class DINOv3VisionBackbone(nn.Module):
     def forward_spatial_features(self, x, chunk_size=512):
         if chunk_size < 1 or not len(x):
             raise ValueError("backbone needs nonempty images and a positive microbatch size")
-        outputs = [self.vision_model(pixel_values=batch).last_hidden_state[:, :self.tokens_per_view]
-                   for batch in x.split(chunk_size)]
+        chunks = x.split(chunk_size)
+        count = _sharded_call_count(self.vision_model, len(chunks), x.device)
+        outputs = []
+        for i in range(count):
+            extra = i >= len(chunks)
+            batch = x[:1] if extra else chunks[i]
+            # A discarded forward must not advance dropout's RNG on this rank.
+            rng = (torch.random.fork_rng(devices=[] if x.device.type == "cpu" else [x.device],
+                                         device_type=x.device.type)
+                   if extra and self.vision_model.training else nullcontext())
+            with rng:
+                value = self.vision_model(pixel_values=batch).last_hidden_state[:, :self.tokens_per_view]
+            # A zero-length slice retains the backward hooks on the sharded
+            # weights without contributing an image, a statistic or a gradient.
+            outputs.append(value[:0] if extra else value)
         tokens = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         features = (tokens[:, 0], tokens[:, 1:5])
         return features
@@ -95,12 +123,14 @@ class InstructionConditioner(nn.Module):
     def _encode_cached(self, texts, device):
         protected = set(texts)
         missing = [text for text in dict.fromkeys(texts) if text not in self._frozen_text_cache]
-        if missing:
-            inputs = self.tokenizer(missing, padding="max_length", truncation=True,
+        if _sharded_call_count(self.encoder, int(bool(missing)), device):
+            inputs = self.tokenizer(missing or texts[:1], padding="max_length", truncation=True,
                                     max_length=self.max_length, return_tensors="pt")
             inputs = {name: value.to(device) for name, value in inputs.items()}
             with torch.no_grad():
-                hidden = self.encoder(**inputs).last_hidden_state.detach().cpu()
+                hidden = self.encoder(**inputs).last_hidden_state
+        if missing:
+            hidden = hidden.detach().cpu()
             mask = inputs.get("attention_mask", torch.ones(hidden.shape[:2], device=device)).bool().cpu()
             for i, text in enumerate(missing):
                 length = max(1, min(int(mask[i].sum()), hidden.shape[1]))
