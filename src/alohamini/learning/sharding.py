@@ -7,42 +7,23 @@ import torch
 from torch import nn
 
 
-@torch.no_grad()
-def sync_batch_norm_buffers(model, *, ema=None):
-    """Use rank zero's BatchNorm running statistics for sharded evaluation and export."""
-    import torch.distributed as dist
-    from torch.distributed.fsdp import FSDPModule
-
-    if not isinstance(model, FSDPModule) or dist.get_world_size() == 1:
-        return
-    groups = {}
-    for prefix, module in model.named_modules():
-        if not isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
-            continue
-        if not module.track_running_stats:
-            continue
-        for name in ("running_mean", "running_var", "num_batches_tracked"):
-            live = getattr(module, name)
-            groups.setdefault((live.device, live.dtype), []).append(live)
-            if ema is not None:
-                shadow = ema.buffers[f"{prefix}.{name}" if prefix else name]
-                groups.setdefault((shadow.device, shadow.dtype), []).append(shadow)
-    for buffers in groups.values():
-        flat = torch.cat([buffer.reshape(-1) for buffer in buffers])
-        dist.broadcast(flat, src=0)
-        if dist.get_rank() != 0:
-            chunks = flat.split([buffer.numel() for buffer in buffers])
-            for buffer, chunk in zip(buffers, chunks, strict=True):
-                buffer.copy_(chunk.view_as(buffer))
+def _fp32_modules(model):
+    modules = set()
+    for module in model.modules():
+        mode = getattr(module, "_fsdp_keep_fp32", False)
+        if mode == "direct":
+            modules.add(module)
+        elif mode:
+            modules.update(module.modules())
+    return modules
 
 
 def gathered_parameter_dtypes(model, param_dtype):
     """Yield parameters and their effective all-gather dtype before sharding."""
     fp32 = {
         id(p)
-        for module in model.modules()
-        if getattr(module, "_fsdp_keep_fp32", False)
-        for p in module.parameters()
+        for module in _fp32_modules(model)
+        for p in module.parameters(recurse=False)
     }
     for parameter in model.parameters():
         if parameter.is_floating_point():
@@ -59,6 +40,8 @@ def sharding_units(model, preferred=()):
     Shared parameters stay with their common ancestor (normally the policy root).
     A module that computes explicitly in FP32 can set _fsdp_keep_fp32 on its
     called forward boundary. Claim it before an enclosing compute-precision block.
+    Use "direct" when only its directly registered parameters need FP32. Each
+    parameterized child must then have a called forward boundary of its own.
     """
     primitive = (
         nn.Linear,
@@ -91,9 +74,22 @@ def sharding_units(model, preferred=()):
         units.append(module)
         claimed.update(id(p) for p in module.parameters())
 
-    fp32_units = set()
+    precision_units = set()
     for module in reversed(list(model.modules())):
-        if module is model or not getattr(module, "_fsdp_keep_fp32", False):
+        mode = getattr(module, "_fsdp_keep_fp32", False)
+        if not mode:
+            continue
+        if mode == "direct":
+            for child in module.children():
+                if locally_owned(child)[0]:
+                    if not eligible(child):
+                        raise ValueError(
+                            f"Direct FP32 unit {type(module).__name__} requires separately "
+                            f"shardable children, including {type(child).__name__}"
+                        )
+                    add(child)
+                    precision_units.add(child)
+        if module is model:
             continue
         if not eligible(module):
             raise ValueError(
@@ -101,10 +97,10 @@ def sharding_units(model, preferred=()):
                 "with one trainable storage dtype"
             )
         add(module)
-        fp32_units.add(module)
+        precision_units.add(module)
 
     def visit(module, *, allow_primitive=True, excluded_dtype=None):
-        if module in fp32_units:
+        if module in precision_units:
             return
         declared = type(module).__name__ in preferred
         atomic = isinstance(module, nn.MultiheadAttention)
@@ -185,7 +181,11 @@ def prepare_sharded_model(
     model, optimizer, *, preferred=(), mp_policy=None, reshard_after_forward=True
 ):
     """Shard one CPU unit at a time and keep optimizer references and native dtypes."""
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+    from torch.distributed.fsdp import (
+        MixedPrecisionPolicy,
+        fully_shard,
+        register_fsdp_forward_method,
+    )
     from torch.distributed.tensor import Shard
 
     if any(p.device.type != "cpu" for p in model.parameters()):
@@ -207,8 +207,7 @@ def prepare_sharded_model(
     if mp_policy is None:
         mp_policy = MixedPrecisionPolicy(reduce_dtype=torch.float32, cast_forward_inputs=False)
     fp32_policy = replace(mp_policy, param_dtype=torch.float32)
-    if getattr(model, "_fsdp_keep_fp32", False):
-        mp_policy = fp32_policy
+    fp32_modules = _fp32_modules(model)
     world_size = torch.distributed.get_world_size()
 
     def placement(parameter):
@@ -220,19 +219,15 @@ def prepare_sharded_model(
                     return Shard(dimension)
         return Shard(0)
 
-    for module in units:
+    for module in (*units, model):
         fully_shard(
             module,
-            reshard_after_forward=reshard_after_forward,
-            mp_policy=fp32_policy if getattr(module, "_fsdp_keep_fp32", False) else mp_policy,
+            reshard_after_forward=False if module is model else reshard_after_forward,
+            mp_policy=fp32_policy if module in fp32_modules else mp_policy,
             shard_placement_fn=placement,
         )
-    fully_shard(
-        model,
-        reshard_after_forward=False,
-        mp_policy=mp_policy,
-        shard_placement_fn=placement,
-    )
+        for method in getattr(module, "_fsdp_forward_methods", ()):
+            register_fsdp_forward_method(module, method)
     _configure_sequential_prefetch(
         model, declared_types, reshard_after_forward=reshard_after_forward
     )

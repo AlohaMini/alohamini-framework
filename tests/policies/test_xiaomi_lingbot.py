@@ -228,7 +228,17 @@ def test_real_model_update_eval_and_strict_reload(tmp_path, kind):
     torch.set_num_threads(2)
     component = algorithm(kind)
     cfg = options(kind, tmp_path / "assets")
+    if kind == "lingbot_vla_v2":
+        # Exercise one routed expert and one dense expert in the same update.
+        cfg["token_moe_layers"] = [0]
     model = component.build(cfg)
+    if kind == "lingbot_vla_v2":
+        from alohamini.learning.sharding import sharding_units
+
+        towers = model.model.qwenvl_with_expert
+        units = set(sharding_units(model, component.fsdp_classes))
+        assert all(layer.mlp in units for layer in towers.qwenvl.model.language_model.layers)
+        assert towers.qwen_expert.model.layers[1].mlp in units
     batch = model_batch(kind)
     if kind == "xiaomi_robotics1":
         batch.pop("action_is_pad")

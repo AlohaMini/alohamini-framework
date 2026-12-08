@@ -126,6 +126,14 @@ class NativeNetworkTests(unittest.TestCase):
             tokenizer_assets(path)
             component = algorithm(kind)
             model = component.build(tiny_options(kind, path))
+            if kind == "hyvla05":
+                from alohamini.learning.sharding import sharding_units
+
+                units = set(sharding_units(model, component.fsdp_classes))
+                towers = model.network.model.dual_tower
+                for tower in (towers.vlm.model.language_model, towers.expert):
+                    for layer in tower.model.layers:
+                        self.assertTrue({layer.mlp, layer.mlp_v} <= units)
             self.check_base_import(kind, path, component, model)
             batch = raw_batch(kind, model.config)
             batch = {

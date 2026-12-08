@@ -277,9 +277,10 @@ def save_training_checkpoint(
     stage = Path(on_writer(create_stage, "Creating checkpoint directory"))
     model_state = ema_model_state = None
     if sharded:
-        from alohamini.learning.sharding import sync_batch_norm_buffers
+        from alohamini.learning.buffers import synchronize_persistent_buffers
 
-        sync_batch_norm_buffers(model, ema=ema)
+        if execution.world_size > 1:
+            synchronize_persistent_buffers(model, execution.device, ema=ema)
         execution.distributed_checkpoint(stage / "distributed", model, optimizer, ema=ema)
         model_state = execution.accelerator.get_state_dict(model)
 

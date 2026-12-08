@@ -29,6 +29,7 @@ def tiny_encoders(path):
         intermediate_size=32,
         num_hidden_layers=2,
         num_attention_heads=2,
+        attention_dropout=0.3,
         num_register_tokens=4,
         image_size=16,
         patch_size=8,
@@ -150,11 +151,14 @@ def worker(path, device_type):
         with torch.set_grad_enabled(training):
             seed = 100 + step + rank
             torch.manual_seed(seed)
+            before = rng_state()
             actual = model(frames, valid, task)
             rng = rng_state()
             torch.manual_seed(seed)
             expected = reference(frames, valid, task)
             assert torch.equal(rng, rng_state())
+            if training and valid_count:
+                assert not torch.equal(before, rng)
             for output, target in zip(actual, expected, strict=True):
                 torch.testing.assert_close(output, target)
             assert calls.count("vision") == expected_images
@@ -185,8 +189,10 @@ def worker(path, device_type):
     dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA devices")
-def test_sharded_encoder_calls_and_gradients(tmp_path):
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sharded_encoder_calls_and_gradients(tmp_path, device):
+    if device == "cuda" and torch.cuda.device_count() < 2:
+        pytest.skip("Requires two CUDA devices")
     tiny_encoders(tmp_path)
     result = subprocess.run(
         [
@@ -198,7 +204,7 @@ def test_sharded_encoder_calls_and_gradients(tmp_path):
             "-m",
             "tests.policies.test_jam_distributed",
             str(tmp_path),
-            "cuda",
+            device,
         ],
         text=True,
         capture_output=True,

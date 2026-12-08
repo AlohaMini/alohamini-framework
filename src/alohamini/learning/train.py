@@ -335,7 +335,7 @@ def update_policy(model, batch, optimizer, grad_clip_norm, *, mixed_precision="n
     }
 
 
-def train(settings):
+def train(settings, *, _torchrun_cli=False):
     validate_training_budget(settings)
     prepared = prepare_training(settings)
     settings = {
@@ -368,10 +368,14 @@ def train(settings):
             logger.info("Logs will be saved locally.")
             checkpoint = _train(settings, execution, prepared=prepared)
     except BaseException:
-        # In a multi-worker launch, let torchrun see the original worker failure
-        # immediately. Orderly NCCL shutdown assumes all ranks have finished.
-        if execution.world_size == 1:
-            execution.close()
+        # A failed standalone torchrun worker must exit promptly so the launcher
+        # can terminate peers. Embedded callers retain their process and must
+        # coordinate failure across ranks before attempting another run.
+        if execution.world_size == 1 or not _torchrun_cli:
+            try:
+                execution.close()
+            except Exception:
+                logger.exception("Failed to clean up training after a worker error")
         raise
     execution.close()
     return checkpoint
@@ -1245,64 +1249,67 @@ def _train(settings, execution, *, prepared=None):
         if validation:
             logger.debug("Running final offline evaluation")
         if validation and action_evaluation:
+            # The final checkpoint already owns the resumable optimizer and online
+            # weights. Release training-only state before allocating inference caches.
+            optimizer.state.clear()
+            del wrapped, optimizer, scheduler, resume_state
+            execution.accelerator.free_memory()
+            if ema is not None and ema_config.use_for_eval:
+                ema.copy_to(model)
+            del ema
             model.eval()
-            with (
-                ema.average_parameters(model)
-                if ema is not None and ema_config.use_for_eval
-                else nullcontext()
-            ):
-                execution.synchronize_evaluation_buffers(model)
-                if samples.info.get("training_only"):
-                    # Unannotated datasets can have policy-specific features without
-                    # a deployment contract. Evaluate these through the tensor API.
-                    from alohamini.learning.processor import scale_action
+            execution.synchronize_evaluation_buffers(model)
+            if samples.info.get("training_only"):
+                # Unannotated datasets can have policy-specific features without
+                # a deployment contract. Evaluate these through the tensor API.
+                from alohamini.learning.processor import scale_action
 
-                    def predict(batch):
-                        model.reset()
-                        with torch.no_grad(), execution.autocast():
-                            prepared = processor(batch)
-                            decode = getattr(components, "predict_action_samples", None)
-                            actions = (
-                                decode(model, processor, prepared, fps=validation.info["fps"])
-                                if decode is not None
-                                else processor.action(
-                                    model.predict_action_chunk(prepared),
-                                    context=prepared.get("_action_context"),
-                                )
+                def predict(batch):
+                    model.reset()
+                    with torch.no_grad(), execution.autocast():
+                        prepared = processor(batch)
+                        decode = getattr(components, "predict_action_samples", None)
+                        actions = (
+                            decode(model, processor, prepared, fps=validation.info["fps"])
+                            if decode is not None
+                            else processor.action(
+                                model.predict_action_chunk(prepared),
+                                context=prepared.get("_action_context"),
                             )
-                            return scale_action(
-                                actions,
-                                getattr(model.config, "inference_action_scale_dims", ()),
-                                getattr(model.config, "inference_action_scale", 1.0),
-                            ).cpu()
+                        )
+                        return scale_action(
+                            actions,
+                            getattr(model.config, "inference_action_scale_dims", ()),
+                            getattr(model.config, "inference_action_scale", 1.0),
+                        ).cpu()
 
-                    metrics = _offline_evaluate_chunks(
-                        validation,
-                        predict,
-                        validation.info["features"]["action"]["names"],
-                        batch_size=eval_batch_size,
-                        loader=eval_loader,
-                        device=device,
-                        log_freq=eval_log_freq,
-                        reduce=eval_reduce,
-                    )
-                else:
-                    # Apply the published contract, including fixed coordinates, to
-                    # the same live online/EMA parameters used on the writer rank.
-                    policy = NativePolicy(
-                        eval_checkpoint,
-                        device=device,
-                        offline=True,
-                        _evaluation_components=(model, processor),
-                    )
-                    metrics = offline_evaluate(
-                        policy,
-                        validation,
-                        batch_size=eval_batch_size,
-                        loader=eval_loader,
-                        log_freq=eval_log_freq,
-                        reduce=eval_reduce,
-                    )
+                metrics = _offline_evaluate_chunks(
+                    validation,
+                    predict,
+                    validation.info["features"]["action"]["names"],
+                    batch_size=eval_batch_size,
+                    loader=eval_loader,
+                    device=device,
+                    log_freq=eval_log_freq,
+                    reduce=eval_reduce,
+                )
+            else:
+                # Apply the published contract, including fixed coordinates, to
+                # the same live online/EMA parameters used on the writer rank.
+                policy = NativePolicy(
+                    eval_checkpoint,
+                    device=device,
+                    offline=True,
+                    _evaluation_components=(model, processor),
+                )
+                metrics = offline_evaluate(
+                    policy,
+                    validation,
+                    batch_size=eval_batch_size,
+                    loader=eval_loader,
+                    log_freq=eval_log_freq,
+                    reduce=eval_reduce,
+                )
             if execution.main:
                 metrics["weights"] = "ema" if eval_checkpoint != checkpoint else "online"
                 (output / "offline-evaluation.json").write_text(
@@ -1330,7 +1337,7 @@ def main(argv=None):
             print("tail -f", shlex.quote(job["log"]))
             print("alohamini train monitor --runs-dir", shlex.quote(job["output_dir"]))
         else:
-            train(cfg)
+            train(cfg, _torchrun_cli=torch.distributed.is_torchelastic_launched())
     return 0
 
 

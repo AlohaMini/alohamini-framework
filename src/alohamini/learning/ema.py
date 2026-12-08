@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass
 import torch
 from torch.distributed.tensor import DTensor
 
+from alohamini.learning.buffers import copy_model_tensor_, named_persistent_buffers
+
 
 @dataclass(frozen=True)
 class EMAConfig:
@@ -81,15 +83,7 @@ def _tensors(model):
     # Frozen base weights (e.g. VLM/VAE) need no second copy. Use names, not zip order,
     # so a changed trainable set cannot silently load the wrong shadow tensors.
     params = {name: p for name, p in model.named_parameters() if p.requires_grad}
-    buffers = {}
-    seen = set()
-    for prefix, module in model.named_modules():
-        non_persistent = getattr(module, "_non_persistent_buffers_set", ())
-        for name, buf in module.named_buffers(recurse=False):
-            if buf is None or name in non_persistent or id(buf) in seen:
-                continue
-            seen.add(id(buf))
-            buffers[f"{prefix}.{name}" if prefix else name] = buf
+    buffers = dict(named_persistent_buffers(model))
     return params, buffers
 
 
@@ -178,21 +172,32 @@ class EMAManager:
             self.buffers[name].copy_(buffer)
         self.num_updates += 1
 
+    def _reshard(self, model):
+        if self.sharded:
+            from torch.distributed.fsdp import FSDPModule
+
+            for module in model.modules():
+                if isinstance(module, FSDPModule):
+                    module.reshard()
+
+    @torch.no_grad()
+    def copy_to(self, model):
+        """Apply EMA permanently for inference after the final online checkpoint."""
+        if self._active:
+            raise RuntimeError("Cannot replace weights inside an EMA context")
+        self._reshard(model)
+        params, buffers = self._model_tensors(model)
+        for live, shadow in ((params, self.parameters), (buffers, self.buffers)):
+            for name, value in live.items():
+                copy_model_tensor_(value, shadow[name])
+
     @contextmanager
     def average_parameters(self, model):
         """Temporarily apply EMA for eval/export; restore live tensors even on failure."""
         if self._active:
             raise RuntimeError("EMA weight contexts cannot be nested")
 
-        def reshard():
-            if self.sharded:
-                from torch.distributed.fsdp import FSDPModule
-
-                for module in model.modules():
-                    if isinstance(module, FSDPModule):
-                        module.reshard()
-
-        reshard()
+        self._reshard(model)
         params, buffers = self._model_tensors(model)
         pairs = [(params, self.parameters), (buffers, self.buffers)]
         backups = [
@@ -204,17 +209,17 @@ class EMAManager:
             with torch.no_grad():
                 for live, shadow in pairs:
                     for name, value in live.items():
-                        value.copy_(shadow[name])
+                        copy_model_tensor_(value, shadow[name])
             model.eval()
             yield
         finally:
             # Inference can retain gathered root weights. Invalidate them before
             # restoring local shards so the next forward cannot reuse EMA weights.
-            reshard()
+            self._reshard(model)
             with torch.no_grad():
                 for (live, _), backup in zip(pairs, backups, strict=True):
                     for name, value in live.items():
-                        value.copy_(backup[name])
+                        copy_model_tensor_(value, backup[name])
             for module, training in modes.items():
                 module.training = training
             self._active = False

@@ -16,6 +16,8 @@ from tests.training.test_native_learning import recording as recording
 
 
 def test_openvla_recorded_finetune_and_reload(recording, tmp_path, monkeypatch):
+    from alohamini.learning.sharding import sharding_units
+
     timm = pytest.importorskip("timm")
     from timm.models.vision_transformer import VisionTransformer
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
@@ -127,6 +129,8 @@ def test_openvla_recorded_finetune_and_reload(recording, tmp_path, monkeypatch):
             finetuning_mode="full",
         )
     )
+    units = sharding_units(full, component.fsdp_classes)
+    assert full.language_model.get_input_embeddings() in units
     source = {k.replace(".gamma", ".scale_factor"): v for k, v in full.state_dict().items()}
     save_file(source, base / "model.safetensors")
     checkpoint = Path(train(settings))

@@ -10,6 +10,7 @@ from itertools import islice
 import torch
 import torch.distributed as dist
 from accelerate import Accelerator
+from accelerate.state import AcceleratorState, GradientState, PartialState
 from accelerate.utils import (
     DistributedDataParallelKwargs,
     DistributedType,
@@ -141,6 +142,12 @@ class Execution:
                 mixed_precision_policy=self.fsdp_precision,
             )
         # Respect the explicit device, including cuda:N, instead of auto-selecting GPU 0.
+        # Accelerate stores these process-wide. An embedded caller may have
+        # constructed some of them before starting this training run.
+        self._owned_states = [
+            state for state in (GradientState, AcceleratorState, PartialState)
+            if not state._shared_state
+        ]
         with patch_environment(
             ACCELERATE_TORCH_DEVICE=str(self.device),
             ACCELERATE_USE_FSDP=str(self.sharded).lower(),
@@ -195,12 +202,17 @@ class Execution:
         return self.accelerator.is_main_process
 
     def close(self):
-        if self._preparation_group is not None:
-            dist.destroy_process_group(self._preparation_group)
-            self._preparation_group = None
-        if self.owns_group:
-            self.accelerator.end_training()
-        self.accelerator.free_memory()
+        try:
+            if self._preparation_group is not None:
+                dist.destroy_process_group(self._preparation_group)
+                self._preparation_group = None
+            if self.owns_group:
+                self.accelerator.end_training()
+        finally:
+            self.accelerator.free_memory()
+            for state in self._owned_states:
+                state._reset_state()
+            self._owned_states.clear()
 
     def barrier(self):
         if self.accelerator.distributed_type == DistributedType.MULTI_CPU:
@@ -215,20 +227,9 @@ class Execution:
         """Use the checkpoint writer's buffers for evaluation on every replica."""
         if self.world_size < 2:
             return
-        if self.sharded:
-            from alohamini.learning.sharding import sync_batch_norm_buffers
+        from alohamini.learning.buffers import synchronize_persistent_buffers
 
-            sync_batch_norm_buffers(model)
-            return
-        # Evaluation calls the policy directly (including non-forward methods),
-        # so DDP's normal pre-forward broadcast does not run.
-        ignored = getattr(model, "_ddp_params_and_buffers_to_ignore", ())
-        for name, buffer in model.named_buffers():
-            if name not in ignored and buffer.numel():
-                value = buffer.contiguous()
-                dist.broadcast(value, src=0)
-                if value is not buffer:
-                    buffer.copy_(value)
+        synchronize_persistent_buffers(model, self.device)
 
     def gather(self, value):
         return gather_object([value])
@@ -321,6 +322,10 @@ class Execution:
         # in successful updates, not batches or ranks. Neither is prepared twice.
         # Optimizer.load_state_dict already places moments correctly and keeps
         # non-capturable Adam step counters on CPU, just like a fresh optimizer.
+        if self.world_size > 1:
+            from alohamini.learning.buffers import prepare_ddp
+
+            return prepare_ddp(model, optimizer, self.accelerator, self.device)
         return self.accelerator.prepare(model, optimizer, device_placement=[True, False])
 
     def distributed_checkpoint(self, path, model, optimizer, *, load=False, ema=None):

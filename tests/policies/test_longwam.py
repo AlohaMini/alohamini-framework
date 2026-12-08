@@ -138,8 +138,13 @@ def test_text_context_follows_each_window_and_reuses_live_instruction(recording,
         model.select_action(frame)
         model.reset()
         model.select_action(frame)
-    assert len(encoded) == 5
-    for ids, window in zip(encoded, (batch, different, last, frame, frame), strict=True):
+        model.text_encoder.load_state_dict(model.text_encoder.state_dict())
+        model.select_action(frame)
+        model.to("cpu")
+        model.select_action(frame)
+    assert len(encoded) == 7
+    expected_windows = (batch, different, last, frame, frame, frame, frame)
+    for ids, window in zip(encoded, expected_windows, strict=True):
         torch.testing.assert_close(ids, window[key], rtol=0, atol=0)
 
 

@@ -97,9 +97,7 @@ def tiny_options(tmp_path):
     )
 
 
-def test_eo1_native_backward_and_mixed_prompt_lengths(recording, tmp_path):
-    from alohamini.learning.sharding import sharding_units
-
+def build_data(recording, tmp_path):
     recipe = EO1Algorithm()
     options = tiny_options(tmp_path / "assets")
     data = AlohaMiniDataset(
@@ -110,6 +108,13 @@ def test_eo1_native_backward_and_mixed_prompt_lengths(recording, tmp_path):
         **recipe.sample_spec(options),
     )
     options.update(input_features=data.input_features, output_features=data.output_features)
+    return recipe, options, data
+
+
+def test_eo1_native_backward_and_mixed_prompt_lengths(recording, tmp_path):
+    from alohamini.learning.sharding import sharding_units
+
+    recipe, options, data = build_data(recording, tmp_path)
     stats = recipe.statistics(data)
     model = recipe.build(options)
     fp32 = {

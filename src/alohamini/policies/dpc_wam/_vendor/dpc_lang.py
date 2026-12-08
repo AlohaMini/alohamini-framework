@@ -17,6 +17,14 @@ from .wan.text import WanText
 logger = logging.getLogger("dpc.models.dpc")
 
 
+class ProprioProjection(torch.nn.Linear):
+    _fsdp_keep_fp32 = True
+
+    def forward(self, value):
+        # The live projection dtype is available after the FSDP forward hook.
+        return super().forward(value.to(self.weight.dtype))
+
+
 class _DPCLangMixin:
     # ----- language conditioning ------------------------------------------ #
 
@@ -230,7 +238,7 @@ class _DPCLangMixin:
                 raise ValueError(f"lang_proprio must be [{B}, {self.lang_proprio_dim}], got {tuple(lang_proprio.shape)}")
             if self.lang_proprio_mask_in is None:
                 with torch.autocast(device_type=device.type, enabled=False):
-                    ptok = self.lang_proprio(lang_proprio.to(device=device, dtype=self.lang_proprio.weight.dtype))
+                    ptok = self.lang_proprio(lang_proprio.to(device=device))
             else:
                 if lang_proprio_mask is None:
                     raise ValueError(
@@ -242,12 +250,11 @@ class _DPCLangMixin:
                         f"lang_proprio_mask must be [{B}, {self.lang_proprio_dim}], got {tuple(lang_proprio_mask.shape)}"
                     )
                 pm = lang_proprio_mask.to(device=device, dtype=torch.bool)
-                wdt = self.lang_proprio.weight.dtype
                 with torch.autocast(device_type=device.type, enabled=False):
                     # A dead dim's value never reaches the token (the loader
                     # writes 0 there already); the mask channel says it is dead.
-                    p = torch.where(pm, lang_proprio.to(device=device, dtype=wdt), 0.0)
-                    ptok = self.lang_proprio(p) + self.lang_proprio_mask_in(pm.to(wdt))
+                    p = torch.where(pm, lang_proprio.to(device=device), 0.0)
+                    ptok = self.lang_proprio(p) + self.lang_proprio_mask_in(pm)
             tokens = torch.cat([tokens, ptok.to(tokens.dtype)[:, None]], dim=1)
             m = torch.cat([m, torch.ones(B, 1, device=device, dtype=torch.bool)], dim=1)
         elif lang_proprio is not None:

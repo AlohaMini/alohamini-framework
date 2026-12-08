@@ -458,6 +458,12 @@ def test_sharded_temporal_flow_updates_prefix(streaming_recording, tmp_path, sto
     options.update(n_obs_steps=3, dtype="bfloat16")
     recipe, _, data, stats, model = assembled(streaming_recording, assets, **options)
     model = apply_trainable_dtype(model, storage)
+    mixer = model.backend.model.vlm.layers[0].linear_attn
+    with torch.no_grad():
+        mixer.A_log.fill_(0.12345)
+        mixer.dt_bias.fill_(0.23456)
+        mixer.norm.weight.fill_(0.34567)
+    reference = tuple(p.detach().clone() for p in (mixer.A_log, mixer.dt_bias, mixer.norm.weight))
     processor = recipe.processor(model, stats, "cuda")
     optimizer = torch.optim.AdamW(model.get_optim_params(), lr=1e-4)
     torch.distributed.init_process_group(
@@ -472,9 +478,24 @@ def test_sharded_temporal_flow_updates_prefix(streaming_recording, tmp_path, sto
                 param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
             ),
         )
+        checked = []
+
+        def check_norm(module, _):
+            for value, expected in zip(
+                (mixer.A_log, mixer.dt_bias, module.weight), reference, strict=True
+            ):
+                torch.testing.assert_close(value, expected.to(value.device), rtol=0, atol=0)
+            checked.append(True)
+
+        projections = set()
+        mixer.norm.register_forward_pre_hook(check_norm)
+        mixer.in_proj_qkv.register_forward_pre_hook(
+            lambda module, _: projections.add(module.weight.dtype)
+        )
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss, _ = model(processor(collate_samples([data[0], data[3]])))
         loss.backward()
+        assert checked and projections == {torch.bfloat16}
         vlm = model.backend.model.vlm
         for weight in (
             vlm.layers[1].self_attn.v_proj.weight,

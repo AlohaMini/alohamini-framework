@@ -1076,7 +1076,7 @@ class FastWAM(torch.nn.Module):
         ids = ids.to(self.device)
         mask = mask.to(self.device, dtype=torch.bool)
         prompt_emb = self.text_encoder(ids, mask)
-        lengths = mask.sum(dim=1, keepdim=True)
+        lengths = mask.sum(dim=1, keepdim=True).to(prompt_emb.device)
         positions = torch.arange(prompt_emb.shape[1], device=prompt_emb.device)
         prompt_emb.masked_fill_((positions >= lengths).unsqueeze(-1), 0)
         # Match FastWAM/Wan2.2 context semantics: padding embeddings are zeroed,

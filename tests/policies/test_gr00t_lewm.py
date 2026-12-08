@@ -452,9 +452,15 @@ def test_lewm_planning_does_not_read_future_supervision():
 
 @pytest.mark.parametrize("llm,vision", [(True, False), (False, True)])
 def test_gr00t_independent_module_finetuning(groot_assets, llm, vision):
+    from alohamini.learning.sharding import sharding_units
+
     cfg = options("gr00t_n17", groot_assets)
     cfg.update(tune_llm=llm, tune_visual=vision)
     model = make_policy("gr00t_n17", cfg)
+    visual = model.backbone.model.model.visual
+    units = set(sharding_units(model, algorithm("gr00t_n17").fsdp_classes))
+    assert visual not in units
+    assert {visual.merger, *visual.blocks, *visual.deepstack_merger_list} <= units
     processor = algorithm("gr00t_n17").processor(model, stats(model), "cpu")
     model(processor(raw_batch("gr00t_n17")))[0].backward()
     for module, enabled in [

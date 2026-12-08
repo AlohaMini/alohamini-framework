@@ -15,6 +15,7 @@ def any_rank_active(mask, *, sharded):
     """Agree on a data-dependent branch before entering sharded modules."""
     active = mask.any()
     if sharded:
+        active = active.to(torch.int32)
         torch.distributed.all_reduce(active, op=torch.distributed.ReduceOp.MAX)
     return bool(active)
 

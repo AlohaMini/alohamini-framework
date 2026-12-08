@@ -524,15 +524,10 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind, sharde
     if sharded:
         cfg.update(
             device="cuda", distributed_backend="fsdp2", mixed_precision="bfloat16",
-            steps=1, batch_size=2, gradient_accumulation_steps=1, eval_steps=0,
+            batch_size=2, gradient_accumulation_steps=1, eval_steps=0,
             val_episodes=[], ema={"enable": False},
         )
     run({**cfg, "output_dir": str(tmp_path / "full")}, "full")
-    if sharded:
-        step = json.loads((tmp_path / "full/metrics.jsonl").read_text())
-        assert step["step"] == 1 and step["optimizer_step"] and step["grad_norm"] > 0
-        assert (tmp_path / "full/checkpoint/model.safetensors").is_file()
-        return
     run({**cfg, "output_dir": str(tmp_path / "resumed")}, "interrupted", stop=True)
     if kind == "fastwam":
         # Resume an old run whose saved training arguments use the native field.
@@ -554,6 +549,13 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind, sharde
     assert left.keys() == right.keys()
     for key in left:
         torch.testing.assert_close(left[key], right[key], rtol=0, atol=0)
+    if sharded:
+        (resume_log,) = (tmp_path / "resumed").glob("metrics-from-1-*.jsonl")
+        for log in (tmp_path / "full/metrics.jsonl", resume_log):
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert records[-1]["step"] == 2 and records[-1]["optimizer_step"]
+            assert records[-1]["grad_norm"] > 0
+        return
     ema_states = [
         torch.load(path.resolve().parent / "training_state/state.pt", weights_only=True)["ema"]
         for path in (full, resumed)

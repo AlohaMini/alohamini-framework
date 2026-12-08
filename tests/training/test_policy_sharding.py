@@ -15,38 +15,99 @@ import torch
 from alohamini.learning.sharding import sharding_units
 
 
-def _batch_norm_worker(rank, rendezvous):
+def _buffer_worker(rank, rendezvous, backend, device_type):
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
+    from alohamini.learning.buffers import synchronize_persistent_buffers
     from alohamini.learning.ema import EMAManager
-    from alohamini.learning.sharding import sync_batch_norm_buffers
+    from alohamini.learning.execution import Execution
 
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE="2")
+    device = torch.device("cpu") if device_type == "cpu" else torch.device(device_type, rank)
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    dist.init_process_group("gloo" if device.type == "cpu" else "nccl",
+                            init_method=rendezvous, rank=rank, world_size=2)
     try:
         model = torch.nn.Sequential(
             torch.nn.BatchNorm1d(2), torch.nn.BatchNorm1d(2, track_running_stats=False)
-        )
-        model.register_buffer("other", torch.tensor(rank))
-        fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+        ).to(device)
+        model.register_buffer("codebook", torch.zeros(3, 4, device=device).T)
+        origin = torch.arange(3, device=device) + rank
+        # The writer's rows differ and cannot fit in the receiver's shared row.
+        mixed = origin.expand(5, -1) if rank else torch.arange(15, device=device).reshape(5, 3)
+        model.register_buffer("mixed_layout", mixed)
+        model.register_buffer("rank_cache", torch.tensor(rank, device=device), persistent=False)
+        model.register_buffer("ignored", torch.tensor(rank, device=device))
+        model._ddp_params_and_buffers_to_ignore = {"ignored"}
+        if backend == "fsdp2":
+            from torch.distributed.tensor import DTensor, Replicate, Shard
+
+            mesh = init_device_mesh(device_type, (2,))
+            fully_shard(model, mesh=mesh)
+            with pytest.raises(ValueError, match="mixed_layout.*different expanded dimensions"):
+                synchronize_persistent_buffers(model, device)
+            del model.mixed_layout
+            model.register_buffer("expanded", origin.expand(4, -1))
+            for name, placement in (("replica", Replicate()), ("shard", Shard(0))):
+                model.register_buffer(
+                    name, DTensor.from_local(torch.tensor([rank], device=device), mesh, [placement])
+                )
+        else:
+            execution = Execution(device_type)
+            with pytest.raises(ValueError, match="mixed_layout.*different expanded dimensions"):
+                execution.prepare(model, torch.optim.SGD(model.parameters(), lr=0.1))
+            del model.mixed_layout
+            model.register_buffer("expanded", origin.expand(4, -1))
+            wrapped, _ = execution.prepare(model, torch.optim.SGD(model.parameters(), lr=0.1))
+            torch.testing.assert_close(origin, torch.arange(3, device=device))
+            origin.add_(rank + 2)
+            wrapped(torch.ones(3, 2, device=device))
+            torch.testing.assert_close(origin, torch.arange(3, device=device) + 2)
+            assert model._ddp_params_and_buffers_to_ignore == {"ignored"}
+        # This state is intentionally CPU-resident, including in the NCCL test.
+        # Preserve the FP64 bit beyond single-precision resolution.
+        model.register_buffer("cpu_stat", torch.tensor(1 + 2**-40 + rank, dtype=torch.float64))
         model[0].running_mean.fill_(rank + 3)
         model[0].running_var.fill_(rank + 4)
         model[0].num_batches_tracked.fill_(rank + 5)
+        model.codebook.fill_(rank + 6)
+        model.expanded[0].fill_(rank + 7)
         ema = EMAManager(model, {"enable": True})
         model[0].running_mean.fill_(rank + 8)
-        sync_batch_norm_buffers(model, ema=ema)
-        torch.testing.assert_close(model[0].running_mean, torch.full((2,), 8.0))
-        torch.testing.assert_close(ema.buffers["0.running_mean"], torch.full((2,), 3.0))
-        torch.testing.assert_close(model[0].running_var, torch.full((2,), 4.0))
-        assert model[0].num_batches_tracked.item() == 5 and model.other.item() == rank
+        model.expanded[0].fill_(rank + 9)
+        model.rank_cache.fill_(rank + 1)
+        if backend == "fsdp2":
+            synchronize_persistent_buffers(model, device, ema=ema)
+            assert ema.buffers["0.running_mean"].tolist() == [3, 3]
+            assert (ema.buffers["expanded"] == 7).all()
+            assert model.replica.to_local().item() == 0 and model.shard.to_local().item() == rank
+        else:
+            execution.synchronize_evaluation_buffers(model)
+        assert model[0].running_mean.tolist() == [8, 8]
+        assert model[0].running_var.tolist() == [4, 4]
+        assert model[0].num_batches_tracked.item() == 5
+        assert (model.codebook == 6).all()
+        assert model.expanded.stride(0) == 0 and model.expanded.data_ptr() == origin.data_ptr()
+        assert (origin == 9).all()
+        assert model.cpu_stat.item() == 1 + 2**-40
+        assert model.rank_cache.item() == rank + 1 and model.ignored.item() == rank
+        with ema.average_parameters(model):
+            assert (origin == (7 if backend == "fsdp2" else rank + 7)).all()
+        assert (origin == 9).all()
     finally:
         dist.destroy_process_group()
 
 
-def test_sharded_eval_uses_exported_batch_norm_buffers(tmp_path):
+@pytest.mark.parametrize("backend", ["ddp", "fsdp2"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_distributed_eval_uses_exported_buffers(tmp_path, backend, device):
+    if device == "cuda" and torch.cuda.device_count() < 2:
+        pytest.skip("NCCL verification requires two visible GPUs")
     torch.multiprocessing.spawn(
-        _batch_norm_worker, args=((tmp_path / "store").as_uri(),), nprocs=2
+        _buffer_worker, args=((tmp_path / "store").as_uri(), backend, device), nprocs=2
     )
 
 
@@ -163,13 +224,17 @@ def test_fsdp_grad_sync_checks_torch_version_before_sharding(
             execution.prepare(model, None, gradient_accumulation_steps=accumulation)
 
 
-def test_effective_gather_dtypes_include_explicit_fp32_units():
+@pytest.mark.parametrize("scope", [False, "direct", True])
+def test_effective_gather_dtypes_include_explicit_fp32_units(scope):
     from alohamini.learning.sharding import gathered_parameter_dtypes
 
     model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+    model.register_parameter("scale", torch.nn.Parameter(torch.ones(4)))
+    model._fsdp_keep_fp32 = scope
     model[1]._fsdp_keep_fp32 = True
     dtypes = dict(gathered_parameter_dtypes(model, torch.bfloat16))
-    assert dtypes[model[0].weight] == torch.bfloat16
+    assert dtypes[model.scale] == (torch.float32 if scope else torch.bfloat16)
+    assert dtypes[model[0].weight] == (torch.float32 if scope is True else torch.bfloat16)
     assert dtypes[model[1].weight] == torch.float32
 
 
@@ -583,6 +648,9 @@ def _single_gpu_fsdp_options_worker():
             mp_policy=execution.fsdp_precision,
             reshard_after_forward=execution.fsdp_reshard_after_forward,
         )
+        norm_precision = model.blocks[0].norm._get_fsdp_state()._mp_policy
+        assert norm_precision.param_dtype == torch.float32
+        assert norm_precision.reduce_dtype == torch.bfloat16
         wrapped, optimizer = execution.accelerator.prepare(model, optimizer)
         batches = [
             {"x": torch.randn(2, 16, device=execution.device, dtype=torch.bfloat16)},
@@ -643,6 +711,57 @@ def _run_fsdp_options_worker(argument, ranks):
 
 def test_cuda_single_rank_fsdp_options_and_nested_blocks():
     _run_fsdp_options_worker("--single-gpu-options", ranks=1)
+
+
+def _mixed_precision_policy_update(kind):
+    import math
+    import tempfile
+
+    from alohamini.learning.execution import Execution
+    from alohamini.learning.loading import collate_samples
+    from alohamini.learning.precision import apply_trainable_dtype
+    from tests.training.test_native_learning import recording
+
+    execution = Execution("cuda", "bfloat16", "fsdp2")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        dataset = recording.__wrapped__(root, frames=12 if kind == "cosmos3_nano" else 4)
+        torch.manual_seed(47)
+        if kind == "cosmos3_nano":
+            from tests.policies.test_cosmos3 import build_data
+
+            recipe, options, data = build_data(dataset, root / "assets")
+        elif kind == "eo1":
+            from tests.policies.test_eo1 import build_data
+
+            recipe, options, data = build_data(dataset, root)
+        elif kind == "vla_jepa":
+            from tests.policies.test_vla_jepa import build_data, groot_assets
+
+            recipe, options, data = build_data(dataset, groot_assets.__wrapped__(root))
+        else:
+            raise ValueError(kind)
+        options["dtype"] = "bfloat16"
+        model = apply_trainable_dtype(recipe.build(options), "float32")
+        stats = recipe.statistics(data)
+        processor = recipe.processor(model, stats, execution.device)
+        counter = getattr(recipe, "make_loss_counter", None)
+        reduction = counter(model.config, stats) if counter else recipe.loss_counts
+        optimizer = torch.optim.AdamW(model.get_optim_params(), lr=1e-4)
+        model, optimizer = execution.prepare(model, optimizer, gradient_accumulation_steps=1)
+        assert any(hasattr(p, "placements") for p in model.parameters())
+        batch = collate_samples([data[execution.rank], data[execution.rank + 1]])
+        metrics = execution.update(model, [batch], optimizer, 1, processor, reduction=reduction)
+        assert math.isfinite(metrics["loss"]) and 0 < metrics["grad_norm"] < float("inf")
+        assert optimizer.state and all(
+            state["step"].item() == 1 for state in optimizer.state.values()
+        )
+    execution.close()
+
+
+@pytest.mark.parametrize("kind", ["cosmos3_nano", "eo1", "vla_jepa"])
+def test_cuda_bfloat16_sharded_update_with_fp32_modules(kind):
+    _run_fsdp_options_worker(f"--mixed-precision-{kind}", ranks=2)
 
 
 def _assert_fsdp_grad_sync_parity(execution, prepare):
@@ -753,5 +872,7 @@ if __name__ == "__main__":
         _single_gpu_fsdp_options_worker()
     elif sys.argv[1:] == ["--multi-gpu-grad-sync"]:
         _multi_gpu_fsdp_grad_sync_worker()
+    elif sys.argv[1].startswith("--mixed-precision-"):
+        _mixed_precision_policy_update(sys.argv[1].removeprefix("--mixed-precision-"))
     else:
         _worker(Path(sys.argv[1]), sys.argv[2])

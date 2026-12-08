@@ -117,7 +117,7 @@ def tiny_options(path, variant="nano"):
     )
 
 
-def assembled(root, path, variant="nano"):
+def build_data(root, path, variant="nano"):
     recipe = Cosmos3NanoAlgorithm() if variant == "nano" else Cosmos3EdgeAlgorithm()
     options = tiny_options(path, variant)
     data = AlohaMiniDataset(
@@ -129,6 +129,11 @@ def assembled(root, path, variant="nano"):
     )
     recipe.prepare_options(options, data)
     options.update(input_features=data.input_features, output_features=data.output_features)
+    return recipe, options, data
+
+
+def assembled(root, path, variant="nano"):
+    recipe, options, data = build_data(root, path, variant)
     stats = recipe.statistics(data)
     model = recipe.build(options)
     return recipe, options, data, stats, model
@@ -154,9 +159,12 @@ def test_real_mot_forward_backward_checkpoint(
         model = recipe.build(options)
     model = apply_trainable_dtype(model, storage).to(device)
     time_embedder = model.model.network.time_embedder
-    assert time_embedder._fsdp_keep_fp32 and time_embedder in sharding_units(
-        model, recipe.fsdp_classes
-    )
+    units = set(sharding_units(model, recipe.fsdp_classes))
+    assert time_embedder._fsdp_keep_fp32 and time_embedder in units
+    vae_units = units.intersection(model.model.network.vae.encoder.modules())
+    assert {"WanResidualBlock", "WanAttentionBlock", "WanResample"} <= {
+        type(module).__name__ for module in vae_units
+    }
     processor = recipe.processor(model, stats, device)
     batch = processor(collate_samples([data[0], data[1]]))
     model.train()

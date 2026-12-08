@@ -68,7 +68,15 @@ class LongWAMPolicy(ChunkPolicy):
         self.text_encoder.requires_grad_(False).eval()
         self.proprio_encoder = nn.Linear(config.proprio_dim, config.video_config["text_dim"])
         self.to(dtype=config.torch_dtype)
+        self.text_encoder.register_load_state_dict_post_hook(self._reset_after_load)
+
+    def _reset_after_load(self, module, incompatible_keys):
         self.reset()
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse=recurse)
+        self.reset()
+        return result
 
     def tie_weights(self) -> None:
         """Restore backbone sharing after meta placement or assigned state loading."""

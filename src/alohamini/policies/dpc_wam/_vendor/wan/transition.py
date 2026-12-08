@@ -168,6 +168,11 @@ class WanTransition(nn.Module):
         else:
             self.a_dim = self.dim
             self.action = None
+        self.time_embedding._fsdp_keep_fp32 = True
+        self.time_projection._fsdp_keep_fp32 = True
+        if self.has_a:
+            self.action.time_embedding.mlp._fsdp_keep_fp32 = True
+            self.action.time_projection.proj._fsdp_keep_fp32 = True
         self.reset_parameters(init)
 
     # ------------------------------------------------------------------ #

@@ -56,7 +56,7 @@ from torch import nn
 from .augment import apply_color_jitter, color_jitter_factors, color_jitter_frames, crop_resize_frames
 from .encoder import DPCEncoder
 from .dpc_aux_losses import _DPCAuxLossesMixin, compose_body_frame_actions
-from .dpc_lang import _DPCLangMixin
+from .dpc_lang import ProprioProjection, _DPCLangMixin
 from .dpc_layout import _DPCLayoutMixin
 from .dpc_sampling import _DPCSamplingMixin
 from .dpc_velocity import _DPCVelocityMixin
@@ -1087,7 +1087,7 @@ class DPCModel(_DPCLayoutMixin, _DPCLangMixin, _DPCVelocityMixin, _DPCAuxLossesM
         if self.lang_proprio_dim > 0 and self.lang_cond != "xattn":
             raise ValueError("lang_proprio_dim > 0 requires lang_cond='xattn' (the token rides the Wan text context)")
         self.lang_proprio = (
-            nn.Linear(self.lang_proprio_dim, self.lang_dim) if self.lang_proprio_dim > 0 else None
+            ProprioProjection(self.lang_proprio_dim, self.lang_dim) if self.lang_proprio_dim > 0 else None
         )
         self.lang_proprio_mask = bool(lang_proprio_mask)
         if self.lang_proprio_mask and self.lang_proprio_dim == 0:
@@ -1095,7 +1095,7 @@ class DPCModel(_DPCLayoutMixin, _DPCLangMixin, _DPCVelocityMixin, _DPCAuxLossesM
         # Registered only under the flag (state_dict / init RNG stream of a
         # flag-off model unchanged); no bias — lang_proprio carries it.
         self.lang_proprio_mask_in = (
-            nn.Linear(self.lang_proprio_dim, self.lang_dim, bias=False) if self.lang_proprio_mask else None
+            ProprioProjection(self.lang_proprio_dim, self.lang_dim, bias=False) if self.lang_proprio_mask else None
         )
         self.context_dropout_prob = float(context_dropout_prob)
         self.context_dropout_lengths = tuple(

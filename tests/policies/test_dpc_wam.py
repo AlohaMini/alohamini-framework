@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
@@ -12,7 +13,7 @@ from alohamini.policies.dpc_wam._vendor.lang_cache import write_lang_cache
 from alohamini.policies.dpc_wam.configuration import DPCConfig
 
 
-def test_compact_wam_training_and_causal_sampling(tmp_path, monkeypatch):
+def compact_policy_batch(tmp_path, monkeypatch):
     class TinyVision(nn.Module):
         def __init__(self):
             super().__init__()
@@ -74,6 +75,13 @@ def test_compact_wam_training_and_causal_sampling(tmp_path, monkeypatch):
         "action_is_pad": torch.zeros(1, 64, dtype=torch.bool),
         "task": ["pick"],
     }
+    return model, batch
+
+
+def test_compact_wam_training_and_causal_sampling(tmp_path, monkeypatch):
+    model, batch = compact_policy_batch(tmp_path, monkeypatch)
+    key = "observation.images.forward"
+    cfg = model.config
     loss, metrics = model(batch)
     assert torch.isfinite(loss) and all(torch.isfinite(m) for m in metrics.values())
     loss.backward()
@@ -102,6 +110,45 @@ def test_compact_wam_training_and_causal_sampling(tmp_path, monkeypatch):
     component.load(path, restored)
     torch.manual_seed(912)
     torch.testing.assert_close(pred, restored.predict_action_chunk(batch))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="BF16 CUDA required"
+)
+def test_sharded_bf16_wam_updates_transition_and_target_encoder(tmp_path, monkeypatch):
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    from alohamini.learning.sharding import prepare_sharded_model
+    from alohamini.policies.dpc_wam.adapter import DPCAlgorithm
+
+    model, batch = compact_policy_batch(tmp_path, monkeypatch)
+    optimizer = torch.optim.AdamW(model.get_optim_params(), lr=1e-4)
+    torch.distributed.init_process_group(
+        "nccl", init_method=(tmp_path / "nccl").as_uri(), rank=0, world_size=1,
+        device_id=torch.device("cuda", torch.cuda.current_device()),
+    )
+    try:
+        prepare_sharded_model(
+            model, optimizer, preferred=DPCAlgorithm.fsdp_classes,
+            mp_policy=MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
+            ),
+        )
+        batch = {k: v.cuda() if torch.is_tensor(v) else v for k, v in batch.items()}
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, _ = model(batch)
+        loss.backward()
+        transition = model.core.transition
+        for layer in (
+            model.core.lang_proprio, model.core.lang_proprio_mask_in,
+            transition.time_embedding[0], transition.action.time_projection.proj[1],
+            transition.blocks[0].cross_attn.k,
+        ):
+            assert torch.isfinite(layer.weight.grad.to_local()).all()
+        optimizer.step()
+        model.update()
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 def test_calibrated_u80_layout_and_quantile_overrides():

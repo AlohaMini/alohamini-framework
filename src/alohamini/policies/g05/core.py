@@ -98,9 +98,14 @@ class G05CausalConv1d(nn.Module):
 class G05GatedDeltaNet(Qwen3_5GatedDeltaNet):
     """Qwen3.5 linear attention with the numerical contract used by G0.5."""
 
+    # A_log and dt_bias belong to this mixer. Its projections use the usual
+    # compute precision; the gated norm is a separate FP32 forward boundary.
+    _fsdp_keep_fp32 = "direct"
+
     def __init__(self, config, layer_idx: int):
         super().__init__(config, layer_idx)
         self.conv1d = G05CausalConv1d(self.conv1d, self.activation)
+        self.norm._fsdp_keep_fp32 = True
 
     def forward(
         self,

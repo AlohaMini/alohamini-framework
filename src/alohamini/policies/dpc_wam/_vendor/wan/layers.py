@@ -167,6 +167,8 @@ class WanCrossAttention(nn.Module):
     [B, L] bool (True = attend) or None (attend all — Wan's zero-padded
     ``text_len`` context)."""
 
+    _fsdp_forward_methods = ("kv",)
+
     def __init__(self, in_dim: int, attn_dim: int, kv_dim: int, n_heads: int, eps: float = 1e-6):
         super().__init__()
         self.in_dim, self.attn_dim, self.n_heads = int(in_dim), int(attn_dim), int(n_heads)

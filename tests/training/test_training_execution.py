@@ -187,14 +187,20 @@ def test_cuda_launch_checks_capacity_before_writing_logs(tmp_path, monkeypatch):
 
 
 def test_multi_node_uses_local_worker_count(monkeypatch):
+    from unittest.mock import Mock
+
     import alohamini.learning.train as training
 
-    runtime = SimpleNamespace(world_size=4, local_world_size=2, main=True, close=lambda: None)
+    runtime = SimpleNamespace(world_size=4, local_world_size=2, main=True, close=Mock())
     monkeypatch.setattr(training, "Execution", lambda *args, **kwargs: runtime)
     monkeypatch.setattr(training, "_train", lambda cfg, execution, **_: execution.world_size)
     assert training.train({"device": "cpu", "num_processes": 2}) == 4
     with pytest.raises(ValueError, match="torchrun"):
         training.train({"device": "cpu", "num_processes": 3})
+    assert runtime.close.call_count == 2
+    with pytest.raises(ValueError, match="torchrun"):
+        training.train({"device": "cpu", "num_processes": 3}, _torchrun_cli=True)
+    assert runtime.close.call_count == 2
 
 
 def test_npu_checkpoint_restores_rank_local_random_stream():
@@ -435,8 +441,32 @@ def test_ddp_matches_global_masked_loss(tmp_path, device):
 if __name__ == "__main__":
     import sys
 
+    if sys.argv[-1] == "cpu":
+        from unittest.mock import patch
+
+        import torch.distributed as dist
+        from accelerate.state import is_initialized
+
+        import alohamini.learning.train as training
+
+        def fail(*args, **kwargs):
+            execution = args[1]
+            execution.main_process_call(lambda: True, label="Prepare data")
+            raise ValueError("synchronized test failure")
+
+        with patch.object(training, "_train", fail):
+            with pytest.raises(ValueError, match="synchronized test failure"):
+                training.train({"device": "cpu", "num_processes": 2})
+        assert not dist.is_initialized() and not is_initialized()
+
     runtime = Execution(sys.argv[-1])
     try:
+        if sys.argv[-1] == "cpu":
+            # The embedding application owns this second runtime and its default group.
+            with patch.object(training, "_train", fail):
+                with pytest.raises(ValueError, match="synchronized test failure"):
+                    training.train({"device": "cpu", "num_processes": 2})
+            assert dist.is_initialized() and is_initialized()
         runtime.barrier()
         torch.manual_seed(10)
         full = {
