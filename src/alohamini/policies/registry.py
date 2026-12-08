@@ -3,6 +3,7 @@
 from importlib import import_module
 
 ALGORITHMS = {
+    "dreamzero": ("alohamini.policies.dreamzero.adapter", "DreamZeroAlgorithm"),
     "just_action": ("alohamini.policies.just_action.adapter", "JustActionAlgorithm"),
     "jam": ("alohamini.policies.jam.adapter", "JAMAlgorithm"),
     "g05": ("alohamini.policies.g05.adapter", "G05Algorithm"),

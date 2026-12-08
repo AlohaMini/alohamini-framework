@@ -232,6 +232,7 @@ See each policy directory for training commands, weight preparation, and policy-
 | [EVO1](../src/alohamini/policies/evo1/README.md) | `evo1` |
 | [JAM (joint embedding)](../src/alohamini/policies/jam/README.md) | `jam` |
 | [Just Action Models (Wan)](../src/alohamini/policies/just_action/README.md) | `just_action` |
+| [DreamZero (AgiBot)](../src/alohamini/policies/dreamzero/README.md) | `dreamzero` |
 | [X-VLA](../src/alohamini/policies/xvla/README.md) | `xvla` |
 | [DM0.5](../src/alohamini/policies/dm05/README.md) | `dm05` |
 | [FineART-VLA](../src/alohamini/policies/fineart_vla/README.md) | `fineart_vla` |
