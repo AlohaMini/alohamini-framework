@@ -262,7 +262,9 @@ class LongWAMPolicy(ChunkPolicy):
     def _predict(self, batch: dict[str, Tensor], *, history=None) -> Tensor:
         cfg = self.config
         clean = self._encode_video(self._history() if history is None else history)
-        context = self._context(batch, batch["observation.state"], cache=True)
+        # Only the live stream checks the instruction in _observe. A supplied
+        # history belongs to an independent batch and can have new instructions.
+        context = self._context(batch, batch["observation.state"], cache=history is None)
 
         def noise(shape):
             # Match released inference: separate, same-seeded draws per chunk.

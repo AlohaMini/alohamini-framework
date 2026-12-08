@@ -150,6 +150,23 @@ def test_real_spirit_forward_backward_checkpoint_and_inference(recording, tmp_pa
         assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in module.parameters())
     prediction = model.predict_action_chunk(prepared)
     assert prediction.shape == (2, 3, 18) and torch.isfinite(prediction).all()
+    if not tied:
+        model.eval()
+        byte_batch = dict(batch)
+        for camera in model.config.camera_mapping.values():
+            key = f"observation.images.{camera}"
+            shape = batch[key].shape
+            byte_batch[key] = torch.arange(batch[key].numel(), dtype=torch.uint8).reshape(shape)
+        byte_input = processor(byte_batch)
+        float_input = dict(byte_input)
+        for slot in model.config.camera_mapping:
+            key = f"observation.images.{slot}"
+            assert byte_input[key].dtype == torch.uint8
+            float_input[key] = byte_input[key].float() / 255
+        byte_pixels, *_ = model.network.preprocess_rb_batch(byte_input)
+        float_pixels, *_ = model.network.preprocess_rb_batch(float_input)
+        for actual, expected in zip(byte_pixels, float_pixels, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     checkpoint = tmp_path / "checkpoint"
     save_checkpoint(
         checkpoint,

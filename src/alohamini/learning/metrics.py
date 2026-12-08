@@ -106,8 +106,11 @@ class MetricAccumulator:
         totals = self.totals
         if reduce is not None and self.specs:
             totals = reduce(totals, reduction="sum")
+        return self.summarize(totals.tolist())
+
+    def summarize(self, rows):
         values, statistics = {}, {}
-        for spec, (numerator, count) in zip(self.specs, totals.tolist(), strict=True):
+        for spec, (numerator, count) in zip(self.specs, rows, strict=True):
             if not math.isfinite(numerator) or not math.isfinite(count) or count < 0:
                 raise RuntimeError(f"{spec.name}: non-finite diagnostic metric")
             if spec.count_source and (count or not spec.optional):

@@ -365,6 +365,13 @@ def test_fastwam_real_core_loss_sampling_and_checkpoint(
     sample = model._batch_to_training_sample(batch)
     assert sample["image_is_pad"][0, -1]
     assert sample["video"].shape == (2, 3, 5, 32, 64)
+    with monkeypatch.context() as patch:
+        mask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]])
+        patch.setattr(model.model, "tokenizer", lambda *a, **kw: (mask, mask))
+        context, visible = model.model.encode_prompt(["short", "long"])
+        assert visible.all()
+        assert (context[0, :3] == 1).all() and (context[0, 3:] == 0).all()
+        assert (context[1] == 1).all()
     loss, metrics = model(batch)
     loss.backward()
     assert torch.isfinite(loss) and set(metrics) == {"loss_video", "loss_action"}

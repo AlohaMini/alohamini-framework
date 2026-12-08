@@ -204,9 +204,7 @@ class XiaomiAlgorithm(ChunkAlgorithm):
     def processor(self, model, stats, device):
         from .processor import XiaomiProcessor
 
-        processor = XiaomiProcessor(model.config, stats, device)
-        processor.is_training = lambda: model.training
-        return processor
+        return XiaomiProcessor(model.config, stats, device)
 
     def training_weight_sources(self, settings, options):
         from alohamini.learning.resources import file_check

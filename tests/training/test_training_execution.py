@@ -499,6 +499,15 @@ if __name__ == "__main__":
         assert result["metric_totals"]["mean"]["count"] == 3
         expected_optimizer.step()
         torch.testing.assert_close(model.weight, reference.weight, rtol=1e-6, atol=1e-7)
+        before = model.weight.detach().clone()
+        if runtime.rank == 1:
+            local_values = torch.full_like(local_values, float("nan"))
+        with pytest.raises(RuntimeError, match="Non-finite loss"):
+            runtime.update(
+                wrapped, [{"values": local_values}], optimizer, 0, lambda b: b,
+                reduction=sample_counts, metric_specs=SAMPLE_METRICS,
+            )
+        torch.testing.assert_close(model.weight, before, rtol=0, atol=0)
         runtime.barrier()
     finally:
         runtime.close()

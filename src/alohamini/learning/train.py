@@ -324,7 +324,10 @@ def update_policy(model, batch, optimizer, grad_clip_norm, *, mixed_precision="n
     if callable(getattr(model, "update", None)):
         model.update()
     return {
-        **(output_dict or {}),
+        **{
+            k: v.item() if isinstance(v, torch.Tensor) and v.ndim == 0 else v
+            for k, v in (output_dict or {}).items()
+        },
         "loss": loss.item(),
         "grad_norm": grad_norm.item(),
         "lr": optimizer.param_groups[0]["lr"],

@@ -409,11 +409,12 @@ class Execution:
         else:
             counts = torch.tensor(rows, device=self.device, dtype=accumulation_dtype(self.device))
             totals = self.accelerator.reduce(counts.sum(0), reduction="sum")
-            if not (totals > 0).any():
-                raise ValueError("At least one loss term needs a positive global denominator")
             # An optional objective can have no valid targets in an update (e.g. a
             # frequency loss that excludes incomplete chunks). Its contribution is zero.
-            weights = (self.world_size * counts / torch.where(totals > 0, totals, 1)).tolist()
+            ratios = self.world_size * counts / torch.where(totals > 0, totals, 1)
+            totals_cpu, *weights = torch.cat((totals[None], ratios)).tolist()
+            if not any(total > 0 for total in totals_cpu):
+                raise ValueError("At least one loss term needs a positive global denominator")
         metrics = torch.zeros((), device=self.device, dtype=accumulation_dtype(self.device))
         diagnostics = MetricAccumulator(metric_specs, device=self.device)
         finite = torch.ones((), device=self.device, dtype=torch.int32)
@@ -447,8 +448,14 @@ class Execution:
             if defer_fsdp_sync:
                 raw_sharded.set_requires_gradient_sync(True)
                 raw_sharded.set_is_last_backward(True)
-        finite = self.accelerator.reduce(finite, reduction="sum")
-        if finite.item() != self.world_size:
+        # All entries are sums over the same ranks. Gradient norms have different
+        # reduction semantics and are computed separately during clipping below.
+        summary = torch.stack((metrics, finite.to(metrics.dtype)))
+        report = torch.cat((summary[None], diagnostics.totals))
+        if self.world_size > 1:
+            report = self.accelerator.reduce(report, reduction="sum")
+        (loss_sum, finite_ranks), *metric_rows = report.tolist()
+        if finite_ranks != self.world_size:
             optimizer.zero_grad(set_to_none=True)
             raise RuntimeError("Non-finite loss; no optimizer step performed")
         if module_probe is not None:
@@ -457,7 +464,8 @@ class Execution:
             model.parameters(),
             clip if clip > 0 else float("inf"),
         )
-        if self.scaler is None and not torch.isfinite(norm):
+        norm_value = norm.item()
+        if self.scaler is None and not math.isfinite(norm_value):
             raise RuntimeError("Non-finite gradients; no optimizer step performed")
         optimizer.step()
         applied = not optimizer.step_was_skipped
@@ -465,19 +473,18 @@ class Execution:
             module_probe.measure(snapshots) if module_probe is not None and applied else {}
         )
         optimizer.zero_grad(set_to_none=True)
-        metrics = self.accelerator.reduce(metrics, reduction="sum")
         raw_model = self.accelerator.unwrap_model(model)
         if applied and callable(getattr(raw_model, "update", None)):
             raw_model.update()
         if applied and ema is not None:
             ema.update(raw_model)
         return dict(
-            loss=metrics.item() / self.world_size,
-            grad_norm=norm.item() if torch.isfinite(norm) else None,
+            loss=loss_sum / self.world_size,
+            grad_norm=norm_value if math.isfinite(norm_value) else None,
             lr=optimizer.param_groups[0]["lr"],
             optimizer_step=applied,
             **measurements,
-            **diagnostics.result(self.accelerator.reduce),
+            **diagnostics.summarize(metric_rows),
         )
 
 

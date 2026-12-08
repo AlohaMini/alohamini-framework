@@ -985,30 +985,17 @@ class HyVLAFlowMatching(nn.Module):
         att_masks = []
         modality_mask = []
 
-        # Special tokens (BOS / role / vision boundaries / split / assistant)
+        # Transfer the fixed IDs together. Separate lookups preserve gradient
+        # accumulation when a tokenizer maps prompt tokens to the same ID.
         img = images[0]
-        # add <｜hy_begin▁of▁sentence｜><｜hy_User｜>
-        bos_token = torch.full((img.shape[0], 1), self.language_tokenizer.convert_tokens_to_ids(f"<｜hy_begin▁of▁sentence｜>"))
-        bos_token = bos_token.to(img.device)
-        bos_emb = self.dual_tower.embed_language_tokens(bos_token)
-        hy_user_token = torch.full((img.shape[0], 1), self.language_tokenizer.convert_tokens_to_ids(f"<｜hy_User｜>"))
-        hy_user_token = hy_user_token.to(img.device)
-        hy_user_emb = self.dual_tower.embed_language_tokens(hy_user_token)
-
-        # add <｜hy_place▁holder▁no▁666｜> vision_start_token
-        vision_start_token = torch.full((img.shape[0], 1), self.language_tokenizer.convert_tokens_to_ids(f"<｜hy_place▁holder▁no▁666｜>"))
-        vision_start_token = vision_start_token.to(img.device)
-        vision_start_emb = self.dual_tower.embed_language_tokens(vision_start_token)
-
-        # add <｜hy_place▁holder▁no▁666｜> vision_end_token
-        vision_end_token = torch.full((img.shape[0], 1),self.language_tokenizer.convert_tokens_to_ids(f"<｜hy_place▁holder▁no▁667｜>"))
-        vision_end_token = vision_end_token.to(img.device)
-        vision_end_emb = self.dual_tower.embed_language_tokens(vision_end_token)
-
-        # add <｜hy_place▁holder▁no▁666｜> vision_split_token
-        vision_split_token = torch.full((img.shape[0], 1), self.language_tokenizer.convert_tokens_to_ids(f"<｜hy_place▁holder▁no▁671｜>"))
-        vision_split_token = vision_split_token.to(img.device)
-        vision_split_emb = self.dual_tower.embed_language_tokens(vision_split_token)
+        special_ids = self.language_tokenizer.convert_tokens_to_ids([
+            "<｜hy_begin▁of▁sentence｜>", "<｜hy_User｜>", "<｜hy_place▁holder▁no▁666｜>",
+            "<｜hy_place▁holder▁no▁667｜>", "<｜hy_place▁holder▁no▁671｜>",
+        ])
+        tokens = torch.tensor(special_ids, device=img.device).expand(img.shape[0], -1)
+        bos_emb, hy_user_emb, vision_start_emb, vision_end_emb, vision_split_emb = (
+            self.dual_tower.embed_language_tokens(token) for token in tokens.split(1, dim=1)
+        )
 
         # 1. Add [bos_token, hy_user_token]
         embs.extend([bos_emb, hy_user_emb])
@@ -1278,14 +1265,16 @@ class HyVLAFlowMatching(nn.Module):
         # Adjust visual-segment attention according to the configured scope.
         self._apply_visual_segment_mask(att_2d_masks, image_idx_ranges, image_full_ranges)
 
-        (prefix_out, suffix_out), _, att_vis_output, _ = self.dual_tower.forward(
+        (prefix_out, suffix_out), _, _, _ = self.dual_tower.forward(
             attention_mask=att_2d_masks,
             position_ids=position_ids,
             past_key_values=None,
             inputs_embeds=[prefix_embs, suffix_embs],
             use_cache=False,
             fill_kv_cache=False,
-            modality_masks=[modality_mask_prefix, modality_mask_suffix]
+            modality_masks=[modality_mask_prefix, modality_mask_suffix],
+            output_attentions=False,
+            output_prefix_hidden_states=False,
         )
 
         # Flow matching prediction
@@ -1353,7 +1342,9 @@ class HyVLAFlowMatching(nn.Module):
             inputs_embeds=[prefix_embs, None],
             use_cache=self.config.use_cache,
             fill_kv_cache=True,
-            modality_masks=[modality_mask_prefix, None]
+            modality_masks=[modality_mask_prefix, None],
+            output_attentions=False,
+            output_prefix_hidden_states=False,
         )
 
         dt = -1.0 / self.config.num_steps
@@ -1369,6 +1360,7 @@ class HyVLAFlowMatching(nn.Module):
                 past_key_values,
                 x_t,
                 expanded_time,
+                output_attentions=vis_attn,
             )
 
             # Euler step
@@ -1398,6 +1390,8 @@ class HyVLAFlowMatching(nn.Module):
         past_key_values,
         x_t,
         timestep,
+        *,
+        output_attentions=True,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
         # IMPORTANT: copy the past_key_values, or its size will increase during n-step denoise.
@@ -1426,7 +1420,9 @@ class HyVLAFlowMatching(nn.Module):
             inputs_embeds=[None, suffix_embs],
             use_cache=self.config.use_cache,
             fill_kv_cache=False,
-            modality_masks=[None, modality_mask_suffix]
+            modality_masks=[None, modality_mask_suffix],
+            output_attentions=output_attentions,
+            output_prefix_hidden_states=False,
         )
         suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.n_action_steps :]

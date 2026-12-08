@@ -148,7 +148,7 @@ class PI05BatchProcessor:
             cameras=config.camera_order,
         )
 
-    def prepare_observations(self, batch):
+    def prepare_observations(self, batch, *, actions_on_cpu=False):
         states = batch["observation.state"]
         tasks = batch.get("task")
         if not isinstance(tasks, (list, tuple)) or len(tasks) != len(states):
@@ -208,12 +208,14 @@ class PI05BatchProcessor:
             "_action_context": states.to(target_device, non_blocking=non_blocking),
         }
         if targets:
-            result["action"] = move(torch.cat(targets))
+            actions = torch.cat(targets)
+            result["action"] = actions if actions_on_cpu else move(actions)
         return result
 
     def __call__(self, batch):
-        result = self.prepare_observations(batch)
-        if "action" in result and self.config.training_recipe == "ki":
+        ki = self.config.training_recipe == "ki"
+        result = self.prepare_observations(batch, actions_on_cpu=ki)
+        if "action" in result and ki:
             from .fast_tokenizer import FASTTokenizer
 
             if self._fast is None:
@@ -223,8 +225,11 @@ class PI05BatchProcessor:
                     self.config.fast_max_tokens,
                 )
             result["fast_tokens"], result["fast_mask"] = self._fast.targets(
-                result["action"][..., :18].detach().cpu().numpy(),
+                result["action"][..., :18].detach().numpy(),
                 device=self.device,
+            )
+            result["action"] = result["action"].to(
+                self.device, non_blocking=torch.device(self.device).type == "cuda"
             )
             if self.config.vlm_data_path and self.is_training():
                 from .vlm_data import VLMCoTrainingData

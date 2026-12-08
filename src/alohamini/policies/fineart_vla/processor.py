@@ -165,10 +165,15 @@ class FineARTProcessor:
         }
         numeric = self.numeric(batch)
         images = {}
+        range_checks = []
         for key in cfg.image_features:
             value = numeric[key]
-            if not torch.isfinite(value).all() or value.min() < 0 or value.max() > 1:
+            low, high = torch.aminmax(value.detach())
+            range_checks.append((low >= 0) & (high <= 1))
+        for key, valid in zip(cfg.image_features, torch.stack(range_checks).tolist(), strict=True):
+            if not valid:
                 raise ValueError(f"{key}: expected RGB in [0,1]")
+            value = numeric[key]
             images[key] = resize_with_pad_torch(value * 2 - 1, 224, 224)
         state = numeric["observation.state"]
         result = {

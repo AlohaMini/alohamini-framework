@@ -14,7 +14,6 @@ class XiaomiProcessor:
         from transformers import AutoProcessor
 
         self.config, self.device = config, torch.device(device)
-        self.is_training = lambda: False
         self.fields = XiaomiFields(config.kinematic_fields)
         special = {
             "score": "<score>",
@@ -61,7 +60,7 @@ class XiaomiProcessor:
             {"role": "assistant", "content": [{"type": "text", "text": "<cot></cot>"}]},
         ]
 
-    def _prompt(self, messages):
+    def _prompt(self, messages, *, supervised=False):
         result = self.processor.apply_chat_template(
             messages,
             tokenize=True,
@@ -69,6 +68,17 @@ class XiaomiProcessor:
             return_tensors="pt",
             processor_kwargs={"padding": True, "do_resize": False},
         )
+        if supervised:
+            condition = []
+            for row in result["input_ids"]:
+                state_tokens = (row == 151670).nonzero().flatten()
+                if not len(state_tokens):
+                    raise ValueError("Xiaomi supervised prompt is missing the state token")
+                turns = (row[: int(state_tokens[0])] == 151644).nonzero().flatten()
+                if not len(turns):
+                    raise ValueError("Xiaomi supervised prompt is missing the state turn")
+                condition.append(int(turns[-1]))
+            result["condition_lengths"] = torch.tensor(condition)
         non_blocking = self.device.type == "cuda"
         return {
             k: v.to(self.device, non_blocking=non_blocking)
@@ -104,27 +114,25 @@ class XiaomiProcessor:
                 )
             messages.append(self.messages(task, images))
         result = {"state": state}
-        if "action" in batch and self.is_training():
-            result["_inference_inputs"] = lambda: self._prompt(messages)
-        else:
-            result["inference_inputs"] = self._prompt(messages)
         mask = torch.zeros(
             len(raw), self.config.chunk_size, 60, dtype=torch.bool, device=self.device
         )
         mask[..., self.fields.action_slots] = True
         if "action" in batch:
+            # Both training and validation loss use the supervised prompt below.
+            # Offline chunk prediction can request the observation-only prompt.
+            result["_inference_inputs"] = lambda: self._prompt(messages)
             values = self.fields.action(raw, batch["action"].detach().cpu().numpy())
             action = torch.tensor(values, device=self.device)
             s = self.stats["action"]
             action = (action - s["mean"]) / (s["std"] + 1e-6)
-            valid = ~batch["action_is_pad"].to(self.device)
-            mask &= valid[..., None]
+            valid = ~batch["action_is_pad"].detach().cpu()
             lengths = valid.sum(-1)
             if (lengths < 1).any():
                 raise ValueError("Xiaomi auxiliary action tokens require a valid action target")
             # Action tokens represent a contiguous prefix of each episode window.
             if not torch.equal(
-                valid, torch.arange(valid.shape[1], device=self.device)[None] < lengths[:, None]
+                valid, torch.arange(valid.shape[1])[None] < lengths[:, None]
             ):
                 raise ValueError("Xiaomi action padding must be a contiguous episode tail")
             prompts = [
@@ -143,22 +151,20 @@ class XiaomiProcessor:
                 ]
                 for m, n in zip(messages, lengths.tolist(), strict=True)
             ]
-            result.update(self._prompt(prompts))
-            ids = result["input_ids"]
-            condition = []
-            for row in ids:
-                state_index = (row == 151670).nonzero()[0, 0]
-                turns = (row[:state_index] == 151644).nonzero().flatten()
-                condition.append(int(turns[-1]))
-            result["condition_lengths"] = torch.tensor(condition, device=self.device)
+            result.update(self._prompt(prompts, supervised=True))
+            valid = valid.to(self.device, non_blocking=self.device.type == "cuda")
+            mask &= valid[..., None]
             result.update(
                 action=action,
                 action_mask=mask,
-                vlm_action_actual_length=lengths,
+                vlm_action_actual_length=lengths.to(
+                    self.device, non_blocking=self.device.type == "cuda"
+                ),
                 vlm_action_target=action[valid],
                 vlm_action_mask=mask[valid],
             )
         else:
+            result["inference_inputs"] = self._prompt(messages)
             result.update(action=torch.zeros_like(mask, dtype=torch.float32), action_mask=mask)
         return result
 

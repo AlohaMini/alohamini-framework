@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -343,7 +344,7 @@ def numeric_stats(kind):
 
 
 @pytest.mark.parametrize("kind", ["xiaomi_robotics1", "lingbot_vla_v2"])
-def test_real_processor_and_portable_assets(tmp_path, kind):
+def test_real_processor_and_portable_assets(tmp_path, kind, monkeypatch):
     torch.set_num_threads(2)
     component = algorithm(kind)
     config = options(kind, tmp_path / "assets")
@@ -364,8 +365,16 @@ def test_real_processor_and_portable_assets(tmp_path, kind):
     torch.manual_seed(63)
     expected = model.predict_action_chunk(batch)
     altered = {**raw, "action": raw["action"] + 100}
+    if kind == "xiaomi_robotics1":
+        prompt = Mock(wraps=processor._prompt)
+        monkeypatch.setattr(processor, "_prompt", prompt)
     torch.manual_seed(63)
-    actual = model.predict_action_chunk(processor(altered))
+    validation_batch = processor(altered)
+    if kind == "xiaomi_robotics1":
+        assert prompt.call_count == 1  # Only the loss prompt has been encoded.
+    actual = model.predict_action_chunk(validation_batch)
+    if kind == "xiaomi_robotics1":
+        assert prompt.call_count == 2  # Prediction requested the observation-only prompt.
     torch.testing.assert_close(actual, expected)
     path = tmp_path / "checkpoint"
     path.mkdir()
