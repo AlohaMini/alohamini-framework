@@ -682,10 +682,13 @@ class ACT(nn.Module):
             if hasattr(self, "visual_pooling") and (self.training or latent_sample is None)
             else None
         )
-        prior_mu = torch.zeros((batch_size, self.config.latent_dim), device=batch_device)
-        prior_logvar = torch.zeros_like(prior_mu)
         if self.config.prior_type == "conditional_gaussian" and visual_tokens is not None:
             prior_mu, prior_logvar = self.latent_prior(visual_tokens)
+        else:
+            prior_mu = reference_tensor.new_zeros(
+                (batch_size, self.config.latent_dim), dtype=self.encoder_latent_input_proj.weight.dtype
+            )
+            prior_logvar = torch.zeros_like(prior_mu)
 
         # Prepare the latent for input to the transformer encoder.
         if self.config.use_vae and ACTION in batch and self.training:

@@ -80,6 +80,16 @@ def test_native_model_forward_backward_and_reset(kind, use_state):
 
 
 @pytest.mark.parametrize("kind", ["act", "am_act"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_explicit_half_precision_action(kind, dtype):
+    model = make_policy(kind, model_options(state=False)).to(dtype=dtype)
+    observation = {"observation.images.forward": torch.rand(1, 3, 32, 32, dtype=dtype)}
+    action = model.select_action(observation)
+    assert action.shape == (1, 18) and action.dtype == dtype
+    assert torch.isfinite(action).all()
+
+
+@pytest.mark.parametrize("kind", ["act", "am_act"])
 def test_temporal_ensemble_and_reset(kind):
     options = model_options()
     options.update(n_action_steps=1, temporal_ensemble_coeff=0.01)

@@ -455,9 +455,8 @@ class ACT(nn.Module):
         else:
             # When not using the VAE encoder, we set the latent to be all zeros.
             mu = log_sigma_x2 = None
-            # TODO(rcadene, alexander-soare): remove call to `.to` to speedup forward ; precompute and use buffer
-            latent_sample = torch.zeros([batch_size, self.config.latent_dim], dtype=torch.float32).to(
-                reference_tensor.device
+            latent_sample = reference_tensor.new_zeros(
+                (batch_size, self.config.latent_dim), dtype=self.encoder_latent_input_proj.weight.dtype
             )
 
         # Prepare transformer encoder inputs.
