@@ -3,15 +3,35 @@
 import json
 import subprocess
 import sys
+import venv
+from pathlib import Path
 
 import numpy as np
 import open3d as o3d
 import pytest
 import torch
 from PIL import Image
-
 from video2sim import cli
 from video2sim.artifacts import MAP2_FRAMES, MAP2_PREDICTIONS, prerequisites
+
+
+def test_stage_uses_selected_interpreters_dependencies(tmp_path, monkeypatch):
+    child = tmp_path / "viewer"
+    venv.EnvBuilder(with_pip=True).create(child)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    # pip is installed separately in both environments. The viewer only needs
+    # the geometry environment's video2sim package to find a pipeline stage.
+    probe = """
+import sys
+from pathlib import Path
+import pip
+from video2sim import artifacts
+assert Path(pip.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), pip.__file__
+assert Path(artifacts.__file__).resolve() == Path(sys.argv[1]), artifacts.__file__
+"""
+    stage_module = Path(cli.__file__).resolve().with_name("artifacts.py")
+    cli.run_stage("scene", [str(child / "bin/python"), "-c", probe, str(stage_module)])
 
 
 def test_default_pipeline_and_interrupted_extract(tmp_path, monkeypatch):
@@ -164,7 +184,6 @@ def test_fuse_to_collider_and_resume(tmp_path):
 
 def test_usd_uses_the_same_alignment_and_survives_moving_the_scene(tmp_path):
     from pxr import Gf, Usd, UsdGeom, UsdPhysics
-
     from video2sim.scene import build_scene
 
     root = tmp_path / "original"

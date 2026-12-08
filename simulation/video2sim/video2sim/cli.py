@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from filelock import FileLock, Timeout
@@ -41,10 +42,6 @@ DEFAULTS: dict[str, Any] = {
     "workdir": None,
     "stage_args": {},
 }
-
-# Package root (parent of the video2sim package dir): prepended to PYTHONPATH
-# so every child interpreter resolves `-m video2sim.<stage>` regardless of cwd.
-_PKG_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _log(msg: str) -> None:
@@ -206,11 +203,19 @@ def run_stage(stage: str, cmd: list[str]) -> float:
     """Run one stage subprocess; return elapsed seconds. Exits on failure."""
     env = os.environ.copy()
     env["PATH"] = str(Path(cmd[0]).parent) + os.pathsep + env.get("PATH", "")
-    prev = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = str(_PKG_ROOT) + (os.pathsep + prev if prev else "")
     _log(f"--- {stage}: " + " ".join(cmd))
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, env=env)
+    # A wheel lives alongside the geometry environment's binary dependencies.
+    # Expose only this package to the selected interpreter and its subprocesses.
+    with TemporaryDirectory(prefix="video2sim-") as import_root:
+        Path(import_root, "video2sim").symlink_to(
+            Path(__file__).resolve().parent, target_is_directory=True
+        )
+        paths = [import_root]
+        if env.get("PYTHONPATH"):
+            paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(paths)
+        proc = subprocess.run(cmd, env=env)
     dt = time.monotonic() - t0
     if proc.returncode != 0:
         raise SystemExit(
@@ -380,9 +385,9 @@ def _run(video, workdir, cfg, first, last, gui, force, state_file):
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        prog="python -m video2sim",
-        description="video2sim end-to-end runner: phone video -> photoreal "
-        "Isaac Sim scene with physics collider.",
+        prog="alohamini-video2sim",
+        description="Reconstruct a scene mesh and collider from video. "
+        "Optionally build a Gaussian scene for Isaac Sim.",
         epilog="stages: "
         + " -> ".join(STAGES)
         + f"  ('scene' runs only with --gui or --until scene; "

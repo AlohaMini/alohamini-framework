@@ -2,11 +2,11 @@
 
 **English** | [简体中文](zh-CN/simulation.md)
 
-Complete [simulation environment installation](install.md#4-simulation) first. Run these commands from the repository root in the corresponding environment.
+Run these commands from the repository root. For MuJoCo, ManiSkill and RoboTwin, install the [corresponding simulation environment](install.md#4-simulation).
 
 ## Video reconstruction
 
-Use [video2sim](../simulation/video2sim/README.md) to reconstruct a scene mesh and collision geometry from a video with LingBot-Map 2.0. The pipeline also supports exporting a Gaussian splat scene for Isaac Sim.
+The [video reconstruction guide](../simulation/video2sim/README.md) covers installing LingBot-Map 2.0, generating a collision mesh from video and opening an optional Gaussian scene in Isaac Sim.
 
 ## MuJoCo
 

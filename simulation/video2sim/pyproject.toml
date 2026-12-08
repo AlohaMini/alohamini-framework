@@ -7,6 +7,7 @@ name = "alohamini-video2sim"
 version = "0.1.0.dev0"
 description = "Video reconstruction and collision geometry for AlohaMini simulation"
 readme = "README.md"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.8", "numpy>=1.26", "Pillow", "PyYAML>=6", "filelock>=3",
@@ -21,4 +22,7 @@ test = ["pytest>=8", "scipy", "pycolmap>=3.12", "usd-core"]
 alohamini-video2sim = "video2sim.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["video2sim"]
+include = ["video2sim", "video2sim.configs"]
+
+[tool.setuptools.package-data]
+"video2sim.configs" = ["*.yaml"]
