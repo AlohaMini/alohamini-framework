@@ -2,15 +2,15 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from tests.policies.test_cdp_dit_policy import small_options
-from tests.policies.test_multi_task_dit import data_and_model, dit_options
-from tests.training.test_native_learning import model_options
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.checkpoint import resolve_pretrained
 from alohamini.learning.optim import make_optimizer_and_scheduler, resolve_optimization
 from alohamini.learning.train_config import parse_training_args
 from alohamini.policies.registry import ALGORITHMS, algorithm
+from tests.policies.test_cdp_dit_policy import small_options
+from tests.policies.test_multi_task_dit import data_and_model, dit_options
+from tests.training.test_native_learning import model_options
+from tests.training.test_native_learning import recording as recording
 
 
 def parse(*args):
@@ -61,7 +61,7 @@ def test_all_sixteen_public_flags():
 
 @pytest.mark.parametrize("kind", ALGORITHMS)
 def test_chunk_size_targets_a_native_field_for_every_registration(kind):
-    size = 30 if kind == "lewm" else 32
+    size = {"lewm": 30, "openvla": 1}.get(kind, 32)
     settings = resolve_pretrained({"policy": kind, "chunk_size": size})
     assert settings["model"] and "chunk_size" not in settings
     component = algorithm(kind)
@@ -75,9 +75,8 @@ def test_chunk_size_targets_a_native_field_for_every_registration(kind):
     if kind in ("bspline", "vqbet"):
         assert component.action_horizon(SimpleNamespace(**settings["model"])) == size
         return
-    windows = component.sample_spec(
-        settings["model"], cameras=["forward", "wrist_left", "wrist_right"]
-    )
+    cameras = ["forward"] if kind == "openvla" else ["forward", "wrist_left", "wrist_right"]
+    windows = component.sample_spec(settings["model"], cameras=cameras)
     if "action" in windows.get("delta_indices", {}):
         assert len([t for t in windows["delta_indices"]["action"] if t >= 0]) == size
 

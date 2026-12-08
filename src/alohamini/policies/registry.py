@@ -14,6 +14,7 @@ ALGORITHMS = {
     "wall_oss_05": ("alohamini.policies.wall_oss_05.adapter", "WallOSS05Algorithm"),
     "fineart_vla": ("alohamini.policies.fineart_vla.adapter", "FineARTVLAAlgorithm"),
     "dm05": ("alohamini.policies.dm05.adapter", "DM05Algorithm"),
+    "openvla": ("alohamini.policies.openvla.adapter", "OpenVLAAlgorithm"),
     "xvla": ("alohamini.policies.xvla.adapter", "XVLAAlgorithm"),
     "pi0_fast": ("alohamini.policies.pi0_fast.adapter", "PI0FastAlgorithm"),
     "evo1": ("alohamini.policies.evo1.adapter", "Evo1Algorithm"),

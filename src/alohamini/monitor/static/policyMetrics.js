@@ -247,6 +247,11 @@ const piRecipes = [
   "D: 随配方切换的总目标：流匹配配方（flow）为动作流速度误差；知识隔离配方（ki）为流匹配、FAST 词元与可选文本词元的加权和。\nW: 监控整体收敛，并通过分项曲线核对当前激活的训练分支。",
 ];
 
+const openvlaActionCE = [
+  "D: Autoregressive cross-entropy on the quantized action coordinates and the end-of-sequence token.\nW: Tracks how well the model predicts the demonstrated action from the image and instruction.",
+  "D: 对量化后的各动作坐标和序列结束词元计算自回归交叉熵。\nW: 衡量模型根据图像和指令预测示范动作的准确程度。",
+];
+
 const objectives = {
   acdit: acditDiffusion,
   act: [
@@ -297,6 +302,7 @@ const objectives = {
     "D: Action denoising objective configured as either diffusion MSE or conditional flow matching.\nW: Tracks multi-task action head convergence under the run's selected generative formulation.",
     "D: 按运行配置选定的扩散去噪或条件流匹配动作目标。\nW: 监测多任务 DiT 动作头在所选生成范式下的拟合收敛。",
   ],
+  openvla: openvlaActionCE,
   openwam: twoModalities,
   pi0: piFlowObjective,
   pi05: piRecipes,
@@ -375,6 +381,7 @@ const overrides = {
       "D: 有效动作时间步上按噪声时间步加权的流速度误差（未乘动作分支权重）。\nW: 在排除 $\\lambda_{\\mathrm{action}}$ 缩放干扰下评估动作去噪精度。",
     ],
   },
+  openvla: { action_ce: openvlaActionCE },
   openwam: { loss_video: weightedVideo, loss_action: weightedAction },
   pi0: { loss_flow: piFlow },
   pi05: { loss_flow: piFlow },
