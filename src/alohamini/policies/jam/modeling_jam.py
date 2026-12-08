@@ -235,7 +235,7 @@ class JAMPolicy(ChunkPolicy):
             self.state_regularizer,
             self.recipe,
             training=self.training,
-            # Native DDP validates on rank zero. FSDP validates collectively.
+            # Replicated evaluation keeps per-batch pools. FSDP pools span the ranks.
             collective_regularizers=self.training or isinstance(self, FSDPModule),
         )
         return result["loss"] * weight, result["raw"]

@@ -7,6 +7,35 @@ import torch
 from torch import nn
 
 
+@torch.no_grad()
+def sync_batch_norm_buffers(model, *, ema=None):
+    """Use rank zero's BatchNorm running statistics for sharded evaluation and export."""
+    import torch.distributed as dist
+    from torch.distributed.fsdp import FSDPModule
+
+    if not isinstance(model, FSDPModule) or dist.get_world_size() == 1:
+        return
+    groups = {}
+    for prefix, module in model.named_modules():
+        if not isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+            continue
+        if not module.track_running_stats:
+            continue
+        for name in ("running_mean", "running_var", "num_batches_tracked"):
+            live = getattr(module, name)
+            groups.setdefault((live.device, live.dtype), []).append(live)
+            if ema is not None:
+                shadow = ema.buffers[f"{prefix}.{name}" if prefix else name]
+                groups.setdefault((shadow.device, shadow.dtype), []).append(shadow)
+    for buffers in groups.values():
+        flat = torch.cat([buffer.reshape(-1) for buffer in buffers])
+        dist.broadcast(flat, src=0)
+        if dist.get_rank() != 0:
+            chunks = flat.split([buffer.numel() for buffer in buffers])
+            for buffer, chunk in zip(buffers, chunks, strict=True):
+                buffer.copy_(chunk.view_as(buffer))
+
+
 def gathered_parameter_dtypes(model, param_dtype):
     """Yield parameters and their effective all-gather dtype before sharding."""
     fp32 = {

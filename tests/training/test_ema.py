@@ -266,3 +266,48 @@ def test_failed_ema_export_restores_online_model_and_does_not_publish(tmp_path, 
     assert not (tmp_path / "checkpoint").exists()
     assert not (tmp_path / "checkpoint-ema").exists()
     assert not (tmp_path / "checkpoints/last").exists()
+
+
+def test_sharded_ema_export_releases_online_cpu_weights_before_ema_gather(tmp_path, monkeypatch):
+    import weakref
+    from types import SimpleNamespace
+
+    import alohamini.learning.training_state as checkpointing
+
+    model = torch.nn.Linear(2, 1)
+    ema = EMAManager(model, EMAConfig(enable=True, decay=0.5))
+    ema.update(model)
+    with torch.no_grad():
+        model.weight.add_(2)
+    expected = {
+        "pretrained_model": model.weight.detach().clone(),
+        "ema_pretrained_model": ema.parameters["weight"].clone(),
+    }
+    gathered = []
+
+    def get_state_dict(live):
+        if gathered:
+            assert gathered[0]() is None
+        full_weight = live.weight.detach().clone()
+        gathered.append(weakref.ref(full_weight))
+        return {"weight": full_weight}
+
+    def save(path, *args, model_state, **kwargs):
+        path.mkdir()
+        torch.testing.assert_close(model_state["weight"], expected[path.name], rtol=0, atol=0)
+        (path / "policy.json").write_text("{}")
+
+    monkeypatch.setattr(checkpointing, "save_checkpoint", save)
+    execution = SimpleNamespace(
+        main=True, sharded=True, world_size=1,
+        accelerator=SimpleNamespace(get_state_dict=get_state_dict),
+        main_process_call=lambda f, **kwargs: f(),
+        distributed_checkpoint=lambda *args, **kwargs: None,
+    )
+    checkpoint = checkpointing.save_training_checkpoint(
+        tmp_path, 1, {"steps": 2, "ema": {"enable": True}}, model, None, {}, None, {},
+        execution=execution, ema=ema,
+    )
+    assert len(gathered) == 2
+    assert (tmp_path / "checkpoint-ema").resolve() == checkpoint / "ema_pretrained_model"
+    torch.testing.assert_close(model.weight, expected["pretrained_model"], rtol=0, atol=0)

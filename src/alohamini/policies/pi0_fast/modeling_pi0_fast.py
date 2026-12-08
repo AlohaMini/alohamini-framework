@@ -9,7 +9,7 @@ import math
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from alohamini.policies.chunk import ChunkPolicy
+from alohamini.policies.chunk import ChunkPolicy, any_rank_active
 from alohamini.policies.pi05.configuration_pi05 import get_config
 from alohamini.policies.pi05.gemma_pytorch import PaliGemmaWithExpertModel
 from alohamini.policies.pi05.knowledge_insulation import attention_masks, token_cross_entropy
@@ -115,13 +115,14 @@ class PI0FastPolicy(ChunkPolicy):
         hidden = hidden[torch.arange(batch_size, device=valid.device), last]
         generated = [[] for _ in range(batch_size)]
         active = torch.ones(batch_size, dtype=torch.bool, device=valid.device)
+        sharded = self.has_sharded_peers
         for index in range(self.config.max_decoding_steps):
             token = self.network.paligemma.lm_head(hidden).argmax(-1)
             for i in range(batch_size):
                 if active[i]:
                     generated[i].append(token[i].item())
             active &= token.ne(eos_id)
-            if not active.any():
+            if not any_rank_active(active, sharded=sharded):
                 return generated
             valid = torch.cat((valid, active[:, None]), dim=1)
             hidden, cache = self._transform(

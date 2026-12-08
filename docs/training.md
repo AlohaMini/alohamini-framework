@@ -340,7 +340,8 @@ Local numeric data and diagnostic records use a disk cache, with a default 64 Mi
 
 `--dataset.streaming=true` enables mixed sampling from a bounded episode pool for long episodes; `--dataset.streaming_episode_pool_size=8` sets pool size. This changes sample mixing order; validation remains sequential. Resumed training preserves the original sampling mode and pool size.
 
-`--eval_steps` sets the validation interval; `--eval_batch_size` sets its batch size;
+`--eval_steps` sets the validation interval. `--eval_batch_size` sets the batch size per process.
+DDP and FSDP2 split held-out samples across ranks for validation and final offline evaluation.
 `--eval_num_workers` and `--eval_prefetch_factor` configure validation loading independently.
 Unspecified values inherit training settings; zero workers disables multiprocessing prefetch.
 ACT/AM-ACT validation action loss excludes KL and cannot be directly compared with total training loss.
@@ -426,7 +427,7 @@ Effective batch size is generally `batch_size × process count × accumulation s
 Multiprocess final batches repeat samples for padding by default; `--drop_last=true` drops them instead.
 `num_workers`, `prefetch_factor`, and video caches apply per process. Account for combined CPU memory and decoding load across GPUs.
 DataLoader uses `spawn` by default; switch with `--dataloader_multiprocessing_context=forkserver`.
-`--stats` reuses statistics across runs. Startup synchronization waits up to 3600 seconds by default; adjust with `--dataset_preparation_timeout_s`.
+`--stats` reuses statistics across runs. Other ranks wait up to 3600 seconds by default for dataset preparation and checkpoint publication on the main rank. Set `--dataset_preparation_timeout_s` to adjust this timeout.
 For multiple nodes, use `torchrun ... -m alohamini.learning.train --config train.json`. Nodes must share the output directory and use identical data and asset paths.
 
 Each process needs enough CPU memory to load the model; the main process also needs room for full inference weights when saving.
@@ -445,6 +446,7 @@ the default `inverse_power` uses `1-(1+(n-1)/inv_gamma)^(-power)`. Policies can 
 
 EMA tracks trainable parameters in FP32 and counts successful optimizer updates.
 Validation uses EMA weights by default; `--ema.use_for_eval=false` selects online weights.
+With DDP and a validation set, EMA evaluation keeps a full EMA copy of trainable parameters on each rank.
 Single-device, DDP, and FSDP2 are supported; evaluation/export needs temporary memory.
 
 ## 5. Saving and resuming

@@ -21,8 +21,17 @@ class LongWAMAlgorithm(ChunkAlgorithm):
     # Every control tick must reach the model's history, even while executing queued actions.
     queues_online_observations = True
     supports_remote_chunks = False
-    # Joint video/action layers call projections directly: block parents aren't invoked.
-    fsdp_classes = ("WanRMSNorm",)
+    # The joint attention path calls Wan submodules directly, bypassing
+    # WanTransformerBlock.forward and the self-attention module's forward.
+    fsdp_classes = (
+        "UMT5Block",
+        "WanResidualBlock",
+        "WanAttentionBlock",
+        "WanResample",
+        "WanTimeTextImageEmbedding",
+        "FeedForward",
+        "WanRMSNorm",
+    )
 
     def apply_preset(self, settings):
         cfg = deepcopy(settings)

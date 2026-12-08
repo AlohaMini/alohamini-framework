@@ -77,6 +77,8 @@ class LingBotAlgorithm(ChunkAlgorithm):
     # parents does not gather them. These leaf module forwards are actually invoked.
     fsdp_classes = (
         "Qwen3VLVisionBlock",
+        "Qwen3VLTextMLP",
+        "Qwen2MLP",
         "Qwen2FusedExperts",
         "Qwen2RMSNorm",
         "FixQwen2RMSNorm",

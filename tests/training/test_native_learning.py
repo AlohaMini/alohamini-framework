@@ -1102,7 +1102,9 @@ def test_processor_rejects_missing_or_invalid_selected_statistics(stats):
 
 
 @pytest.mark.parametrize("kind", ["act", "am_act"])
-def test_checkpoint_restores_processor_modes_and_execution_scaling(recording, tmp_path, kind):
+def test_checkpoint_restores_processor_modes_and_execution_scaling(
+    recording, tmp_path, kind, monkeypatch
+):
     data = samples(recording, episodes=[0])
     stats = data.statistics()
     options = model_options(
@@ -1126,6 +1128,11 @@ def test_checkpoint_restores_processor_modes_and_execution_scaling(recording, tm
         count += int(mask.sum())
     result = offline_evaluate(loaded, data)
     np.testing.assert_allclose(list(result["mae_by_action"].values()), total / count, rtol=1e-5)
+    # The trainer uses its live model/processor and the same exported action contract.
+    monkeypatch.setattr(loaded.algorithm, "load", lambda *args: pytest.fail("reloaded weights"))
+    live = NativePolicy(checkpoint, offline=True, _evaluation_components=(model, loaded.processor))
+    assert live.model is model and live.processor is loaded.processor
+    assert offline_evaluate(live, data) == result
 
 
 def test_am_act_discrete_centers_reject_incompatible_normalization():

@@ -113,6 +113,8 @@ def test_native_longwam_backward_checkpoint_and_no_future_inference(recording, t
 
 
 def test_longwam_global_sample_weight_and_layer_count(recording, tmp_path):
+    from alohamini.learning.sharding import sharding_units
+
     recipe, data, stats, model, processor, batch = assembled(recording, tmp_path)
     state = torch.get_rng_state()
     full = model(batch)[0]
@@ -120,5 +122,9 @@ def test_longwam_global_sample_weight_and_layer_count(recording, tmp_path):
     weighted = model({**batch, "_loss_weight": 0.25})[0]
     torch.testing.assert_close(weighted, full * 0.25, rtol=0, atol=0)
     assert len(model.dit.action.blocks) == len(model.dit.video.blocks) == 1
+    units = sharding_units(model, recipe.fsdp_classes)
+    assert model.text_encoder.encoder.block[0] in units
+    for block in (model.dit.action.blocks[0], model.dit.video.blocks[0]):
+        assert block.ffn in units and block not in units
     spec = recipe.inference_spec({}, cameras=["forward"])
     assert all(i <= 0 for k, v in spec["delta_indices"].items() if k != "action" for i in v)

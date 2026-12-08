@@ -22,7 +22,7 @@ class VQBeTAlgorithm(DiffusionAlgorithm):
     include_task = False
     queues_online_observations = True
     supports_remote_chunks = False
-    fsdp_classes = ("Block",)
+    fsdp_classes = ("Block", "BasicBlock", "Bottleneck")
     validate_statistics = staticmethod(validate_statistics)
 
     def apply_preset(self, settings):

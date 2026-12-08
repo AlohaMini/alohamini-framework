@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
 import torch
+from torch.distributed.tensor import DTensor
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,7 @@ def _tensors(model):
 class EMAManager:
     """FP32 parameter shadows with copied persistent buffers, including BatchNorm.
 
-    Construct after preparation on rank zero (DDP) or every rank (FSDP2).
+    Construct after preparation on every rank using EMA for evaluation or checkpointing.
     DTensor shadows retain the parameter's mesh/placement and store only its shard.
     Update once per *successful*
     optimizer step. Buffers are copied, not averaged; no BN recalibration is implied.
@@ -149,13 +150,25 @@ class EMAManager:
         for name, parameter in params.items():
             shadow = self.parameters[name]
             src = parameter.detach()
-            if not self.sharded and src.dtype == torch.float32 and src.device == shadow.device:
-                shadows, sources = by_device.setdefault(shadow.device, ([], []))
-                shadows.append(shadow)
-                sources.append(src)
-            else:
+            if src.dtype != torch.float32 or src.device != shadow.device:
                 # Release each low-precision parameter's FP32 conversion after its update.
                 shadow.lerp_(src.float(), weight)
+                continue
+            if isinstance(src, DTensor) or isinstance(shadow, DTensor):
+                if (
+                    not isinstance(src, DTensor)
+                    or not isinstance(shadow, DTensor)
+                    or src.device_mesh != shadow.device_mesh
+                    or src.placements != shadow.placements
+                ):
+                    shadow.lerp_(src, weight)
+                    continue
+                # Each FP32 shadow has the same shard as its parameter. Pointwise
+                # lerp on local storage needs no redistribution or temporary gather.
+                src, shadow = src.to_local(), shadow.to_local()
+            shadows, sources = by_device.setdefault(shadow.device, ([], []))
+            shadows.append(shadow)
+            sources.append(src)
         for shadows, sources in by_device.values():
             if len(shadows) > 1:
                 torch._foreach_lerp_(shadows, sources, weight)

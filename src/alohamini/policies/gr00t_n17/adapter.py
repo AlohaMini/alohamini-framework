@@ -36,8 +36,8 @@ class GR00TN17Algorithm(ChunkAlgorithm):
     supports_field_transforms = True
     fsdp_classes = (
         "Qwen3VLTextDecoderLayer",
-        "Qwen3VLVisionModel",
         "Qwen3VLVisionBlock",
+        "Qwen3VLVisionPatchMerger",
         "BasicTransformerBlock",
         "CategorySpecificLinear",
         "Embedding",

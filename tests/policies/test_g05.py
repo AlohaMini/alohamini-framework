@@ -259,6 +259,32 @@ def test_language_counter_and_insulated_text_gradient(streaming_recording, tmp_p
     assert model.backend.model.vlm.input_proj.weight.grad.abs().sum() > 0
 
 
+def test_finished_rank_preserves_cot_cache_for_flow(streaming_recording, tmp_path, monkeypatch):
+    from alohamini.policies.g05 import core
+    from alohamini.policies.g05.tokenizer_g05 import G05_RUNTIME_PREDICT_COT
+
+    recipe, _, data, stats, model = assembled(streaming_recording, tmp_path / "assets")
+    batch = recipe.processor(model, stats, "cpu")(collate_samples([data[0]]))
+    batch[G05_RUNTIME_PREDICT_COT] = True
+    eos_id = model.backend.processor.eos_token_id
+
+    def eos(logits, *args):
+        return logits.new_full((len(logits),), eos_id, dtype=torch.long)
+
+    monkeypatch.setattr(model.backend, "_sample_next_token", eos)
+    torch.manual_seed(7)
+    expected = model.predict_action_chunk(batch)
+
+    # A peer decodes two more tokens. Locally the next head must see the same
+    # KV, rotary positions and recurrent state as it did right after EOS.
+    pending = iter([True, True, False])
+    monkeypatch.setattr(type(model), "has_sharded_peers", property(lambda self: True))
+    monkeypatch.setattr(core, "any_rank_active", lambda mask, *, sharded: next(pending))
+    torch.manual_seed(7)
+    torch.testing.assert_close(model.predict_action_chunk(batch), expected, rtol=0, atol=0)
+    assert next(pending, None) is None
+
+
 def test_native_trainer_and_resume(streaming_recording, tmp_path, monkeypatch, fresh_execution):
     import json
 

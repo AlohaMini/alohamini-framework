@@ -11,7 +11,23 @@ from alohamini.learning.processor import Processor, limits_statistics, validate_
 from alohamini.learning.resources import ResourceAlgorithm
 
 
+def any_rank_active(mask, *, sharded):
+    """Agree on a data-dependent branch before entering sharded modules."""
+    active = mask.any()
+    if sharded:
+        torch.distributed.all_reduce(active, op=torch.distributed.ReduceOp.MAX)
+    return bool(active)
+
+
 class ChunkPolicy(nn.Module):
+    @property
+    def has_sharded_peers(self):
+        if not torch.distributed.is_initialized():
+            return False
+        from torch.distributed.fsdp import FSDPModule
+
+        return isinstance(self, FSDPModule) and torch.distributed.get_world_size() > 1
+
     def reset(self):
         self._actions = deque()
 

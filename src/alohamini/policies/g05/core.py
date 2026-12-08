@@ -43,6 +43,7 @@ from transformers.vision_utils import (
     get_vision_position_ids,
 )
 
+from alohamini.policies.chunk import any_rank_active
 from alohamini.policies.flow_matching import (
     FlowConvention,
     make_flow_matching_inputs,
@@ -874,6 +875,24 @@ class G05NativeBackend(nn.Module):
         batch_frames, channels, height, width = images.shape
         grid_h, grid_w = height // patch_size, width // patch_size
         temporal = images.unsqueeze(2).expand(-1, -1, temporal_patch_size, -1, -1)
+        if images.device.type == "npu":
+            # Ascend's strided copy accepts at most eight axes. Keep time and
+            # channels together until spatial patches are in checkpoint order.
+            patches = temporal.reshape(
+                batch_frames,
+                temporal_patch_size * channels,
+                grid_h // merge_size,
+                merge_size,
+                patch_size,
+                grid_w // merge_size,
+                merge_size,
+                patch_size,
+            ).permute(0, 2, 5, 3, 6, 1, 4, 7)
+            return (
+                patches.reshape(-1, temporal_patch_size, channels, patch_size, patch_size)
+                .transpose(1, 2)
+                .reshape(batch_frames * grid_h * grid_w, -1)
+            )
         return (
             temporal.reshape(
                 batch_frames,
@@ -1352,6 +1371,7 @@ class G05NativeBackend(nn.Module):
         initial_history_mask: Tensor | None = None,
         forced_first_tokens: Tensor | None = None,
         suppressed_tokens: tuple[int, int] | None = None,
+        sharded: bool = False,
     ) -> tuple[G05TextGeneration, Any, Tensor, Tensor, Tensor]:
         """Generate the chain-of-thought text tokens.
 
@@ -1371,6 +1391,7 @@ class G05NativeBackend(nn.Module):
         if track_history_mask and history is not None and history_mask is None:
             history_mask = torch.ones_like(history, dtype=torch.bool)
 
+        locally_finished = False
         for step in range(max_new_tokens):
             logits = self.model.vlm.logits(last_hidden)
             if suppressed_tokens is not None:
@@ -1378,21 +1399,37 @@ class G05NativeBackend(nn.Module):
                 logits[..., suppressed_tokens[0] : suppressed_tokens[1]] = torch.finfo(
                     logits.dtype
                 ).min
-            next_token = self._sample_next_token(logits, history, history_mask)
+            next_token = (
+                torch.full_like(stop_tokens, self.processor.pad_token_id)
+                if locally_finished
+                else self._sample_next_token(logits, history, history_mask)
+            )
             if step == 0 and forced_first_tokens is not None:
                 next_token = torch.where(forced_first_tokens.ge(0), forced_first_tokens, next_token)
             next_token = next_token.masked_fill(finished, self.processor.pad_token_id)
-            generated.append(next_token)
+            if not locally_finished:
+                generated.append(next_token)
 
             is_stop = torch.zeros_like(finished)
             for token_id in stop_ids:
                 is_stop |= next_token.eq(token_id)
             stop_tokens = torch.where(is_stop & (~finished), next_token, stop_tokens)
             finished |= is_stop
-            if bool(finished.all()):
-                break
-
             active = ~finished
+            if not any_rank_active(active, sharded=sharded):
+                break
+            locally_finished = sharded and not bool(active.any())
+            if locally_finished:
+                # Participate in the same decoder calls, keeping the exact KV cache,
+                # RoPE positions and sampling history consumed by the next action head.
+                self._decode_token(
+                    next_token, token_types=token_types, positions=positions, cache=cache,
+                    active_mask=active,
+                )
+                for layer in cache.layers:
+                    if not isinstance(layer, LinearAttentionCacheLayerMixin):
+                        layer.crop(-1)
+                continue
             history_token = next_token
             if track_history_mask:
                 history_token = history_token.masked_fill(~active, self.processor.pad_token_id)
@@ -1614,7 +1651,7 @@ class G05NativeBackend(nn.Module):
         loss = (weights * (predicted - target_velocity).square()).sum() / weights.sum().clamp_min(1)
         return loss * float(fm["fm_weight"])
 
-    def predict_action(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+    def predict_action(self, batch: Mapping[str, Any], *, sharded: bool = False) -> dict[str, Any]:
         """Predict one action chunk, optionally with chain of thought."""
         samples = list(batch["samples"])
         pixel_values = batch["pixel_values"]
@@ -1641,6 +1678,7 @@ class G05NativeBackend(nn.Module):
                 positions=positions,
                 cache=cache,
                 max_new_tokens=int(self.model_config["ar"].get("max_new_tokens", 300)),
+                sharded=sharded,
                 stop_token_ids=(self.processor.eov_token_id, self.processor.eos_token_id),
                 # Action codes only follow <EOV>; sampled inside the CoT they end up as the
                 # text of a subtask (seen on SO-101 autosteer).
@@ -1693,6 +1731,7 @@ class G05NativeBackend(nn.Module):
                     positions=positions,
                     cache=cache,
                     max_new_tokens=self.action_tokenizer.action_token_length + 32,
+                    sharded=sharded,
                     stop_token_ids=self.processor.eos_token_id,
                     initial_history=cot_generation.history if cot_generation is not None else None,
                     initial_history_mask=(

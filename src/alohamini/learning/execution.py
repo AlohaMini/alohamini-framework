@@ -210,11 +210,31 @@ class Execution:
         else:
             self.accelerator.wait_for_everyone()
 
+    @torch.no_grad()
+    def synchronize_evaluation_buffers(self, model):
+        """Use the checkpoint writer's buffers for evaluation on every replica."""
+        if self.world_size < 2:
+            return
+        if self.sharded:
+            from alohamini.learning.sharding import sync_batch_norm_buffers
+
+            sync_batch_norm_buffers(model)
+            return
+        # Evaluation calls the policy directly (including non-forward methods),
+        # so DDP's normal pre-forward broadcast does not run.
+        ignored = getattr(model, "_ddp_params_and_buffers_to_ignore", ())
+        for name, buffer in model.named_buffers():
+            if name not in ignored and buffer.numel():
+                value = buffer.contiguous()
+                dist.broadcast(value, src=0)
+                if value is not buffer:
+                    buffer.copy_(value)
+
     def gather(self, value):
         return gather_object([value])
 
     def main_process_call(self, function, *, label, timeout_s=3600):
-        """Run startup work once; share its CPU result or failure with every rank.
+        """Run writer-only work once; share its CPU result or failure with every rank.
 
         Use a separate Gloo group: dataset scans can exceed the training group's
         five-minute timeout, and inspection reports/statistics need no GPU memory.

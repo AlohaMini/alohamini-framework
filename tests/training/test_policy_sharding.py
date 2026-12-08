@@ -15,6 +15,41 @@ import torch
 from alohamini.learning.sharding import sharding_units
 
 
+def _batch_norm_worker(rank, rendezvous):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from alohamini.learning.ema import EMAManager
+    from alohamini.learning.sharding import sync_batch_norm_buffers
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        model = torch.nn.Sequential(
+            torch.nn.BatchNorm1d(2), torch.nn.BatchNorm1d(2, track_running_stats=False)
+        )
+        model.register_buffer("other", torch.tensor(rank))
+        fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+        model[0].running_mean.fill_(rank + 3)
+        model[0].running_var.fill_(rank + 4)
+        model[0].num_batches_tracked.fill_(rank + 5)
+        ema = EMAManager(model, {"enable": True})
+        model[0].running_mean.fill_(rank + 8)
+        sync_batch_norm_buffers(model, ema=ema)
+        torch.testing.assert_close(model[0].running_mean, torch.full((2,), 8.0))
+        torch.testing.assert_close(ema.buffers["0.running_mean"], torch.full((2,), 3.0))
+        torch.testing.assert_close(model[0].running_var, torch.full((2,), 4.0))
+        assert model[0].num_batches_tracked.item() == 5 and model.other.item() == rank
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_eval_uses_exported_batch_norm_buffers(tmp_path):
+    torch.multiprocessing.spawn(
+        _batch_norm_worker, args=((tmp_path / "store").as_uri(),), nprocs=2
+    )
+
+
 def test_sharding_units_preserve_functional_attention_and_shared_weights():
     class Network(torch.nn.Module):
         def __init__(self):

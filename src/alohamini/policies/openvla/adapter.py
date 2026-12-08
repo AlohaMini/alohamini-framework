@@ -14,7 +14,7 @@ from .preset import apply_preset
 class OpenVLAAlgorithm(ChunkAlgorithm):
     config_class = OpenVLAConfig
     visual_backbone_modules = ("vision_backbone",)
-    fsdp_classes = ("Block", "LlamaDecoderLayer")
+    fsdp_classes = ("Block", "LlamaDecoderLayer", "Embedding")
     asset_fields = tokenizer_fields = ("assets_path",)
     supports_field_transforms = True
     loss_terms = ("action_ce",)

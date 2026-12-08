@@ -2,16 +2,16 @@ import logging
 
 import pytest
 import torch
-from tests.training.test_native_learning import model_options
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.loading import loader_options, make_loader
 from alohamini.learning.metrics import MetricAccumulator
 from alohamini.learning.policy import make_policy, make_processor
-from alohamini.learning.validation import evaluate_loss, loss_denominators
+from alohamini.learning.validation import EvaluationBatchSampler, evaluate_loss, loss_denominators
 from alohamini.policies.act.adapter import loss_counts
 from alohamini.policies.registry import algorithm
+from tests.training.test_native_learning import model_options
+from tests.training.test_native_learning import recording as recording
 
 
 class Targets:
@@ -42,9 +42,19 @@ def test_weighted_loss_invariant_to_batch_partition_and_worker_reuse(caplog):
         return reconstruction * batch["_reconstruction_weight"] + kl * batch["_kl_weight"], {}
 
     caplog.set_level(logging.INFO, logger="alohamini.learning.validation")
+    reductions = []
+
+    def reduce_loss(value, *, reduction):
+        reductions.append(reduction)
+        return value
+
     for batch_size, workers in ((1, 0), (2, 0), (3, 2)):
         loader = make_loader(samples, batch_size=batch_size, num_workers=workers, prefetch_factor=2)
-        first = evaluate_loss(forward, lambda b: b, loader, loss_counts, totals, device="cpu")
+        reductions.clear()
+        first = evaluate_loss(
+            forward, lambda b: b, loader, loss_counts, totals, device="cpu", reduce=reduce_loss
+        )
+        assert reductions == ["sum"]
         iterator = loader._iterator
         second = evaluate_loss(forward, lambda b: b, loader, loss_counts, totals, device="cpu")
         assert first == pytest.approx(10 / 6 + 14 / 3)
@@ -52,7 +62,18 @@ def test_weighted_loss_invariant_to_batch_partition_and_worker_reuse(caplog):
         if workers:
             assert loader._iterator is iterator
     assert "valid_action_steps:6" in caplog.text
-    assert "data_s:" in caplog.text and "compute_s:" in caplog.text
+    assert "loader_wait_s:" in caplog.text and "host_step_s:" in caplog.text
+
+
+def test_nonfinite_loss_on_padding_only_rank_still_fails():
+    samples = Targets()
+    sampler = EvaluationBatchSampler(len(samples), 2, rank=2, world_size=3)
+    loader = make_loader(samples, batch_sampler=sampler)
+    with pytest.raises(RuntimeError, match="Non-finite validation loss"):
+        evaluate_loss(
+            lambda batch: (torch.tensor(float("inf")), {}),
+            dict, loader, loss_counts, loss_denominators(samples, loss_counts), device="cpu",
+        )
 
 
 def test_loader_inherits_and_overrides_settings():

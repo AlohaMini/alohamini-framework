@@ -437,7 +437,7 @@ def test_streaming_checkpoint_resume_is_exact(recording, tmp_path, monkeypatch, 
     )
 
 
-@pytest.mark.parametrize("processes,use_for_eval", [(1, True), (2, False)])
+@pytest.mark.parametrize("processes,use_for_eval", [(1, True), (2, False), (2, True)])
 def test_trainer_ema_checkpoint_resume(recording, tmp_path, monkeypatch, processes, use_for_eval):
     test_periodic_checkpoint_resume_exact_and_no_data_mutation(
         recording,

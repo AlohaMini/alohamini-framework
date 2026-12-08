@@ -161,6 +161,7 @@ def offline_evaluate(
     persistent_workers=True,
     log_freq=50,
     loader=None,
+    reduce=None,
 ):
     """Physical-unit MAE per dimension, excluding padding; no robot connection.
 
@@ -189,12 +190,16 @@ def offline_evaluate(
         or (samples.selection.units if samples.selection else []) != policy.manifest["state_units"]
     ):
         raise ValueError("Offline dataset does not match checkpoint observation/action contract")
+    from torch.distributed.fsdp import FSDPModule
+
+    # Sharded collectives require version counters for gathered parameters.
+    grad_context = torch.no_grad if isinstance(policy.model, FSDPModule) else torch.inference_mode
     policy.reset()
 
     def predict(batch):
         # Offline chunks are independent observations, not a shared task phase.
         policy.reset()
-        with torch.inference_mode(), policy.inference_context():
+        with grad_context(), policy.inference_context():
             prepared = policy.processor(policy.fixed_input(batch))
             return policy.predict_prepared_actions(prepared).cpu()
 
@@ -217,6 +222,7 @@ def offline_evaluate(
         loader=loader,
         device=device,
         log_freq=log_freq,
+        reduce=reduce,
     )
 
 
@@ -357,9 +363,15 @@ def train(settings):
         with training_logging(execution.main, training=True), tf32_context(settings["tf32"]):
             logger.info("%s", pformat(settings))
             logger.info("Logs will be saved locally.")
-            return _train(settings, execution, prepared=prepared)
-    finally:
-        execution.close()
+            checkpoint = _train(settings, execution, prepared=prepared)
+    except BaseException:
+        # In a multi-worker launch, let torchrun see the original worker failure
+        # immediately. Orderly NCCL shutdown assumes all ranks have finished.
+        if execution.world_size == 1:
+            execution.close()
+        raise
+    execution.close()
+    return checkpoint
 
 
 def _train(settings, execution, *, prepared=None):
@@ -453,12 +465,10 @@ def _train(settings, execution, *, prepared=None):
     samples = prepare_fields(samples, cfg, components, options=options)
     if validation is not None:
         validation = prepare_fields(validation, cfg, components, options=options)
-    if cfg.get("drop_last", False) and len(samples) < batch_size:
-        raise ValueError("drop_last would discard every sample; reduce batch_size")
+    batch_count = batches_per_epoch(
+        len(samples), batch_size, execution.world_size, cfg.get("drop_last", False)
+    )
     if epochs is not None:
-        batch_count = batches_per_epoch(
-            len(samples), batch_size, execution.world_size, cfg.get("drop_last", False)
-        )
         steps = epochs * ((batch_count + accumulation - 1) // accumulation)
         cfg["steps"] = steps
         logger.info(
@@ -760,7 +770,7 @@ def _train(settings, execution, *, prepared=None):
             generator=loader_generator,
         )
         eval_loader = eval_totals = ref_loader = ref_totals = None
-        if validation is not None and (execution.main or execution.sharded):
+        if validation is not None:
             logger.debug(
                 "Creating reusable evaluation loader: batch_size=%d settings=%s",
                 eval_batch_size,
@@ -772,27 +782,33 @@ def _train(settings, execution, *, prepared=None):
                 batch_sampler=EvaluationBatchSampler(
                     len(validation),
                     eval_batch_size,
-                    rank=execution.rank if execution.sharded else 0,
-                    world_size=execution.world_size if execution.sharded else 1,
+                    rank=execution.rank,
+                    world_size=execution.world_size,
                 ),
                 **loader_options(cfg, evaluation=True),
                 generator=torch.Generator().manual_seed(seed),
             )
             if eval_steps:
-                eval_totals = loss_denominators(validation, loss_counts)
+                eval_totals = execution.main_process_call(
+                    lambda: loss_denominators(validation, loss_counts),
+                    label="Validation denominators",
+                )
                 logger.debug("Validation loss reduction: algorithm denominators %s", eval_totals)
             if ref_count:
                 reference = FixedTrainSubset(samples, ref_count)
-                ref_totals = loss_denominators(reference, loss_counts)
+                ref_totals = execution.main_process_call(
+                    lambda: loss_denominators(reference, loss_counts),
+                    label="Reference denominators",
+                )
                 ref_loader = make_loader(
                     reference,
                     device=device,
-                    num_workers=0,
+                    **loader_options(cfg, evaluation=True),
                     batch_sampler=EvaluationBatchSampler(
                         len(reference),
                         eval_batch_size,
-                        rank=execution.rank if execution.sharded else 0,
-                        world_size=execution.world_size if execution.sharded else 1,
+                        rank=execution.rank,
+                        world_size=execution.world_size,
                     ),
                     generator=torch.Generator().manual_seed(seed),
                 )
@@ -801,11 +817,11 @@ def _train(settings, execution, *, prepared=None):
                 model, optimizer, gradient_accumulation_steps=accumulation
             )
         module_probe = ModuleUpdates(model, modules) if modules else None
-        ema = (
-            EMAManager(model, ema_config)
-            if ema_config.enable and (execution.main or execution.sharded)
-            else None
+        needs_ema = execution.main or execution.sharded or (
+            validation is not None and ema_config.use_for_eval
         )
+        ema = EMAManager(model, ema_config) if ema_config.enable and needs_ema else None
+        eval_reduce = execution.accelerator.reduce if execution.world_size > 1 else None
         if ema is not None:
             if resume_state and not execution.sharded:
                 ema.load_state_dict(resume_state["ema"])
@@ -1076,12 +1092,7 @@ def _train(settings, execution, *, prepared=None):
                     )
                 if log_freq > 0 and step % log_freq == 0:
                     progress.log(step)
-                if (
-                    (execution.main or execution.sharded)
-                    and validation
-                    and eval_steps
-                    and step % eval_steps == 0
-                ):
+                if validation and eval_steps and step % eval_steps == 0:
                     # Evaluation must not perturb dropout/CVAE RNG for subsequent updates.
                     rng = rng_state()
                     try:
@@ -1091,11 +1102,10 @@ def _train(settings, execution, *, prepared=None):
                                 "%d ranks, batch_size=%d",
                                 len(validation),
                                 len(eval_loader),
-                                execution.world_size if execution.sharded else 1,
+                                execution.world_size,
                                 eval_batch_size,
                             )
                         model.eval()
-                        eval_reduce = execution.accelerator.reduce if execution.sharded else None
                         eval_metrics = MetricAccumulator(metric_specs, device=device, phase="eval")
                         use_ema = ema is not None and ema_config.use_for_eval
                         with (
@@ -1103,6 +1113,7 @@ def _train(settings, execution, *, prepared=None):
                             torch.no_grad(),
                             execution.autocast(),
                         ):
+                            execution.synchronize_evaluation_buffers(model)
                             eval_loss = evaluate_loss(
                                 model,
                                 processor,
@@ -1178,40 +1189,38 @@ def _train(settings, execution, *, prepared=None):
                             loader_next_rng=loader_generator.get_state(),
                         )
                     )
-                    if execution.main or execution.sharded:
-                        saved = save_training_checkpoint(
-                            output,
-                            step,
-                            cfg,
-                            model,
-                            optimizer,
-                            stats,
-                            samples,
-                            {**training, "steps": step},
-                            scheduler=scheduler,
-                            execution=execution,
-                            ema=ema,
-                            execution_state=dict(
-                                ranks=ranks,
-                                consumed_batches=consumed,
-                                scaler=execution.scaler.state_dict() if execution.scaler else {},
-                            ),
-                        )
-                        if execution.main:
-                            logger.debug("Saved checkpoint: %s", saved)
-                            if stream:
-                                stream.flush()
-                            if events_stream:
-                                events_stream.write(
-                                    {
-                                        "type": "checkpoint",
-                                        "step": step,
-                                        "elapsed_s": time.perf_counter() - loop_started,
-                                        "event_time_s": time.time(),
-                                    }
-                                )
-                                events_stream.flush()
-                    execution.barrier()
+                    saved = save_training_checkpoint(
+                        output,
+                        step,
+                        cfg,
+                        model,
+                        optimizer,
+                        stats,
+                        samples,
+                        {**training, "steps": step},
+                        scheduler=scheduler,
+                        execution=execution,
+                        ema=ema,
+                        execution_state=dict(
+                            ranks=ranks,
+                            consumed_batches=consumed,
+                            scaler=execution.scaler.state_dict() if execution.scaler else {},
+                        ),
+                    )
+                    if execution.main:
+                        logger.debug("Saved checkpoint: %s", saved)
+                        if stream:
+                            stream.flush()
+                        if events_stream:
+                            events_stream.write(
+                                {
+                                    "type": "checkpoint",
+                                    "step": step,
+                                    "elapsed_s": time.perf_counter() - loop_started,
+                                    "event_time_s": time.time(),
+                                }
+                            )
+                            events_stream.flush()
             if events_stream:
                 events_stream.write(
                     {
@@ -1232,71 +1241,71 @@ def _train(settings, execution, *, prepared=None):
         )
         if validation:
             logger.debug("Running final offline evaluation")
-        if (
-            validation
-            and action_evaluation
-            and (execution.sharded or (execution.main and samples.info.get("training_only")))
-        ):
-            from alohamini.learning.processor import scale_action
-
-            # FSDP ranks traverse disjoint samples with equal forward counts. Original
-            # LeRobot data uses this tensor-only path without a Host policy binding.
+        if validation and action_evaluation:
             model.eval()
-            model.reset()
-
-            def predict(batch):
-                model.reset()
-                with torch.no_grad(), execution.autocast():
-                    prepared = processor(batch)
-                    decode = getattr(components, "predict_action_samples", None)
-                    actions = (
-                        decode(model, processor, prepared, fps=validation.info["fps"])
-                        if decode is not None
-                        else processor.action(
-                            model.predict_action_chunk(prepared),
-                            context=prepared.get("_action_context"),
-                        )
-                    )
-                    return scale_action(
-                        actions,
-                        getattr(model.config, "inference_action_scale_dims", ()),
-                        getattr(model.config, "inference_action_scale", 1.0),
-                    ).cpu()
-
             with (
                 ema.average_parameters(model)
                 if ema is not None and ema_config.use_for_eval
                 else nullcontext()
             ):
-                metrics = _offline_evaluate_chunks(
-                    validation,
-                    predict,
-                    validation.info["features"]["action"]["names"],
-                    batch_size=batch_size,
-                    loader=eval_loader,
-                    device=device,
-                    log_freq=eval_log_freq,
-                    reduce=execution.accelerator.reduce if execution.sharded else None,
-                )
+                execution.synchronize_evaluation_buffers(model)
+                if samples.info.get("training_only"):
+                    # Unannotated datasets can have policy-specific features without
+                    # a deployment contract. Evaluate these through the tensor API.
+                    from alohamini.learning.processor import scale_action
+
+                    def predict(batch):
+                        model.reset()
+                        with torch.no_grad(), execution.autocast():
+                            prepared = processor(batch)
+                            decode = getattr(components, "predict_action_samples", None)
+                            actions = (
+                                decode(model, processor, prepared, fps=validation.info["fps"])
+                                if decode is not None
+                                else processor.action(
+                                    model.predict_action_chunk(prepared),
+                                    context=prepared.get("_action_context"),
+                                )
+                            )
+                            return scale_action(
+                                actions,
+                                getattr(model.config, "inference_action_scale_dims", ()),
+                                getattr(model.config, "inference_action_scale", 1.0),
+                            ).cpu()
+
+                    metrics = _offline_evaluate_chunks(
+                        validation,
+                        predict,
+                        validation.info["features"]["action"]["names"],
+                        batch_size=eval_batch_size,
+                        loader=eval_loader,
+                        device=device,
+                        log_freq=eval_log_freq,
+                        reduce=eval_reduce,
+                    )
+                else:
+                    # Apply the published contract, including fixed coordinates, to
+                    # the same live online/EMA parameters used on the writer rank.
+                    policy = NativePolicy(
+                        eval_checkpoint,
+                        device=device,
+                        offline=True,
+                        _evaluation_components=(model, processor),
+                    )
+                    metrics = offline_evaluate(
+                        policy,
+                        validation,
+                        batch_size=eval_batch_size,
+                        loader=eval_loader,
+                        log_freq=eval_log_freq,
+                        reduce=eval_reduce,
+                    )
             if execution.main:
                 metrics["weights"] = "ema" if eval_checkpoint != checkpoint else "online"
                 (output / "offline-evaluation.json").write_text(
                     json.dumps(metrics, indent=2) + "\n"
                 )
                 logger.debug("Final offline evaluation: %s", json.dumps(metrics))
-        elif execution.main and validation and action_evaluation:
-            del wrapped, model, optimizer
-            policy = NativePolicy(eval_checkpoint, device=device)
-            metrics = offline_evaluate(
-                policy,
-                validation,
-                batch_size=eval_batch_size,
-                loader=eval_loader,
-                log_freq=eval_log_freq,
-            )
-            metrics["weights"] = "ema" if eval_checkpoint != checkpoint else "online"
-            (output / "offline-evaluation.json").write_text(json.dumps(metrics, indent=2) + "\n")
-            logger.debug("Final offline evaluation: %s", json.dumps(metrics))
         elif execution.main:
             logger.debug("No held-out evaluation or generalization claim.")
         if execution.main:

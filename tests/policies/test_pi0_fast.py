@@ -176,3 +176,23 @@ def test_cached_generation_matches_full_teacher_forcing(tmp_path, monkeypatch):
             extended.long().cumsum(-1) - 1,
         )
     torch.testing.assert_close(step[:, -1], full[:, -1], rtol=1e-4, atol=1e-5)
+
+    from alohamini.policies.pi0_fast import modeling_pi0_fast
+
+    # A peer needs two more decoding steps after both local rows produce EOS.
+    pending = iter([True, True, False])
+    monkeypatch.setattr(type(model), "has_sharded_peers", property(lambda self: True))
+    monkeypatch.setattr(
+        modeling_pi0_fast, "any_rank_active", lambda mask, *, sharded: next(pending)
+    )
+    calls = []
+
+    def eos(module, args, logits):
+        calls.append(True)
+        logits.zero_()
+        logits[:, 2] = 1
+        return logits
+
+    model.network.paligemma.lm_head.register_forward_hook(eos)
+    assert model.generate_tokens(batch, eos_id=2) == [[2], [2]]
+    assert len(calls) == 3

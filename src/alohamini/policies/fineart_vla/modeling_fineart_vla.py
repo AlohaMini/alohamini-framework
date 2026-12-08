@@ -14,7 +14,7 @@ import math
 import torch
 from torch.nn import functional as F
 
-from alohamini.policies.chunk import ChunkPolicy
+from alohamini.policies.chunk import ChunkPolicy, any_rank_active
 from alohamini.policies.pi05.configuration_pi05 import PI05Config
 from alohamini.policies.pi05.modeling_pi05 import PI0Pytorch, make_att_2d_masks
 
@@ -47,7 +47,7 @@ def action_attention(prefix_valid, prefix_marks, non_fast_length, horizon, repea
 
 
 class FineARTNetwork(PI0Pytorch):
-    def objective_outputs(self, batch, cfg, *, noise=None, time=None):
+    def objective_outputs(self, batch, cfg, *, noise=None, time=None, sharded=False):
         obs = batch["observation"]
         images, masks, tokens, valid, state = self._preprocess_observation(obs, train=False)
         prefix, prefix_valid, prefix_marks = self.embed_prefix(images, masks, tokens, valid)
@@ -60,7 +60,7 @@ class FineARTNetwork(PI0Pytorch):
             prefix = torch.cat((prefix, codes * math.sqrt(codes.shape[-1])), dim=1)
             prefix_valid = torch.cat((prefix_valid, batch["fast_mask"]), dim=1)
             prefix_marks = torch.cat((prefix_marks, torch.ones_like(batch["fast_mask"])), dim=1)
-        if cfg.flow_loss_weight > 0 and bool(batch["predict_actions"].any()):
+        if cfg.flow_loss_weight > 0 and any_rank_active(batch["predict_actions"], sharded=sharded):
             actions = batch["action"]
             b, h, d = actions.shape
             k = cfg.flow_num_repeats
@@ -92,7 +92,7 @@ class FineARTNetwork(PI0Pytorch):
             physical = cfg.action_feature.shape[0]
             flow = (predicted - target).square()[..., :physical].mean((1, 2, 3))
         else:
-            # Text-only batches do not run the action expert or draw flow noise.
+            # No rank has a flow target. Leave the expert and its gradients untouched.
             (hidden, _), _ = self.paligemma_with_expert(
                 inputs_embeds=[prefix, None],
                 attention_mask=self._prepare_attention_masks_4d(
@@ -158,7 +158,9 @@ class FineARTVLAPolicy(ChunkPolicy):
         self.reset()
 
     def forward(self, batch):
-        flow_values, text, fast_values = self.network.objective_outputs(batch, self.config)
+        flow_values, text, fast_values = self.network.objective_outputs(
+            batch, self.config, sharded=self.has_sharded_peers
+        )
         active = batch["predict_actions"].to(flow_values.dtype)
         flow = (flow_values * active).sum() / active.sum().clamp_min(1)
         fast = (fast_values * active).sum() / active.sum().clamp_min(1)
