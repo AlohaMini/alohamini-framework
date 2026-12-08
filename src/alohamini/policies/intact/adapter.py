@@ -26,7 +26,15 @@ class IntactAlgorithm(LeWMAlgorithm):
     loss_terms = ("prediction_loss", "sigreg_loss", "local_nll", "goal_nll")
     loss_counts = staticmethod(ChunkAlgorithm.loss_counts)
 
-    metric_specs = ChunkAlgorithm.metric_specs
+    def metric_specs(self, config):
+        from alohamini.learning.metrics import MetricSpec, loss_count
+
+        specs = ChunkAlgorithm.metric_specs(self, config)
+        if getattr(config, "sadl_weight", 0):
+            specs.append(
+                MetricSpec("sadl_loss", "sadl_loss", "samples", loss_count("_loss_weight"))
+            )
+        return specs
 
     @staticmethod
     def apply_preset(settings):

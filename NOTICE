@@ -594,3 +594,7 @@ the exact source revision.
 src/alohamini/policies/intact includes MIT-licensed INTACT-JEPA modules from
 https://github.com/zju3dv/INTACT-JEPA. The bundled notices cover INTACT and
 the underlying LeWM modules.
+
+src/alohamini/policies/sadl adapts the MIT-licensed reference-excitation loss
+from https://github.com/zju3dv/SADL. The implementation uses the platform's
+JEPA features, SIGReg endpoint and distributed batch.

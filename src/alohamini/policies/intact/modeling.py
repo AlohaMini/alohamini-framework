@@ -7,6 +7,7 @@ from transformers import ViTConfig, ViTModel
 
 from alohamini.policies.chunk import ChunkPolicy
 from alohamini.policies.lewm.modeling_lewm import GlobalSIGReg, LeWMPolicy
+from alohamini.policies.sadl.regularizer import SharedBatchNorm1d, supply_loss
 
 from ._vendor.jepa import JEPA
 from ._vendor.module import MLP, ARPredictor, Embedder, IntentActionActor
@@ -39,6 +40,7 @@ class IntactPolicy(ChunkPolicy):
             encoder.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
+        norm = SharedBatchNorm1d if c.sadl_weight else nn.BatchNorm1d
         self.world = JEPA(
             encoder,
             ARPredictor(
@@ -53,8 +55,8 @@ class IntactPolicy(ChunkPolicy):
                 dropout=c.dropout,
             ),
             Embedder(input_dim=width, emb_dim=dim),
-            MLP(dim, c.projector_hidden_dim, dim, norm_fn=nn.BatchNorm1d),
-            MLP(dim, c.projector_hidden_dim, dim, norm_fn=nn.BatchNorm1d),
+            MLP(dim, c.projector_hidden_dim, dim, norm_fn=norm),
+            MLP(dim, c.projector_hidden_dim, dim, norm_fn=norm),
             IntentActionActor(
                 embed_dim=dim,
                 action_emb_dim=dim,
@@ -103,6 +105,12 @@ class IntactPolicy(ChunkPolicy):
             local_nll=terms["local_nll"],
             goal_nll=terms["goal_nll"],
         )
+        if c.sadl_weight:
+            bridge = supply_loss(
+                h.reshape(b, t, -1), z, reg, self.sigreg, global_batch=self.training
+            )
+            total = total + c.sadl_weight * bridge
+            metrics["sadl_loss"] = bridge.detach()
         return total * batch.get("_loss_weight", 1.0), metrics
 
     @torch.no_grad()

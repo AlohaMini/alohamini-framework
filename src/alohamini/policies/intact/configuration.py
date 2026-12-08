@@ -27,6 +27,7 @@ class IntactConfig(PolicyConfig):
     local_weight: float = 0.1
     goal_weight: float = 0.05
     sigreg_weight: float = 0.02
+    sadl_weight: float = 0.0
     sigreg_knots: int = 17
     sigreg_projections: int = 1024
     gradient_checkpointing: bool = False
@@ -45,6 +46,8 @@ class IntactConfig(PolicyConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if not isfinite(self.sadl_weight) or self.sadl_weight < 0:
+            raise ValueError("sadl_weight must be finite and nonnegative")
         if len(self.image_features) != 1:
             raise ValueError("INTACT requires one RGB camera")
         _, h, w = next(iter(self.image_features.values())).shape

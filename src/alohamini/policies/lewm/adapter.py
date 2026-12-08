@@ -97,7 +97,7 @@ class LeWMAlgorithm(ChunkAlgorithm):
 
     def metric_specs(self, config):
         self.block = config.action_block
-        return [
+        specs = [
             MetricSpec(
                 "prediction_loss",
                 "prediction_loss",
@@ -113,6 +113,12 @@ class LeWMAlgorithm(ChunkAlgorithm):
                 console="sigreg",
             ),
         ]
+
+        if getattr(config, "sadl_weight", 0):
+            specs.append(
+                MetricSpec("sadl_loss", "sadl_loss", "samples", loss_count("_sigreg_weight"))
+            )
+        return specs
 
     @staticmethod
     def supports_action_prediction(config):

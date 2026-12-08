@@ -52,7 +52,7 @@ def test_detached_training_and_exact_resume(
     if kind == "intact":
         for key in ("planning_horizon", "cem_samples", "cem_elites", "cem_iterations"):
             opts.pop(key)
-        opts.update(num_frames=3, actor_hidden_dim=32, actor_depth=1)
+        opts.update(num_frames=3, actor_hidden_dim=32, actor_depth=1, sadl_weight=0.01)
     for key in (
         "input_features",
         "output_features",

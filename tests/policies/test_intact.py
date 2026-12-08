@@ -5,7 +5,8 @@ from alohamini.learning.observation_history import AppliedActionHistory
 from alohamini.policies.registry import algorithm
 
 
-def test_goal_policy_training_save_and_direct(tmp_path):
+@pytest.mark.parametrize("weight", [0.0, 0.01])
+def test_goal_policy_training_save_and_direct(tmp_path, weight):
     component = algorithm("intact")
     key = "observation.images.forward"
     opts = dict(
@@ -29,13 +30,14 @@ def test_goal_policy_training_save_and_direct(tmp_path):
         actor_hidden_dim=24,
         actor_depth=1,
         sigreg_projections=12,
+        sadl_weight=weight,
     )
     model = component.build(opts)
     images = torch.rand(2, 3, 3, 16, 16)
     batch = {key: images, "past_action": torch.zeros(2, 1, 2), "action": torch.randn(2, 2, 2)}
     loss, metrics = model(batch)
     loss.backward()
-    assert torch.isfinite(loss) and "local_nll" in metrics
+    assert torch.isfinite(loss) and ("sadl_loss" in metrics) == bool(weight)
     assert torch.isfinite(next(model.world.encoder.parameters()).grad).all()
     model.eval()
     model.set_goal({key: images[:1, -1]})
@@ -69,3 +71,37 @@ def test_applied_history_ignores_old_and_rejected_commands():
     assert read(event(7, "applied", 2), event(8, "applied", 3)) == [2.0, 3.0]
     with pytest.raises(ValueError, match="lost"):
         read(event(10, "applied", 4))
+
+
+def test_sadl_bridge_gradient_reaches_encoder_only():
+    from alohamini.policies.lewm.modeling_lewm import GlobalSIGReg
+    from alohamini.policies.sadl.regularizer import supply_loss
+
+    rng = torch.Generator().manual_seed(22)
+    h = (2 + 0.025 * torch.randn(6, 3, 4, generator=rng)).requires_grad_()
+    z = torch.randn(6, 3, 4, generator=rng, requires_grad=True)
+    endpoint = torch.tensor(0.005, requires_grad=True)
+    value = supply_loss(h, z, endpoint, GlobalSIGReg(17, 16), global_batch=False)
+    # CanonicalCapacityMatching at the published SADL revision, same inputs.
+    torch.testing.assert_close(value.detach(), torch.tensor(53.81944275))
+    value.backward()
+    assert value > 0 and torch.isfinite(h.grad).all() and h.grad.norm() > 0
+    assert z.grad is None and endpoint.grad is None
+
+
+def test_lewm_optional_sadl_preserves_the_base_objective():
+    from tests.policies.test_gr00t_lewm import options, raw_batch
+
+    component = algorithm("lewm")
+    opts = options("lewm", state=False)
+    base = component.build(opts).eval()
+    model = component.build({**opts, "sadl_weight": 0.01}).eval()
+    model.load_state_dict(base.state_dict(), strict=True)
+    batch = raw_batch("lewm")
+    torch.manual_seed(25)
+    original, original_terms = base(batch)
+    torch.manual_seed(25)
+    total, terms = model(batch)
+    for name, value in original_terms.items():
+        torch.testing.assert_close(value, terms[name])
+    torch.testing.assert_close(total, original + 0.01 * terms["sadl_loss"])

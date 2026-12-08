@@ -34,6 +34,7 @@ def test_registered_policy_metrics_have_bilingual_help():
         action_feature=SimpleNamespace(shape=(3,)),
         max_action_dim=32,
         action_block=2,
+        sadl_weight=.01,
         encoded_action_dim=3,
         padded_dim=4,
         chunk_size=4,
