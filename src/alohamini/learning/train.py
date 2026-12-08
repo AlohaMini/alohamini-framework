@@ -694,26 +694,30 @@ def _train(settings, execution, *, prepared=None):
             consumed = resume_state.get("consumed_batches", start_step)
             if execution.scaler is not None and resume_state.get("scaler"):
                 execution.scaler.load_state_dict(resume_state["scaler"])
-        sampler_type = StreamingBatchSampler if cfg["dataset_streaming"] else RankBatchSampler
+        sampler_type = RankBatchSampler
+        population, sampler_options = len(samples), {}
         if cfg["dataset_streaming"]:
+            sampler_type = StreamingBatchSampler
+            population, sampler_options = samples, {"pool_size": cfg["streaming_episode_pool_size"]}
             logger.info(
                 "Streaming local samples: episode_pool_size=%d; bounded episode mixing; "
                 "ordered validation retained",
                 cfg["streaming_episode_pool_size"],
             )
+        elif cfg.get("episode_pools"):
+            from alohamini.learning.episode_mixture import EqualPoolBatchSampler
+
+            sampler_type = EqualPoolBatchSampler
+            population, sampler_options = samples, {"pools": cfg["episode_pools"]}
         sampler = sampler_type(
-            samples if cfg["dataset_streaming"] else len(samples),
+            population,
             batch_size,
             seed,
             execution.rank,
             execution.world_size,
             cfg.get("drop_last", False),
             consumed,
-            **(
-                {"pool_size": cfg["streaming_episode_pool_size"]}
-                if cfg["dataset_streaming"]
-                else {}
-            ),
+            **sampler_options,
         )
         if resume_state:
             logger.debug("Resuming at step %d; consumed microbatches=%d", start_step, consumed)
@@ -867,6 +871,9 @@ def _train(settings, execution, *, prepared=None):
         }
         if validation:
             training["validation_table_sha256"] = validation.table_sha256
+        for key in ("episode_selection", "episode_pools"):
+            if key in cfg:
+                training[key] = cfg[key]
         if execution.main and not validation:
             logger.warning("No held-out episodes: training loss does not measure generalization.")
         metrics_name = (

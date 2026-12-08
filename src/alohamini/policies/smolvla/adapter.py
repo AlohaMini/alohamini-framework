@@ -105,6 +105,12 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
             model.config, stats, model.model.vlm_with_expert.processor.tokenizer, device
         )
 
+    @staticmethod
+    def flow_observation(model, batch, *, augmented):
+        from .uncertainty import SmolVLAFlowObservation
+
+        return SmolVLAFlowObservation(model, batch, augmented=augmented)
+
     def training_asset_checks(self, settings, options):
         from pathlib import Path
 

@@ -12,25 +12,8 @@ from alohamini.learning.train import offline_evaluate
 from alohamini.learning.train_config import boolean
 
 
-def evaluate_checkpoint(
-    checkpoint,
-    dataset,
-    *,
-    episodes,
-    device="cpu",
-    batch_size=8,
-    num_workers=0,
-    prefetch_factor=4,
-    persistent_workers=True,
-    log_freq=50,
-    video_cache_size=8,
-    allow_unannotated=None,
-    goal_images=None,
-):
-    """Compare predicted chunks with recorded actions; never connect to a robot."""
-    if type(batch_size) is not int or batch_size < 1:
-        raise ValueError("batch_size must be a positive integer")
-    policy = NativePolicy(checkpoint, device=device, offline=True, goal_images=goal_images)
+def checkpoint_dataset(policy, dataset, episodes, *, video_cache_size=8, allow_unannotated=None):
+    """Build the same offline windows and field transforms as the saved policy."""
     manifest = policy.manifest
     sampling = getattr(policy.algorithm, "evaluation_sample_spec", policy.algorithm.sample_spec)
     sample_spec = sampling(manifest["config"], cameras=manifest["cameras"])
@@ -54,11 +37,39 @@ def evaluate_checkpoint(
             else allow_unannotated
         ),
     )
-    samples = prepare_fields(
+    return prepare_fields(
         samples,
         {"data": manifest.get("data_fields", {})},
         policy.algorithm,
         options=manifest["config"],
+    )
+
+
+def evaluate_checkpoint(
+    checkpoint,
+    dataset,
+    *,
+    episodes,
+    device="cpu",
+    batch_size=8,
+    num_workers=0,
+    prefetch_factor=4,
+    persistent_workers=True,
+    log_freq=50,
+    video_cache_size=8,
+    allow_unannotated=None,
+    goal_images=None,
+):
+    """Compare predicted chunks with recorded actions; never connect to a robot."""
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    policy = NativePolicy(checkpoint, device=device, offline=True, goal_images=goal_images)
+    samples = checkpoint_dataset(
+        policy,
+        dataset,
+        episodes,
+        video_cache_size=video_cache_size,
+        allow_unannotated=allow_unannotated,
     )
     return {
         "checkpoint": str(Path(checkpoint).expanduser().resolve()),

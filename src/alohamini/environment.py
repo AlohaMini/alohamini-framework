@@ -131,6 +131,8 @@ def command_packages(argv):
         return packages
     if argv[:2] == ["train", "monitor"]:
         return set()
+    if argv[:2] == ["dataset", "select"]:
+        return command_packages(["evaluate"])
     if command == "host":
         return {"numpy", "opencv-python-headless", "pyzmq", "pyserial", "feetech-servo-sdk"}
     if command in {"train", "evaluate"} or argv[:2] == ["inference", "serve"]:

@@ -37,6 +37,13 @@ def resolve_dataset_options(cfg):
     for name in ("streaming_episode_pool_size", "dataset_cache_block_rows"):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"{name} must be a positive integer")
+    selection_keys = ("selection_file", "replay_episodes", "episode_pools", "episode_selection")
+    if any(key in cfg for key in selection_keys):
+        from alohamini.datasets.selection import resolve_episode_selection
+
+        if not cfg.get("dataset"):
+            raise ValueError("--dataset.root is required for episode selection")
+        resolve_episode_selection(cfg)
     return cfg
 
 
@@ -103,6 +110,14 @@ def parse_training_args(argv=None):
         "--dataset.repo_id", dest="dataset_repo_id", help="Local label only; never downloads"
     )
     parser.add_argument("--dataset.episodes", dest="train_episodes", type=json.loads)
+    parser.add_argument(
+        "--dataset.selection", dest="selection_file",
+        help="Episode report produced by alohamini dataset select score",
+    )
+    parser.add_argument(
+        "--dataset.replay_episodes", dest="replay_episodes", type=json.loads,
+        help="Draw half the training windows from these episodes and half from the selection",
+    )
     parser.add_argument("--dataset.eval_episodes", dest="val_episodes", type=json.loads)
     parser.add_argument("--policy.type", dest="policy", choices=tuple(ALGORITHMS))
     parser.add_argument(

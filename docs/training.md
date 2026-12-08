@@ -163,6 +163,7 @@ Architecture options depend on the policy. Unsupported options raise an error. S
 | `--policy.type`, `--policy.path`, `--policy.device` | Policy name, initial weights or native checkpoint path, and training device. |
 | `--dataset.root`, `--dataset.repo_id` | Local dataset directory and optional dataset label. |
 | `--dataset.episodes`, `--dataset.eval_episodes` | Training and held-out validation episode IDs. Selections must be disjoint. |
+| `--dataset.selection`, `--dataset.replay_episodes` | Use an offline selection report for training episodes. An optional list of original episodes adds 1:1 replay with replacement in step-based training. |
 | `--dataset.allow_unannotated` | Read original LeRobot v3 recordings without Host metadata. |
 | `--state`, `--cameras` | State fields and ordered list of input cameras. |
 | `--image_size`, `--image_resize_mode`, `--image_pad_value` | Input height and width, resize mode (stretch or pad), and padding value. |

@@ -163,6 +163,7 @@ TCP 数据须保留关节观测，即使模型使用 `--state=none`。TCP 推理
 | `--policy.type`, `--policy.path`, `--policy.device` | 策略名称、初始化权重或原生 checkpoint 路径、训练设备。 |
 | `--dataset.root`, `--dataset.repo_id` | 本地数据集目录、可选的数据集标识。 |
 | `--dataset.episodes`, `--dataset.eval_episodes` | 训练回合和留出验证回合，两者须互斥。 |
+| `--dataset.selection`、`--dataset.replay_episodes` | 用离线选数清单指定训练回合。按步数训练时，可传入原始回合列表，从两组回合各抽一半样本，允许重复抽取。 |
 | `--dataset.allow_unannotated` | 允许读取缺少 Host 元数据的原始 LeRobot v3 数据。 |
 | `--state`, `--cameras` | 输入状态字段、按顺序使用的相机名称列表。 |
 | `--image_size`, `--image_resize_mode`, `--image_pad_value` | 输入图像高宽、缩放方式（stretch 或 pad）、补边像素值。 |

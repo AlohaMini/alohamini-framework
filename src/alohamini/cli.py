@@ -91,6 +91,10 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.remote.cli import main as remote_inference
 
         return remote_inference(argv[1:])
+    if argv[:2] == ["dataset", "select"]:
+        from alohamini.learning.comp_selection import main as select_episodes
+
+        return select_episodes(argv[2:])
     if argv[:2] == ["dataset", "analyze"]:
         try:
             from alohamini.analysis.cli import main as analyze_dataset
@@ -144,6 +148,7 @@ def _main(argv: list[str] | None = None) -> int:
     cameras.add_argument("--record-time-s", type=float, default=6.0, help="采样时长；0 表示仅列出")
     datasets = commands.add_parser("dataset", help="本地数据检查、修复、视频预览和导出")
     dataset_commands = datasets.add_subparsers(dest="operation", required=True)
+    dataset_commands.add_parser("select", help="拟合策略不确定性、评分与抽取微调示范")
     dataset_commands.add_parser("analyze", help="Rerun 同步查看评估数据，导出图表和报告")
     dataset_commands.add_parser(
         "edit", help="本地数据集编辑：删除、拆分、合并、任务、字段、统计和视频"

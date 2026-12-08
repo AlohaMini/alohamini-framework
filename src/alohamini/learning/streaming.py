@@ -64,7 +64,7 @@ def _integer(value, name, *, minimum=0):
     return result
 
 
-def _episode_ranges(samples):
+def episode_ranges(samples):
     """Jump through sorted physical anchors using their episode/segment bounds.
 
     ``sample_indices`` is the dataset's ascending physical-row mapping. Binary
@@ -162,7 +162,7 @@ class StreamingBatchSampler:
             self.seed = operator.index(seed)
         except TypeError as error:
             raise ValueError("seed must be an integer") from error
-        self._ranges = _episode_ranges(samples)
+        self._ranges = episode_ranges(samples)
         self.batches = batches_per_epoch(self.size, self.batch_size, self.world_size, drop_last)
         self.epoch, self.offset = divmod(consumed, self.batches)
 
