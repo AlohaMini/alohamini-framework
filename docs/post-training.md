@@ -110,3 +110,5 @@ alohamini evaluate sac --policy.path runs/sac/checkpoint --episodes 10
 ```
 
 See the [SAC guide](../src/alohamini/policies/gaussian_actor/README.md) for replay settings, checkpoints and resume.
+
+[Fast-RUA simulation evaluation, SFT and online GRPO](../src/alohamini/rl/fast_rua/README.md)

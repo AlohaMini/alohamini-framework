@@ -63,6 +63,10 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.apps.collection.cli import main as collect_main
 
         return collect_main(argv[1:])
+    if argv[:2] in (["train", "fast_rua"], ["evaluate", "fast_rua"]):
+        from alohamini.rl.fast_rua.cli import main as fast_rua_main
+
+        return fast_rua_main(argv[2:], evaluate=argv[0] == "evaluate")
     if argv[:2] in (["train", "dreamerv3"], ["evaluate", "dreamerv3"]):
         from alohamini.rl.dreamerv3.cli import main as dreamer_main
 

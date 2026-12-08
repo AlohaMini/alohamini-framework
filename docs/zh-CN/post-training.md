@@ -110,3 +110,5 @@ alohamini evaluate sac --policy.path runs/sac/checkpoint --episodes 10
 ```
 
 回放参数、checkpoint 和续训见 [SAC 使用说明](../../src/alohamini/policies/gaussian_actor/README.md)。
+
+[Fast-RUA 仿真评估、SFT 和在线 GRPO](../../src/alohamini/rl/fast_rua/README.md)
