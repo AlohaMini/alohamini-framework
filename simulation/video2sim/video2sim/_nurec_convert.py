@@ -19,7 +19,6 @@ import argparse
 import sys
 import types
 from pathlib import Path
-from typing import List, Optional
 
 TAG = "[nurec]"
 
@@ -35,7 +34,7 @@ def _install_threedgrut_stubs() -> None:
     sys.modules["threedgrut.gui"] = _gui
     _ds = types.ModuleType("threedgrut.datasets")
     _dsu = types.ModuleType("threedgrut.datasets.utils")
-    _dsu.configure_dataloader_for_platform = lambda *a, **k: (a[0] if a else None)
+    _dsu.configure_dataloader_for_platform = lambda *a, **k: a[0] if a else None
     _dsu.DEFAULT_DEVICE = "cpu"
     _ds.utils = _dsu
     sys.modules["threedgrut.datasets"] = _ds
@@ -47,9 +46,9 @@ def convert(src: Path, dst: Path, threedgrut_root: Path) -> Path:
     sys.path.insert(0, str(threedgrut_root))
     _install_threedgrut_stubs()
     # imports must come AFTER the stubs are registered in sys.modules
-    from threedgrut.export.importers.ply import PLYImporter            # noqa: E402
-    from threedgrut.export.adapter import AttributesExportAdapter      # noqa: E402
-    from threedgrut.export.usd.nurec.exporter import NuRecExporter     # noqa: E402
+    from threedgrut.export.adapter import AttributesExportAdapter  # noqa: E402
+    from threedgrut.export.importers.ply import PLYImporter  # noqa: E402
+    from threedgrut.export.usd.nurec.exporter import NuRecExporter  # noqa: E402
 
     attrs, caps = PLYImporter().load(str(src))
     model = AttributesExportAdapter(attrs, caps, is_preactivation=True, device="cpu")
@@ -60,15 +59,18 @@ def convert(src: Path, dst: Path, threedgrut_root: Path) -> Path:
     return dst
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        prog="_nurec_convert.py",
-        description="standard 3DGS PLY -> NuRec USDZ (NuRec venv only)")
+        prog="_nurec_convert.py", description="standard 3DGS PLY -> NuRec USDZ (NuRec venv only)"
+    )
     ap.add_argument("src", type=Path, help="input 3DGS PLY (62-prop, SH3-padded)")
     ap.add_argument("dst", type=Path, help="output NuRec USDZ")
-    ap.add_argument("--threedgrut-root", type=Path,
-                    default=Path("3dgrut"),
-                    help="3dgrut checkout providing the threedgrut export modules")
+    ap.add_argument(
+        "--threedgrut-root",
+        type=Path,
+        default=Path("3dgrut"),
+        help="3dgrut checkout providing the threedgrut export modules",
+    )
     args = ap.parse_args(argv)
     convert(args.src, args.dst, args.threedgrut_root)
     return 0

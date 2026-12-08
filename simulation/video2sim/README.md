@@ -1,45 +1,33 @@
-# Video-to-simulation reconstruction
+# Video reconstruction
 
-Reconstruct a room surface from a video with LingBot-Map 2.0. The runner extracts frames, estimates depth and camera poses, fuses the aligned RGB-D observations with Open3D TSDF, and refines the resulting mesh. The same predictions can initialize Gaussian splat training for an Isaac Sim scene.
-
-## Geometry setup
-
-Install FFmpeg and set up [LingBot-Map 2.0](https://github.com/Robbyant/lingbot-map-v2) in a Python environment with CUDA and BF16 support. Download `model_weights.pt` and its matching `config.json` from the [Base Streaming checkpoint](https://huggingface.co/robbyant/lingbot-map-v2-base-streaming) into the same directory. The model needs at least eight extracted frames.
-
-Install the geometry dependencies in that environment. Open3D 0.19.0 supports the float depth format used by the TSDF stage.
+Reconstruct a floor-aligned mesh and a static collider from a video on Linux. Install FFmpeg and FFprobe, then install the package in a BF16 CUDA environment from the repository root.
 
 ```bash
-python -m pip install open3d-cpu==0.19.0 numpy pillow pyyaml
+python -m pip install -e ./simulation/video2sim
 ```
 
-## Reconstruct a collision mesh
+Install [LingBot-Map 2.0](https://github.com/Robbyant/lingbot-map-v2) and its FlashInfer dependencies in that environment. Download `model_weights.pt` and `config.json` from the [Base Streaming checkpoint](https://huggingface.co/robbyant/lingbot-map-v2-base-streaming) into the same directory. The published weights are licensed CC BY-NC 4.0.
 
-From the framework repository root, enter the module directory and run the geometry stages.
+## Generate a collider
 
 ```bash
-cd simulation/video2sim
-python -m video2sim run /path/to/room.mp4 \
-  --workdir runs/room-map2 \
-  --lingbot-backend v2 \
-  --lingbot-repo /path/to/lingbot-map-v2 \
-  --lingbot-model /path/to/base-streaming/model_weights.pt \
-  --until refine
-python -m video2sim.scene_prep --workdir runs/room-map2 --tris 300000
+alohamini-video2sim run room.mp4 --workdir runs/room \
+  --lingbot-model /path/to/base-streaming/model_weights.pt
 ```
 
-If the model is already installed in the active Python environment, `--lingbot-repo` is optional. Pass `--config configs/default.yaml` to run Map 2.0 with the included lower-memory settings. Use a new work directory for each video or model configuration so resumed stages use matching inputs.
+The default pipeline extracts 8 frames/s, predicts depth and camera poses with Map 2.0, fuses RGB-D with Open3D, aligns the mesh, and writes `final_mesh.ply`, `final_align.npz` and `collider.npz`. The collider contains vertices `V` and triangle indices `F`. Record at least eight extracted frames, include the floor, and move the camera through the scene while keeping the image upright. For a tilted or rolled camera, supply the known up vector in reconstruction coordinates as `stage_args.refine.world-up: [x, y, z]`. Pass `--config simulation/video2sim/configs/default.yaml` for a lower-resolution run with KV offloading.
 
-| Output | Contents |
-| --- | --- |
-| `lingbot/map2/` | Depth, camera intrinsics and poses, and the cropped RGB frames used for fusion |
-| `final_mesh.ply` | Floor-aligned triangle mesh |
-| `final_align.npz` | Alignment transform for the corresponding splat |
-| `collider.npz` | Decimated vertices `V` and triangle indices `F` in the mesh coordinate frame |
+Metric scale is estimated from a detected ceiling (default 2.4 m) or assumed camera height (1.35 m). To use a measured median camera height, set `stage_args.refine.camera-height` in the YAML, in metres. Check dimensions against a known distance before using the collider for quantitative work.
+
+Repeat the same command to resume completed stages. Use a separate work directory for a different video. To recompute changed settings, use `--force --from STAGE`. To use an external Map 2.0 checkout pass `--lingbot-repo PATH`. The legacy Map 1 fork requires `--lingbot-backend v1`, its checkpoint, and its checkout containing `scripts/predict_stream.py`.
 
 ## Optional Isaac Sim scene
 
-After geometry, resume with `--workdir runs/room-map2 --lingbot-backend v2 --from to_colmap --until scene`. The `to_colmap` and `train` stages require PyCOLMAP, SciPy, and CUDA-enabled gsplat. NuRec export uses a [3DGRUT checkout](https://github.com/nv-tlabs/3dgrut) and its export dependencies. Set `stage_args.export.threedgrut-root` in the runner YAML and pass `--nurec-python` and `--isaac-python` for separate environments. Supply `--robot /path/to/robot.usd` to add a robot reference. The scene stage writes `scene/scene.usd`.
+After generating the collider, run the visual stages with `--from to_colmap --until scene` in the same work directory. Install PyCOLMAP, SciPy, and CUDA-enabled gsplat (tested with 1.5.3) in the geometry environment. Set `stage_args.export.threedgrut-root` to a [3DGRUT checkout](https://github.com/nv-tlabs/3dgrut/tree/dfd3d54c8c612003fb7948443edf7778f2bcd5ec) and use `--nurec-python` and `--isaac-python` for their respective environments. The NuRec interpreter needs PyTorch, OpenUSD, NumPy, msgpack, plyfile and NVIDIA NCore. A headless USD scene can be written with OpenUSD (`usd-core`). Rendering a NuRec scene requires Isaac Sim and its license setup. Use `--robot /path/to/robot.usd` to add a robot. The result is `scene/scene.usd`.
 
 ## Tests
 
-With the test and geometry dependencies installed, run `python -m pytest tests -q` from this directory. The tests use synthetic data and run without model weights.
+```bash
+python -m pip install -e './simulation/video2sim[test]'
+python -m pytest -q simulation/video2sim/tests
+```

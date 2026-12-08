@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alohamini-video2sim"
+version = "0.1.0.dev0"
+description = "Video reconstruction and collision geometry for AlohaMini simulation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.8", "numpy>=1.26", "Pillow", "PyYAML>=6", "filelock>=3",
+    "open3d-cpu==0.19.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "open3d==0.19.0; platform_system != 'Linux' or platform_machine != 'x86_64'",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "scipy", "pycolmap>=3.12", "usd-core"]
+
+[project.scripts]
+alohamini-video2sim = "video2sim.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["video2sim"]

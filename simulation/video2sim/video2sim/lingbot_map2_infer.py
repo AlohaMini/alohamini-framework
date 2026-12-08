@@ -7,9 +7,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MAP2_OUTPUT = Path("lingbot/map2")
-MAP2_FRAMES = MAP2_OUTPUT / "frames"
-MAP2_PREDICTIONS = MAP2_OUTPUT / "pred-map2.pt"
+from .artifacts import MAP2_FRAMES, MAP2_OUTPUT, MAP2_PREDICTIONS, ordered_frames
 
 
 def normalize_predictions(prediction, frame_count: int, height: int, width: int):
@@ -74,7 +72,7 @@ def infer(
     from lingbot_map2.utils.checkpoint import CheckpointConfig, checkpoint_paths
     from lingbot_map2.utils.load_fn import uniform_keyframe_ids
 
-    frames = sorted((workdir / "frames").glob("f_*.jpg"), key=lambda path: int(path.stem.removeprefix("f_")))
+    frames = ordered_frames((workdir / "frames").glob("f_*.jpg"))
     if model_config is None:
         sibling_config = checkpoint.expanduser().with_name("config.json")
         if sibling_config.is_file():
@@ -83,12 +81,16 @@ def infer(
     spec = CheckpointConfig.read(config)
     if len(frames) < spec.scale_frames:
         raise ValueError(f"LingBot-Map 2.0 needs at least {spec.scale_frames} extracted frames")
-    keyframes = set(uniform_keyframe_ids(len(frames), prefix=spec.scale_frames, interval=keyframe_interval))
+    keyframes = set(
+        uniform_keyframe_ids(len(frames), prefix=spec.scale_frames, interval=keyframe_interval)
+    )
     capacity = len(keyframes) + int(len(frames) - 1 not in keyframes)
     if capacity > spec.max_frames:
         raise ValueError(f"The keyframe plan needs {capacity} slots. Increase --keyframe-interval.")
 
-    print(f"[map2] {len(frames)} frames, {len(keyframes)} keyframes, checkpoint {weights}", flush=True)
+    print(
+        f"[map2] {len(frames)} frames, {len(keyframes)} keyframes, checkpoint {weights}", flush=True
+    )
     model = load_model(
         weights,
         config=config,
@@ -107,12 +109,16 @@ def infer(
         rgb.mkdir(parents=True)
         written = 0
         predictions = {}
-        with model.create_stream(output_device="cpu", offload_kv=offload_kv, depth_chunk_size=1) as stream:
+        with model.create_stream(
+            output_device="cpu", offload_kv=offload_kv, depth_chunk_size=1
+        ) as stream:
             for index, path in enumerate(frames):
                 frame = model.prepare(path)
                 image = frame[0, 0].permute(1, 2, 0).mul(255).round().clamp(0, 255).to(torch.uint8)
                 # Use the exact crop passed to the network for fusion and Gaussian training.
-                Image.fromarray(image.numpy()).save(rgb / f"f_{index + 1:06d}.jpg", quality=95, subsampling=0)
+                Image.fromarray(image.cpu().numpy()).save(
+                    rgb / f"f_{index + 1:06d}.jpg", quality=95, subsampling=0
+                )
                 batch = stream.online(frame, persistent=index in keyframes)
                 if batch is None:
                     continue
@@ -120,7 +126,12 @@ def infer(
                 tensors = normalize_predictions(batch, end - written, model.height, model.width)
                 if not predictions:
                     predictions = {
-                        key: value.new_empty((len(frames), *value.shape[1:]))
+                        key: torch.from_file(
+                            str(Path(temporary) / f"{key}.bin"),
+                            shared=True,
+                            size=len(frames) * value[0].numel(),
+                            dtype=value.dtype,
+                        ).reshape(len(frames), *value.shape[1:])
                         for key, value in tensors.items()
                     }
                 for key, value in tensors.items():
@@ -129,9 +140,12 @@ def infer(
                 if written == spec.scale_frames or written % 25 == 0 or written == len(frames):
                     print(f"[map2] inferred {written}/{len(frames)} frames", flush=True)
         if written != len(frames):
-            raise RuntimeError(f"LingBot-Map 2.0 produced {written} predictions for {len(frames)} frames")
+            raise RuntimeError(
+                f"LingBot-Map 2.0 produced {written} predictions for {len(frames)} frames"
+            )
 
         torch.save({"predictions": predictions}, staging / MAP2_PREDICTIONS.name)
+        del predictions
         previous = Path(temporary) / "previous"
         if force and target.exists():
             target.rename(previous)

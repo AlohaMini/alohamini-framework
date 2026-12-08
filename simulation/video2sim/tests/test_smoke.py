@@ -1,75 +1,41 @@
-"""video2sim CPU-only smoke tests.
-
-Covers the pure-math / file-format seams of the pipeline (no GPU, no network):
-  * ``train.se3_exp``  vs an independent scipy reference (Rotation + expm);
-  * ``export`` 62-prop SH3 PLY writer/reader roundtrip;
-  * ``to_colmap`` COLMAP text model write -> pycolmap read-back (+ pose integrity);
-  * ``to_colmap.rot_to_qvec`` / ``train.mat_to_quat`` / ``train.quat_to_mat``
-    roundtrips vs scipy, including trace<=0 branches;
-  * ``export.prune_floaters`` free-space pruning on a synthetic cloud —
-    including the MCMC contract that low-opacity gaussians SURVIVE at the
-    default ``min_opacity=0.0``.
-
-Run under the geometry environment (torch/gsplat/pycolmap/open3d/scipy/PIL).
-Heavy third-party imports are guarded with ``pytest.importorskip``
-so collection stays import-safe on machines without them.
-
-Usage:
-  cd simulation/video2sim
-  python -m pytest tests/ -q
-"""
+"""Camera transforms, COLMAP round trips and Gaussian export contracts."""
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-from typing import Tuple
 
 import numpy as np
-
-try:
-    import pytest
-except ImportError:  # pragma: no cover — pytest missing entirely
-    print(
-        "pytest is required to run the video2sim smoke tests. Install it into "
-        "the main venv with:\n"
-        "  python -m pip install pytest",
-        flush=True,
-    )
-    raise
-
-# Make the package importable when the file is run without conftest.py
-# (e.g. `python tests/test_smoke.py`).
-_ROOT = Path(__file__).resolve().parents[1]
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-
-torch = pytest.importorskip("torch")
-scipy_spatial = pytest.importorskip("scipy.spatial")
+import pytest
+import torch
 from scipy.linalg import expm  # noqa: E402
 from scipy.spatial.transform import Rotation  # noqa: E402
-
 
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 
+
 def _skew(w: np.ndarray) -> np.ndarray:
     """3x3 skew-symmetric matrix of a 3-vector."""
-    return np.array([
-        [0.0, -w[2], w[1]],
-        [w[2], 0.0, -w[0]],
-        [-w[1], w[0], 0.0],
-    ])
+    return np.array(
+        [
+            [0.0, -w[2], w[1]],
+            [w[2], 0.0, -w[0]],
+            [-w[1], w[0], 0.0],
+        ]
+    )
 
 
 def _write_xyz_ply(path: Path, pts: np.ndarray) -> None:
     """Minimal binary_little_endian PLY with float x/y/z props (TSDF stand-in)."""
     pts = np.ascontiguousarray(np.asarray(pts, dtype="<f4"))
     hdr = [
-        "ply", "format binary_little_endian 1.0",
+        "ply",
+        "format binary_little_endian 1.0",
         f"element vertex {len(pts)}",
-        "property float x", "property float y", "property float z",
+        "property float x",
+        "property float y",
+        "property float z",
         "end_header",
     ]
     with open(path, "wb") as f:
@@ -92,13 +58,12 @@ def _fake_splat_pt(
         "quats": torch.tensor(rng.normal(size=(n, 4)), dtype=torch.float32),
         "scales": torch.tensor(rng.normal(size=(n, 3)) - 4.0, dtype=torch.float32),
         "opacities": torch.tensor(
-            opacities if opacities is not None else rng.normal(size=n),
-            dtype=torch.float32),
+            opacities if opacities is not None else rng.normal(size=n), dtype=torch.float32
+        ),
         # values in [0,1] -> export takes them as raw rgb (no sigmoid branch)
-        "colors": torch.tensor(rng.uniform(0.05, 0.95, size=(n, 3)),
-                               dtype=torch.float32),
+        "colors": torch.tensor(rng.uniform(0.05, 0.95, size=(n, 3)), dtype=torch.float32),
     }
-    torch.save(sp, path)
+    torch.save({**sp, "color_encoding": "rgb"}, path)
     return sp
 
 
@@ -106,11 +71,9 @@ def _fake_splat_pt(
 # se3_exp vs scipy
 # ---------------------------------------------------------------------------
 
+
 def test_se3_exp_matches_scipy() -> None:
     """se3_exp == matrix exponential of the 4x4 twist (independent reference)."""
-    pytest.importorskip("gsplat")
-    pytest.importorskip("pycolmap")
-    pytest.importorskip("PIL")
     from video2sim.train import se3_exp
 
     rng = np.random.default_rng(3)
@@ -134,9 +97,6 @@ def test_se3_exp_matches_scipy() -> None:
 
 def test_se3_exp_zero_twist_identity_branch() -> None:
     """theta < 1e-8 branch: R = I, t = u (differentiable small-angle path)."""
-    pytest.importorskip("gsplat")
-    pytest.importorskip("pycolmap")
-    pytest.importorskip("PIL")
     from video2sim.train import se3_exp
 
     u = np.array([0.1, -0.2, 0.3])
@@ -145,10 +105,15 @@ def test_se3_exp_zero_twist_identity_branch() -> None:
     assert np.allclose(T[:3, :3], np.eye(3), atol=1e-7)
     assert np.allclose(T[:3, 3], u, atol=1e-7)
 
+    twist = d.double().requires_grad_()
+    jacobian = torch.autograd.functional.jacobian(lambda v: se3_exp(v)[:3, 3], twist)
+    np.testing.assert_allclose(jacobian[:, :3].numpy(), -0.5 * _skew(u), atol=1e-7)
+
 
 # ---------------------------------------------------------------------------
 # 62-prop SH3 PLY writer/reader roundtrip
 # ---------------------------------------------------------------------------
+
 
 def test_ply_writer_reader_roundtrip_62prop(tmp_path: Path) -> None:
     from video2sim.export import C0, export_sh3_ply, read_ply
@@ -168,8 +133,7 @@ def test_ply_writer_reader_roundtrip_62prop(tmp_path: Path) -> None:
     expected = (
         ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"]
         + [f"f_rest_{i}" for i in range(45)]
-        + ["opacity", "scale_0", "scale_1", "scale_2",
-           "rot_0", "rot_1", "rot_2", "rot_3"]
+        + ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
     )
     assert names == expected
     assert len(props) == 62  # the NuRec-required 62-prop layout
@@ -178,8 +142,7 @@ def test_ply_writer_reader_roundtrip_62prop(tmp_path: Path) -> None:
     # positions / opacity logits / log-scales roundtrip exactly (float32)
     assert np.allclose(np.stack([arr["x"], arr["y"], arr["z"]], 1), means)
     assert np.allclose(arr["opacity"], sp["opacities"].numpy())
-    assert np.allclose(
-        np.stack([arr[f"scale_{i}"] for i in range(3)], 1), sp["scales"].numpy())
+    assert np.allclose(np.stack([arr[f"scale_{i}"] for i in range(3)], 1), sp["scales"].numpy())
 
     # SH3 rest bands are ZERO-padded (SH0-only payloads hit the NuRec
     # ~47 s/frame slow path)
@@ -205,10 +168,11 @@ def test_ply_writer_reader_roundtrip_62prop(tmp_path: Path) -> None:
 # COLMAP text model write -> pycolmap read
 # ---------------------------------------------------------------------------
 
+
 def test_colmap_text_write_pycolmap_read(tmp_path: Path) -> None:
-    o3d = pytest.importorskip("open3d")
-    pytest.importorskip("pycolmap")
-    PIL_Image = pytest.importorskip("PIL.Image")
+    import open3d as o3d
+    from PIL import Image as PIL_Image
+
     from video2sim.to_colmap import export_colmap, validate_pycolmap
 
     rng = np.random.default_rng(11)
@@ -219,23 +183,30 @@ def test_colmap_text_write_pycolmap_read(tmp_path: Path) -> None:
     R_all = Rotation.random(n_frames, random_state=0).as_matrix()
     t_all = rng.normal(scale=0.5, size=(n_frames, 3))
     E = np.concatenate([R_all, t_all[:, :, None]], axis=2).astype(np.float32)
-    K = np.tile(np.array([[8.0, 0.0, 8.0],
-                          [0.0, 8.0, 6.0],
-                          [0.0, 0.0, 1.0]], dtype=np.float32),
-                (n_frames, 1, 1))
+    K = np.tile(
+        np.array([[8.0, 0.0, 8.0], [0.0, 8.0, 6.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+        (n_frames, 1, 1),
+    )
+    K[-1, 0, 0] = 12.5
     pred_pt = tmp_path / "pred-test.pt"
-    torch.save({"predictions": {
-        "extrinsic": torch.tensor(E),
-        "intrinsic": torch.tensor(K),
-        "depth": torch.zeros(n_frames, pred_h, pred_w, 1),
-    }}, pred_pt)
+    torch.save(
+        {
+            "predictions": {
+                "extrinsic": torch.tensor(E),
+                "intrinsic": torch.tensor(K),
+                "depth": torch.zeros(n_frames, pred_h, pred_w, 1),
+            }
+        },
+        pred_pt,
+    )
 
     # full-res jpgs, sorted order == prediction order
     frames_dir = tmp_path / "src_frames"
     frames_dir.mkdir()
     for i in range(n_frames):
         PIL_Image.new("RGB", (full_w, full_h), (i * 20, 64, 128)).save(
-            frames_dir / f"f_{i + 1:04d}.jpg")
+            frames_dir / f"f_{i + 1:04d}.jpg"
+        )
 
     # TSDF init cloud
     n_pts, max_points = 200, 120
@@ -246,28 +217,32 @@ def test_colmap_text_write_pycolmap_read(tmp_path: Path) -> None:
     assert o3d.io.write_point_cloud(str(cloud_ply), pc)
 
     workdir = tmp_path / "work"
-    sparse = export_colmap(pred=pred_pt, cloud=cloud_ply, frames_dir=frames_dir,
-                           workdir=workdir, max_points=max_points)
+    sparse = export_colmap(
+        pred=pred_pt, cloud=cloud_ply, frames_dir=frames_dir, workdir=workdir, max_points=max_points
+    )
     assert (sparse / "cameras.txt").is_file()
     assert (sparse / "images.txt").is_file()
     assert (sparse / "points3D.txt").is_file()
     assert (workdir / "frames").exists()  # symlink for the trainer
 
     nc, ni, np3 = validate_pycolmap(sparse)
-    assert (nc, ni, np3) == (1, n_frames, max_points)
+    assert (nc, ni, np3) == (2, n_frames, max_points)
 
     # pose integrity: pycolmap must give back the exact world->cam extrinsics
     import pycolmap
+
     rec = pycolmap.Reconstruction(str(sparse))
     cam = rec.cameras[1]
     assert (cam.width, cam.height) == (full_w, full_h)
     # shared PINHOLE intrinsics scaled from pred res to full res (x2)
     assert np.allclose(
-        [cam.focal_length_x, cam.focal_length_y,
-         cam.principal_point_x, cam.principal_point_y],
-        [16.0, 16.0, 16.0, 12.0], atol=1e-6)
+        [cam.focal_length_x, cam.focal_length_y, cam.principal_point_x, cam.principal_point_y],
+        [16.0, 16.0, 16.0, 12.0],
+        atol=1e-6,
+    )
     for img in rec.images.values():
         i = int(img.name[2:6]) - 1  # f_%04d.jpg
+        assert rec.cameras[img.camera_id].focal_length_x == 2 * K[i, 0, 0]
         cfw = img.cam_from_world()
         assert np.allclose(cfw.rotation.matrix(), E[i, :3, :3], atol=1e-5)
         assert np.allclose(cfw.translation, E[i, :3, 3], atol=1e-5)
@@ -277,25 +252,22 @@ def test_colmap_text_write_pycolmap_read(tmp_path: Path) -> None:
 # quaternion helpers roundtrip
 # ---------------------------------------------------------------------------
 
+
 def _branch_rotations() -> np.ndarray:
     """Rotations exercising every rot_to_qvec branch (trace > 0 and <= 0)."""
     special = [
         np.eye(3),
-        Rotation.from_rotvec([np.pi, 0, 0]).as_matrix(),   # i-branch
-        Rotation.from_rotvec([0, np.pi, 0]).as_matrix(),   # j-branch
-        Rotation.from_rotvec([0, 0, np.pi]).as_matrix(),   # k-branch
+        Rotation.from_rotvec([np.pi, 0, 0]).as_matrix(),  # i-branch
+        Rotation.from_rotvec([0, np.pi, 0]).as_matrix(),  # j-branch
+        Rotation.from_rotvec([0, 0, np.pi]).as_matrix(),  # k-branch
         Rotation.from_rotvec(np.pi * np.array([0.6, 0.64, 0.48])).as_matrix(),
     ]
     return np.stack(special + list(Rotation.random(8, random_state=5).as_matrix()))
 
 
 def test_rot_to_qvec_quat_to_mat_roundtrip() -> None:
-    pytest.importorskip("open3d")
-    pytest.importorskip("PIL")
-    pytest.importorskip("gsplat")
-    pytest.importorskip("pycolmap")
     from video2sim.to_colmap import rot_to_qvec
-    from video2sim.train import mat_to_quat, quat_to_mat
+    from video2sim.train import quat_to_mat
 
     for R in _branch_rotations():
         q = rot_to_qvec(R)
@@ -306,19 +278,13 @@ def test_rot_to_qvec_quat_to_mat_roundtrip() -> None:
 
         # matches scipy (COLMAP wxyz vs scipy xyzw, up to global sign)
         q_scipy = np.roll(Rotation.from_matrix(R).as_quat(), 1)
-        assert (np.allclose(q, q_scipy, atol=1e-9)
-                or np.allclose(q, -q_scipy, atol=1e-9))
-
-        # the trainer's independent implementation agrees (up to sign)
-        q2 = mat_to_quat(R)
-        assert (np.allclose(q2, q, atol=1e-9)
-                or np.allclose(q2, -q, atol=1e-9))
-        assert np.allclose(quat_to_mat(q2), R, atol=1e-9)
+        assert np.allclose(q, q_scipy, atol=1e-9) or np.allclose(q, -q_scipy, atol=1e-9)
 
 
 # ---------------------------------------------------------------------------
 # free-space pruning on a synthetic cloud
 # ---------------------------------------------------------------------------
+
 
 def test_free_space_pruning_synthetic(tmp_path: Path) -> None:
     from video2sim.export import export_sh3_ply, prune_floaters, read_ply
@@ -335,25 +301,22 @@ def test_free_space_pruning_synthetic(tmp_path: Path) -> None:
 
     # 30 near-surface gaussians (5 cm off the plane) + 10 floaters at z=1.5
     n_near, n_far = 30, 10
-    near = np.column_stack([rng.uniform(0, 1, size=(n_near, 2)),
-                            np.full(n_near, 0.05)])
-    far = np.column_stack([rng.uniform(0, 1, size=(n_far, 2)),
-                           np.full(n_far, 1.5)])
+    near = np.column_stack([rng.uniform(0, 1, size=(n_near, 2)), np.full(n_near, 0.05)])
+    far = np.column_stack([rng.uniform(0, 1, size=(n_far, 2)), np.full(n_far, 1.5)])
     means = np.vstack([near, far]).astype(np.float32)
 
     # MCMC contract: give half the near gaussians ~0.2% opacity — they must
     # SURVIVE at the default min_opacity=0.0 (opacity pruning deletes ~79% of
     # an MCMC ensemble; the criterion is SPATIAL only)
     opacities = rng.normal(size=n_near + n_far)
-    opacities[:n_near // 2] = -6.0
+    opacities[: n_near // 2] = -6.0
     splat_pt = tmp_path / "splat.pt"
     _fake_splat_pt(splat_pt, means, opacities=opacities, rng=rng)
     splat_ply = tmp_path / "splat_sh3.ply"
     export_sh3_ply(splat_pt, splat_ply)
 
     pruned_ply = tmp_path / "splat_pruned.ply"
-    kept = prune_floaters(splat_ply, tsdf_ply, pruned_ply,
-                          radius=radius, min_opacity=0.0)
+    kept = prune_floaters(splat_ply, tsdf_ply, pruned_ply, radius=radius, min_opacity=0.0)
     assert kept == n_near  # every floater dropped, every near gaussian kept
 
     arr, props = read_ply(pruned_ply)
@@ -364,5 +327,24 @@ def test_free_space_pruning_synthetic(tmp_path: Path) -> None:
     assert int((arr["opacity"] < -5.0).sum()) == n_near // 2
 
 
-if __name__ == "__main__":  # manual run: python tests/test_smoke.py
-    raise SystemExit(pytest.main([__file__, "-q"]))
+def test_training_color_logits_within_rgb_range(tmp_path):
+    from video2sim.export import C0, export_sh3_ply, read_ply
+
+    ckpt = tmp_path / "splat.pt"
+    splat = _fake_splat_pt(ckpt, np.zeros((2, 3)))
+    # The trainer also produces small logits. Their numerical range does not identify RGB.
+    torch.save(splat, ckpt)
+    target = tmp_path / "splat.ply"
+    export_sh3_ply(ckpt, target)
+    points, _ = read_ply(target)
+    rgb = np.stack([points[f"f_dc_{i}"] for i in range(3)], axis=-1) * C0 + 0.5
+    np.testing.assert_allclose(rgb, splat["colors"].sigmoid(), atol=1e-6)
+
+
+def test_interrupted_ply_is_reported(tmp_path):
+    from video2sim.export import read_ply
+
+    path = tmp_path / "truncated.ply"
+    path.write_bytes(b"ply\nformat binary_little_endian 1.0\nelement vertex 2\n")
+    with pytest.raises(ValueError, match="Incomplete PLY header"):
+        read_ply(path)

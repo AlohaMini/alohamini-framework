@@ -1,79 +1,38 @@
-"""video2sim end-to-end runner — thin orchestrator over the stage modules.
-
-What: drives the whole phone-video -> photoreal Isaac scene pipeline as a
-sequence of stage SUBPROCESSES, each `python -m video2sim.<stage>` under the
-interpreter the stage's contract demands. Contains NO business logic — every
-constant that matters lives in the stage modules; this file only sequences,
-times, resumes and routes interpreters.
-
-Stage order (each idempotent — skipped when its sentinel output exists):
-  extract       video -> frames                      (main venv)
-  lingbot_infer frames -> lingbot/pred-*.pt          (main venv; wrapper sets
-                                                      PYTHONPATH + ninja PATH)
-  fuse          pred -> fuse/mvtsdf.ply + _mesh.ply  (main venv)
-  refine        fuse mesh -> final_* metric/aligned  (main venv)
-  to_colmap     pred + cloud -> sparse/0             (main venv)
-  train         sparse/0 + frames -> splat.pt        (main venv; GPU exclusive)
-  export        splat.pt -> export/scene.usdz        (main venv; USDZ substep
-                                                      subprocessed to NuRec venv
-                                                      by the export module)
-  scene_prep    final_mesh.ply -> collider.npz       (main venv)
-  scene         usdz+align+collider -> scene/scene.usd (Isaac venv; optional,
-                                                      runs with --gui / --until scene)
-
-Interpreter contract (documented, not auto-switched): this module itself is
-stdlib(+yaml)-only and runs anywhere; the interpreters for the child stages
-come from the config:
-  main venv:   /path/to/geometry-env/bin/python (torch/gsplat/pycolmap/open3d/scipy)
-  NuRec venv:  /path/to/nurec-env/bin/python (used internally by export)
-  Isaac venv:  /path/to/isaac-env/bin/python (scene stage)
-LingBot inference PYTHONPATH/ninja setup is owned by video2sim.lingbot_infer.
-
-Config: a YAML file (--config) merged over built-in defaults, then CLI flags
-override the YAML. Recognized top-level keys: main_python / nurec_python /
-isaac_python / lingbot_backend / lingbot_repo / lingbot_model / lingbot_config /
-robot / video / workdir, and
-``stage_args`` — per-stage extra CLI arguments passed verbatim to the stage
-module (appended LAST, so they win over the orchestrator's explicit flags):
-
-  stage_args:
-    train: {iters: 20000, video: true}     # dict: key -> --key value (verbatim,
-    fuse: ["--frame_stride", "1"]          #   no underscore/hyphen rewriting)
-
-Usage:
-  python -m video2sim run VIDEO.mp4 --workdir OUT [--config cfg.yaml]
-      [--from STAGE] [--until STAGE] [--gui] [--force]
-"""
+"""Run the geometry pipeline and optional Gaussian/Isaac stages in their respective environments."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
-from .lingbot_map2_infer import MAP2_FRAMES, MAP2_OUTPUT, MAP2_PREDICTIONS
+from filelock import FileLock, Timeout
+
+from .artifacts import (
+    DEPENDENCIES,
+    MAP2_FRAMES,
+    MAP2_OUTPUT,
+    MAP2_PREDICTIONS,
+    prerequisites,
+    stage_outputs,
+)
 
 TAG = "[cli]"
 
-STAGES: Tuple[str, ...] = (
-    "extract", "lingbot_infer", "fuse", "refine", "to_colmap",
-    "train", "export", "scene_prep", "scene",
-)
-
-# `scene` is optional by default: it needs the Isaac venv + enough free GPU
-# (the Isaac GUI alone eats 3-4GB). It runs when --gui is passed or when
-# --until scene is requested explicitly.
+STAGES = tuple(DEPENDENCIES)
 DEFAULT_UNTIL = "scene_prep"
 
-DEFAULTS: Dict[str, Any] = {
+DEFAULTS: dict[str, Any] = {
     "main_python": sys.executable,
     "nurec_python": sys.executable,
     "isaac_python": sys.executable,
-    "lingbot_backend": "v1",
+    "lingbot_backend": "v2",
     "lingbot_repo": None,
     "lingbot_model": None,
     "lingbot_config": None,
@@ -92,7 +51,7 @@ def _log(msg: str) -> None:
     print(f"{TAG} {msg}", flush=True)
 
 
-def load_config(config_path: Optional[Path]) -> Dict[str, Any]:
+def load_config(config_path: Path | None) -> dict[str, Any]:
     """DEFAULTS <- YAML file (when given). CLI overrides are applied later."""
     cfg = dict(DEFAULTS)
     if config_path is None:
@@ -100,8 +59,9 @@ def load_config(config_path: Optional[Path]) -> Dict[str, Any]:
     try:
         import yaml
     except ImportError:
-        raise SystemExit(f"{TAG} ERROR: --config given but PyYAML is not importable "
-                         f"under {sys.executable}")
+        raise SystemExit(
+            f"{TAG} ERROR: --config given but PyYAML is not importable under {sys.executable}"
+        ) from None
     if not config_path.is_file():
         raise SystemExit(f"{TAG} ERROR: config not found: {config_path}")
     loaded = yaml.safe_load(config_path.read_text()) or {}
@@ -111,7 +71,7 @@ def load_config(config_path: Optional[Path]) -> Dict[str, Any]:
     return cfg
 
 
-def stage_extra_args(cfg: Dict[str, Any], stage: str) -> List[str]:
+def stage_extra_args(cfg: dict[str, Any], stage: str) -> list[str]:
     """Normalize cfg['stage_args'][stage] to a flat argv list.
 
     dict -> ``--key value`` pairs (key used verbatim — stage modules differ on
@@ -122,11 +82,13 @@ def stage_extra_args(cfg: Dict[str, Any], stage: str) -> List[str]:
     if spec is None:
         return []
     if isinstance(spec, dict):
-        out: List[str] = []
+        out: list[str] = []
         for k, v in spec.items():
             flag = f"--{k}"
             if v is True:
                 out.append(flag)
+            elif isinstance(v, (list, tuple)):
+                out.extend([flag, *map(str, v)])
             elif v is False or v is None:
                 continue
             else:
@@ -137,63 +99,28 @@ def stage_extra_args(cfg: Dict[str, Any], stage: str) -> List[str]:
     raise SystemExit(f"{TAG} ERROR: stage_args.{stage} must be a mapping or list")
 
 
-def sentinel(stage: str, workdir: Path, lingbot_backend: str = "v1") -> Tuple[bool, str]:
-    """(done, human-readable sentinel) for skip-if-output-exists resume."""
-    W = workdir
-    if stage == "extract":
-        hits = sorted((W / "frames").glob("f_*.jpg"))
-        return bool(hits), f"{W / 'frames'}/f_*.jpg ({len(hits)} frames)"
-    if stage == "lingbot_infer":
-        if lingbot_backend == "v2":
-            pred = W / MAP2_PREDICTIONS
-            return pred.is_file() and any((W / MAP2_FRAMES).glob("f_*.jpg")), str(pred)
-        hits = sorted((W / "lingbot").glob("pred-*.pt"))
-        return bool(hits), f"{W / 'lingbot'}/pred-*.pt ({len(hits)} files)"
-    if stage == "fuse":
-        p = W / "fuse" / "mvtsdf.ply"
-        return p.exists() and p.with_name("mvtsdf_mesh.ply").exists(), str(p)
-    if stage == "refine":
-        p = W / "final_align.npz"
-        return p.exists() and (W / "final_mesh.ply").exists(), str(p)
-    if stage == "to_colmap":
-        p = W / "sparse" / "0" / "points3D.txt"
-        return p.exists(), str(p)
-    if stage == "train":
-        p = W / "splat.pt"
-        return p.exists(), str(p)
-    if stage == "export":
-        p = W / "export" / "scene.usdz"
-        return p.exists(), str(p)
-    if stage == "scene_prep":
-        p = W / "collider.npz"
-        return p.exists(), str(p)
-    if stage == "scene":
-        p = W / "scene" / "scene.usd"
-        return p.exists(), str(p)
-    raise ValueError(f"unknown stage {stage!r}")
-
-
 def build_cmd(
     stage: str,
-    cfg: Dict[str, Any],
+    cfg: dict[str, Any],
     workdir: Path,
-    video: Optional[Path],
+    video: Path | None,
     force: bool,
     gui: bool,
-) -> List[str]:
+) -> list[str]:
     """argv for one stage subprocess (explicit paths bridge stage-default gaps)."""
     main_py = str(cfg["main_python"])
     W = str(workdir)
-    use_map2 = cfg.get("lingbot_backend") == "v2"
+    use_map2 = cfg.get("lingbot_backend", "v2") == "v2"
 
-    def base(mod: str, python: str = main_py) -> List[str]:
+    def base(mod: str, python: str = main_py) -> list[str]:
         return [python, "-m", f"video2sim.{mod}", "--workdir", W]
 
     if stage == "extract":
         if video is None:
             raise SystemExit(
                 f"{TAG} ERROR: extract must run but no VIDEO was given "
-                f"(pass it positionally or as config key 'video')")
+                f"(pass it positionally or as config key 'video')"
+            )
         cmd = [main_py, "-m", "video2sim.extract", str(video), "--workdir", W]
         if force:
             cmd.append("--force")  # extract refuses to clobber stale frames otherwise
@@ -216,8 +143,10 @@ def build_cmd(
         # refine's own defaults probe WORKDIR/fuse/ then WORKDIR root; pass
         # the fuse outputs explicitly anyway to keep the stage deterministic.
         cmd = base("refine") + [
-            "--mesh", str(workdir / "fuse" / "mvtsdf_mesh.ply"),
-            "--cloud", str(workdir / "fuse" / "mvtsdf.ply"),
+            "--mesh",
+            str(workdir / "fuse" / "mvtsdf_mesh.ply"),
+            "--cloud",
+            str(workdir / "fuse" / "mvtsdf.ply"),
         ]
     elif stage == "to_colmap":
         cmd = base("to_colmap")
@@ -244,152 +173,342 @@ def build_cmd(
             cmd += ["--frames_dir", str(workdir / MAP2_FRAMES)]
         elif stage == "train":
             cmd += ["--frames-dir", str(workdir / MAP2_FRAMES)]
-    # config stage_args go LAST so they override the orchestrator's flags
-    # (argparse last-occurrence-wins).
-    return cmd + stage_extra_args(cfg, stage)
+    # Intermediate paths are a contract between stages. Standalone commands
+    # still accept custom input/output paths.
+    extra = stage_extra_args(cfg, stage)
+    managed = {
+        "extract": {"--out"},
+        "lingbot_infer": {
+            "--frames",
+            "--out",
+            "--model",
+            "--model-config",
+            "--lingbot-repo",
+            "--force",
+        },
+        "fuse": {"--pred", "--frames_glob", "--out"},
+        "refine": {"--mesh", "--cloud", "--pred", "--out-prefix"},
+        "scene_prep": {"--mesh", "--out"},
+        "to_colmap": {"--pred", "--cloud", "--frames_dir"},
+        "train": {"--frames-dir", "--sparse-dir", "--out", "--vggt"},
+        "export": {"--splat", "--tsdf", "--out-ply", "--usdz", "--no-usdz"},
+        "scene": {"--usdz", "--align-npz", "--collider-npz", "--save-usd"},
+    }
+    for token in extra:
+        if token.split("=", 1)[0] in managed[stage] | {"--workdir"}:
+            raise ValueError(
+                f"{stage}: {token} overrides a pipeline path; use the standalone stage"
+            )
+    return cmd + extra
 
 
-def run_stage(stage: str, cmd: List[str]) -> float:
+def run_stage(stage: str, cmd: list[str]) -> float:
     """Run one stage subprocess; return elapsed seconds. Exits on failure."""
     env = os.environ.copy()
+    env["PATH"] = str(Path(cmd[0]).parent) + os.pathsep + env.get("PATH", "")
     prev = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(_PKG_ROOT) + (os.pathsep + prev if prev else "")
     _log(f"--- {stage}: " + " ".join(cmd))
-    t0 = time.time()
+    t0 = time.monotonic()
     proc = subprocess.run(cmd, env=env)
-    dt = time.time() - t0
+    dt = time.monotonic() - t0
     if proc.returncode != 0:
         raise SystemExit(
-            f"{TAG} ERROR: stage '{stage}' failed with exit code "
-            f"{proc.returncode} after {dt:.1f}s")
+            f"{TAG} ERROR: stage '{stage}' failed with exit code {proc.returncode} after {dt:.1f}s"
+        )
     _log(f"--- {stage}: done in {dt:.1f}s")
     return dt
 
 
 def run_pipeline(
-    video: Optional[Path],
+    video: Path | None,
     workdir: Path,
-    cfg: Dict[str, Any],
+    cfg: dict[str, Any],
     from_stage: str = STAGES[0],
     until_stage: str = DEFAULT_UNTIL,
     gui: bool = False,
     force: bool = False,
 ) -> None:
-    """Run the selected stage range with skip-if-output-exists resume."""
-    i0, i1 = STAGES.index(from_stage), STAGES.index(until_stage)
-    if i0 > i1:
-        raise SystemExit(f"{TAG} ERROR: --from {from_stage} is after --until {until_stage}")
-    selected = STAGES[i0:i1 + 1]
-
+    """Resume stages only after successful completion with matching configuration."""
     workdir = workdir.expanduser().resolve()
-    backend = cfg.get("lingbot_backend", "v1")
+    workdir.mkdir(parents=True, exist_ok=True)
+    state_dir = workdir / ".video2sim"
+    state_dir.mkdir(exist_ok=True)
+    try:
+        with FileLock(state_dir / "run.lock", timeout=0):
+            _run(
+                video,
+                workdir,
+                dict(cfg),
+                from_stage,
+                until_stage,
+                gui,
+                force,
+                state_dir / "stages.json",
+            )
+    except Timeout:
+        raise ValueError(f"Another reconstruction is using {workdir}") from None
+
+
+def _signature(paths, root):
+    """Fingerprint the file list and its stat metadata, without rereading large artifacts."""
+    if not paths:
+        return None
+    digest = hashlib.sha256()
+    for path in paths:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        if not path.is_file() or not stat.st_size:
+            return None
+        entry = [str(path.relative_to(root)), stat.st_size, stat.st_mtime_ns]
+        digest.update(json.dumps(entry).encode())
+    return digest.hexdigest()
+
+
+def _run(video, workdir, cfg, first, last, gui, force, state_file):
+    needed = prerequisites(last)
+    if first not in needed:
+        raise ValueError(f"{first} is not a prerequisite of {last}")
+    selected = [s for s in STAGES[STAGES.index(first) :] if s in needed]
+    backend = cfg.get("lingbot_backend", "v2")
     if backend not in ("v1", "v2"):
-        raise SystemExit(f"{TAG} ERROR: lingbot_backend must be v1 or v2")
-    if backend == "v2" and "lingbot_infer" in selected and not cfg.get("lingbot_model"):
-        done, _ = sentinel("lingbot_infer", workdir, backend)
-        if not done or force:
-            raise SystemExit(f"{TAG} ERROR: v2 inference requires --lingbot-model")
-    other_backend_exists = (
+        raise ValueError("lingbot_backend must be v1 or v2")
+    other = (
         any((workdir / "lingbot").glob("pred-*.pt"))
         if backend == "v2"
         else (workdir / MAP2_OUTPUT).exists()
     )
-    if other_backend_exists:
-        raise SystemExit(f"{TAG} ERROR: {workdir} contains predictions from another backend. Use a new workdir.")
-    workdir.mkdir(parents=True, exist_ok=True)
+    if other:
+        raise ValueError(f"{workdir} contains predictions from another backend. Use a new workdir.")
+
+    state = json.loads(state_file.read_text()) if state_file.exists() else {}
+    if video is None and state.get("video"):
+        video = Path(state["video"])
     if video is not None:
         video = video.expanduser().resolve()
-    _log(f"workdir {workdir} | stages: {' -> '.join(selected)}"
-         + (" (--force: re-run even if outputs exist)" if force else ""))
+        if state.get("video") not in (None, str(video)) and not (force and first == "extract"):
+            raise ValueError(
+                "A different video owns this workdir. Use a new workdir or --force from extract."
+            )
+    # A saved stage can be reopened without repeating a long checkpoint path.
+    requested_model = cfg.get("lingbot_model")
+    model_changed = requested_model and str(
+        Path(requested_model).expanduser().absolute()
+    ) != state.get("lingbot_model")
+    for key in ("lingbot_model", "lingbot_config", "lingbot_repo"):
+        previous_value = None if key == "lingbot_config" and model_changed else state.get(key)
+        value = cfg.get(key) or previous_value
+        if value:
+            cfg[key] = str(Path(value).expanduser().absolute())
 
-    timings: List[Tuple[str, float]] = []
-    t_all = time.time()
+    def save():
+        pending = state_file.with_suffix(".tmp")
+        pending.write_text(json.dumps(state) + "\n")
+        pending.replace(state_file)
+
+    _log("stages: " + " -> ".join(selected))
     for stage in selected:
-        done, what = sentinel(stage, workdir, backend)
-        # scene with --gui is an interactive session — always worth (re)opening.
-        if done and not force and not (stage == "scene" and gui):
-            _log(f"--- {stage}: skip (exists: {what})")
-            timings.append((stage, 0.0))
+        dependency_files = {}
+        for dep in DEPENDENCIES[stage]:
+            current = _signature(stage_outputs(dep, workdir, backend), workdir)
+            dependency_files[dep] = current
+            if not current or (dep in state and state[dep].get("outputs") != current):
+                raise ValueError(f"{stage} needs completed {dep} outputs. Resume from {dep}.")
+        cmd = build_cmd(stage, cfg, workdir, video, force=False, gui=gui)
+        sources = []
+        if stage == "extract":
+            sources = [video]
+        elif stage == "lingbot_infer":
+            sources = [Path(cfg[k]) for k in ("lingbot_model", "lingbot_config") if cfg.get(k)]
+            if backend == "v2" and not cfg.get("lingbot_model"):
+                raise ValueError("v2 inference requires --lingbot-model")
+            if backend == "v2" and not cfg.get("lingbot_config"):
+                sibling = Path(cfg["lingbot_model"]).with_name("config.json")
+                sources.append(
+                    sibling if sibling.is_file() else Path(str(cfg["lingbot_model"]) + ".json")
+                )
+        inputs = []
+        for source in sources:
+            stat = source.stat()
+            inputs.append([str(source), stat.st_size, stat.st_mtime_ns])
+        # Do not let the interactive viewer flag change the reconstruction identity.
+        settings = [[token for token in cmd if token != "--gui"], inputs, dependency_files]
+        outputs = _signature(stage_outputs(stage, workdir, backend), workdir)
+        managed_stage = state.get(stage, {}).get("owned", False)
+        if stage in ("extract", "lingbot_infer") and outputs and not managed_stage and not force:
+            raise ValueError(
+                f"Existing {stage} output has no completion record. "
+                "Use --force or --from a later stage."
+            )
+        previous = state.get(stage, {})
+        if previous.get("settings") != settings and previous.get("outputs") and not force:
+            raise ValueError(
+                f"{stage} inputs or settings changed. Use a new workdir or --force from {stage}."
+            )
+        if (
+            outputs
+            and outputs == previous.get("outputs")
+            and not force
+            and not (stage == "scene" and gui)
+        ):
+            _log(f"{stage}: using completed outputs")
             continue
-        cmd = build_cmd(stage, cfg, workdir, video, force, gui)
-        timings.append((stage, run_stage(stage, cmd)))
+        if stage == "extract":
+            state["video"] = str(video)
+        if stage == "lingbot_infer":
+            for key in ("lingbot_model", "lingbot_config", "lingbot_repo"):
+                state[key] = cfg.get(key)
+        # Invalidate consumers before starting, even if this invocation stops
+        # early or the subprocess is interrupted while replacing its outputs.
+        for dependent in STAGES:
+            if stage in prerequisites(dependent):
+                owned = dependent == stage or state.get(dependent, {}).get("owned", False)
+                state[dependent] = {"owned": owned}
+        save()
+        if stage == "extract" or (stage == "lingbot_infer" and backend == "v2"):
+            if force or managed_stage:
+                cmd.append("--force")
+        run_stage(stage, cmd)
+        outputs = _signature(stage_outputs(stage, workdir, backend), workdir)
+        if not outputs:
+            raise ValueError(f"{stage} did not produce its expected outputs")
+        state[stage] = {"owned": True, "settings": settings, "outputs": outputs}
+        save()
 
-    _log(f"pipeline done in {time.time() - t_all:.1f}s")
-    for stage, dt in timings:
-        _log(f"  {stage:<14} {'skipped' if dt == 0.0 else f'{dt:8.1f}s'}")
 
-
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m video2sim",
         description="video2sim end-to-end runner: phone video -> photoreal "
-                    "Isaac Sim scene with physics collider.",
-        epilog="stages: " + " -> ".join(STAGES)
-               + f"  ('scene' runs only with --gui or --until scene; "
-                 f"default --until {DEFAULT_UNTIL})",
+        "Isaac Sim scene with physics collider.",
+        epilog="stages: "
+        + " -> ".join(STAGES)
+        + f"  ('scene' runs only with --gui or --until scene; "
+        f"default --until {DEFAULT_UNTIL})",
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser(
-        "run", help="run the pipeline (idempotent: existing stage outputs are skipped)")
-    run.add_argument("video", type=Path, nargs="?", default=None,
-                     help="input phone video (optional when resuming past extract)")
-    run.add_argument("--workdir", type=Path, default=None,
-                     help="pipeline working directory (all stage outputs land here)")
-    run.add_argument("--config", type=Path, default=None,
-                     help="YAML config merged over defaults; CLI flags override it")
-    run.add_argument("--from", dest="from_stage", choices=STAGES, default=STAGES[0],
-                     help="first stage to run (default: extract)")
-    run.add_argument("--until", dest="until_stage", choices=STAGES, default=None,
-                     help=f"last stage to run (default: {DEFAULT_UNTIL}; "
-                          f"--gui bumps it to scene)")
-    run.add_argument("--gui", action="store_true",
-                     help="run the scene stage with the Isaac GUI open "
-                          "(implies --until scene unless --until is given)")
-    run.add_argument("--force", action="store_true",
-                     help="re-run selected stages even when their outputs exist")
-    run.add_argument("--main-python", type=Path, default=None,
-                     help="main venv interpreter override")
-    run.add_argument("--nurec-python", type=Path, default=None,
-                     help="NuRec venv interpreter override (export USDZ substep)")
-    run.add_argument("--isaac-python", type=Path, default=None,
-                     help="Isaac venv interpreter override (scene stage)")
-    run.add_argument("--lingbot-backend", choices=("v1", "v2"), default=None,
-                     help="LingBot-Map inference version (default: v1)")
-    run.add_argument("--lingbot-repo", type=Path, default=None,
-                     help="LingBot-Map checkout override")
-    run.add_argument("--lingbot-model", type=Path, default=None,
-                     help="LingBot checkpoint override")
-    run.add_argument("--lingbot-config", type=Path, default=None,
-                     help="paired checkpoint JSON for LingBot-Map 2.0")
-    run.add_argument("--robot", type=Path, default=None,
-                     help="robot USD override for the scene stage")
+        "run", help="run the pipeline (idempotent: existing stage outputs are skipped)"
+    )
+    run.add_argument(
+        "video",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="input phone video (optional when resuming past extract)",
+    )
+    run.add_argument(
+        "--workdir",
+        type=Path,
+        default=None,
+        help="pipeline working directory (all stage outputs land here)",
+    )
+    run.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="YAML config merged over defaults; CLI flags override it",
+    )
+    run.add_argument(
+        "--from",
+        dest="from_stage",
+        choices=STAGES,
+        default=STAGES[0],
+        help="first stage to run (default: extract)",
+    )
+    run.add_argument(
+        "--until",
+        dest="until_stage",
+        choices=STAGES,
+        default=None,
+        help=f"last stage to run (default: {DEFAULT_UNTIL}; --gui bumps it to scene)",
+    )
+    run.add_argument(
+        "--gui",
+        action="store_true",
+        help="run the scene stage with the Isaac GUI open "
+        "(implies --until scene unless --until is given)",
+    )
+    run.add_argument(
+        "--force", action="store_true", help="re-run selected stages even when their outputs exist"
+    )
+    run.add_argument(
+        "--main-python", type=Path, default=None, help="main venv interpreter override"
+    )
+    run.add_argument(
+        "--nurec-python",
+        type=Path,
+        default=None,
+        help="NuRec venv interpreter override (export USDZ substep)",
+    )
+    run.add_argument(
+        "--isaac-python",
+        type=Path,
+        default=None,
+        help="Isaac venv interpreter override (scene stage)",
+    )
+    run.add_argument(
+        "--lingbot-backend",
+        choices=("v1", "v2"),
+        default=None,
+        help="LingBot-Map inference version (default: v2)",
+    )
+    run.add_argument(
+        "--lingbot-repo", type=Path, default=None, help="LingBot-Map checkout override"
+    )
+    run.add_argument("--lingbot-model", type=Path, default=None, help="LingBot checkpoint override")
+    run.add_argument(
+        "--lingbot-config",
+        type=Path,
+        default=None,
+        help="paired checkpoint JSON for LingBot-Map 2.0",
+    )
+    run.add_argument(
+        "--robot", type=Path, default=None, help="robot USD override for the scene stage"
+    )
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
-    for key, val in (("main_python", args.main_python),
-                     ("nurec_python", args.nurec_python),
-                     ("isaac_python", args.isaac_python),
-                     ("lingbot_backend", args.lingbot_backend),
-                     ("lingbot_repo", args.lingbot_repo),
-                     ("lingbot_model", args.lingbot_model),
-                     ("lingbot_config", args.lingbot_config),
-                     ("robot", args.robot)):
+    for key, val in (
+        ("main_python", args.main_python),
+        ("nurec_python", args.nurec_python),
+        ("isaac_python", args.isaac_python),
+        ("lingbot_backend", args.lingbot_backend),
+        ("lingbot_repo", args.lingbot_repo),
+        ("lingbot_model", args.lingbot_model),
+        ("lingbot_config", args.lingbot_config),
+        ("robot", args.robot),
+    ):
         if val is not None:
             cfg[key] = val
 
-    video = args.video if args.video is not None else (
-        Path(cfg["video"]) if cfg.get("video") else None)
-    workdir = args.workdir if args.workdir is not None else (
-        Path(cfg["workdir"]) if cfg.get("workdir") else None)
+    video = (
+        args.video if args.video is not None else (Path(cfg["video"]) if cfg.get("video") else None)
+    )
+    workdir = (
+        args.workdir
+        if args.workdir is not None
+        else (Path(cfg["workdir"]) if cfg.get("workdir") else None)
+    )
     if workdir is None:
-        raise SystemExit(f"{TAG} ERROR: --workdir is required "
-                         f"(or config key 'workdir')")
+        raise SystemExit(f"{TAG} ERROR: --workdir is required (or config key 'workdir')")
     until = args.until_stage or ("scene" if args.gui else DEFAULT_UNTIL)
 
-    run_pipeline(video, workdir, cfg,
-                 from_stage=args.from_stage, until_stage=until,
-                 gui=args.gui, force=args.force)
+    try:
+        run_pipeline(
+            video,
+            workdir,
+            cfg,
+            from_stage=args.from_stage,
+            until_stage=until,
+            gui=args.gui,
+            force=args.force,
+        )
+    except (OSError, ValueError) as exc:
+        ap.exit(1, f"{TAG} {exc}\n")
     return 0
 
 

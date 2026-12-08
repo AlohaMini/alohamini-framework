@@ -2,12 +2,12 @@
 
 import numpy as np
 import pytest
-from video2sim.cli import DEFAULTS, build_cmd, sentinel
+
+from video2sim.cli import DEFAULTS, build_cmd
 from video2sim.lingbot_map2_infer import MAP2_FRAMES, MAP2_PREDICTIONS, normalize_predictions
 
 
 def test_map2_prediction_conversion():
-    pytest.importorskip("torch")
     c2w = np.array([[[0, -1, 0, 2], [1, 0, 0, 3], [0, 0, 1, 4], [0, 0, 0, 1]]], dtype=np.float32)
     depth = np.arange(1, 7, dtype=np.float32).reshape(1, 2, 3)
     confidence = depth[..., None] + 1
@@ -37,20 +37,77 @@ def test_map2_prediction_conversion():
     ],
 )
 def test_map2_routes_paired_rgb_and_predictions(tmp_path, stage, option, path):
-    legacy = build_cmd(stage, DEFAULTS, tmp_path, None, force=False, gui=False)
-    map2 = build_cmd(stage, {**DEFAULTS, "lingbot_backend": "v2"}, tmp_path, None, force=False, gui=False)
+    legacy = build_cmd(
+        stage, {**DEFAULTS, "lingbot_backend": "v1"}, tmp_path, None, force=False, gui=False
+    )
+    map2 = build_cmd(
+        stage, {**DEFAULTS, "lingbot_backend": "v2"}, tmp_path, None, force=False, gui=False
+    )
     assert option not in legacy
     assert map2[map2.index(option) + 1] == str(tmp_path / path)
 
 
-def test_map2_resume_checks_its_own_outputs(tmp_path):
-    predictions = tmp_path / MAP2_PREDICTIONS
-    predictions.parent.mkdir(parents=True)
-    predictions.touch()
-    assert not sentinel("lingbot_infer", tmp_path, "v2")[0]
+def test_stream_pairs_initial_batch_and_transient_frames(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
 
-    rgb = tmp_path / MAP2_FRAMES
-    rgb.mkdir()
-    (rgb / "f_000001.jpg").touch()
-    assert sentinel("lingbot_infer", tmp_path, "v2")[0]
-    assert not sentinel("lingbot_infer", tmp_path)[0]
+    import torch
+    from PIL import Image
+
+    from video2sim.lingbot_map2_infer import infer
+
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    for i in range(1, 6):
+        Image.new("RGB", (4, 4), (i * 40, 0, 0)).save(frames / f"f_{i:04d}.jpg")
+    seen = []
+
+    class Stream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def online(self, image, *, persistent):
+            seen.append(persistent)
+            end = len(seen)
+            if end == 1:
+                return None
+            ids = np.arange(1 if end == 2 else end, end + 1, dtype=np.float32)
+            return {
+                "depth": np.tile(ids[:, None, None], (1, 4, 4)),
+                "depth_conf": np.ones((len(ids), 4, 4)),
+                "intrinsics": np.tile(np.eye(3), (len(ids), 1, 1)),
+                "poses_c2w": np.tile(np.eye(4), (len(ids), 1, 1)),
+            }
+
+    def prepare(path):
+        a = np.array(Image.open(path).convert("RGB"))
+        return torch.from_numpy(a).permute(2, 0, 1)[None, None].float() / 255
+
+    model = SimpleNamespace(width=4, height=4, prepare=prepare, create_stream=lambda **kw: Stream())
+    module = ModuleType("lingbot_map2")
+    module.load_model = lambda *args, **kw: model
+    monkeypatch.setitem(sys.modules, "lingbot_map2", module)
+    monkeypatch.setitem(
+        sys.modules,
+        "lingbot_map2.utils.checkpoint",
+        SimpleNamespace(
+            CheckpointConfig=SimpleNamespace(
+                read=lambda _: SimpleNamespace(scale_frames=2, max_frames=4)
+            ),
+            checkpoint_paths=lambda checkpoint, config: (checkpoint, config),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "lingbot_map2.utils.load_fn",
+        SimpleNamespace(uniform_keyframe_ids=lambda *args, **kwargs: [0, 1, 3]),
+    )
+    pred = infer(tmp_path, tmp_path / "weights.pt")
+    assert seen == [True, True, False, True, False]
+    batch = torch.load(pred, weights_only=True)["predictions"]
+    np.testing.assert_array_equal(batch["depth"][:, 0, 0, 0], [1, 2, 3, 4, 5])
+    for i, path in enumerate(sorted((tmp_path / MAP2_FRAMES).glob("*.jpg")), 1):
+        assert abs(Image.open(path).getpixel((0, 0))[0] - i * 40) <= 2
