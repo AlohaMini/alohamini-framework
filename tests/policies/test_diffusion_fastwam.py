@@ -599,3 +599,40 @@ if __name__ == "__main__":
 
             patch.setattr(training, "save_training_checkpoint", save_and_stop)
         training.train(json.loads(Path(sys.argv[-1]).read_text()))
+
+
+def test_just_action_uses_future_supervision_and_shares_candidate_context(recording, monkeypatch):
+    fake_frozen_assets(monkeypatch)
+    recipe = algorithm("just_action")
+    options = dict(
+        fastwam_options(),
+        readout_layer=1,
+        future_offsets=[1],
+        projector_width=24,
+        projector_heads=2,
+        projector_layers=1,
+    )
+    options["video_dit_config"].update(hidden_dim=32, attn_head_dim=16)
+    options["action_dit_config"]["attn_head_dim"] = 16
+    data = AlohaMiniDataset(
+        recording,
+        episodes=[0, 1],
+        state="joint_position,base_velocity,lift_height",
+        image_size=(32, 32),
+        **recipe.sample_spec(options, cameras=["forward"]),
+    )
+    model = recipe.build(options)
+    processor = recipe.processor(model, recipe.statistics(data), "cpu")
+    batch = processor(next(iter(torch.utils.data.DataLoader(data, batch_size=2))))
+    loss, metrics = model(batch)
+    loss.backward()
+    assert torch.isfinite(loss) and "loss_foresight" in metrics
+    assert any(p.grad is not None for p in model.model.foresight_projectors.parameters())
+    model.eval()
+    predicted = model.predict_action_chunk(batch)
+    changed = deepcopy(batch)
+    changed["observation.images.forward"][:, 1:] = 0.33
+    torch.testing.assert_close(model.predict_action_chunk(changed), predicted)
+    candidates = model.sample_action_candidates(batch, 3, steps=2)
+    assert candidates.shape == (2, 3, 4, 18)
+    assert not torch.equal(candidates[:, 0], candidates[:, 1])

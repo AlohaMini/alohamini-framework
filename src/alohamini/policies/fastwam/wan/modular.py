@@ -822,6 +822,7 @@ class MoT(nn.Module):
         freqs_all: dict[str, torch.Tensor],
         context_all: dict[str, dict | None],
         t_mod_all: dict[str, torch.Tensor],
+        return_video_hidden_layers=None,
     ):
         missing = [k for k in self.expert_order if k not in embeds_all]
         if missing:
@@ -845,7 +846,11 @@ class MoT(nn.Module):
         # Each layer is a MoTLayer module; entering via __call__ lets FSDP all-gather that
         # layer's params (the whole point of the per-layer split).
         tokens_all = dict(embeds_all)
-        for layer in self.layers:
+        requested = set(return_video_hidden_layers or ())
+        if not requested.issubset(range(1, len(self.layers) + 1)):
+            raise ValueError("Video readout layers must use 1-based block depths")
+        hidden = {}
+        for depth, layer in enumerate(self.layers, 1):
             tokens_all = layer(
                 mode="joint",
                 tokens_all=tokens_all,
@@ -854,7 +859,9 @@ class MoT(nn.Module):
                 context_all=context_all,
                 t_mod_all=t_mod_all,
             )
-        return tokens_all
+            if depth in requested:
+                hidden[depth] = tokens_all["video"]
+        return (tokens_all, hidden) if return_video_hidden_layers is not None else tokens_all
 
 
 class FastWAM(torch.nn.Module):

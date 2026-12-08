@@ -200,7 +200,7 @@ class FastWAMPolicy(torch.nn.Module):
             if config.load_text_encoder
             else None
         )
-        return FastWAM(
+        return getattr(self, "core_type", FastWAM)(
             video_expert=video_expert,
             action_expert=action_expert,
             mot=mot,
