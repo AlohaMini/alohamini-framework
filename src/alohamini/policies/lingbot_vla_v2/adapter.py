@@ -11,8 +11,58 @@ from alohamini.datasets.statistics import ExactQuantileStats
 from alohamini.learning.metrics import MetricSpec, loss_count
 from alohamini.policies.chunk import ChunkAlgorithm, local_assets, local_bpe_assets
 
-from .configuration import LingBotConfig
+from .configuration import CAMERA_ALIASES, LingBotConfig, camera_aliases, resolve_camera_mapping
 from .semantic import JOINTS, configure, relative_actions, validate_layout
+
+
+def _image_names(features):
+    return [
+        key.removeprefix("observation.images.")
+        for key in features
+        if key.startswith("observation.images.")
+    ]
+
+
+def _configure_cameras(cfg):
+    model = cfg.setdefault("model", {})
+    selected = cfg.get("cameras")
+    if "input_features" in model and not model.get("camera_slots"):
+        # Fine-tuning an older native checkpoint preserves its compact layout.
+        saved = _image_names(model["input_features"])
+        if not saved:
+            raise ValueError("LingBot checkpoint has no visual inputs")
+        cfg["cameras"] = saved if selected is None else selected
+        return saved[0]
+
+    slots = model.get("camera_slots")
+    if slots is None:
+        features = {}
+        if source := cfg.get("pretrained_path"):
+            base = Path(source).expanduser() / "config.json"
+            if base.is_file():
+                features = json.loads(base.read_text()).get("input_features", {})
+        slots = _image_names(features)
+        slots = slots or [group[1] for group in CAMERA_ALIASES]
+    mapping = model.get("camera_mapping", {})
+    if selected is None and cfg.get("dataset"):
+        from alohamini.datasets.tools import dataset_info
+
+        info = dataset_info(cfg["dataset"])
+        available = (
+            info.get("cameras")
+            or info.get("robot_metadata", {}).get("cameras")
+            or _image_names(info["features"])
+        )
+    elif selected is None:
+        available = [mapping.get(slot, camera_aliases(slot)[0]) for slot in slots]
+    else:
+        available = selected
+    mapping = resolve_camera_mapping(slots, available, mapping)
+    if selected is not None and set(mapping.values()) != set(selected):
+        raise ValueError("Map every selected LingBot camera to a slot with --policy.camera_mapping")
+    model.update(camera_slots=slots, camera_mapping=mapping)
+    cfg["cameras"] = list(mapping.values()) if selected is None else list(selected)
+    return mapping.get(slots[0])
 
 
 class LingBotAlgorithm(ChunkAlgorithm):
@@ -35,8 +85,10 @@ class LingBotAlgorithm(ChunkAlgorithm):
 
     def apply_preset(self, settings):
         cfg = deepcopy(settings)
+        if cfg.get("resume") and "paper_preset" in cfg:
+            return cfg
         cfg.setdefault("state", "auto")
-        cfg.setdefault("cameras", ["forward", "wrist_left", "wrist_right"])
+        teacher = _configure_cameras(cfg)
         cfg.setdefault("image_size", [256, 256])
         cfg.setdefault("mixed_precision", "bfloat16")
         cfg.setdefault("return_uint8", True)
@@ -61,6 +113,9 @@ class LingBotAlgorithm(ChunkAlgorithm):
             adaptations={
                 "optimizer": "platform AdamW with official MoE expert LR multiplier; not Muon",
                 "lift": cfg.get("model", {}).get("lift_mode", "hold"),
+                "camera_order": list(cfg["model"].get("camera_slots") or cfg["cameras"]),
+                "camera_mapping": deepcopy(cfg["model"].get("camera_mapping", {})),
+                "teacher_camera": teacher,
             },
             overrides=deepcopy(
                 settings.get("paper_preset", {}).get(
@@ -132,11 +187,15 @@ class LingBotAlgorithm(ChunkAlgorithm):
     prepare_options = staticmethod(configure)
 
     def sample_spec(self, options, *, cameras=()):
-        if len(cameras) != 3:
-            raise ValueError("LingBot requires ordered global, left wrist and right wrist cameras")
         chunk = options.get("chunk_size", 50)
         delta = {"action": list(range(chunk))}
         if options.get("align_params"):
+            if slots := options.get("camera_slots"):
+                mapping = resolve_camera_mapping(slots, cameras, options.get("camera_mapping", {}))
+                if slots[0] not in mapping:
+                    raise ValueError(
+                        "LingBot teacher supervision requires a real camera in the first slot"
+                    )
             delta.update({f"observation.images.{c}": [0, chunk - 1] for c in cameras})
         return dict(delta_indices=delta, include_task=True, exclude_fixed_state=False)
 

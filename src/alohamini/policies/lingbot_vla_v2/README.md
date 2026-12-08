@@ -18,8 +18,15 @@ alohamini train --policy.type=lingbot_vla_v2 \
   --output_dir="$HOME/Alohamini_workspace/runs/lingbot_01" --background
 ```
 
-Defaults read `forward,wrist_left,wrist_right` RGB, the full 18-dimensional state, and task text, mapped to 55 semantic slots.
-Dual-front plus right-wrist cameras do not match this default view protocol; do not substitute them based only on having three images. Other views require explicit input-order/teacher-input checks, with adaptation settings saved in checkpoints.
+The policy uses the full 18-dimensional state, 55 semantic state/action slots, and task text.
+Images follow the order of the base checkpoint's visual inputs. The standard base maps
+`forward`, `wrist_left` and `wrist_right` to the main, left-wrist and right-wrist slots.
+Available matching cameras are selected automatically. To select a subset, use
+`--cameras='["forward","wrist_right"]'`; the left-wrist slot is then masked.
+For other camera names, select the physical views and map them to checkpoint slots, for example
+`--cameras='["chest","gripper"]' --policy.camera_mapping='{"camera_top":"chest","camera_wrist_left":"gripper"}'`.
+The first slot supplies current and future frames for teacher supervision and must have a real source when distillation is enabled.
+Checkpoints save the slot order and mapping for inference. Older native checkpoints retain their recorded view order and count.
 Joint actions are relative to the current observation; grippers and base velocities remain absolute. Training mean/std is computed after action conversion.
 The lift holds current height by default; explicit `--policy.lift_mode=reserved` uses platform extension slots for lift-action training.
 Training uses future frames for teacher losses; inference reads only current frames and needs no teacher weights.

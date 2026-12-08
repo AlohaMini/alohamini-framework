@@ -72,26 +72,44 @@ class LingBotProcessor:
             result["action"] = self._pack(self._normalize("action", action))
             result["joint_mask"] = mask[:, None] & ~result["action_is_pad"][..., None]
         frames = []
-        for index, key in enumerate(self.config.image_features):
+        present = {}
+        slots = self.config.camera_slots
+        for slot in slots:
+            camera = self.config.camera_mapping.get(slot)
+            key = f"observation.images.{camera}"
+            if camera is None or key not in batch:
+                continue
             value = batch[key].to(self.device)
             value = value.float() / 255 if value.dtype == torch.uint8 else value.float()
             value = resize(value, list(self.config.resize_imgs_with_padding), antialias=True)
             if value.ndim == 5:
-                if index == 0:
+                if slot == slots[0]:
                     result["teacher_images"] = (value[:, [0, -1]] * 255).round().clamp(0, 255) / 255
                 value = value[:, 0]
+            present[slot] = len(frames)
             frames.append(value)
+        if not frames:
+            raise ValueError("LingBot observation contains none of the configured cameras")
+        if self.config.align_params and "action" in batch and slots[0] not in present:
+            raise ValueError("LingBot teacher supervision requires the first camera")
         values = torch.stack(frames, 1)
         processed = self.images(list((values * 255).flatten(0, 1)), return_tensors="pt")
-        result["images"] = (
+        pixels = (
             processed["pixel_values"].to(self.device).unflatten(0, (len(state), len(frames), -1))
         )
-        result["image_grid_thw"] = (
-            processed["image_grid_thw"].to(self.device).view(len(state), len(frames), 3)
-        )
-        result["img_masks"] = torch.ones(
-            len(state), len(frames), dtype=torch.bool, device=self.device
-        )
+        grids = processed["image_grid_thw"].to(self.device).view(len(state), len(frames), 3)
+        if len(present) != len(slots):
+            # The vision tower also needs a correctly shaped grid for masked slots.
+            empty = torch.full_like(pixels[:, 0], -1)
+            pixels = torch.stack(
+                [pixels[:, present[s]] if s in present else empty for s in slots], 1
+            )
+            grids = torch.stack([grids[:, present.get(s, 0)] for s in slots], 1)
+        result["images"] = pixels
+        result["image_grid_thw"] = grids
+        result["img_masks"] = torch.tensor(
+            [s in present for s in slots], device=self.device, dtype=torch.bool
+        ).expand(len(state), -1)
         prompts = [
             self.tokenizer.apply_chat_template(
                 [{"role": "user", "content": t}], tokenize=False, add_generation_prompt=False
