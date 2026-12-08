@@ -414,3 +414,48 @@ def test_actual_frozen_codec_text_count_and_flow_inference(
     monkeypatch.setattr(model.backend, "_infer_flow", forbidden)
     decoded = model.predict_action_chunk(batch)
     assert decoded.shape == (2, 4, 20) and torch.isfinite(decoded).all()
+
+
+@pytest.mark.parametrize("storage", ["float32", "preserve"])
+def test_sharded_temporal_flow_updates_prefix(streaming_recording, tmp_path, storage):
+    """The action-only loss must backpropagate through the full layer's returned KV."""
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    from alohamini.learning.precision import apply_trainable_dtype
+    from alohamini.learning.sharding import prepare_sharded_model
+
+    assets = tmp_path / "assets"
+    options = tiny_options(assets)
+    options["author_model_config"]["vision"].update(depth=2, temporal_freq=1)
+    options.update(n_obs_steps=3, dtype="bfloat16")
+    recipe, _, data, stats, model = assembled(streaming_recording, assets, **options)
+    model = apply_trainable_dtype(model, storage)
+    processor = recipe.processor(model, stats, "cuda")
+    optimizer = torch.optim.AdamW(model.get_optim_params(), lr=1e-4)
+    torch.distributed.init_process_group(
+        "nccl", init_method=(tmp_path / "nccl").as_uri(), rank=0, world_size=1
+    )
+    try:
+        model = prepare_sharded_model(
+            model,
+            optimizer,
+            preferred=recipe.fsdp_classes,
+            mp_policy=MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
+            ),
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, _ = model(processor(collate_samples([data[0], data[3]])))
+        loss.backward()
+        vlm = model.backend.model.vlm
+        for weight in (
+            vlm.layers[1].self_attn.v_proj.weight,
+            vlm.layers[0].linear_attn.conv1d.weight,
+        ):
+            gradient = weight.grad.to_local()
+            assert torch.isfinite(gradient).all() and gradient.abs().max() > 0
+        optimizer.step()
+    finally:
+        torch.distributed.destroy_process_group()
