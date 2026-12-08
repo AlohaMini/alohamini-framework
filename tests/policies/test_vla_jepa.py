@@ -97,6 +97,7 @@ def test_native_world_action_backward_and_checkpoint(
     units = sharding_units(model, recipe.fsdp_classes)
     assert model.model.action_model.future_tokens in units
     assert model.model.action_model.position_embedding in units
+    assert all(layer in units for layer in model.model.video_encoder.encoder.layer)
     processor = recipe.processor(model, stats, device)
     raw = collate_samples([data[0], data[1]])
     batch = processor(raw)

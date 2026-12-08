@@ -22,6 +22,8 @@ class VLAJEPAAlgorithm(ChunkAlgorithm):
         "Embedding",
         "Qwen3VLTextDecoderLayer",
         "Qwen3VLVisionBlock",
+        # The frozen video encoder calls each Transformer layer as a module.
+        "VJEPA2Layer",
         "BasicTransformerBlock",
         "ACBlock",
     )
