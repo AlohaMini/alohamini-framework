@@ -590,3 +590,7 @@ The pinned TF core includes the upstream transform callback mutex fix.
 ROS package schemas in nav2_rviz_plugins/schema derive from REP-149,
 which places its specification in the public domain; SOURCE.json records
 the exact source revision.
+
+src/alohamini/policies/intact includes MIT-licensed INTACT-JEPA modules from
+https://github.com/zju3dv/INTACT-JEPA. The bundled notices cover INTACT and
+the underlying LeWM modules.

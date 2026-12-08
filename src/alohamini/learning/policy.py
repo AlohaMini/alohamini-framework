@@ -392,6 +392,7 @@ class NativePolicy:
     def reset(self):
         self.model.reset()
         self._observation_history = None
+        self._applied_action_history = None
         self._execution_actions = deque()
         self._synchronous_plan = None
         if getattr(self, "_language_controller", None) is not None:
@@ -567,6 +568,15 @@ class NativePolicy:
             snapshot_auxiliary(snapshot.payload, self.config.input_features, self.source)
         )
         batch = {k: v[None] for k, v in observation.items()}
+        applied_steps = getattr(self.algorithm, "live_applied_action_steps", None)
+        if applied_steps is not None:
+            from alohamini.learning.observation_history import AppliedActionHistory
+
+            if self._applied_action_history is None:
+                self._applied_action_history = AppliedActionHistory(
+                    applied_steps(self.config), self.names
+                )
+            batch["past_action"] = self._applied_action_history.read(snapshot.payload["_safety"])
         history_spec = getattr(self.algorithm, "live_history_spec", None) if history else None
         if history_spec is not None:
             from alohamini.learning.observation_history import ObservationHistory

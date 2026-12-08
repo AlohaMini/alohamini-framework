@@ -1,0 +1,71 @@
+import pytest
+import torch
+
+from alohamini.learning.observation_history import AppliedActionHistory
+from alohamini.policies.registry import algorithm
+
+
+def test_goal_policy_training_save_and_direct(tmp_path):
+    component = algorithm("intact")
+    key = "observation.images.forward"
+    opts = dict(
+        input_features={key: dict(type="VISUAL", shape=[3, 16, 16])},
+        output_features={"action": dict(type="ACTION", shape=[2])},
+        action_block=1,
+        num_frames=3,
+        history_size=2,
+        chunk_size=2,
+        n_action_steps=1,
+        embed_dim=16,
+        encoder_depth=1,
+        encoder_heads=2,
+        encoder_mlp_dim=24,
+        patch_size=8,
+        predictor_depth=1,
+        predictor_heads=2,
+        predictor_head_dim=8,
+        predictor_mlp_dim=24,
+        projector_hidden_dim=24,
+        actor_hidden_dim=24,
+        actor_depth=1,
+        sigreg_projections=12,
+    )
+    model = component.build(opts)
+    images = torch.rand(2, 3, 3, 16, 16)
+    batch = {key: images, "past_action": torch.zeros(2, 1, 2), "action": torch.randn(2, 2, 2)}
+    loss, metrics = model(batch)
+    loss.backward()
+    assert torch.isfinite(loss) and "local_nll" in metrics
+    assert torch.isfinite(next(model.world.encoder.parameters()).grad).all()
+    model.eval()
+    model.set_goal({key: images[:1, -1]})
+    reference = model.predict_action_chunk(batch)
+    component.save(tmp_path, model, {})
+    restored = component.build(opts).eval()
+    component.load(tmp_path, restored)
+    restored.set_goal({key: images[:1, -1]})
+    torch.testing.assert_close(
+        reference,
+        restored.predict_action_chunk({key: images[:, :1], "past_action": batch["past_action"]}),
+    )
+    assert reference.shape == (2, 2, 2)
+
+
+def test_applied_history_ignores_old_and_rejected_commands():
+    history = AppliedActionHistory(2, ["j"])
+
+    def read(*results):
+        return (
+            history.read(dict(command_result_schema=1, command_results=list(results)))
+            .flatten()
+            .tolist()
+        )
+
+    def event(i, status, v):
+        return dict(result_id=i, status=status, targets={"j": v})
+
+    assert read(event(5, "applied", 8)) == [0.0, 0.0]
+    assert read(event(6, "rejected", 9), event(7, "applied", 2)) == [0.0, 2.0]
+    assert read(event(7, "applied", 2), event(8, "applied", 3)) == [2.0, 3.0]
+    with pytest.raises(ValueError, match="lost"):
+        read(event(10, "applied", 4))

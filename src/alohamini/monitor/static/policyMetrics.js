@@ -135,6 +135,14 @@ const shared = {
     "D: Feature-space MAE $\\|\\hat{z}_{t+k} - z_{t+k}\\|_1$ between predicted future visual latents and video-encoder targets over valid frames.\nW: Evaluates whether the auxiliary world model accurately anticipates action-conditioned visual dynamics.",
     "D: 预测未来视觉潜特征与视频编码器目标特征在有效帧上的平均绝对误差 $\\|\\hat{z}_{t+k} - z_{t+k}\\|_1$。\nW: 评估世界模型分支预测动作所引发视觉演化的能力，验证表征前瞻性。",
   ],
+  local_nll: [
+    "D: Negative log likelihood of the action given the next latent.\nW: Measures local intent decoding.",
+    "D: 给定下一帧潜表示的动作负对数似然。\nW: 衡量局部意图解码。",
+  ],
+  goal_nll: [
+    "D: Negative log likelihood of actions conditioned on goal intent.\nW: Tracks goal-conditioned decoding.",
+    "D: 目标意图条件下的动作负对数似然。\nW: 衡量目标条件动作解码。",
+  ],
   prediction_loss: [
     "D: Latent transition MSE $\\|\\hat{z}_{t+1} - z_{t+1}\\|_2^2$ between predicted and encoded next-observation representations over valid transitions.\nW: Measures single-step latent dynamics consistency for anticipating visual consequences of actions.",
     "D: 基于历史观测与动作预测下一观测潜表示，与编码器目标在有效转移上的均方误差 $\\|\\hat{z}_{t+1} - z_{t+1}\\|_2^2$。\nW: 衡量潜空间动力学模型对动作后果的前向预测一致性。",
@@ -309,9 +317,13 @@ const objectives = {
     "D: Sum of weighted action denoising and future visual feature losses.\nW: Tracks action learning together with the ability to anticipate visual changes.",
     "D: 加权动作去噪损失与未来视觉特征预测损失之和。\nW: 同时反映动作学习和视觉变化预测的进展。",
   ],
+  intact: [
+    "D: Latent prediction, SIGReg and intent-conditioned action likelihood.\nW: Tracks world-model and action training.",
+    "D: 潜表示预测、SIGReg、意图动作似然的总损失。\nW: 衡量世界模型与动作解码的联合训练。",
+  ],
   lewm: [
     "D: Latent world-model objective $\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$.\nW: Jointly optimizes next-observation latent prediction while preventing representation collapse via isotropic Gaussian regularization.",
-    "D: 潜空间世界模型总目标 $\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$。\nW: 协同优化下一观测潜表示预测与各向同性高斯正则化，避免特征坍塌。",
+    "D: 潜空间世界模型总目标$\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$。\nW: 协同优化下一观测潜表示预测与各向同性高斯正则化，避免特征坍塌。",
   ],
   lingbot_va: timestepWeightedFlow,
   lingbot_vla_v2: [

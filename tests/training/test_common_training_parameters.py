@@ -61,13 +61,14 @@ def test_all_sixteen_public_flags():
 
 @pytest.mark.parametrize("kind", ALGORITHMS)
 def test_chunk_size_targets_a_native_field_for_every_registration(kind):
-    size = {"lewm": 30, "openvla": 1}.get(kind, 32)
+    size = {"lewm": 30, "intact": 30, "openvla": 1}.get(kind, 32)
     settings = resolve_pretrained({"policy": kind, "chunk_size": size})
     assert settings["model"] and "chunk_size" not in settings
     component = algorithm(kind)
-    if kind == "lewm":
+    if kind in {"lewm", "intact"}:
         component.prepare_options(settings["model"], None)
-        assert settings["model"]["planning_horizon"] == 6
+        if kind == "lewm":
+            assert settings["model"]["planning_horizon"] == 6
         assert component.evaluation_sample_spec(settings["model"])["delta_indices"][
             "action"
         ] == list(range(size))
