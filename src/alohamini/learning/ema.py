@@ -80,8 +80,15 @@ def _tensors(model):
     # Frozen base weights (e.g. VLM/VAE) need no second copy. Use names, not zip order,
     # so a changed trainable set cannot silently load the wrong shadow tensors.
     params = {name: p for name, p in model.named_parameters() if p.requires_grad}
-    persistent = model.state_dict().keys()
-    buffers = {name: b for name, b in model.named_buffers() if name in persistent}
+    buffers = {}
+    seen = set()
+    for prefix, module in model.named_modules():
+        non_persistent = getattr(module, "_non_persistent_buffers_set", ())
+        for name, buf in module.named_buffers(recurse=False):
+            if buf is None or name in non_persistent or id(buf) in seen:
+                continue
+            seen.add(id(buf))
+            buffers[f"{prefix}.{name}" if prefix else name] = buf
     return params, buffers
 
 
@@ -137,8 +144,23 @@ class EMAManager:
             raise RuntimeError("Cannot update EMA while its weights are applied")
         params, buffers = self._model_tensors(model)
         decay = self.get_decay(self.num_updates + 1)
+        weight = 1 - decay
+        by_device = {}
         for name, parameter in params.items():
-            self.parameters[name].lerp_(parameter.detach().float(), 1 - decay)
+            shadow = self.parameters[name]
+            src = parameter.detach()
+            if not self.sharded and src.dtype == torch.float32 and src.device == shadow.device:
+                shadows, sources = by_device.setdefault(shadow.device, ([], []))
+                shadows.append(shadow)
+                sources.append(src)
+            else:
+                # Release each low-precision parameter's FP32 conversion after its update.
+                shadow.lerp_(src.float(), weight)
+        for shadows, sources in by_device.values():
+            if len(shadows) > 1:
+                torch._foreach_lerp_(shadows, sources, weight)
+            else:
+                shadows[0].lerp_(sources[0], weight)
         for name, buffer in buffers.items():
             self.buffers[name].copy_(buffer)
         self.num_updates += 1

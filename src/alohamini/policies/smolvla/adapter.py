@@ -28,7 +28,7 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
     def action_horizon(config):
         return config.chunk_size
 
-    fsdp_classes = ("LlamaRMSNorm",)
+    fsdp_classes = ("SmolVLMEncoderLayer", "LlamaMLP", "LlamaRMSNorm")
     include_task = True
     apply_preset = staticmethod(apply_preset)
     validate_statistics = staticmethod(validate_statistics)

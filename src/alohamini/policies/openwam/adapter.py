@@ -18,8 +18,20 @@ class OpenWAMAlgorithm(ChunkAlgorithm):
     supports_field_transforms = True
     loss_terms = ("loss_video", "loss_action")
     config_class = OpenWAMConfig
-    # The joint driver calls stream projections directly, bypassing DiTBlock.forward.
-    fsdp_classes = ("RMSNorm", "T5LayerNorm")
+    # The joint driver calls self_attn projections directly, bypassing DiTBlock.forward;
+    # frozen UMT5 blocks, VAE residual/attention blocks and cross-attention modules still
+    # invoke forward() normally and stay grouped to avoid shattering FSDP2 collectives.
+    fsdp_classes = (
+        "T5SelfAttention",
+        "Down_ResidualBlock",
+        "Up_ResidualBlock",
+        "ResidualBlock",
+        "AttentionBlock",
+        "CrossAttention",
+        "BridgeCrossAttention",
+        "RMSNorm",
+        "T5LayerNorm",
+    )
 
     def apply_preset(self, settings):
         cfg = deepcopy(settings)

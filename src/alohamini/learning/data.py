@@ -1,15 +1,18 @@
 """Training samples from AlohaMini recordings and their LeRobot v3 exports."""
 
+import atexit
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from copy import deepcopy
 from fractions import Fraction
 from functools import wraps
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -26,6 +29,41 @@ from alohamini.learning.logging import log_stage
 from alohamini.learning.processor import DEFAULT_IMAGE_SIZE, image_tensor
 from alohamini.paths import WorkspacePaths
 from alohamini.policies.configuration import PolicyFeature
+
+_CAMERA_POOLS: dict[tuple[int, int], ThreadPoolExecutor] = {}
+_CAMERA_POOL_LOCK = Lock()
+
+
+def _shutdown_camera_pools():
+    with _CAMERA_POOL_LOCK:
+        pools = list(_CAMERA_POOLS.values())
+        _CAMERA_POOLS.clear()
+    for pool in pools:
+        pool.shutdown(wait=False)
+
+
+atexit.register(_shutdown_camera_pools)
+
+
+def _reset_camera_pools_after_fork():
+    global _CAMERA_POOLS, _CAMERA_POOL_LOCK
+    # A parent thread may have held the lock at fork. Only the calling thread survives.
+    _CAMERA_POOLS = {}
+    _CAMERA_POOL_LOCK = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_camera_pools_after_fork)
+
+
+def _camera_pool(max_workers):
+    key = (os.getpid(), max_workers)
+    with _CAMERA_POOL_LOCK:
+        pool = _CAMERA_POOLS.get(key)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            _CAMERA_POOLS[key] = pool
+        return pool
 
 
 class DatasetInspection:
@@ -813,8 +851,11 @@ class AlohaMiniDataset(Dataset):
             sample[key] = field(key)
         if len(videos) > 1 and self.camera_workers > 1:
             self.video_cache.prepare_process()
-            with ThreadPoolExecutor(max_workers=min(self.camera_workers, len(videos))) as pool:
-                sample.update(zip(videos, pool.map(field, videos), strict=True))
+            pool = _camera_pool(min(self.camera_workers, len(videos)))
+            reads = {key: pool.submit(field, key) for key in videos}
+            # Finish all reads for this sample before propagating an individual failure.
+            wait(reads.values())
+            sample.update((key, read.result()) for key, read in reads.items())
         else:
             sample.update((key, field(key)) for key in videos)
         return sample

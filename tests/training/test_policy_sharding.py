@@ -30,6 +30,99 @@ def test_sharding_units_preserve_functional_attention_and_shared_weights():
     assert model.attention.out_proj not in units
 
 
+def test_sharding_units_preserve_declared_mixed_dtype_blocks():
+    class CustomNorm(torch.nn.Module):
+        def __init__(self, width):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(width, dtype=torch.float32))
+
+        def forward(self, x):
+            return x * self.weight.to(x.dtype)
+
+    class DeclaredBlock(torch.nn.Module):
+        def __init__(self, width=8):
+            super().__init__()
+            self.norm = CustomNorm(width)
+            self.proj1 = torch.nn.Linear(width, width, dtype=torch.bfloat16)
+            self.proj2 = torch.nn.Linear(width, width, dtype=torch.bfloat16)
+
+        def forward(self, x):
+            return self.proj2(self.proj1(self.norm(x)))
+
+    class UndeclaredNormBlock(torch.nn.Module):
+        def __init__(self, width=8):
+            super().__init__()
+            self.norm = torch.nn.LayerNorm(width, dtype=torch.float32)
+            self.proj1 = torch.nn.Linear(width, width, dtype=torch.bfloat16)
+            self.proj2 = torch.nn.Linear(width, width, dtype=torch.bfloat16)
+
+    class Stacked(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([DeclaredBlock() for _ in range(3)])
+
+    stacked = Stacked()
+    units = sharding_units(stacked, preferred=("DeclaredBlock", "CustomNorm"))
+    assert [type(u).__name__ for u in units] == ["CustomNorm", "DeclaredBlock"] * 3
+    assert all(not isinstance(u, torch.nn.Linear) for u in units)
+
+    class StackedImplicit(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([UndeclaredNormBlock() for _ in range(2)])
+
+    units_implicit = sharding_units(StackedImplicit(), preferred=("UndeclaredNormBlock",))
+    assert [type(u).__name__ for u in units_implicit] == ["LayerNorm", "UndeclaredNormBlock"] * 2
+
+
+@pytest.mark.parametrize(
+    "version,sync,ranks,accumulation,storage,gather,reduce,rejected",
+    [
+        ("2.14.0", "step", 2, 2, torch.float32, torch.bfloat16, torch.float32, True),
+        ("2.14.0", "step", 2, None, torch.bfloat16, None, torch.float32, True),
+        ("2.15.0+cu132", "step", 2, 2, torch.float32, torch.bfloat16, torch.float32, False),
+        ("2.14.0", "microbatch", 2, 2, torch.float32, torch.bfloat16, torch.float32, False),
+        ("2.14.0", "step", 1, 2, torch.float32, torch.bfloat16, torch.float32, False),
+        ("2.14.0", "step", 2, 1, torch.float32, torch.bfloat16, torch.float32, False),
+        ("2.14.0", "step", 2, 2, torch.float32, torch.bfloat16, torch.bfloat16, False),
+        ("2.14.0", "step", 2, 2, torch.float32, None, torch.float32, False),
+        ("2.14.0", "step", 2, 2, torch.float32, None, None, False),
+    ],
+)
+def test_fsdp_grad_sync_checks_torch_version_before_sharding(
+    monkeypatch, version, sync, ranks, accumulation, storage, gather, reduce, rejected
+):
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    from alohamini.learning.execution import Execution
+
+    model = torch.nn.Linear(2, 2, dtype=storage)
+    model.name = "act"
+    model.frozen = torch.nn.Parameter(torch.ones(2, dtype=torch.float16), requires_grad=False)
+    execution = Execution.__new__(Execution)
+    execution.sharded = True
+    execution.fsdp_grad_sync = sync
+    execution.world_size = ranks
+    execution.fsdp_precision = MixedPrecisionPolicy(param_dtype=gather, reduce_dtype=reduce)
+    execution.fsdp_reshard_after_forward = True
+    execution.accelerator = SimpleNamespace(is_main_process=False)
+    monkeypatch.setattr(torch, "__version__", version)
+
+    class ReachedSharding(Exception):
+        pass
+
+    def reach_sharding(*args, **kwargs):
+        raise ReachedSharding
+
+    monkeypatch.setattr("alohamini.learning.sharding.prepare_sharded_model", reach_sharding)
+    if rejected:
+        with pytest.raises(ValueError, match=r"requires PyTorch 2\.15.*fsdp_grad_sync=microbatch"):
+            execution.prepare(model, None, gradient_accumulation_steps=accumulation)
+    else:
+        with pytest.raises(ReachedSharding):
+            execution.prepare(model, None, gradient_accumulation_steps=accumulation)
+
+
 def _device(value, device):
     if isinstance(value, torch.Tensor):
         return value.to(device)
@@ -379,5 +472,229 @@ def test_cuda_fsdp_policy_update(tmp_path, case):
     assert json.loads((tmp_path / "result.json").read_text())["passed"]
 
 
+def _single_gpu_fsdp_options_worker():
+    from alohamini.learning.execution import Execution
+    from alohamini.learning.sharding import prepare_sharded_model
+
+    class Norm(torch.nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(d, dtype=torch.float32))
+
+        def forward(self, x):
+            return x * self.weight.to(x.dtype)
+
+    class Block(torch.nn.Module):
+        def __init__(self, d=16):
+            super().__init__()
+            self.norm = Norm(d)
+            self.lin1 = torch.nn.Linear(d, d, dtype=torch.bfloat16)
+            self.lin2 = torch.nn.Linear(d, d, dtype=torch.bfloat16)
+
+        def forward(self, x):
+            return self.lin2(self.lin1(self.norm(x)))
+
+    class TinyStacked(torch.nn.Module):
+        name = "tiny_stacked"
+
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block() for _ in range(3)])
+
+        def forward(self, batch):
+            x = batch["x"]
+            for block in self.blocks:
+                x = block(x)
+            loss = x.float().square().mean()
+            return loss * batch.get("_w", 1.0), {"loss": loss.detach()}
+
+    execution = Execution(
+        "cuda",
+        "bfloat16",
+        "fsdp2",
+        fsdp_gather_dtype="compute",
+        fsdp_reduce_dtype="compute",
+        fsdp_reshard_after_forward=False,
+    )
+    try:
+        model = TinyStacked()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        model = prepare_sharded_model(
+            model,
+            optimizer,
+            preferred=("Block", "Norm"),
+            mp_policy=execution.fsdp_precision,
+            reshard_after_forward=execution.fsdp_reshard_after_forward,
+        )
+        wrapped, optimizer = execution.accelerator.prepare(model, optimizer)
+        batches = [
+            {"x": torch.randn(2, 16, device=execution.device, dtype=torch.bfloat16)},
+            {"x": torch.randn(2, 16, device=execution.device, dtype=torch.bfloat16)},
+        ]
+        result = execution.update(
+            wrapped,
+            batches,
+            optimizer,
+            1.0,
+            lambda b: dict(b),
+            reduction=lambda b: {"_w": len(b["x"])},
+        )
+        assert result["optimizer_step"] and result["loss"] > 0
+        # A non-finite loss must raise without updating the weights.
+        before = [p.detach().to_local().clone() for p in model.parameters()]
+        nan_batches = [
+            {"x": torch.full((2, 16), float("nan"), device=execution.device, dtype=torch.bfloat16)}
+        ]
+        with pytest.raises(RuntimeError, match="Non-finite loss"):
+            execution.update(
+                wrapped,
+                nan_batches,
+                optimizer,
+                1.0,
+                lambda b: dict(b),
+                reduction=lambda b: {"_w": len(b["x"])},
+            )
+        for after, expected in zip(model.parameters(), before, strict=True):
+            torch.testing.assert_close(after.to_local(), expected, rtol=0, atol=0)
+    finally:
+        execution.close()
+
+
+def _run_fsdp_options_worker(argument, ranks):
+    if torch.cuda.device_count() < ranks:
+        pytest.skip(f"Requires {ranks} CUDA device(s)")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc-per-node={ranks}",
+            "-m",
+            "tests.training.test_policy_sharding",
+            argument,
+        ],
+        env=dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2"),
+        stdout=subprocess.PIPE,
+        cwd=Path(__file__).resolve().parents[2],
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout
+
+
+def test_cuda_single_rank_fsdp_options_and_nested_blocks():
+    _run_fsdp_options_worker("--single-gpu-options", ranks=1)
+
+
+def _assert_fsdp_grad_sync_parity(execution, prepare):
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared = torch.nn.Linear(8, 8)
+            self.final_only = torch.nn.Linear(8, 8)
+
+        def forward(self, x, is_final):
+            value = self.shared(x)
+            if is_final:
+                value = value + self.final_only(x)
+            return value
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = Block()
+            self.first_only = torch.nn.Linear(8, 8)
+
+        def forward(self, batch):
+            x, is_final = batch["x"], batch["is_final"]
+            value = self.block(x, is_final)
+            if not is_final:
+                value = value + self.first_only(x)
+            loss = value.float().square().mean() * batch["_weight"]
+            return loss, {}
+
+    assert execution.world_size == 2
+    torch.manual_seed(421)
+    initial = TinyModel()
+    generator = torch.Generator().manual_seed(998 + execution.rank)
+    batches = [
+        {
+            "x": torch.rand(2 + execution.rank + index, 8, generator=generator).to(
+                execution.device, dtype=torch.bfloat16
+            ),
+            "is_final": index == 1,
+        }
+        for index in range(2)
+    ]
+
+    def update(mode):
+        execution.fsdp_grad_sync = mode
+        model = copy.deepcopy(initial)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        wrapped, optimizer = prepare(model, optimizer)
+
+        def process(batch):
+            if batch["is_final"]:
+                # A single-rank test or an inactive step branch could match the
+                # reference perfectly without ever deferring gradient sync.
+                grad = model.block.shared.weight.grad
+                assert (grad is None) == (mode == "step")
+            return dict(batch)
+
+        result = execution.update(
+            wrapped,
+            batches,
+            optimizer,
+            0.7,
+            process,
+            reduction=lambda batch: {"_weight": len(batch["x"])},
+        )
+        assert result["optimizer_step"]
+        weights, moments = {}, {}
+        for name, parameter in model.named_parameters():
+            weights[name] = parameter.to_local().detach().clone()
+            state = optimizer.state[parameter]
+            assert state["step"].item() == 1
+            moments[name] = {
+                key: state[key].to_local().detach().clone() for key in ("exp_avg", "exp_avg_sq")
+            }
+        execution.accelerator.free_memory()
+        return result, weights, moments
+
+    reference, reference_weights, reference_moments = update("microbatch")
+    result, weights, moments = update("step")
+    assert result["loss"] == pytest.approx(reference["loss"], rel=1e-6)
+    assert result["grad_norm"] == pytest.approx(reference["grad_norm"], rel=1e-5)
+    torch.testing.assert_close(weights, reference_weights, rtol=1e-5, atol=1e-7)
+    torch.testing.assert_close(moments, reference_moments, rtol=1e-5, atol=1e-7)
+
+
+def _multi_gpu_fsdp_grad_sync_worker():
+    from alohamini.learning.execution import Execution
+    from alohamini.learning.sharding import prepare_sharded_model
+
+    execution = Execution("cuda", "bfloat16", "fsdp2", fsdp_gather_dtype="compute")
+
+    def prepare(model, optimizer):
+        model = prepare_sharded_model(
+            model, optimizer, preferred=("Block",), mp_policy=execution.fsdp_precision
+        )
+        return execution.accelerator.prepare(model, optimizer)
+
+    _assert_fsdp_grad_sync_parity(execution, prepare)
+    execution.close()
+
+
+def test_cuda_fsdp_deferred_grad_sync_matches_microbatch_sync():
+    _run_fsdp_options_worker("--multi-gpu-grad-sync", ranks=2)
+
+
 if __name__ == "__main__":
-    _worker(Path(sys.argv[1]), sys.argv[2])
+    if sys.argv[1:] == ["--single-gpu-options"]:
+        _single_gpu_fsdp_options_worker()
+    elif sys.argv[1:] == ["--multi-gpu-grad-sync"]:
+        _multi_gpu_fsdp_grad_sync_worker()
+    else:
+        _worker(Path(sys.argv[1]), sys.argv[2])

@@ -14,6 +14,7 @@ class XiaomiProcessor:
         from transformers import AutoProcessor
 
         self.config, self.device = config, torch.device(device)
+        self.is_training = lambda: False
         self.fields = XiaomiFields(config.kinematic_fields)
         special = {
             "score": "<score>",
@@ -64,12 +65,16 @@ class XiaomiProcessor:
         result = self.processor.apply_chat_template(
             messages,
             tokenize=True,
-            padding=True,
             return_dict=True,
             return_tensors="pt",
-            do_resize=False,
+            processor_kwargs={"padding": True, "do_resize": False},
         )
-        return {k: v.to(self.device) for k, v in result.items() if torch.is_tensor(v)}
+        non_blocking = self.device.type == "cuda"
+        return {
+            k: v.to(self.device, non_blocking=non_blocking)
+            for k, v in result.items()
+            if torch.is_tensor(v)
+        }
 
     def __call__(self, batch):
         raw = batch["observation.state"].detach().cpu().numpy()
@@ -98,8 +103,11 @@ class XiaomiProcessor:
                     )
                 )
             messages.append(self.messages(task, images))
-        inference = self._prompt(messages)
-        result = {"inference_inputs": inference, "state": state}
+        result = {"state": state}
+        if "action" in batch and self.is_training():
+            result["_inference_inputs"] = lambda: self._prompt(messages)
+        else:
+            result["inference_inputs"] = self._prompt(messages)
         mask = torch.zeros(
             len(raw), self.config.chunk_size, 60, dtype=torch.bool, device=self.device
         )

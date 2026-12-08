@@ -1,5 +1,6 @@
 """Accelerate execution; checkpoints are taken only between complete updates."""
 
+import math
 import os
 from contextlib import nullcontext
 from datetime import timedelta
@@ -17,6 +18,7 @@ from accelerate.utils import (
     gather_object,
     patch_environment,
 )
+from packaging.version import Version
 
 from alohamini.learning.data_index import batches_per_epoch
 from alohamini.learning.metrics import MetricAccumulator
@@ -40,7 +42,17 @@ def validate_local_workers(processes, device):
 
 
 class Execution:
-    def __init__(self, device, precision="none", backend="ddp", *, fsdp_gather_dtype=None):
+    def __init__(
+        self,
+        device,
+        precision="none",
+        backend="ddp",
+        *,
+        fsdp_gather_dtype=None,
+        fsdp_reduce_dtype="float32",
+        fsdp_reshard_after_forward=True,
+        fsdp_grad_sync="microbatch",
+    ):
         if backend not in ("ddp", "fsdp2"):
             raise ValueError("distributed_backend must be ddp or fsdp2")
         self.sharded = backend == "fsdp2"
@@ -52,6 +64,20 @@ class Execution:
             raise ValueError("fsdp_gather_dtype must be preserve or compute")
         if fsdp_gather_dtype == "compute" and not self.sharded:
             raise ValueError("fsdp_gather_dtype=compute requires distributed_backend=fsdp2")
+        if fsdp_reduce_dtype not in ("float32", "compute"):
+            raise ValueError("fsdp_reduce_dtype must be float32 or compute")
+        if fsdp_reduce_dtype == "compute" and not self.sharded:
+            raise ValueError("fsdp_reduce_dtype=compute requires distributed_backend=fsdp2")
+        if type(fsdp_reshard_after_forward) is not bool:
+            raise ValueError("fsdp_reshard_after_forward must be a boolean")
+        if not fsdp_reshard_after_forward and not self.sharded:
+            raise ValueError("fsdp_reshard_after_forward=false requires distributed_backend=fsdp2")
+        if fsdp_grad_sync not in ("microbatch", "step"):
+            raise ValueError("fsdp_grad_sync must be microbatch or step")
+        if fsdp_grad_sync == "step" and not self.sharded:
+            raise ValueError("fsdp_grad_sync=step requires distributed_backend=fsdp2")
+        self.fsdp_reshard_after_forward = fsdp_reshard_after_forward
+        self.fsdp_grad_sync = fsdp_grad_sync
         for flag in (
             "ACCELERATE_USE_DEEPSPEED",
             "ACCELERATE_USE_MEGATRON_LM",
@@ -89,18 +115,16 @@ class Execution:
         if self.sharded:
             from torch.distributed.fsdp import MixedPrecisionPolicy
 
-            param_dtype = (
-                {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(precision)
-                if fsdp_gather_dtype == "compute"
-                else None
-            )
+            compute_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(precision)
+            param_dtype = compute_dtype if fsdp_gather_dtype == "compute" else None
+            reduce_dtype = torch.float32 if fsdp_reduce_dtype == "float32" else compute_dtype
             self.fsdp_precision = MixedPrecisionPolicy(
-                param_dtype=param_dtype, reduce_dtype=torch.float32, cast_forward_inputs=False
+                param_dtype=param_dtype, reduce_dtype=reduce_dtype, cast_forward_inputs=False
             )
             plugin = FullyShardedDataParallelPlugin(
                 fsdp_version=2,
                 auto_wrap_policy="NO_WRAP",
-                reshard_after_forward=True,
+                reshard_after_forward=self.fsdp_reshard_after_forward,
                 cpu_offload=False,
                 cpu_ram_efficient_loading=False,
                 activation_checkpointing=False,
@@ -206,7 +230,7 @@ class Execution:
             raise RuntimeError(f"{label} failed on rank 0: {value}")
         return value
 
-    def prepare(self, model, optimizer):
+    def prepare(self, model, optimizer, *, gradient_accumulation_steps=None):
         if self.sharded:
             from torch.distributed.checkpoint.state_dict import (
                 StateDictOptions,
@@ -217,6 +241,26 @@ class Execution:
             from alohamini.learning.sharding import prepare_sharded_model
             from alohamini.policies.registry import algorithm
 
+            reduce_dtype = self.fsdp_precision.reduce_dtype
+            param_dtype = self.fsdp_precision.param_dtype
+            if (
+                self.fsdp_grad_sync == "step"
+                and self.world_size > 1
+                and gradient_accumulation_steps != 1
+                and reduce_dtype is not None
+                and Version(torch.__version__) < Version("2.15")
+                and any(
+                    p.requires_grad and (param_dtype or p.dtype) != reduce_dtype
+                    for p in model.parameters()
+                )
+            ):
+                # Older FSDP2 combines accumulated and fresh gradients before casting
+                # them, which fails when a parameter is first used on the final microbatch.
+                raise ValueError(
+                    "FSDP2 step gradient sync with different parameter and reduction dtypes "
+                    "requires PyTorch 2.15 or newer; use fsdp_grad_sync=microbatch"
+                )
+
             # All ranks construct on CPU; synchronize rank-zero initialization only
             # after sharding, without materializing the full model on a single GPU.
             initial = model.state_dict() if self.main else {}
@@ -226,6 +270,7 @@ class Execution:
                 optimizer,
                 preferred=getattr(component, "fsdp_classes", ()),
                 mp_policy=self.fsdp_precision,
+                reshard_after_forward=self.fsdp_reshard_after_forward,
             )
             model, optimizer = self.accelerator.prepare(model, optimizer)
             set_model_state_dict(
@@ -315,38 +360,62 @@ class Execution:
         keys = tuple(local_counts[0])
         if not keys or any(tuple(counts) != keys for counts in local_counts):
             raise ValueError("Loss reduction terms must be identical across microbatches")
-        counts = torch.tensor(
-            [[counts[key] for key in keys] for counts in local_counts],
-            device=self.device,
-            dtype=torch.float64,
-        )
-        if not torch.isfinite(counts).all() or (counts < 0).any():
+        rows = [[counts[key] for key in keys] for counts in local_counts]
+        if any(not math.isfinite(value) or value < 0 for row in rows for value in row):
             raise ValueError("Loss denominators must be finite and nonnegative")
-        totals = self.accelerator.reduce(counts.sum(0), reduction="sum")
-        if not (totals > 0).any():
-            raise ValueError("At least one loss term needs a positive global denominator")
-        # An optional objective can have no valid targets in an update (e.g. a
-        # frequency loss that excludes incomplete chunks). Its contribution is zero.
-        weights = (self.world_size * counts / torch.where(totals > 0, totals, 1)).tolist()
+        if self.world_size == 1:
+            totals_cpu = [sum(row[i] for row in rows) for i in range(len(keys))]
+            if not any(total > 0 for total in totals_cpu):
+                raise ValueError("At least one loss term needs a positive global denominator")
+            weights = [
+                [row[i] / totals_cpu[i] if totals_cpu[i] > 0 else 0.0 for i in range(len(keys))]
+                for row in rows
+            ]
+        else:
+            counts = torch.tensor(rows, device=self.device, dtype=torch.float64)
+            totals = self.accelerator.reduce(counts.sum(0), reduction="sum")
+            if not (totals > 0).any():
+                raise ValueError("At least one loss term needs a positive global denominator")
+            # An optional objective can have no valid targets in an update (e.g. a
+            # frequency loss that excludes incomplete chunks). Its contribution is zero.
+            weights = (self.world_size * counts / torch.where(totals > 0, totals, 1)).tolist()
         metrics = torch.zeros((), device=self.device, dtype=torch.float64)
         diagnostics = MetricAccumulator(metric_specs, device=self.device)
-        for index, raw in enumerate(batches):
-            batch = processor(raw)
-            batch.update(zip(keys, weights[index], strict=True))
-            synchronize = (
-                nullcontext()
-                if index == len(batches) - 1 or self.world_size == 1 or self.sharded
-                else self.accelerator.no_sync(model)
-            )
-            with synchronize, self.autocast():
-                loss, outputs = model(batch)
-                diagnostics.add(outputs, raw, local_counts[index])
-                finite = torch.isfinite(loss).int()
-                finite = self.accelerator.reduce(finite, reduction="sum")
-                if finite.item() != self.world_size:
-                    raise RuntimeError("Non-finite loss; no optimizer step performed")
-                metrics += loss.detach().double()
-                self.accelerator.backward(loss)
+        finite = torch.ones((), device=self.device, dtype=torch.int32)
+        defer_fsdp_sync = (
+            self.sharded
+            and self.world_size > 1
+            and self.fsdp_grad_sync == "step"
+            and len(batches) > 1
+        )
+        raw_sharded = self.accelerator.unwrap_model(model) if defer_fsdp_sync else None
+        try:
+            for index, raw in enumerate(batches):
+                batch = processor(raw)
+                batch.update(zip(keys, weights[index], strict=True))
+                is_last = index == len(batches) - 1
+                if defer_fsdp_sync:
+                    raw_sharded.set_requires_gradient_sync(is_last)
+                    raw_sharded.set_is_last_backward(is_last)
+                synchronize = (
+                    nullcontext()
+                    if is_last or self.world_size == 1 or self.sharded
+                    else self.accelerator.no_sync(model)
+                )
+                with synchronize, self.autocast():
+                    loss, outputs = model(batch)
+                    diagnostics.add(outputs, raw, local_counts[index])
+                    finite = finite & torch.isfinite(loss).int()
+                    metrics += loss.detach().double()
+                    self.accelerator.backward(loss)
+        finally:
+            if defer_fsdp_sync:
+                raw_sharded.set_requires_gradient_sync(True)
+                raw_sharded.set_is_last_backward(True)
+        finite = self.accelerator.reduce(finite, reduction="sum")
+        if finite.item() != self.world_size:
+            optimizer.zero_grad(set_to_none=True)
+            raise RuntimeError("Non-finite loss; no optimizer step performed")
         if module_probe is not None:
             snapshots = module_probe.capture(self.scaler.get_scale() if self.scaler else 1.0)
         norm = self.accelerator.clip_grad_norm_(

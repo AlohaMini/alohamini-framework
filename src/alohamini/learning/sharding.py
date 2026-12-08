@@ -32,29 +32,62 @@ def sharding_units(model, preferred=()):
             owners.setdefault(id(param), set()).add(module)
     claimed, units = set(), []
 
-    def eligible(module):
+    def locally_owned(module):
         members = set(module.modules())
         parameters = [p for p in module.parameters() if id(p) not in claimed]
-        return (
-            bool(parameters)
-            and all(owners[id(p)] <= members for p in parameters)
-            and len({p.dtype for p in parameters if p.requires_grad}) <= 1
-        )
+        return parameters, bool(parameters) and all(owners[id(p)] <= members for p in parameters)
+
+    def eligible(module):
+        parameters, owned = locally_owned(module)
+        return owned and len({p.dtype for p in parameters if p.requires_grad}) <= 1
 
     def add(module):
         units.append(module)
         claimed.update(id(p) for p in module.parameters())
 
-    def visit(module):
+    def visit(module, *, allow_primitive=True, excluded_dtype=None):
         declared = type(module).__name__ in preferred
         atomic = isinstance(module, nn.MultiheadAttention)
         if module is not model and (declared or atomic) and eligible(module):
             add(module)
             return
+        if module is not model and declared:
+            parameters, owned = locally_owned(module)
+            trainable = [p for p in parameters if p.requires_grad]
+            dtypes = {p.dtype for p in trainable}
+            if owned and len(dtypes) > 1:
+                # Claim nested declared/atomic units (e.g. FP32 RMSNorm) first so
+                # the enclosing block can stay one unit instead of shattering into
+                # per-Linear primitives.
+                for child in module.children():
+                    visit(child, allow_primitive=False)
+                if eligible(module):
+                    add(module)
+                    return
+                parameters, owned = locally_owned(module)
+                trainable = [p for p in parameters if p.requires_grad]
+                dtypes = {p.dtype for p in trainable}
+                if owned and len(dtypes) > 1:
+                    counts = {}
+                    for param in trainable:
+                        counts[param.dtype] = counts.get(param.dtype, 0) + param.numel()
+                    dominant = max(counts, key=counts.get)
+                    for child in module.children():
+                        visit(child, allow_primitive=True, excluded_dtype=dominant)
+                    if eligible(module):
+                        add(module)
+                        return
         for child in module.children():
-            visit(child)
-        if module is not model and (declared or isinstance(module, primitive)) and eligible(module):
-            add(module)
+            visit(child, allow_primitive=allow_primitive, excluded_dtype=excluded_dtype)
+        is_primitive = allow_primitive and isinstance(module, primitive)
+        if module is not model and (declared or is_primitive):
+            if excluded_dtype is not None and not declared:
+                parameters, _ = locally_owned(module)
+                trainable_dtypes = {p.dtype for p in parameters if p.requires_grad}
+                if excluded_dtype in trainable_dtypes:
+                    return
+            if eligible(module):
+                add(module)
 
     visit(model)
     remaining = [p for p in model.parameters() if id(p) not in claimed and p.requires_grad]
@@ -66,7 +99,31 @@ def sharding_units(model, preferred=()):
     return units
 
 
-def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
+def _configure_sequential_prefetch(model, declared_types, *, reshard_after_forward):
+    """Overlap adjacent FSDP2 all-gathers across uniform sequential ModuleList stacks."""
+    from torch.distributed.fsdp import FSDPModule
+
+    for name, module in model.named_modules():
+        if not isinstance(module, nn.ModuleList) or len(module) < 2:
+            continue
+        leaf = name.rsplit(".", 1)[-1].lower()
+        if "expert" in leaf:
+            continue
+        items = list(module)
+        types = [declared_types.get(id(item)) for item in items]
+        if any(t is None for t in types) or len(set(types)) != 1:
+            continue
+        if not all(isinstance(item, FSDPModule) for item in items):
+            continue
+        for current, following in zip(items[:-1], items[1:], strict=True):
+            current.set_modules_to_forward_prefetch([following])
+            if reshard_after_forward:
+                following.set_modules_to_backward_prefetch([current])
+
+
+def prepare_sharded_model(
+    model, optimizer, *, preferred=(), mp_policy=None, reshard_after_forward=True
+):
     """Shard one CPU unit at a time and keep optimizer references and native dtypes."""
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
     from torch.distributed.tensor import Shard
@@ -76,6 +133,9 @@ def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
     names = {id(p): name for name, p in model.named_parameters()}
     groups = [[names[id(p)] for p in group["params"]] for group in optimizer.param_groups]
     units = sharding_units(model, preferred)
+    declared_types = {
+        id(module): type(module).__name__ for module in units if type(module).__name__ in preferred
+    }
     # fully_shard replaces Parameters with DTensors. Keeping the old Parameters
     # in optimizer groups retains their full CUDA storage until every unit has
     # been processed, defeating CPU-to-shard initialization for large models.
@@ -100,7 +160,7 @@ def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
     for module in units:
         fully_shard(
             module,
-            reshard_after_forward=True,
+            reshard_after_forward=reshard_after_forward,
             mp_policy=mp_policy,
             shard_placement_fn=placement,
         )
@@ -109,6 +169,9 @@ def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
         reshard_after_forward=False,
         mp_policy=mp_policy,
         shard_placement_fn=placement,
+    )
+    _configure_sequential_prefetch(
+        model, declared_types, reshard_after_forward=reshard_after_forward
     )
     # Parameters are already local CUDA shards. Run normal device hooks as well:
     # some policies own frozen runtime assets outside their registered state.

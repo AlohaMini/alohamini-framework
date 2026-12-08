@@ -520,10 +520,20 @@ class VLAFlowMatching(nn.Module):
         embs = []
         pad_masks = []
         att_masks = []
+        if len(images) > 1 and all(
+            img.shape == images[0].shape and img.dtype == images[0].dtype for img in images[1:]
+        ):
+            bsize = images[0].shape[0]
+            stacked_embs = self.vlm_with_expert.embed_image(torch.cat(images, dim=0))
+            img_embs = stacked_embs.split(bsize, dim=0)
+        else:
+            img_embs = [self.vlm_with_expert.embed_image(img) for img in images]
+
         for _img_idx, (
             img,
+            img_emb,
             img_mask,
-        ) in enumerate(zip(images, img_masks, strict=False)):
+        ) in enumerate(zip(images, img_embs, img_masks, strict=False)):
             if self.add_image_special_tokens:
                 image_start_token = (
                     self.vlm_with_expert.embed_language_tokens(
@@ -538,9 +548,6 @@ class VLAFlowMatching(nn.Module):
                 att_masks += [0] * (image_start_mask.shape[-1])
                 embs.append(image_start_token)
                 pad_masks.append(image_start_mask)
-
-            img_emb = self.vlm_with_expert.embed_image(img)
-            img_emb = img_emb
 
             # Normalize image embeddings
             img_emb_dim = img_emb.shape[-1]

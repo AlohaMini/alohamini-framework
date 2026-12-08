@@ -428,6 +428,8 @@ def load_training_checkpoint(path, cfg, samples, validation):
         "video_backend",
         "camera_workers",
         "return_uint8",
+        "fsdp_reshard_after_forward",
+        "fsdp_grad_sync",
     }
 
     def comparable(config, key):
@@ -440,6 +442,8 @@ def load_training_checkpoint(path, cfg, samples, validation):
             return native_model_options(kind, value)
         if key == "fsdp_gather_dtype":
             return config.get(key, "preserve")
+        if key == "fsdp_reduce_dtype":
+            return config.get(key, "float32")
         if key == "trainable_dtype":
             return config.get(key, "preserve")
         if key == "tf32":

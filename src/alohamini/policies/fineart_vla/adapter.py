@@ -17,7 +17,7 @@ class FineARTVLAAlgorithm(ChunkAlgorithm):
 
     asset_fields = ("assets_path", "fast_tokenizer_path")
     config_class = FineARTVLAConfig
-    fsdp_classes = ("GemmaRMSNorm", "Embedding")
+    fsdp_classes = ("SiglipEncoderLayer", "GemmaMLP", "GemmaRMSNorm", "Embedding")
     language_query_kinds = ("subtask", "vqa")
     supports_field_transforms = True
 

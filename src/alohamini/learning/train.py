@@ -347,6 +347,9 @@ def train(settings):
         settings.get("mixed_precision", "none"),
         backend,
         fsdp_gather_dtype=settings.get("fsdp_gather_dtype"),
+        fsdp_reduce_dtype=settings.get("fsdp_reduce_dtype", "float32"),
+        fsdp_reshard_after_forward=settings.get("fsdp_reshard_after_forward", True),
+        fsdp_grad_sync=settings.get("fsdp_grad_sync", "microbatch"),
     )
     try:
         if settings.get("num_processes", execution.local_world_size) != execution.local_world_size:
@@ -631,8 +634,24 @@ def _train(settings, execution, *, prepared=None):
                 str(gather_dtype or p.dtype).removeprefix("torch.")
                 for p in model.parameters() if p.is_floating_point()
             }
+            reduce_dtype = execution.fsdp_precision.reduce_dtype
+            reduced = {
+                str(reduce_dtype or p.dtype).removeprefix("torch.")
+                for p in model.parameters()
+                if p.is_floating_point() and p.requires_grad
+            }
             fsdp_runtime["fsdp_gather_dtypes"] = sorted(gathered)
-            logger.info("FSDP2 gathered weight dtype(s): %s", ", ".join(sorted(gathered)))
+            fsdp_runtime["fsdp_reduce_dtypes"] = sorted(reduced)
+            fsdp_runtime["fsdp_reshard_after_forward"] = execution.fsdp_reshard_after_forward
+            fsdp_runtime["fsdp_grad_sync"] = execution.fsdp_grad_sync
+            logger.info(
+                "FSDP2 gathered weight dtype(s): %s; reduce dtype(s): %s; "
+                "reshard_after_forward=%s; grad_sync=%s",
+                ", ".join(sorted(gathered)),
+                ", ".join(sorted(reduced)),
+                execution.fsdp_reshard_after_forward,
+                execution.fsdp_grad_sync,
+            )
         logger.info("Creating optimizer and scheduler")
         logger.info(
             "Trainable weight storage: %s; compute mixed_precision: %s", trainable_dtype, precision
@@ -767,7 +786,9 @@ def _train(settings, execution, *, prepared=None):
                     generator=torch.Generator().manual_seed(seed),
                 )
         with log_stage("Preparing execution backend"):
-            wrapped, optimizer = execution.prepare(model, optimizer)
+            wrapped, optimizer = execution.prepare(
+                model, optimizer, gradient_accumulation_steps=accumulation
+            )
         module_probe = ModuleUpdates(model, modules) if modules else None
         ema = (
             EMAManager(model, ema_config)
@@ -786,6 +807,24 @@ def _train(settings, execution, *, prepared=None):
             execution.distributed_checkpoint(
                 checkpoint_path / "distributed", wrapped, optimizer, load=True, ema=ema
             )
+        raw_model = execution.accelerator.unwrap_model(wrapped)
+        if not execution.sharded and callable(getattr(raw_model, "prepare_runtime_cache", None)):
+            tasks = sorted(
+                {
+                    row["task"]
+                    for dataset in (samples, validation)
+                    if dataset is not None and getattr(dataset, "include_task", False)
+                    for row in dataset.rows
+                    if isinstance(row.get("task"), str) and row["task"].strip()
+                }
+            )
+            if tasks:
+                with log_stage(f"Precomputing frozen text features ({len(tasks)} unique tasks)"):
+                    with torch.no_grad(), execution.autocast():
+                        cached = raw_model.prepare_runtime_cache(
+                            tasks, batch_size=min(batch_size, 8)
+                        )
+                    logger.info("Cached %d frozen text feature entries", cached)
         with log_stage("Starting dataloader workers"):
             iterator = iter(loader)
         if (

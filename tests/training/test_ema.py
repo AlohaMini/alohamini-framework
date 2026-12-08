@@ -100,20 +100,35 @@ def test_ema_partial_override_keeps_recipe_and_explicit_curve_replaces_it():
     assert not EMAConfig.from_dict(ema_settings(preset, None)).enable
 
 
-def test_fp32_shadow_preserves_small_updates_from_bfloat16():
-    model = torch.nn.Linear(1, 1, bias=False).bfloat16()
+def test_fp32_shadow_preserves_small_updates_from_bfloat16(monkeypatch):
+    model = torch.nn.ModuleDict({
+        "low": torch.nn.Linear(1, 1, dtype=torch.bfloat16),
+        "full": torch.nn.Linear(1, 1),
+    })
     with torch.no_grad():
-        model.weight.fill_(1)
+        for parameter in model.parameters():
+            parameter.fill_(1)
     ema = EMAManager(model, EMAConfig(enable=True, decay=0.999))
+    foreach_lerp = torch._foreach_lerp_
+    batched_sources = []
+
+    def track_lerp(shadows, sources, weight):
+        batched_sources.extend(source.data_ptr() for source in sources)
+        return foreach_lerp(shadows, sources, weight)
+
+    monkeypatch.setattr(torch, "_foreach_lerp_", track_lerp)
     with torch.no_grad():
-        model.weight.fill_(2)
+        for parameter in model.parameters():
+            parameter.fill_(2)
     ema.update(model)
-    shadow = ema.parameters["weight"]
-    assert shadow.dtype == torch.float32
-    assert shadow.item() == pytest.approx(1.001)
+    # The batched operation may only hold references to existing FP32 parameters.
+    assert batched_sources == [parameter.data_ptr() for parameter in model["full"].parameters()]
+    for shadow in ema.parameters.values():
+        assert shadow.dtype == torch.float32
+        assert shadow.item() == pytest.approx(1.001)
     with ema.average_parameters(model):
-        assert model.weight.dtype == torch.bfloat16
-    assert model.weight.item() == 2
+        assert model["low"].weight.dtype == torch.bfloat16
+    assert all(parameter.item() == 2 for parameter in model.parameters())
 
 
 def test_batchnorm_buffers_are_copied_and_swap_restores_on_failure():

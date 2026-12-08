@@ -234,6 +234,7 @@ class Processor:
 
     def __call__(self, batch):
         result = {}
+        non_blocking = self.device.type == "cuda"
         for key, value in batch.items():
             if not isinstance(value, torch.Tensor):
                 if key in self.modes or key.startswith("observation.images."):
@@ -244,10 +245,11 @@ class Processor:
                 if value.device.type == "cpu" and self.device.type == "cuda":
                     # Transfer one byte per pixel. A device divisor avoids CUDA's
                     # CPU-scalar reciprocal shortcut and retains CPU /255 rounding.
-                    value = value.to(self.device).float() / self._image_divisor
+                    value = value.to(self.device, non_blocking=True).float() / self._image_divisor
                 else:
                     value = value.float() / 255
-            value = value.to(self.device)
+            if value.device != self.device:
+                value = value.to(self.device, non_blocking=non_blocking)
             if key in self.normalization_windows and (
                 value.ndim != 3 or value.shape[1] != len(self.normalization_windows[key])
                 or value.shape[2] != next(iter(self.stats[key].values())).shape[1]

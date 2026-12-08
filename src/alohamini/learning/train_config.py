@@ -151,6 +151,21 @@ def parse_training_args(argv=None):
         "--fsdp_gather_dtype", choices=("preserve", "compute"),
         help="Advanced FSDP2 override: follow mixed_precision (default) or preserve storage dtype",
     )
+    parser.add_argument(
+        "--fsdp_reduce_dtype", choices=("float32", "compute"),
+        help="Advanced FSDP2 gradient reduction dtype: float32 (default) or follow mixed_precision",
+    )
+    parser.add_argument(
+        "--fsdp_reshard_after_forward", type=boolean,
+        help=(
+            "Reshard FSDP2 units after forward (default: true; "
+            "false keeps gathered weights until backward)"
+        ),
+    )
+    parser.add_argument(
+        "--fsdp_grad_sync", choices=("microbatch", "step"),
+        help="FSDP2 gradient sync cadence during accumulation: microbatch (default) or step",
+    )
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--steps", type=int, help="Total optimizer updates")
     budget.add_argument("--num_epochs", type=int, help="Complete passes over the selected samples")

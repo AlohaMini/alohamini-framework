@@ -279,5 +279,79 @@ def test_openwam_bfloat16_patch_embedding_matches_convolution():
             layer.bfloat16()
 
 
+def test_openwam_frozen_text_cache_and_block_sharding(tmp_path):
+    from alohamini.learning.sharding import sharding_units
+    from alohamini.policies.openwam.adapter import OpenWAMAlgorithm
+
+    assets = tmp_path / "assets"
+    tokenizer_assets(assets)
+    component = OpenWAMAlgorithm()
+    model = component.build(tiny_options("openwam", assets))
+
+    # Block-level FSDP2 units keep T5, VAE residual and cross-attention modules intact.
+    units = sharding_units(model, preferred=component.fsdp_classes)
+    unit_types = {type(u).__name__ for u in units}
+    assert {"T5SelfAttention", "CrossAttention", "BridgeCrossAttention"} <= unit_types
+
+    batch = {
+        key: value.repeat(2, *([1] * (value.ndim - 1)))
+        if isinstance(value, torch.Tensor)
+        else value * 2
+        for key, value in raw_batch("openwam", model.config).items()
+    }
+    calls = 0
+    text_encoder = model.network.video_backbone.text_encoder
+    original_forward = text_encoder.forward
+
+    def counted_forward(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_forward(*args, **kwargs)
+
+    text_encoder.forward = counted_forward
+    fsdp_module = "alohamini.policies.openwam.modeling_openwam.FSDPModule"
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        with patch(fsdp_module, type(model)):
+            assert model.prepare_runtime_cache(batch["task"]) == 0
+            assert calls == 0
+            torch.manual_seed(123)
+            loss_ref, _ = model(batch)
+        loss_ref.backward()
+        grad_ref = [p.grad.clone() for p in model.parameters() if p.grad is not None]
+        assert calls == 1
+
+        calls = 0
+        assert model.prepare_runtime_cache(batch["task"]) == 1
+        assert calls == 1
+        model.zero_grad(set_to_none=True)
+        calls = 0
+        torch.manual_seed(123)
+        loss_cached, _ = model(batch)
+        loss_cached.backward()
+        grad_cached = [p.grad.clone() for p in model.parameters() if p.grad is not None]
+        assert calls == 0
+        torch.testing.assert_close(loss_cached, loss_ref, rtol=0, atol=0)
+        for g1, g2 in zip(grad_cached, grad_ref, strict=True):
+            torch.testing.assert_close(g1, g2, rtol=0, atol=0)
+
+        # Sharded execution encodes even when a local cached value is present.
+        with patch(fsdp_module, type(model)):
+            model._encode_text(batch["task"], model._runtime())
+        assert calls == 1
+
+        model.load_state_dict(model.state_dict())
+        calls = 0
+        model._encode_text(batch["task"], model._runtime())
+        assert calls == 1
+
+    # BF16 autocast does not shrink FP32 text features in the cache.
+    model.float()
+    model._text_cache.max_bytes = 512 * text_encoder.dim * text_encoder.norm.weight.element_size()
+    calls = 0
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert model.prepare_runtime_cache(["cube", "move"]) == 0
+    assert calls == 0
+
+
 if __name__ == "__main__":
     unittest.main()

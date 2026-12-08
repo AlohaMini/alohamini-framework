@@ -145,6 +145,38 @@ def test_processor_infers_all_camera_names_for_direct_api():
     assert tuple(obs.images) == tuple(images)
 
 
+def test_batched_processor_moves_uint8_pixels_and_preserves_normalization(monkeypatch):
+    from alohamini.policies.pi05.adapter import PI05BatchProcessor
+
+    key = "observation.images.forward"
+    batch_processor = PI05BatchProcessor.__new__(PI05BatchProcessor)
+    batch_processor.config = SimpleNamespace(image_features={key})
+    batch_processor.device = "cpu"
+    batch_processor.transform = processor()
+    states = torch.zeros(2, 18)
+    images = torch.arange(2 * 3 * 24 * 32).to(torch.uint8).reshape(2, 3, 24, 32)
+    expected = []
+    for state, image in zip(states, images, strict=True):
+        observation, _ = batch_processor.transform.prepare(
+            state.numpy(), {"forward": image.permute(1, 2, 0).numpy()}, "pick"
+        )
+        expected.append(observation.images["forward"])
+    transfers = []
+    original_to = torch.Tensor.to
+
+    def track_image_transfer(tensor, *args, **kwargs):
+        if tensor.ndim == 4:
+            transfers.append((tensor.shape, tensor.dtype))
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", track_image_transfer)
+    actual = batch_processor.prepare_observations(
+        {"observation.state": states, key: images, "task": ["pick"] * len(states)}
+    )["observation"].images["forward"]
+    assert transfers == [((2, 3, 224, 224), torch.uint8)]
+    torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
+
+
 def test_official_model_small_forward_and_sampling(monkeypatch):
     pytest.importorskip("transformers")
     from transformers import PaliGemmaConfig
@@ -219,6 +251,35 @@ def test_official_model_small_forward_and_sampling(monkeypatch):
     from transformers.models.gemma.modeling_gemma import GemmaRMSNorm
 
     assert GemmaRMSNorm.__module__.startswith("transformers.")
+
+    joint = model.paligemma_with_expert
+    joint.to_bfloat16_for_selected_params("bfloat16")
+    positions = torch.tensor([[0, 1, 2, 18, 33, 217]])
+    rotary = joint.paligemma.language_model.rotary_emb
+    expected_cos, expected_sin = rotary(torch.empty(0, dtype=torch.float16), positions)
+    original_rotary = gemma_pytorch.modeling_gemma.apply_rotary_pos_emb
+    tables = []
+
+    def check_rotary(query, key, cos, sin, **kwargs):
+        assert query.dtype == torch.float16
+        torch.testing.assert_close(cos, expected_cos, rtol=0, atol=0)
+        torch.testing.assert_close(sin, expected_sin, rtol=0, atol=0)
+        tables.append(cos)
+        return original_rotary(query, key, cos, sin, **kwargs)
+
+    monkeypatch.setattr(gemma_pytorch.modeling_gemma, "apply_rotary_pos_emb", check_rotary)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.float16):
+        joint(
+            attention_mask=torch.zeros(1, 1, 6, 6),
+            position_ids=positions,
+            inputs_embeds=[
+                torch.ones(1, 4, 64, dtype=torch.bfloat16),
+                torch.ones(1, 2, 64, dtype=torch.bfloat16),
+            ],
+            adarms_cond=[None, torch.zeros(1, 64, dtype=torch.bfloat16)],
+        )
+    assert len(tables) == joint.paligemma.config.text_config.num_hidden_layers
+    assert all(table is tables[0] for table in tables)
 
 
 def test_policy_queue_and_reset():
@@ -345,3 +406,61 @@ def test_fixed_state_coordinates_survive_statistics_checkpoint_and_evaluation(
     assert prepared["observation"].state.shape == (1, 32)
     report = evaluate_checkpoint(path, root, episodes=[0], batch_size=2)
     assert report["samples"] == 3
+
+
+def test_pi05_batched_camera_embedding_and_block_sharding(monkeypatch):
+    pytest.importorskip("transformers")
+    from transformers import PaliGemmaConfig
+
+    from alohamini.learning.sharding import sharding_units
+    from alohamini.policies.pi05 import gemma_pytorch
+    from alohamini.policies.pi05.adapter import PI05Algorithm
+    from alohamini.policies.pi05.configuration_pi05 import PI05Config
+    from alohamini.policies.pi05.modeling_pi05 import PI0Pytorch
+
+    def tiny_config():
+        config = PaliGemmaConfig()
+        config.vision_config.hidden_size = 32
+        config.vision_config.num_hidden_layers = 2
+        config.vision_config.num_attention_heads = 4
+        config.vision_config.patch_size = 112
+        return config
+
+    monkeypatch.setattr(gemma_pytorch, "CONFIG_MAPPING", {"paligemma": tiny_config})
+    model = PI0Pytorch(
+        PI05Config(
+            dtype="float32",
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            action_horizon=2,
+        )
+    )
+    proj = model.paligemma_with_expert.paligemma.model.multi_modal_projector
+    proj.linear = torch.nn.Linear(32, 64)
+    model.eval()
+
+    units = sharding_units(model, preferred=PI05Algorithm.fsdp_classes)
+    unit_types = {type(u).__name__ for u in units}
+    assert {"SiglipEncoderLayer", "GemmaMLP"} <= unit_types
+
+    images = [torch.randn(2, 3, 224, 224) for _ in range(3)]
+    masks = [torch.ones(2, dtype=torch.bool) for _ in range(3)]
+    lang = torch.ones(2, 4, dtype=torch.long)
+    lang_mask = torch.ones(2, 4, dtype=torch.bool)
+    with torch.no_grad():
+        per_cam = [model.paligemma_with_expert.embed_image(img) for img in images]
+        calls = 0
+        orig = model.paligemma_with_expert.embed_image
+
+        def counted(x):
+            nonlocal calls
+            calls += 1
+            return orig(x)
+
+        monkeypatch.setattr(model.paligemma_with_expert, "embed_image", counted)
+        embs, _, _ = model.embed_prefix(images, masks, lang, lang_mask)
+    assert calls == 1
+    expected_imgs = torch.cat(per_cam, dim=1)
+    torch.testing.assert_close(
+        embs[:, : expected_imgs.shape[1]], expected_imgs, rtol=1e-5, atol=1e-5
+    )

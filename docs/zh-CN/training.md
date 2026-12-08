@@ -415,6 +415,7 @@ DataLoader 默认使用 `spawn`；可用 `--dataloader_multiprocessing_context=f
 
 每个进程需足够 CPU 内存加载模型；主进程保存时还须容纳完整推理权重。
 新启动的 FSDP2 训练由 `--mixed_precision` 决定聚合精度。BF16 和 FP16 按所选精度聚合，`none` 沿用各参数的存储精度。启动日志和检查点训练信息记录实际聚合精度。做精度对照时，可用 `--fsdp_gather_dtype=preserve` 指定按存储精度聚合。续训沿用原实验设置。
+FSDP2 梯度规约默认使用 FP32（`--fsdp_reduce_dtype=float32`），`--fsdp_reduce_dtype=compute` 按 `--mixed_precision` 精度规约以减半梯度通信量（续训不可更改）。显存充裕时，可用 `--fsdp_reshard_after_forward=false` 保留前向聚合权重直至反向，以及 `--fsdp_grad_sync=step` 在梯度累积最后一次微批再同步梯度（均支持续训调整）。
 FSDP2 不分摊输入激活；单卡仍需容纳当前计算模块及其激活。不支持 ZeRO 或张量并行。
 FastWAM 的外置冻结 VAE／文本编码器仍在每张卡保留一份。
 

@@ -20,6 +20,10 @@ from .image_tools import resize_with_pad
 ARM_DELTA_DIMS = (*range(6), *range(7, 13))
 
 
+def normalize_image(image):
+    return image.float() / 127.5 - 1
+
+
 def validate_camera_names(names):
     if isinstance(names, str):
         raise ValueError("PI0.5 requires a nonempty sequence of unique camera names")
@@ -176,7 +180,7 @@ class PI05Processor:
             centered[..., fixed_indices] = span[..., fixed_indices] / 2
         return (centered / span * 2 - 1).float()
 
-    def prepare(self, state, images, prompt, actions=None, *, device="cpu"):
+    def prepare(self, state, images, prompt, actions=None, *, device="cpu", normalize_images=True):
         """One physical sample: HWC uint8 RGB, original state and target chunk."""
         state = np.asarray(state, np.float64)
         if state.shape != (18,) or not isinstance(prompt, str) or not prompt.strip():
@@ -187,20 +191,18 @@ class PI05Processor:
         cameras = self.cameras if self.cameras is not None else provided
         if set(provided) != set(cameras):
             raise ValueError(f"PI0.5 expected cameras {cameras}, got {provided}")
-        tokens, mask = self.tokenizer.tokenize(prompt, self.normalize("state", state))
+        normalized_state = self.normalize("state", state)
+        tokens, mask = self.tokenizer.tokenize(prompt, normalized_state)
         rgb, image_masks = {}, {}
         for camera in cameras:
             image = np.asarray(images[camera])
             if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
                 raise ValueError(f"{camera}: expected HWC uint8 RGB")
             image = resize_with_pad(image, 224, 224)
-            rgb[camera] = (
-                torch.as_tensor(image.copy(), device=device).permute(2, 0, 1).float()[None]
-                / 127.5
-                - 1
-            )
+            pixels = torch.as_tensor(np.ascontiguousarray(image), device=device).permute(2, 0, 1)
+            rgb[camera] = (normalize_image(pixels) if normalize_images else pixels)[None]
             image_masks[camera] = torch.ones(1, dtype=torch.bool, device=device)
-        padded_state = np.pad(self.normalize("state", state), (0, self.action_dim - 18))
+        padded_state = np.pad(normalized_state, (0, self.action_dim - 18))
         observation = SimpleNamespace(
             images=rgb,
             image_masks=image_masks,
