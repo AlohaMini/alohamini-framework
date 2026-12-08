@@ -225,6 +225,7 @@ See each policy directory for training commands, weight preparation, and policy-
 | <a id="π05"></a>[π0.5](../src/alohamini/policies/pi05/README.md) | `pi05` |
 | [RLT (offline residual actor)](../src/alohamini/policies/rlt/README.md) | `alohamini train rlt` |
 | [Q-Planning](../src/alohamini/rl/qplanning/README.md) | `alohamini train qplanning` |
+| [DreamerV3](../src/alohamini/rl/dreamerv3/README.md) | `alohamini train dreamerv3` |
 | [SAC](../src/alohamini/policies/gaussian_actor/README.md) | `alohamini train sac` |
 | [π0](../src/alohamini/policies/pi0/README.md) | `pi0` |
 | [π0-FAST](../src/alohamini/policies/pi0_fast/README.md) | `pi0_fast` |

@@ -63,6 +63,10 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.apps.collection.cli import main as collect_main
 
         return collect_main(argv[1:])
+    if argv[:2] in (["train", "dreamerv3"], ["evaluate", "dreamerv3"]):
+        from alohamini.rl.dreamerv3.cli import main as dreamer_main
+
+        return dreamer_main(argv[2:], evaluate=argv[0] == "evaluate")
     if argv[:2] == ["train", "qplanning"]:
         from alohamini.rl.qplanning.cli import main as train_qplanning
 
@@ -123,7 +127,7 @@ def _main(argv: list[str] | None = None) -> int:
     commands.add_parser("env", help="检查或同步当前代码要求的环境依赖")
     commands.add_parser(
         "train",
-        help="训练策略、在线 SAC（sac）、Q-Planning（qplanning）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）",
+        help="训练策略、在线 RL（sac、dreamerv3）、Q-Planning（qplanning）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）",
     )
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
     commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")

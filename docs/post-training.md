@@ -10,6 +10,7 @@ Activate the `alohamini` environment. For robot collection, prepare a native che
 | Train a residual policy for π0.5 using success or failure rewards | `alohamini collect rlt` | Train the actor and critic offline on scored RLT episodes |
 | Record complete, scored interactions from a native policy | `alohamini collect scored` | Publish a v3 dataset with command receipts and rewards |
 | Score candidate action chunks from rewarded episodes | `alohamini train qplanning` | [Q-Planning](../src/alohamini/rl/qplanning/README.md) |
+| Learn continuous control with a world model | `alohamini train dreamerv3` | [DreamerV3](../src/alohamini/rl/dreamerv3/README.md) |
 | Learn online in a continuous control environment | `alohamini train sac` | Update SAC from replay and evaluate with `alohamini evaluate sac` |
 
 ## DAgger corrections and fine-tuning

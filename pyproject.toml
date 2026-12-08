@@ -105,6 +105,7 @@ alohamini = "alohamini.cli:main"
 "alohamini.policies.just_action" = ["LICENSE.jam", "README.md", "SOURCE.json"]
 "alohamini.policies.dreamzero" = ["LICENSE.dreamzero", "COPYRIGHT.dreamzero", "README.md", "SOURCE.json"]
 "alohamini.rl.qplanning" = ["LICENSE.qplanning", "README.md", "SOURCE.json"]
+"alohamini.rl.dreamerv3" = ["README.md", "SOURCE.json"]
 "alohamini.policies.xvla" = ["LICENSE.xvla", "SOURCE.json", "README.md"]
 "alohamini.policies.dm05" = ["LICENSE.dm05", "SOURCE.json", "README.md"]
 "alohamini.policies.fineart_vla" = ["LICENSE.fineart_vla", "SOURCE.json", "README.md"]
