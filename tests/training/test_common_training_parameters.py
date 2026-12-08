@@ -73,6 +73,12 @@ def test_chunk_size_targets_a_native_field_for_every_registration(kind):
             "action"
         ] == list(range(size))
         return
+    if kind == "dpc_wam":
+        assert (
+            len(component.evaluation_sample_spec(settings["model"])["delta_indices"]["action"])
+            == size
+        )
+        return
     if kind in ("bspline", "vqbet"):
         assert component.action_horizon(SimpleNamespace(**settings["model"])) == size
         return

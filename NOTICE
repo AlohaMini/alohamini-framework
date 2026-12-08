@@ -598,3 +598,7 @@ the underlying LeWM modules.
 src/alohamini/policies/sadl adapts the MIT-licensed reference-excitation loss
 from https://github.com/zju3dv/SADL. The implementation uses the platform's
 JEPA features, SIGReg endpoint and distributed batch.
+
+src/alohamini/policies/dpc_wam includes DPC code under CC BY-NC 4.0 from
+https://github.com/kdwonn/DPC. See LICENSE.dpc and NOTICE.md in that
+directory for the component-specific terms and third-party attributions.

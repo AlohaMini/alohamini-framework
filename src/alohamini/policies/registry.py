@@ -26,6 +26,7 @@ ALGORITHMS = {
     "xiaomi_robotics1": ("alohamini.policies.xiaomi_robotics1.adapter", "XiaomiAlgorithm"),
     "lingbot_vla_v2": ("alohamini.policies.lingbot_vla_v2.adapter", "LingBotAlgorithm"),
     "gr00t_n17": ("alohamini.policies.gr00t_n17.adapter", "GR00TN17Algorithm"),
+    "dpc_wam": ("alohamini.policies.dpc_wam.adapter", "DPCAlgorithm"),
     "intact": ("alohamini.policies.intact.adapter", "IntactAlgorithm"),
     "lewm": ("alohamini.policies.lewm.adapter", "LeWMAlgorithm"),
     "acdit": ("alohamini.policies.acdit.adapter", "ACDiTAlgorithm"),

@@ -147,6 +147,9 @@ const shared = {
     "D: Squared positive log demand to supply gap.\nW: Measures the encoder supply deficit before weighting.",
     "D: 特征需求与供给的对数差取正后平方。\nW: 衡量加权前的编码器供给缺口。",
   ],
+  loss_z: ["D: Visual latent denoising loss.\nW: Measures prediction of future observations.", "D: 视觉潜表示去噪损失。\nW: 衡量未来观测预测误差。"],
+  loss_a: ["D: Action velocity loss over active U80 slots.\nW: Tracks motion prediction accuracy.", "D: 有效 U80 动作维度的流速度损失。\nW: 衡量动作预测精度。"],
+  loss_skip: ["D: Skip-head loss on future visual latents.\nW: Tracks longer-horizon visual prediction.", "D: 跳步预测头的未来视觉潜表示损失。\nW: 衡量较长时间跨度的预测精度。"],
   prediction_loss: [
     "D: Latent transition MSE $\\|\\hat{z}_{t+1} - z_{t+1}\\|_2^2$ between predicted and encoded next-observation representations over valid transitions.\nW: Measures single-step latent dynamics consistency for anticipating visual consequences of actions.",
     "D: 基于历史观测与动作预测下一观测潜表示，与编码器目标在有效转移上的均方误差 $\\|\\hat{z}_{t+1} - z_{t+1}\\|_2^2$。\nW: 衡量潜空间动力学模型对动作后果的前向预测一致性。",
@@ -321,6 +324,7 @@ const objectives = {
     "D: Sum of weighted action denoising and future visual feature losses.\nW: Tracks action learning together with the ability to anticipate visual changes.",
     "D: 加权动作去噪损失与未来视觉特征预测损失之和。\nW: 同时反映动作学习和视觉变化预测的进展。",
   ],
+  dpc_wam: ["D: Sum of latent, action and skip-head losses.\nW: Tracks joint world and action learning.", "D: 视觉、动作和跳步预测损失之和。\nW: 衡量世界模型与动作的联合学习。"],
   intact: [
     "D: Latent prediction, SIGReg and intent-conditioned action likelihood with optional SADL.\nW: Tracks world-model and action training.",
     "D: 潜表示预测、SIGReg、意图动作似然及可选 SADL 的总损失。\nW: 衡量世界模型与动作解码的联合训练。",
