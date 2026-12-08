@@ -177,6 +177,36 @@ def test_torchcodec_missing_and_bad_timestamp_frames_are_not_substituted(video, 
     reader.close()
 
 
+@pytest.mark.parametrize("capacity", [0, 2])
+def test_torchcodec_batch_preserves_order_and_rejects_bad_pts(video, monkeypatch, capacity):
+    decoder = pytest.importorskip("torchcodec.decoders").VideoDecoder
+    original = decoder.get_frames_at
+    requested = []
+    invalid = False
+
+    def tracked(instance, indices):
+        requested.append(list(indices))
+        result = original(instance, indices)
+        if invalid:
+            result.pts_seconds[1] += 1.0
+        return result
+
+    monkeypatch.setattr(decoder, "get_frames_at", tracked)
+    cache = VideoFrameCache(capacity, backend="torchcodec")
+    indices = [36, 0, 36, 3, 69]
+    actual = cache.map_tensors(video, indices, torch.Tensor.clone)
+    assert requested == [indices]
+    for target, frame in zip(indices, actual, strict=True):
+        expected = torch.from_numpy(video_rgb(video, target))
+        torch.testing.assert_close(frame, expected, atol=0, rtol=0)
+    invalid = True
+    with pytest.raises(ValueError, match="off the dataset timeline"):
+        cache.map_tensors(video, indices, torch.Tensor.clone)
+    assert not cache.entries
+    with pytest.raises(ValueError, match="Missing video frame"):
+        cache.map_tensors(video, [1, 70], torch.Tensor.clone)
+
+
 @pytest.mark.parametrize("failure", ["decoder", "metadata"])
 def test_torchcodec_initialization_failure_closes_file(video, monkeypatch, failure):
     decoders = pytest.importorskip("torchcodec.decoders")
