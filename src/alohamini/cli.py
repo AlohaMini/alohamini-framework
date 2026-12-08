@@ -97,6 +97,7 @@ def _main(argv: list[str] | None = None) -> int:
         return train_policy(argv[1:])
     if argv[:1] == ["navigate"]:
         from alohamini.apps.navigation import main as navigate
+
         return navigate(argv[1:])
 
     if argv[:1] == ["inference"]:
