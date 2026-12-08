@@ -19,7 +19,9 @@ class DM05Algorithm(ChunkAlgorithm):
     supports_field_transforms = True
     fsdp_classes = (
         "PatchedGemma3DecoderLayer",
-        "DM05ActionExpert",
+        # Suffix attention calls the projections and the MLP of each Gemma
+        # layer directly. Those forwards also run on the compiled suffix path.
+        "Gemma3MLP",
         "SiglipEncoderLayer",
         "Embedding",
     )

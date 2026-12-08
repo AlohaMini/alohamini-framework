@@ -112,7 +112,45 @@ def test_native_longwam_backward_checkpoint_and_no_future_inference(recording, t
     assert json.loads((checkpoint / "config.json").read_text())["dtype"] == "float32"
 
 
+def test_text_context_follows_each_window_and_reuses_live_instruction(recording, tmp_path):
+    _, _, _, model, _, batch = assembled(recording, tmp_path)
+    key = "observation.language.tokens"
+    different = {**batch, key: batch[key].clone()}
+    different[key][:, 0] = 3
+    last = {
+        name: value[:1] if isinstance(value, torch.Tensor) and value.ndim else value
+        for name, value in different.items()
+    }
+    encoded = []
+
+    def observe(_module, _args, kwargs):
+        encoded.append(kwargs["input_ids"])
+
+    with model.text_encoder.register_forward_pre_hook(observe, with_kwargs=True):
+        for window in (batch, different, last):
+            actions = model.predict_action_chunk(window)
+            assert actions.shape[0] == len(window[key])
+        current = model.config.past_obs_steps // model.config.video_stride
+        frame = dict(last)
+        for field in (*model.config.camera_keys, "observation.state"):
+            frame[field] = last[field][:, current]
+        model.select_action(frame)
+        model.select_action(frame)
+        model.reset()
+        model.select_action(frame)
+        model.text_encoder.load_state_dict(model.text_encoder.state_dict())
+        model.select_action(frame)
+        model.to("cpu")
+        model.select_action(frame)
+    assert len(encoded) == 7
+    expected_windows = (batch, different, last, frame, frame, frame, frame)
+    for ids, window in zip(encoded, expected_windows, strict=True):
+        torch.testing.assert_close(ids, window[key], rtol=0, atol=0)
+
+
 def test_longwam_global_sample_weight_and_layer_count(recording, tmp_path):
+    from alohamini.learning.sharding import sharding_units
+
     recipe, data, stats, model, processor, batch = assembled(recording, tmp_path)
     state = torch.get_rng_state()
     full = model(batch)[0]
@@ -120,5 +158,9 @@ def test_longwam_global_sample_weight_and_layer_count(recording, tmp_path):
     weighted = model({**batch, "_loss_weight": 0.25})[0]
     torch.testing.assert_close(weighted, full * 0.25, rtol=0, atol=0)
     assert len(model.dit.action.blocks) == len(model.dit.video.blocks) == 1
+    units = sharding_units(model, recipe.fsdp_classes)
+    assert model.text_encoder.encoder.block[0] in units
+    for block in (model.dit.action.blocks[0], model.dit.video.blocks[0]):
+        assert block.ffn in units and block not in units
     spec = recipe.inference_spec({}, cameras=["forward"])
     assert all(i <= 0 for k, v in spec["delta_indices"].items() if k != "action" for i in v)

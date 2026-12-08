@@ -286,16 +286,16 @@ class SmolVLAPolicy(nn.Module):
         losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
         original_action_dim = self.config.action_feature.shape[0]
         losses = losses[:, :, :original_action_dim]
-        loss_dict["losses_after_forward"] = losses.clone().mean().item()
+        loss_dict["losses_after_forward"] = losses.detach().mean()
 
         if actions_is_pad is not None:
             in_episode_bound = ~actions_is_pad
             losses = losses * in_episode_bound.unsqueeze(-1)
-            loss_dict["losses_after_in_ep_bound"] = losses.clone().mean().item()
+            loss_dict["losses_after_in_ep_bound"] = losses.detach().mean()
 
         # Remove padding
         losses = losses[:, :, : self.config.max_action_dim]
-        loss_dict["losses_after_rm_padding"] = losses.clone().mean().item()
+        loss_dict["losses_after_rm_padding"] = losses.detach().mean()
 
         if reduction == "none":
             # Return per-sample losses (B,) by averaging over valid (time, action) entries
@@ -304,7 +304,7 @@ class SmolVLAPolicy(nn.Module):
             else:
                 num_valid = ((~actions_is_pad).sum(dim=1) * losses.shape[-1]).clamp_min(1)
                 per_sample_loss = losses.sum(dim=(1, 2)) / num_valid
-            loss_dict["loss"] = per_sample_loss.mean().item()
+            loss_dict["loss"] = per_sample_loss.detach().mean()
             return per_sample_loss, loss_dict
         else:
             # Default: return scalar mean loss over valid (time, action) entries
@@ -313,7 +313,7 @@ class SmolVLAPolicy(nn.Module):
             else:
                 num_valid = ((~actions_is_pad).sum() * losses.shape[-1]).clamp_min(1)
                 loss = losses.sum() / num_valid
-            loss_dict["loss"] = loss.item()
+            loss_dict["loss"] = loss.detach()
             return loss * batch.get("_reconstruction_weight", 1.0), loss_dict
 
     def prepare_images(self, batch):
@@ -512,7 +512,14 @@ class VLAFlowMatching(nn.Module):
         return sample_time_beta(bsize, device, alpha=1.5, beta=1.0, scale=0.999, offset=0.001)
 
     def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state: torch.Tensor = None,
+        *,
+        modality_spans=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for SmolVLM transformer processing.
@@ -520,10 +527,20 @@ class VLAFlowMatching(nn.Module):
         embs = []
         pad_masks = []
         att_masks = []
+        if len(images) > 1 and all(
+            img.shape == images[0].shape and img.dtype == images[0].dtype for img in images[1:]
+        ):
+            bsize = images[0].shape[0]
+            stacked_embs = self.vlm_with_expert.embed_image(torch.cat(images, dim=0))
+            img_embs = stacked_embs.split(bsize, dim=0)
+        else:
+            img_embs = [self.vlm_with_expert.embed_image(img) for img in images]
+
         for _img_idx, (
             img,
+            img_emb,
             img_mask,
-        ) in enumerate(zip(images, img_masks, strict=False)):
+        ) in enumerate(zip(images, img_embs, img_masks, strict=False)):
             if self.add_image_special_tokens:
                 image_start_token = (
                     self.vlm_with_expert.embed_language_tokens(
@@ -539,9 +556,6 @@ class VLAFlowMatching(nn.Module):
                 embs.append(image_start_token)
                 pad_masks.append(image_start_mask)
 
-            img_emb = self.vlm_with_expert.embed_image(img)
-            img_emb = img_emb
-
             # Normalize image embeddings
             img_emb_dim = img_emb.shape[-1]
             img_emb = img_emb * torch.tensor(img_emb_dim**0.5, dtype=img_emb.dtype, device=img_emb.device)
@@ -549,6 +563,8 @@ class VLAFlowMatching(nn.Module):
             bsize, num_img_embs = img_emb.shape[:2]
             img_mask = img_mask[:, None].expand(bsize, num_img_embs)
 
+            if modality_spans is not None:
+                modality_spans.append(slice(len(att_masks), len(att_masks) + num_img_embs))
             embs.append(img_emb)
             pad_masks.append(img_mask)
 
@@ -576,6 +592,8 @@ class VLAFlowMatching(nn.Module):
         pad_masks.append(lang_masks)
 
         num_lang_embs = lang_emb.shape[1]
+        if modality_spans is not None:
+            modality_spans.append(slice(len(att_masks), len(att_masks) + num_lang_embs))
         att_masks += [0] * num_lang_embs
 
         state_emb = self.state_proj(state)
@@ -585,6 +603,8 @@ class VLAFlowMatching(nn.Module):
         device = state_emb.device
 
         states_seq_len = state_emb.shape[1]
+        if modality_spans is not None:
+            modality_spans.append(slice(len(att_masks), len(att_masks) + states_seq_len))
         state_mask = torch.ones(bsize, states_seq_len, dtype=torch.bool, device=device)
         pad_masks.append(state_mask)
 
@@ -703,18 +723,8 @@ class VLAFlowMatching(nn.Module):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             noise = self.sample_noise(actions_shape, device)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state
-        )
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-        # Compute image and language key value cache
-        _, past_key_values = self.vlm_with_expert.forward(
-            attention_mask=prefix_att_2d_masks,
-            position_ids=prefix_position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=self.config.use_cache,
+        prefix_pad_masks, past_key_values, _ = self.encode_observation(
+            images, img_masks, lang_tokens, lang_masks, state
         )
         num_steps = self.config.num_steps
 
@@ -734,14 +744,41 @@ class VLAFlowMatching(nn.Module):
             execution_horizon=kwargs.get("execution_horizon"),
         )
 
-    def denoise_step(
+    def encode_observation(self, images, img_masks, tokens, masks, state, *, pool_modalities=False):
+        """Prefill once; optionally read the contextual tokens of each recorded modality."""
+        spans = [] if pool_modalities else None
+        embs, valid, attention = self.embed_prefix(
+            images, img_masks, tokens, masks, state, modality_spans=spans
+        )
+        outputs, cache = self.vlm_with_expert.forward(
+            attention_mask=make_att_2d_masks(valid, attention),
+            position_ids=torch.cumsum(valid, dim=1) - 1,
+            past_key_values=None,
+            inputs_embeds=[embs, None],
+            use_cache=self.config.use_cache,
+        )
+        pooled = None
+        if pool_modalities:
+            groups = []
+            for span in spans:
+                mask = valid[:, span, None]
+                tokens = outputs[0][:, span].float().masked_fill(~mask, 0)
+                groups.append(tokens.sum(1) / mask.sum(1).clamp_min(1))
+            pooled = torch.cat(groups, dim=-1)
+        return valid, cache, pooled
+
+    def denoise_step(self, prefix_pad_masks, past_key_values, x_t, timestep):
+        features = self.denoise_features(prefix_pad_masks, past_key_values, x_t, timestep)
+        return self.action_out_proj(features)
+
+    def denoise_features(
         self,
         prefix_pad_masks,
         past_key_values,
         x_t,
         timestep,
     ):
-        """Apply one denoising step of the noise `x_t` at a given timestep."""
+        """Action expert activations immediately before the shared affine velocity head."""
         suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, timestep)
 
         suffix_len = suffix_pad_masks.shape[1]
@@ -768,5 +805,4 @@ class VLAFlowMatching(nn.Module):
         suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)
-        v_t = self.action_out_proj(suffix_out)
-        return v_t
+        return suffix_out

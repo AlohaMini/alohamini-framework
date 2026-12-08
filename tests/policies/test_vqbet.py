@@ -51,7 +51,12 @@ def assembled(recording):
 
 
 def test_stage_counter_changes_only_after_success_and_survives_reload(recording, tmp_path):
+    from alohamini.learning.sharding import sharding_units
+
     recipe, data, stats, model, processor, batch = assembled(recording)
+    units = set(sharding_units(model, recipe.fsdp_classes))
+    block = model.vqbet.rgb_encoder.backbone[-1][0]
+    assert block in units and block.conv1 not in units
     quantizer = model.vqbet.action_head.vqvae_model
     optimizer = torch.optim.Adam(model.get_optim_params(), lr=1e-4)
     # Multiple forwards and validation do not count as optimizer updates.

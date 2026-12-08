@@ -37,6 +37,13 @@ def resolve_dataset_options(cfg):
     for name in ("streaming_episode_pool_size", "dataset_cache_block_rows"):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"{name} must be a positive integer")
+    selection_keys = ("selection_file", "replay_episodes", "episode_pools", "episode_selection")
+    if any(key in cfg for key in selection_keys):
+        from alohamini.datasets.selection import resolve_episode_selection
+
+        if not cfg.get("dataset"):
+            raise ValueError("--dataset.root is required for episode selection")
+        resolve_episode_selection(cfg)
     return cfg
 
 
@@ -103,6 +110,14 @@ def parse_training_args(argv=None):
         "--dataset.repo_id", dest="dataset_repo_id", help="Local label only; never downloads"
     )
     parser.add_argument("--dataset.episodes", dest="train_episodes", type=json.loads)
+    parser.add_argument(
+        "--dataset.selection", dest="selection_file",
+        help="Episode report produced by alohamini dataset select score",
+    )
+    parser.add_argument(
+        "--dataset.replay_episodes", dest="replay_episodes", type=json.loads,
+        help="Draw half the training windows from these episodes and half from the selection",
+    )
     parser.add_argument("--dataset.eval_episodes", dest="val_episodes", type=json.loads)
     parser.add_argument("--policy.type", dest="policy", choices=tuple(ALGORITHMS))
     parser.add_argument(
@@ -150,6 +165,21 @@ def parse_training_args(argv=None):
     parser.add_argument(
         "--fsdp_gather_dtype", choices=("preserve", "compute"),
         help="Advanced FSDP2 override: follow mixed_precision (default) or preserve storage dtype",
+    )
+    parser.add_argument(
+        "--fsdp_reduce_dtype", choices=("float32", "compute"),
+        help="Advanced FSDP2 gradient reduction dtype: float32 (default) or follow mixed_precision",
+    )
+    parser.add_argument(
+        "--fsdp_reshard_after_forward", type=boolean,
+        help=(
+            "Reshard FSDP2 units after forward (default: true; "
+            "false keeps gathered weights until backward)"
+        ),
+    )
+    parser.add_argument(
+        "--fsdp_grad_sync", choices=("microbatch", "step"),
+        help="FSDP2 gradient sync cadence during accumulation: microbatch (default) or step",
     )
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--steps", type=int, help="Total optimizer updates")

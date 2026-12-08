@@ -163,6 +163,7 @@ Architecture options depend on the policy. Unsupported options raise an error. S
 | `--policy.type`, `--policy.path`, `--policy.device` | Policy name, initial weights or native checkpoint path, and training device. |
 | `--dataset.root`, `--dataset.repo_id` | Local dataset directory and optional dataset label. |
 | `--dataset.episodes`, `--dataset.eval_episodes` | Training and held-out validation episode IDs. Selections must be disjoint. |
+| `--dataset.selection`, `--dataset.replay_episodes` | Use an offline selection report for training episodes. An optional list of original episodes adds 1:1 replay with replacement in step-based training. |
 | `--dataset.allow_unannotated` | Read original LeRobot v3 recordings without Host metadata. |
 | `--state`, `--cameras` | State fields and ordered list of input cameras. |
 | `--image_size`, `--image_resize_mode`, `--image_pad_value` | Input height and width, resize mode (stretch or pad), and padding value. |
@@ -220,14 +221,22 @@ See each policy directory for training commands, weight preparation, and policy-
 | <a id="ac-dit"></a>[AC-DiT](../src/alohamini/policies/acdit/README.md) | `acdit` |
 | <a id="gr00t-n17"></a>[GR00T N1.7](../src/alohamini/policies/gr00t_n17/README.md) | `gr00t_n17` |
 | <a id="leworldmodel"></a>[LeWorldModel](../src/alohamini/policies/lewm/README.md) | `lewm` |
+| [INTACT](../src/alohamini/policies/intact/README.md) | `intact` |
+| [DPC-WAM](../src/alohamini/policies/dpc_wam/README.md) | `dpc_wam` |
 | <a id="smolvla"></a>[SmolVLA](../src/alohamini/policies/smolvla/README.md) | `smolvla` |
 | <a id="π05"></a>[π0.5](../src/alohamini/policies/pi05/README.md) | `pi05` |
 | [RLT (offline residual actor)](../src/alohamini/policies/rlt/README.md) | `alohamini train rlt` |
+| [Q-Planning](../src/alohamini/rl/qplanning/README.md) | `alohamini train qplanning` |
+| [DreamerV3](../src/alohamini/rl/dreamerv3/README.md) | `alohamini train dreamerv3` |
 | [SAC](../src/alohamini/policies/gaussian_actor/README.md) | `alohamini train sac` |
 | [π0](../src/alohamini/policies/pi0/README.md) | `pi0` |
 | [π0-FAST](../src/alohamini/policies/pi0_fast/README.md) | `pi0_fast` |
 | [EO-1](../src/alohamini/policies/eo1/README.md) | `eo1` |
 | [EVO1](../src/alohamini/policies/evo1/README.md) | `evo1` |
+| [JAM (joint embedding)](../src/alohamini/policies/jam/README.md) | `jam` |
+| [Just Action Models (Wan)](../src/alohamini/policies/just_action/README.md) | `just_action` |
+| [DreamZero (AgiBot)](../src/alohamini/policies/dreamzero/README.md) | `dreamzero` |
+| [OpenVLA](../src/alohamini/policies/openvla/README.md) | `openvla` |
 | [X-VLA](../src/alohamini/policies/xvla/README.md) | `xvla` |
 | [DM0.5](../src/alohamini/policies/dm05/README.md) | `dm05` |
 | [FineART-VLA](../src/alohamini/policies/fineart_vla/README.md) | `fineart_vla` |
@@ -331,7 +340,8 @@ Local numeric data and diagnostic records use a disk cache, with a default 64 Mi
 
 `--dataset.streaming=true` enables mixed sampling from a bounded episode pool for long episodes; `--dataset.streaming_episode_pool_size=8` sets pool size. This changes sample mixing order; validation remains sequential. Resumed training preserves the original sampling mode and pool size.
 
-`--eval_steps` sets the validation interval; `--eval_batch_size` sets its batch size;
+`--eval_steps` sets the validation interval. `--eval_batch_size` sets the batch size per process.
+DDP and FSDP2 split held-out samples across ranks for validation and final offline evaluation.
 `--eval_num_workers` and `--eval_prefetch_factor` configure validation loading independently.
 Unspecified values inherit training settings; zero workers disables multiprocessing prefetch.
 ACT/AM-ACT validation action loss excludes KL and cannot be directly compared with total training loss.
@@ -404,17 +414,25 @@ Explicit arguments take precedence; `--resume=true` requires the original settin
 | FSDP2 sharding | `--distributed_backend=fsdp2 --num_processes=2 --background` |
 
 Select GPUs: `CUDA_VISIBLE_DEVICES=2,5 alohamini train --config train.json --policy.device=cuda --num_processes=2 --background`.
+
+For Ascend 910B, install the [Ascend environment](../env/README.md#ascend-training). Single-device and HCCL DDP training support FP32 and BF16 autocast. Each worker uses its local index within the visible NPU list.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,5,6,7 alohamini train --config train.json \
+  --policy.device=npu --distributed_backend=ddp --num_processes=4 --mixed_precision=bfloat16 --background
+```
 Selected GPUs are renumbered within the process as `cuda:0` and `cuda:1`.
 
 Effective batch size is generally `batch_size × process count × accumulation steps`; `steps` counts successful optimizer updates.
 Multiprocess final batches repeat samples for padding by default; `--drop_last=true` drops them instead.
 `num_workers`, `prefetch_factor`, and video caches apply per process. Account for combined CPU memory and decoding load across GPUs.
 DataLoader uses `spawn` by default; switch with `--dataloader_multiprocessing_context=forkserver`.
-`--stats` reuses statistics across runs. Startup synchronization waits up to 3600 seconds by default; adjust with `--dataset_preparation_timeout_s`.
+`--stats` reuses statistics across runs. Other ranks wait up to 3600 seconds by default for dataset preparation and checkpoint publication on the main rank. Set `--dataset_preparation_timeout_s` to adjust this timeout.
 For multiple nodes, use `torchrun ... -m alohamini.learning.train --config train.json`. Nodes must share the output directory and use identical data and asset paths.
 
 Each process needs enough CPU memory to load the model; the main process also needs room for full inference weights when saving.
-For new FSDP2 runs, gathered weights follow `--mixed_precision`. BF16 and FP16 gather at that dtype; `none` uses each weight’s storage dtype. The startup log and checkpoint training metadata record the effective dtypes. For a precision comparison, `--fsdp_gather_dtype=preserve` keeps storage dtypes during gathering. Resume restores the original mode.
+For new FSDP2 runs, ordinary weights are gathered at the `--mixed_precision` dtype. With `none` or `--fsdp_gather_dtype=preserve`, they keep their storage dtype. Modules marked for FP32 computation gather their weights in FP32. The startup log and checkpoint training metadata record the effective dtypes. Resume restores the original mode.
+FSDP2 reduces gradients in FP32 by default (`--fsdp_reduce_dtype=float32`). With BF16 or FP16 training, `--fsdp_reduce_dtype=compute` halves gradient traffic by using that dtype for all gradient reductions, including modules that run their forward pass in FP32. Resume restores the original reduction mode. When GPU memory allows, `--fsdp_reshard_after_forward=false` keeps gathered weights until backward, and `--fsdp_grad_sync=step` defers gradient reduce-scatter to the final accumulation microbatch (both adjustable on resume).
 FSDP2 does not shard input activations; each GPU must still fit the current compute module and its activations. ZeRO and tensor parallelism are unsupported.
 FastWAM's external frozen VAE/text encoder still has one copy on each GPU.
 
@@ -428,6 +446,7 @@ the default `inverse_power` uses `1-(1+(n-1)/inv_gamma)^(-power)`. Policies can 
 
 EMA tracks trainable parameters in FP32 and counts successful optimizer updates.
 Validation uses EMA weights by default; `--ema.use_for_eval=false` selects online weights.
+With DDP and a validation set, EMA evaluation keeps a full EMA copy of trainable parameters on each rank.
 Single-device, DDP, and FSDP2 are supported; evaluation/export needs temporary memory.
 
 ## 5. Saving and resuming

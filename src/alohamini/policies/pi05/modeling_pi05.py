@@ -188,16 +188,18 @@ class PI0Pytorch(nn.Module):
         pad_masks = []
         att_masks = []
 
-        # Process images
-        for img, img_mask in zip(images, img_masks, strict=True):
+        # Process images in one batched SigLIP call when camera shapes match so
+        # FSDP2 gathers vision weights once per microbatch instead of once per camera.
+        if len(images) > 1 and all(
+            img.shape == images[0].shape and img.dtype == images[0].dtype for img in images[1:]
+        ):
+            bsize = images[0].shape[0]
+            stacked = self.paligemma_with_expert.embed_image(torch.cat(images, dim=0))
+            img_embs = stacked.split(bsize, dim=0)
+        else:
+            img_embs = [self.paligemma_with_expert.embed_image(img) for img in images]
 
-            def image_embed_func(img):
-                return self.paligemma_with_expert.embed_image(img)
-
-            # SigLIP checkpoints its encoder layers. An additional checkpoint
-            # around the whole encoder would repeat that recomputation.
-            img_emb = image_embed_func(img)
-
+        for img_emb, img_mask in zip(img_embs, img_masks, strict=True):
             bsize, num_img_embs = img_emb.shape[:2]
 
             embs.append(img_emb)

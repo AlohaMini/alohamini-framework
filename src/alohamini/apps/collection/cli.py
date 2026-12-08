@@ -70,6 +70,9 @@ def main(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("scored", help="用原生策略采集完整评分回合")
     run.add_argument("--policy.path", dest="checkpoint", required=True)
+    from alohamini.rl.qplanning.configuration import add_planner_options
+
+    add_planner_options(run)
     run.add_argument("--task", required=True)
     run.add_argument("--host", default=CollectionConfig.host)
     run.add_argument("--robot-model", "--robot_model", default=CollectionConfig.robot_model)
@@ -121,7 +124,9 @@ def main(argv):
     if command == "scored":
         from alohamini.apps.collection.native import worker
         from alohamini.apps.collection.scored_session import run as collect
+        from alohamini.rl.qplanning.configuration import pop_planner_options
 
+        args["planner_options"] = pop_planner_options(args)
         resume = args.pop("resume")
         args["output_dir"] = str(root)
         collect(CollectionConfig(**args), worker=worker, resume=resume)

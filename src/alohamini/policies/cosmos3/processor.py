@@ -3,6 +3,7 @@
 import json
 import math
 import random
+from functools import cached_property
 
 import torch
 
@@ -104,6 +105,10 @@ class Cosmos3Processor:
             return_tensors="pt",
         )
 
+    @cached_property
+    def _negative_prompt(self):
+        return self.encode([""])
+
     def __call__(self, batch):
         cfg = self.config
         result = self.numeric(batch)
@@ -148,10 +153,10 @@ class Cosmos3Processor:
             input_ids=encoded.input_ids.to(device), attention_mask=encoded.attention_mask.to(device)
         )
         result["mm_token_type_ids"] = torch.zeros_like(result["input_ids"])
-        negative = self.encode([""])
+        negative = self._negative_prompt
         result.update(
-            negative_input_ids=negative.input_ids.expand(size, -1).to(device),
-            negative_attention_mask=negative.attention_mask.expand(size, -1).to(device),
+            negative_input_ids=negative.input_ids.expand(size, -1).to(device, copy=True),
+            negative_attention_mask=negative.attention_mask.expand(size, -1).to(device, copy=True),
             negative_mm_token_type_ids=torch.zeros_like(negative.input_ids)
             .expand(size, -1)
             .to(device),

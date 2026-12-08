@@ -187,14 +187,34 @@ def test_cuda_launch_checks_capacity_before_writing_logs(tmp_path, monkeypatch):
 
 
 def test_multi_node_uses_local_worker_count(monkeypatch):
+    from unittest.mock import Mock
+
     import alohamini.learning.train as training
 
-    runtime = SimpleNamespace(world_size=4, local_world_size=2, main=True, close=lambda: None)
+    runtime = SimpleNamespace(world_size=4, local_world_size=2, main=True, close=Mock())
     monkeypatch.setattr(training, "Execution", lambda *args, **kwargs: runtime)
     monkeypatch.setattr(training, "_train", lambda cfg, execution, **_: execution.world_size)
     assert training.train({"device": "cpu", "num_processes": 2}) == 4
     with pytest.raises(ValueError, match="torchrun"):
         training.train({"device": "cpu", "num_processes": 3})
+    assert runtime.close.call_count == 2
+    with pytest.raises(ValueError, match="torchrun"):
+        training.train({"device": "cpu", "num_processes": 3}, _torchrun_cli=True)
+    assert runtime.close.call_count == 2
+
+
+def test_npu_checkpoint_restores_rank_local_random_stream():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU unavailable")
+    from alohamini.learning.training_state import restore_rng, rng_state
+
+    device = torch.device("npu", torch.npu.current_device())
+    torch.rand(1, device=device)
+    state = rng_state()
+    expected = torch.rand(16, device=device)
+    restore_rng(state)
+    torch.testing.assert_close(torch.rand(16, device=device), expected, rtol=0, atol=0)
 
 
 def test_nccl_binds_local_not_global_rank(monkeypatch):
@@ -378,7 +398,7 @@ def test_nonfinite_gradients_do_not_update_without_scaler():
     runtime.close()
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])
 def test_ddp_matches_global_masked_loss(tmp_path, device):
     import subprocess
     import sys
@@ -386,6 +406,10 @@ def test_ddp_matches_global_masked_loss(tmp_path, device):
 
     if device == "cuda" and torch.cuda.device_count() < 2:
         pytest.skip("NCCL verification requires two visible GPUs")
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if torch.npu.device_count() < 2:
+            pytest.skip("HCCL verification requires two visible NPUs")
     log, pid = tmp_path / "ddp.log", tmp_path / "ddp.pid"
     with log.open("wb") as stream:
         process = subprocess.Popen(
@@ -417,8 +441,32 @@ def test_ddp_matches_global_masked_loss(tmp_path, device):
 if __name__ == "__main__":
     import sys
 
+    if sys.argv[-1] == "cpu":
+        from unittest.mock import patch
+
+        import torch.distributed as dist
+        from accelerate.state import is_initialized
+
+        import alohamini.learning.train as training
+
+        def fail(*args, **kwargs):
+            execution = args[1]
+            execution.main_process_call(lambda: True, label="Prepare data")
+            raise ValueError("synchronized test failure")
+
+        with patch.object(training, "_train", fail):
+            with pytest.raises(ValueError, match="synchronized test failure"):
+                training.train({"device": "cpu", "num_processes": 2})
+        assert not dist.is_initialized() and not is_initialized()
+
     runtime = Execution(sys.argv[-1])
     try:
+        if sys.argv[-1] == "cpu":
+            # The embedding application owns this second runtime and its default group.
+            with patch.object(training, "_train", fail):
+                with pytest.raises(ValueError, match="synchronized test failure"):
+                    training.train({"device": "cpu", "num_processes": 2})
+            assert dist.is_initialized() and is_initialized()
         runtime.barrier()
         torch.manual_seed(10)
         full = {
@@ -481,6 +529,15 @@ if __name__ == "__main__":
         assert result["metric_totals"]["mean"]["count"] == 3
         expected_optimizer.step()
         torch.testing.assert_close(model.weight, reference.weight, rtol=1e-6, atol=1e-7)
+        before = model.weight.detach().clone()
+        if runtime.rank == 1:
+            local_values = torch.full_like(local_values, float("nan"))
+        with pytest.raises(RuntimeError, match="Non-finite loss"):
+            runtime.update(
+                wrapped, [{"values": local_values}], optimizer, 0, lambda b: b,
+                reduction=sample_counts, metric_specs=SAMPLE_METRICS,
+            )
+        torch.testing.assert_close(model.weight, before, rtol=0, atol=0)
         runtime.barrier()
     finally:
         runtime.close()

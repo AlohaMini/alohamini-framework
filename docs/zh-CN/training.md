@@ -163,6 +163,7 @@ TCP 数据须保留关节观测，即使模型使用 `--state=none`。TCP 推理
 | `--policy.type`, `--policy.path`, `--policy.device` | 策略名称、初始化权重或原生 checkpoint 路径、训练设备。 |
 | `--dataset.root`, `--dataset.repo_id` | 本地数据集目录、可选的数据集标识。 |
 | `--dataset.episodes`, `--dataset.eval_episodes` | 训练回合和留出验证回合，两者须互斥。 |
+| `--dataset.selection`、`--dataset.replay_episodes` | 用离线选数清单指定训练回合。按步数训练时，可传入原始回合列表，从两组回合各抽一半样本，允许重复抽取。 |
 | `--dataset.allow_unannotated` | 允许读取缺少 Host 元数据的原始 LeRobot v3 数据。 |
 | `--state`, `--cameras` | 输入状态字段、按顺序使用的相机名称列表。 |
 | `--image_size`, `--image_resize_mode`, `--image_pad_value` | 输入图像高宽、缩放方式（stretch 或 pad）、补边像素值。 |
@@ -220,14 +221,22 @@ TCP 数据须保留关节观测，即使模型使用 `--state=none`。TCP 推理
 | <a id="ac-dit"></a>[AC-DiT](../../src/alohamini/policies/acdit/README.md) | `acdit` |
 | <a id="gr00t-n17"></a>[GR00T N1.7](../../src/alohamini/policies/gr00t_n17/README.md) | `gr00t_n17` |
 | <a id="leworldmodel"></a>[LeWorldModel](../../src/alohamini/policies/lewm/README.md) | `lewm` |
+| [INTACT](../../src/alohamini/policies/intact/README.md) | `intact` |
+| [DPC-WAM](../../src/alohamini/policies/dpc_wam/README.md) | `dpc_wam` |
 | <a id="smolvla"></a>[SmolVLA](../../src/alohamini/policies/smolvla/README.md) | `smolvla` |
 | <a id="π05"></a>[π0.5](../../src/alohamini/policies/pi05/README.md) | `pi05` |
 | [RLT（离线残差策略）](../../src/alohamini/policies/rlt/README.md) | `alohamini train rlt` |
+| [Q-Planning](../../src/alohamini/rl/qplanning/README.md) | `alohamini train qplanning` |
+| [DreamerV3](../../src/alohamini/rl/dreamerv3/README.md) | `alohamini train dreamerv3` |
 | [SAC](../../src/alohamini/policies/gaussian_actor/README.md) | `alohamini train sac` |
 | [π0](../../src/alohamini/policies/pi0/README.md) | `pi0` |
 | [π0-FAST](../../src/alohamini/policies/pi0_fast/README.md) | `pi0_fast` |
 | [EO-1](../../src/alohamini/policies/eo1/README.md) | `eo1` |
 | [EVO1](../../src/alohamini/policies/evo1/README.md) | `evo1` |
+| [JAM (joint embedding)](../../src/alohamini/policies/jam/README.md) | `jam` |
+| [Just Action Models (Wan)](../../src/alohamini/policies/just_action/README.md) | `just_action` |
+| [DreamZero (AgiBot)](../../src/alohamini/policies/dreamzero/README.md) | `dreamzero` |
+| [OpenVLA](../../src/alohamini/policies/openvla/README.md) | `openvla` |
 | [X-VLA](../../src/alohamini/policies/xvla/README.md) | `xvla` |
 | [DM0.5](../../src/alohamini/policies/dm05/README.md) | `dm05` |
 | [FineART-VLA](../../src/alohamini/policies/fineart_vla/README.md) | `fineart_vla` |
@@ -404,6 +413,13 @@ TF32 不改变参数存储类型，只影响 FP32 运算，可与 BF16/FP16 混�
 | FSDP2 分片 | `--distributed_backend=fsdp2 --num_processes=2 --background` |
 
 指定显卡：`CUDA_VISIBLE_DEVICES=2,5 alohamini train --config train.json --policy.device=cuda --num_processes=2 --background`。
+
+昇腾 910B 使用[独立训练环境](../../env/README.md#ascend-training)。单卡和 HCCL DDP 支持 FP32、BF16 自动混合精度。各进程按可见 NPU 列表的顺序绑定设备。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,5,6,7 alohamini train --config train.json \
+  --policy.device=npu --distributed_backend=ddp --num_processes=4 --mixed_precision=bfloat16 --background
+```
 所选显卡在进程内重新编号为 `cuda:0`、`cuda:1`。
 
 有效 batch 通常为 `batch_size × 进程数 × 累积次数`；`steps` 按成功的优化器更新计数。
@@ -415,6 +431,7 @@ DataLoader 默认使用 `spawn`；可用 `--dataloader_multiprocessing_context=f
 
 每个进程需足够 CPU 内存加载模型；主进程保存时还须容纳完整推理权重。
 新启动的 FSDP2 训练由 `--mixed_precision` 决定聚合精度。BF16 和 FP16 按所选精度聚合，`none` 沿用各参数的存储精度。启动日志和检查点训练信息记录实际聚合精度。做精度对照时，可用 `--fsdp_gather_dtype=preserve` 指定按存储精度聚合。续训沿用原实验设置。
+FSDP2 梯度规约默认使用 FP32（`--fsdp_reduce_dtype=float32`），`--fsdp_reduce_dtype=compute` 按 `--mixed_precision` 精度规约以减半梯度通信量（续训不可更改）。显存充裕时，可用 `--fsdp_reshard_after_forward=false` 保留前向聚合权重直至反向，以及 `--fsdp_grad_sync=step` 在梯度累积最后一次微批再同步梯度（均支持续训调整）。
 FSDP2 不分摊输入激活；单卡仍需容纳当前计算模块及其激活。不支持 ZeRO 或张量并行。
 FastWAM 的外置冻结 VAE／文本编码器仍在每张卡保留一份。
 

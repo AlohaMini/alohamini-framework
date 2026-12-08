@@ -22,6 +22,9 @@ class Cosmos3Algorithm(ChunkAlgorithm):
         "Qwen3VLVisionBlock",
         "Nemotron3DenseVLMoTDecoderLayer",
         "Nemotron3DenseVLVisionEncoderLayer",
+        "WanResidualBlock",
+        "WanAttentionBlock",
+        "WanResample",
     )
 
     @staticmethod

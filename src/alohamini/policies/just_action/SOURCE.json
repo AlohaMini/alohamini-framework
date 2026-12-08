@@ -1,0 +1,11 @@
+{
+  "source": "https://github.com/y0urOy/JAM",
+  "revision": "731fba17f1a1321cb2b914f17a0ba598acceed10",
+  "paper": "https://arxiv.org/abs/2610.37219",
+  "weights": {
+    "y0urOy/JAM": "edcaa3976e2732523b409c0cabbb1c92ab2fd5ba"
+  },
+  "reference_config": "backends/wan/configs/task/libero_bplus_na_downpred118_lam06_s18_vae_off12_2cam224_1e-4.yaml",
+  "implementation": "Wan variant. MoT readout and frozen VAE targets. Target robot refits motor and proprio projections. Uses platform Wan2.2 Diffusers assets.",
+  "license": "MIT (code), Apache-2.0 (Wan release)"
+}

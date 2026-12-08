@@ -309,6 +309,162 @@ def test_paper_preset_records_user_departures():
     assert cfg["paper_preset"]["overrides"] == {"batch_size": 2, "model.compile_model": False}
 
 
+def test_comp_readout_preserves_padded_policy_trajectory_and_prefix(tiny_assets):
+    from itertools import pairwise
+
+    from alohamini.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+    from alohamini.policies.smolvla.uncertainty import SmolVLAFlowObservation
+
+    torch.set_num_threads(1)
+    opts = dict(options(tiny_assets), add_image_special_tokens=True)
+    policy = SmolVLAPolicy(SmolVLAConfig(**opts)).eval()
+    inputs = batch()
+    noise = torch.randn(1, 3, 8)
+    actual = policy.predict_action_chunk(inputs, noise=noise)
+    for augmented in (False, True):
+        obs = SmolVLAFlowObservation(policy, inputs, augmented=augmented)
+        x = noise.clone()
+        for t, end in pairwise(obs.time_grid()):
+            velocity, design = obs(x, t)
+            repeated, _ = obs(x.expand(3, -1, -1), t)
+            torch.testing.assert_close(repeated, velocity.expand_as(repeated))
+            head = policy.model.action_out_proj
+            torch.testing.assert_close(head(design[..., : head.in_features]), velocity)
+            assert design.shape[-1] == head.in_features + (3 * 32 if augmented else 0)
+            x = x + (end - t) * velocity
+        torch.testing.assert_close(x[:, :, :6], actual)
+    masked = {**inputs, "observation.images.forward_padding_mask": torch.tensor([False])}
+    masked_obs = SmolVLAFlowObservation(policy, masked, augmented=True)
+    assert torch.count_nonzero(masked_obs.pooled[:, :32]) == 0
+    # Changing a masked language token cannot change the contextual readout.
+    tokens = "observation.language.tokens"
+    changed = {**masked, tokens: masked[tokens].clone()}
+    changed[tokens][0, -1] = 15
+    torch.testing.assert_close(
+        SmolVLAFlowObservation(policy, changed, augmented=True).pooled, masked_obs.pooled
+    )
+
+
+def test_comp_native_fit_score_and_training_selection(
+    pixel_recording, tiny_assets, tmp_path, capsys
+):
+    import json
+
+    from alohamini.cli import _main
+    from alohamini.learning.data import AlohaMiniDataset
+    from alohamini.learning.policy import make_policy, save_checkpoint
+    from alohamini.learning.train_config import parse_training_args
+    from alohamini.policies.smolvla.processor_smolvla import fit_statistics
+
+    torch.set_num_threads(1)
+    samples = AlohaMiniDataset(
+        pixel_recording, episodes=[0], chunk_size=3, image_size=(32, 32), include_task=True
+    )
+    opts = dict(
+        options(tiny_assets),
+        input_features=samples.input_features,
+        output_features=samples.output_features,
+        max_state_dim=32,
+        max_action_dim=20,
+    )
+    checkpoint = tmp_path / "checkpoint"
+    save_checkpoint(
+        checkpoint, make_policy("smolvla", opts), fit_statistics(samples), samples, training={}
+    )
+    args = [f"--policy.path={checkpoint}", f"--dataset.root={pixel_recording}"]
+    posterior = tmp_path / "posterior.safetensors"
+    selection = tmp_path / "selection.json"
+    assert (
+        _main(
+            [
+                "dataset",
+                "select",
+                "fit",
+                *args,
+                "--dataset.episodes=[0]",
+                "--frames=4",
+                "--batch-size=2",
+                f"--output={posterior}",
+            ]
+        )
+        == 0
+    )
+    assert (
+        _main(
+            [
+                "dataset",
+                "select",
+                "score",
+                *args,
+                "--dataset.episodes=[0,1]",
+                "--budget=1",
+                f"--posterior={posterior}",
+                f"--output={selection}",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(selection.read_text())
+    # Episode 0 has four anchors and three-step right-padded windows: 3 + 3 + 2 + 1.
+    assert report["fit"]["valid_tokens"] == 9
+    assert len(report["scores"]) == 2
+    assert all(row["endpoint"] > 0 for row in report["scores"])
+    second = tmp_path / "ekf.json"
+    assert (
+        _main(
+            [
+                "dataset",
+                "select",
+                "score",
+                *args,
+                "--dataset.episodes=[1]",
+                "--budget=1",
+                "--method=comp_ekf",
+                f"--posterior={posterior}",
+                f"--output={second}",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(second.read_text())["scores"][0]["endpoint"] > 0
+    train_args = [*args, f"--dataset.selection={selection}", "--run_name=test"]
+    cfg, _ = parse_training_args(train_args)
+    assert cfg["train_episodes"] == report["episodes"]
+    cfg, _ = parse_training_args([*train_args, "--dataset.replay_episodes=[0,1]"])
+    assert cfg["train_episodes"] == [0, 1]
+    assert cfg["episode_pools"] == [report["episodes"], [0, 1]]
+    control = tmp_path / "random.json"
+    assert (
+        _main(
+            [
+                "dataset",
+                "select",
+                "sample",
+                f"--scores={selection}",
+                "--budget=2",
+                "--strategy=uniform",
+                "--seed=4",
+                f"--output={control}",
+            ]
+        )
+        == 0
+    )
+    random_report = json.loads(control.read_text())
+    assert set(random_report["episodes"]) == {0, 1}
+    assert random_report["method"] == "uniform"
+    assert random_report["score_seed"] == report["seed"]
+    assert random_report["scores"] == report["scores"]
+    # Dropping an unselected episode from the final list does not make it held-out.
+    with pytest.raises(SystemExit):
+        parse_training_args([*train_args, "--dataset.eval_episodes=[1]"])
+    assert "Validation episodes" in capsys.readouterr().err
+    table = pixel_recording / "episodes/episode_000001/safety.jsonl"
+    table.write_bytes(table.read_bytes() + b"\n")
+    with pytest.raises(SystemExit):
+        parse_training_args(train_args)
+    assert "Selection source file changed" in capsys.readouterr().err
+
+
 def test_detached_native_smolvla_training_saves_resume_state(
     recording, tiny_assets, tmp_path, monkeypatch
 ):

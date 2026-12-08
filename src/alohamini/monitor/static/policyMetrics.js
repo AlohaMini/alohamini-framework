@@ -135,6 +135,21 @@ const shared = {
     "D: Feature-space MAE $\\|\\hat{z}_{t+k} - z_{t+k}\\|_1$ between predicted future visual latents and video-encoder targets over valid frames.\nW: Evaluates whether the auxiliary world model accurately anticipates action-conditioned visual dynamics.",
     "D: 预测未来视觉潜特征与视频编码器目标特征在有效帧上的平均绝对误差 $\\|\\hat{z}_{t+k} - z_{t+k}\\|_1$。\nW: 评估世界模型分支预测动作所引发视觉演化的能力，验证表征前瞻性。",
   ],
+  local_nll: [
+    "D: Negative log likelihood of the action given the next latent.\nW: Measures local intent decoding.",
+    "D: 给定下一帧潜表示的动作负对数似然。\nW: 衡量局部意图解码。",
+  ],
+  goal_nll: [
+    "D: Negative log likelihood of actions conditioned on goal intent.\nW: Tracks goal-conditioned decoding.",
+    "D: 目标意图条件下的动作负对数似然。\nW: 衡量目标条件动作解码。",
+  ],
+  sadl_loss: [
+    "D: Squared positive log demand to supply gap.\nW: Measures the encoder supply deficit before weighting.",
+    "D: 特征需求与供给的对数差取正后平方。\nW: 衡量加权前的编码器供给缺口。",
+  ],
+  loss_z: ["D: Visual latent denoising loss.\nW: Measures prediction of future observations.", "D: 视觉潜表示去噪损失。\nW: 衡量未来观测预测误差。"],
+  loss_a: ["D: Action velocity loss over active U80 slots.\nW: Tracks motion prediction accuracy.", "D: 有效 U80 动作维度的流速度损失。\nW: 衡量动作预测精度。"],
+  loss_skip: ["D: Skip-head loss on future visual latents.\nW: Tracks longer-horizon visual prediction.", "D: 跳步预测头的未来视觉潜表示损失。\nW: 衡量较长时间跨度的预测精度。"],
   prediction_loss: [
     "D: Latent transition MSE $\\|\\hat{z}_{t+1} - z_{t+1}\\|_2^2$ between predicted and encoded next-observation representations over valid transitions.\nW: Measures single-step latent dynamics consistency for anticipating visual consequences of actions.",
     "D: 基于历史观测与动作预测下一观测潜表示，与编码器目标在有效转移上的均方误差 $\\|\\hat{z}_{t+1} - z_{t+1}\\|_2^2$。\nW: 衡量潜空间动力学模型对动作后果的前向预测一致性。",
@@ -247,6 +262,26 @@ const piRecipes = [
   "D: 随配方切换的总目标：流匹配配方（flow）为动作流速度误差；知识隔离配方（ki）为流匹配、FAST 词元与可选文本词元的加权和。\nW: 监控整体收敛，并通过分项曲线核对当前激活的训练分支。",
 ];
 
+const openvlaActionCE = [
+  "D: Autoregressive cross-entropy on the quantized action coordinates and the end-of-sequence token.\nW: Tracks how well the model predicts the demonstrated action from the image and instruction.",
+  "D: 对量化后的各动作坐标和序列结束词元计算自回归交叉熵。\nW: 衡量模型根据图像和指令预测示范动作的准确程度。",
+];
+
+const timestepWeightedFlow = [
+  "D: Sum of noise-timestep-weighted flow matching losses for latent video features and actions.\nW: Optimizes coupled visual-action denoising; inspect both branches to attribute changes to vision or control.",
+  "D: 视频潜特征与动作流匹配误差之和（两项均含噪声时间步加权）。\nW: 联合优化时空视觉与动作去噪；对照两项分曲线可定位损失变化源于视觉还是控制分支。",
+];
+
+const timestepWeightedVideo = [
+  "D: Noise-timestep-weighted CFM velocity error on latent video features.\nW: Tracks visual-branch denoising accuracy across sampled noise levels.",
+  "D: 按噪声时间步加权的视频潜特征流速度预测误差。\nW: 监测视觉分支在不同采样噪声水平下的去噪精度。",
+];
+
+const timestepWeightedAction = [
+  "D: Noise-timestep-weighted CFM velocity error over valid action values.\nW: Tracks the action branch's direct denoising contribution to the joint objective.",
+  "D: 在有效动作值上按噪声时间步加权的流速度预测误差。\nW: 衡量动作去噪分支在联合目标中的直接误差贡献。",
+];
+
 const objectives = {
   acdit: acditDiffusion,
   act: [
@@ -264,6 +299,7 @@ const objectives = {
   diffusion,
   dit_policy: ditDiffusion,
   dm05: validFlow,
+  dreamzero: timestepWeightedFlow,
   eo1: [
     "D: Weighted action flow matching objective $\\lambda_{\\mathrm{flow}}\\,\\mathcal{L}_{\\mathrm{flow}}$.\nW: Drives continuous action denoising; compare with the unweighted flow component to separate scale from convergence.",
     "D: 加权动作流匹配总目标 $\\lambda_{\\mathrm{flow}}\\,\\mathcal{L}_{\\mathrm{flow}}$。\nW: 驱动连续动作去噪优化；对照未加权流匹配分项可排除权重系数对误差尺度的影响。",
@@ -280,14 +316,24 @@ const objectives = {
   ],
   gr00t_n17: validFlow,
   hyvla05: perSampleFlow,
+  jam: [
+    "D: Weighted sum of action, transition, motion and representation losses.\nW: Compare the component curves to identify which objective drives the change.",
+    "D: 动作、状态转移、运动对齐和表征正则等损失的加权和。\nW: 对照各分项曲线可判断总损失变化的来源。",
+  ],
+  just_action: [
+    "D: Sum of weighted action denoising and future visual feature losses.\nW: Tracks action learning together with the ability to anticipate visual changes.",
+    "D: 加权动作去噪损失与未来视觉特征预测损失之和。\nW: 同时反映动作学习和视觉变化预测的进展。",
+  ],
+  dpc_wam: ["D: Sum of latent, action and skip-head losses.\nW: Tracks joint world and action learning.", "D: 视觉、动作和跳步预测损失之和。\nW: 衡量世界模型与动作的联合学习。"],
+  intact: [
+    "D: Latent prediction, SIGReg and intent-conditioned action likelihood with optional SADL.\nW: Tracks world-model and action training.",
+    "D: 潜表示预测、SIGReg、意图动作似然及可选 SADL 的总损失。\nW: 衡量世界模型与动作解码的联合训练。",
+  ],
   lewm: [
-    "D: Latent world-model objective $\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$.\nW: Jointly optimizes next-observation latent prediction while preventing representation collapse via isotropic Gaussian regularization.",
-    "D: 潜空间世界模型总目标 $\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$。\nW: 协同优化下一观测潜表示预测与各向同性高斯正则化，避免特征坍塌。",
+    "D: Latent world-model objective (plus the configured SADL loss when enabled) $\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$.\nW: Jointly optimizes next-observation latent prediction while preventing representation collapse via isotropic Gaussian regularization.",
+    "D: 潜空间世界模型目标（开启 SADL 时另加加权供给损失）$\\mathcal{L}_{\\mathrm{pred}} + \\lambda\\,\\mathcal{L}_{\\mathrm{SIGReg}}$。\nW: 协同优化下一观测潜表示预测与各向同性高斯正则化，避免特征坍塌。",
   ],
-  lingbot_va: [
-    "D: Sum of noise-timestep-weighted flow matching losses for latent video features and actions.\nW: Optimizes coupled visual-action denoising; inspect both branches to attribute changes to vision or control.",
-    "D: 视频潜特征与动作流匹配误差之和（两项均含噪声时间步加权）。\nW: 联合优化时空视觉与动作去噪；对照两项分曲线可定位损失变化源于视觉还是控制分支。",
-  ],
+  lingbot_va: timestepWeightedFlow,
   lingbot_vla_v2: [
     "D: Action flow matching plus MoE router regularizers and enabled depth/video teacher alignment losses.\nW: Jointly tracks motor-control accuracy, sparse-expert routing health, and 3D/temporal representation distillation.",
     "D: 动作流匹配、MoE 路由正则项及已启用深度／视频教师对齐项的联合目标。\nW: 综合监测动作控制拟合、稀疏专家负载均衡及三维／时序视觉蒸馏效果。",
@@ -297,6 +343,7 @@ const objectives = {
     "D: Action denoising objective configured as either diffusion MSE or conditional flow matching.\nW: Tracks multi-task action head convergence under the run's selected generative formulation.",
     "D: 按运行配置选定的扩散去噪或条件流匹配动作目标。\nW: 监测多任务 DiT 动作头在所选生成范式下的拟合收敛。",
   ],
+  openvla: openvlaActionCE,
   openwam: twoModalities,
   pi0: piFlowObjective,
   pi05: piRecipes,
@@ -343,6 +390,40 @@ const overrides = {
   cosmos3_edge: cosmosComponents,
   dit_policy: { loss_diffusion: ditDiffusion },
   dm05: { loss_flow: validFlow },
+  dreamzero: { video: timestepWeightedVideo, action: timestepWeightedAction },
+  jam: {
+    action: [
+      "D: Action-head loss on valid demonstration targets under the selected action protocol.\nW: Tracks how closely predicted commands match the recorded actions.",
+      "D: 按所选动作协议对有效示范目标计算的动作头损失。\nW: 衡量预测指令与记录动作的吻合程度。",
+    ],
+    world_transition: [
+      "D: Latent velocity error between consecutive observations given the recorded actions.\nW: Tracks how well the world model predicts the effect of those actions.",
+      "D: 给定记录动作，相邻观测之间的潜空间速度预测误差。\nW: 衡量世界模型对已执行动作所产生变化的预测精度。",
+    ],
+    policy_transition: [
+      "D: Latent velocity error over the instructed policy's prediction horizon.\nW: Tracks how closely the policy predicts the demonstrated state change.",
+      "D: 指令条件下，策略预测时域内的潜空间速度误差。\nW: 衡量策略对示范状态变化的预测精度。",
+    ],
+    motion_alignment: [
+      "D: Mean squared error between the projected latent displacement and the encoded image difference.\nW: Measures agreement between latent motion and observed visual change.",
+      "D: 潜空间位移经投影后与图像差分特征之间的均方误差。\nW: 衡量潜空间运动与可见画面变化的一致性。",
+    ],
+    state_visreg: [
+      "D: Distribution regularization on visual state embeddings.\nW: Tracks how far sampled state features depart from the target distribution.",
+      "D: 视觉状态特征的分布正则项。\nW: 衡量采样状态特征偏离目标分布的程度。",
+    ],
+    difference_visreg: [
+      "D: Distribution regularization on visual difference embeddings.\nW: Tracks the distribution of features encoding motion between frames.",
+      "D: 图像差分特征的分布正则项。\nW: 衡量帧间运动特征偏离目标分布的程度。",
+    ],
+  },
+  just_action: {
+    loss_action: weightedAction,
+    loss_foresight: [
+      "D: Weighted cosine distance between projected features and future video-latent targets.\nW: Tracks future visual prediction across the configured frame offsets.",
+      "D: 投影特征与未来视频潜特征之间的加权余弦距离。\nW: 衡量模型在指定时间偏移上的视觉预测精度。",
+    ],
+  },
   evo1: { loss_flow: validFlow },
   gr00t_n17: { loss_flow: validFlow },
   hyvla05: { loss_flow: perSampleFlow },
@@ -356,14 +437,8 @@ const overrides = {
     ],
   },
   lingbot_va: {
-    latent_loss: [
-      "D: Noise-timestep-weighted CFM velocity error on latent video features.\nW: Tracks visual-branch denoising accuracy across sampled noise levels.",
-      "D: 按噪声时间步加权的视频潜特征流速度预测误差。\nW: 监测视觉分支在不同采样噪声水平下的去噪精度。",
-    ],
-    loss_action: [
-      "D: Noise-timestep-weighted CFM velocity error over valid action values.\nW: Tracks the action branch's direct denoising contribution to the joint objective.",
-      "D: 在有效动作值上按噪声时间步加权的流速度预测误差。\nW: 衡量动作去噪分支在联合目标中的直接误差贡献。",
-    ],
+    latent_loss: timestepWeightedVideo,
+    loss_action: timestepWeightedAction,
   },
   longwam: {
     loss_video: [
@@ -375,6 +450,7 @@ const overrides = {
       "D: 有效动作时间步上按噪声时间步加权的流速度误差（未乘动作分支权重）。\nW: 在排除 $\\lambda_{\\mathrm{action}}$ 缩放干扰下评估动作去噪精度。",
     ],
   },
+  openvla: { action_ce: openvlaActionCE },
   openwam: { loss_video: weightedVideo, loss_action: weightedAction },
   pi0: { loss_flow: piFlow },
   pi05: { loss_flow: piFlow },

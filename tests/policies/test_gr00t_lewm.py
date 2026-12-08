@@ -275,8 +275,45 @@ def test_groot_masked_targets_and_supervision_free_inference(groot_assets):
     torch.testing.assert_close(model.predict_action_chunk(batch), reference, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_gr00t_batchmate_prompt_length(groot_assets, strict):
+    torch.manual_seed(7)
+    cfg = options("gr00t_n17", groot_assets)
+    cfg["network"]["strict_vl_padding_mask"] = strict
+    model = make_policy("gr00t_n17", cfg)
+    processor = algorithm("gr00t_n17").processor(model, stats(model), "cpu")
+    raw = raw_batch("gr00t_n17")
+    # Only row zero contributes to the training loss in either batch.
+    raw["action_is_pad"][1] = True
+    batches = [
+        processor({**raw, "task": ["pick red", other_prompt]})
+        for other_prompt in ("pick red", "pick red " * 9)
+    ]
+    assert batches[0]["attention_mask"][0].all()
+    assert not batches[1]["attention_mask"][0, 0]
+    predictions = []
+    gradients = []
+    for batch in batches:
+        model.eval()
+        torch.manual_seed(5)
+        predictions.append(model.predict_action_chunk(batch)[0])
+        if strict:
+            model.train()
+            model.zero_grad(set_to_none=True)
+            torch.manual_seed(5)
+            model(batch)[0].backward()
+            vl_block = model.action_head.vl_self_attention.transformer_blocks[0]
+            gradients.append(vl_block.attn1.to_v.weight.grad.clone())
+    if strict:
+        torch.testing.assert_close(*predictions, atol=1e-6, rtol=0)
+        assert gradients[0].abs().max() > 0
+        torch.testing.assert_close(*gradients, atol=1e-7, rtol=1e-5)
+    else:
+        assert not torch.allclose(*predictions, atol=1e-6, rtol=0)
+
+
 @pytest.mark.parametrize("kind", ["gr00t_n17", "lewm"])
-def test_native_checkpoint_and_goal_api(recording, groot_assets, tmp_path, kind):
+def test_native_checkpoint_and_goal_api(recording, groot_assets, tmp_path, kind, caplog):
     component = algorithm(kind)
     opts = options(kind, groot_assets, state=kind != "lewm")
     dataset = AlohaMiniDataset(
@@ -292,6 +329,8 @@ def test_native_checkpoint_and_goal_api(recording, groot_assets, tmp_path, kind)
     opts.update(input_features=dataset.input_features, output_features=dataset.output_features)
     if kind == "gr00t_n17":
         component.prepare_options(opts, dataset)
+        # Older strict checkpoints may still use absolute VL positions.
+        opts["network"]["vl_self_attention_cfg"]["positional_embeddings"] = "sinusoidal"
     model = make_policy(kind, opts).eval()
     statistics = component.statistics(dataset, opts)
     checkpoint = tmp_path / "policy"
@@ -300,6 +339,7 @@ def test_native_checkpoint_and_goal_api(recording, groot_assets, tmp_path, kind)
         import shutil
 
         shutil.rmtree(groot_assets)
+        caplog.clear()
     restored = NativePolicy(checkpoint, offline=True)
     if kind == "lewm":
         from alohamini.learning.processor import image_tensor
@@ -318,6 +358,22 @@ def test_native_checkpoint_and_goal_api(recording, groot_assets, tmp_path, kind)
             expected["observation.images.forward"],
         )
     else:
+        from alohamini.learning.checkpoint import resolve_pretrained
+
+        assert "absolute positional embeddings" in caplog.text
+        assert not restored.model.action_head.mask_vl_padding
+        assert restored.model.action_head.config.strict_vl_padding_mask
+        inherited = resolve_pretrained({"pretrained_path": str(checkpoint)})
+        inherited_options = component.options(resolve_pretrained(inherited), "cpu")
+        assert inherited_options["network"]["strict_vl_padding_mask"]
+        requested = resolve_pretrained(
+            {
+                "pretrained_path": str(checkpoint),
+                "model": {"network": {"strict_vl_padding_mask": True}},
+            }
+        )
+        with pytest.raises(ValueError, match="positional_embeddings=None"):
+            component.options(requested, "cpu")
         with pytest.raises(ValueError, match="visual goals"):
             restored.set_goal({"forward": np.zeros((32, 32, 3), dtype=np.uint8)})
     for key, value in model.state_dict().items():
@@ -396,9 +452,15 @@ def test_lewm_planning_does_not_read_future_supervision():
 
 @pytest.mark.parametrize("llm,vision", [(True, False), (False, True)])
 def test_gr00t_independent_module_finetuning(groot_assets, llm, vision):
+    from alohamini.learning.sharding import sharding_units
+
     cfg = options("gr00t_n17", groot_assets)
     cfg.update(tune_llm=llm, tune_visual=vision)
     model = make_policy("gr00t_n17", cfg)
+    visual = model.backbone.model.model.visual
+    units = set(sharding_units(model, algorithm("gr00t_n17").fsdp_classes))
+    assert visual not in units
+    assert {visual.merger, *visual.blocks, *visual.deepstack_merger_list} <= units
     processor = algorithm("gr00t_n17").processor(model, stats(model), "cpu")
     model(processor(raw_batch("gr00t_n17")))[0].backward()
     for module, enabled in [

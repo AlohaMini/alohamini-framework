@@ -31,3 +31,5 @@ For multiple cameras, add entries to the same JSON. Offline evaluation also uses
 the Python interface is `NativePolicy.set_goal({"forward": "/path/to/goal.png"})`. Goals are not saved in weights; `reset()` retains them.
 Import official `weights.pt` through `--policy.path` with matching architecture and action-chunk dimensions. PushT weights cannot directly serve different action dimensions.
 Remote goal transfer and RTC are not currently integrated. See [SOURCE.json](SOURCE.json) for provenance and presets.
+
+Enable SADL encoder regularization with `--policy.sadl_weight=0.01` (default `0`). Its statistics use each forward pass across training ranks.

@@ -197,6 +197,9 @@ class FixQwen2RMSNorm(nn.Module):
 
 class FP32Router(nn.Linear):
     """Call the module boundary so FSDP gathers router weights before use."""
+
+    _fsdp_keep_fp32 = True
+
     def forward(self, value):
         with torch.amp.autocast(value.device.type, enabled=False):
             return F.linear(value.float(), self.weight.float())

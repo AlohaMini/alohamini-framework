@@ -512,6 +512,9 @@ class WanVideoDiT(WanModel):
         self.action_conditioned = action_conditioned
         self.action_dim = action_dim
         self.fp32_attention = bool(fp32_attention)
+        # These three called modules share the FP32 contract enforced by _apply.
+        for module in (self.time_embedding, self.time_projection, self.head):
+            module._fsdp_keep_fp32 = True
 
         if self.action_conditioned:
             self.action_embedding = torch.nn.Linear(action_dim, hidden_dim)

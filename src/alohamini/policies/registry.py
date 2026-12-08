@@ -3,6 +3,9 @@
 from importlib import import_module
 
 ALGORITHMS = {
+    "dreamzero": ("alohamini.policies.dreamzero.adapter", "DreamZeroAlgorithm"),
+    "just_action": ("alohamini.policies.just_action.adapter", "JustActionAlgorithm"),
+    "jam": ("alohamini.policies.jam.adapter", "JAMAlgorithm"),
     "g05": ("alohamini.policies.g05.adapter", "G05Algorithm"),
     "cosmos3_nano": ("alohamini.policies.cosmos3.adapter", "Cosmos3NanoAlgorithm"),
     "cosmos3_edge": ("alohamini.policies.cosmos3.adapter", "Cosmos3EdgeAlgorithm"),
@@ -11,6 +14,7 @@ ALGORITHMS = {
     "wall_oss_05": ("alohamini.policies.wall_oss_05.adapter", "WallOSS05Algorithm"),
     "fineart_vla": ("alohamini.policies.fineart_vla.adapter", "FineARTVLAAlgorithm"),
     "dm05": ("alohamini.policies.dm05.adapter", "DM05Algorithm"),
+    "openvla": ("alohamini.policies.openvla.adapter", "OpenVLAAlgorithm"),
     "xvla": ("alohamini.policies.xvla.adapter", "XVLAAlgorithm"),
     "pi0_fast": ("alohamini.policies.pi0_fast.adapter", "PI0FastAlgorithm"),
     "evo1": ("alohamini.policies.evo1.adapter", "Evo1Algorithm"),
@@ -22,6 +26,8 @@ ALGORITHMS = {
     "xiaomi_robotics1": ("alohamini.policies.xiaomi_robotics1.adapter", "XiaomiAlgorithm"),
     "lingbot_vla_v2": ("alohamini.policies.lingbot_vla_v2.adapter", "LingBotAlgorithm"),
     "gr00t_n17": ("alohamini.policies.gr00t_n17.adapter", "GR00TN17Algorithm"),
+    "dpc_wam": ("alohamini.policies.dpc_wam.adapter", "DPCAlgorithm"),
+    "intact": ("alohamini.policies.intact.adapter", "IntactAlgorithm"),
     "lewm": ("alohamini.policies.lewm.adapter", "LeWMAlgorithm"),
     "acdit": ("alohamini.policies.acdit.adapter", "ACDiTAlgorithm"),
     "hyvla05": ("alohamini.policies.hyvla05.adapter", "HyVLA05Algorithm"),

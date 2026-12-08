@@ -214,6 +214,43 @@ def test_eval_frequency_requires_held_out_episodes(recording, tmp_path):
     assert not (tmp_path / "run").exists()
 
 
+def test_final_eval_releases_optimizer_and_ema_after_checkpoint(recording, tmp_path, monkeypatch):
+    import weakref
+
+    import alohamini.learning.train as training
+
+    output = tmp_path / "run"
+    held = []
+    save = training.save_training_checkpoint
+    evaluate = training.offline_evaluate
+
+    def save_and_track(*args, **kwargs):
+        checkpoint = save(*args, **kwargs)
+        optimizer = args[4]
+        moments = [state["exp_avg"] for state in optimizer.state.values() if "exp_avg" in state]
+        assert moments
+        held.extend(weakref.ref(tensor) for tensor in moments)
+        held.extend(weakref.ref(tensor) for tensor in kwargs["ema"].parameters.values())
+        return checkpoint
+
+    def check_memory(policy, *args, **kwargs):
+        assert held and all(ref() is None for ref in held)
+        expected = load_file(output / "checkpoint-ema/model.safetensors")
+        for name, param in policy.model.state_dict().items():
+            torch.testing.assert_close(param, expected[name], rtol=0, atol=0)
+        return evaluate(policy, *args, **kwargs)
+
+    monkeypatch.setattr(training, "save_training_checkpoint", save_and_track)
+    monkeypatch.setattr(training, "offline_evaluate", check_memory)
+    training.train(dict(
+        dataset=str(recording), output_dir=str(output), policy="act", device="cpu",
+        state="none", train_episodes=[0], val_episodes=[1], batch_size=2,
+        steps=2, eval_steps=0, num_workers=0, cpu_threads=1, image_size=[32, 32],
+        ema={"enable": True, "decay": 0.9}, model=model_options(state=False),
+    ))
+    assert json.loads((output / "offline-evaluation.json").read_text())["weights"] == "ema"
+
+
 @pytest.mark.parametrize(
     "device,precision,process_count,accumulation,workers",
     [
@@ -437,7 +474,7 @@ def test_streaming_checkpoint_resume_is_exact(recording, tmp_path, monkeypatch, 
     )
 
 
-@pytest.mark.parametrize("processes,use_for_eval", [(1, True), (2, False)])
+@pytest.mark.parametrize("processes,use_for_eval", [(1, True), (2, False), (2, True)])
 def test_trainer_ema_checkpoint_resume(recording, tmp_path, monkeypatch, processes, use_for_eval):
     test_periodic_checkpoint_resume_exact_and_no_data_mutation(
         recording,

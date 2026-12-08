@@ -700,19 +700,38 @@ async function fetchSeries(r, keys, queryKey, budget, signal) {
     smooth: String(smooth),
     stitch: stitchResumes ? "1" : "0",
   });
-  requested.forEach((k) => params.append("metric", k));
   if (range) {
     params.set("min", range[0]);
     params.set("max", range[1]);
   }
-  const delta = !stitchResumes && old && old.key === queryKey && old.extra < budget / 4;
+  // Each series request accepts 48 metrics. Only a single response has a common
+  // cursor for all its metrics when the underlying log is still growing.
+  const batchSize = 48;
+  const delta = requested.length <= batchSize && !stitchResumes && old && old.key === queryKey && old.extra < budget / 4;
   if (delta) {
     for (const phase of ["train", "validation"]) {
       if (old.phases[phase]?.cursor) params.set("after_" + phase, old.phases[phase].cursor);
     }
   }
-  const data = await api("runs/" + r.id + "/series", params, signal);
-  if (signal.aborted) return false;
+  let data;
+  for (let start = 0; start < requested.length; start += batchSize) {
+    const query = new URLSearchParams(params);
+    for (const key of requested.slice(start, start + batchSize)) query.append("metric", key);
+    const batch = await api("runs/" + r.id + "/series", query, signal);
+    if (signal.aborted) return false;
+    if (!data) {
+      data = batch;
+      continue;
+    }
+    for (const phase of ["train", "validation"]) {
+      const incoming = batch[phase];
+      const combined = { ...data[phase], ...incoming };
+      for (const group of ["series", "smoothed", "means", "bounds"]) {
+        if (incoming[group]) combined[group] = { ...data[phase][group], ...incoming[group] };
+      }
+      data[phase] = combined;
+    }
+  }
   let extra = 0,
     appended = false;
   for (const phase of ["train", "validation"]) {

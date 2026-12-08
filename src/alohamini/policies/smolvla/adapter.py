@@ -28,7 +28,7 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
     def action_horizon(config):
         return config.chunk_size
 
-    fsdp_classes = ("LlamaRMSNorm",)
+    fsdp_classes = ("SmolVLMEncoderLayer", "LlamaMLP", "LlamaRMSNorm")
     include_task = True
     apply_preset = staticmethod(apply_preset)
     validate_statistics = staticmethod(validate_statistics)
@@ -104,6 +104,12 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
         return SmolVLAProcessor(
             model.config, stats, model.model.vlm_with_expert.processor.tokenizer, device
         )
+
+    @staticmethod
+    def flow_observation(model, batch, *, augmented):
+        from .uncertainty import SmolVLAFlowObservation
+
+        return SmolVLAFlowObservation(model, batch, augmented=augmented)
 
     def training_asset_checks(self, settings, options):
         from pathlib import Path

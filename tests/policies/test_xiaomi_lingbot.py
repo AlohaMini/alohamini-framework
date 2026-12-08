@@ -2,14 +2,15 @@
 
 from copy import deepcopy
 from dataclasses import asdict
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
-from tests.datasets.test_kinematic_fields import descriptor, joint_state
 from transformers import Qwen3VLConfig
 
 from alohamini.policies.registry import algorithm
+from tests.datasets.test_kinematic_fields import descriptor, joint_state
 
 
 def tiny_assets(path):
@@ -227,7 +228,17 @@ def test_real_model_update_eval_and_strict_reload(tmp_path, kind):
     torch.set_num_threads(2)
     component = algorithm(kind)
     cfg = options(kind, tmp_path / "assets")
+    if kind == "lingbot_vla_v2":
+        # Exercise one routed expert and one dense expert in the same update.
+        cfg["token_moe_layers"] = [0]
     model = component.build(cfg)
+    if kind == "lingbot_vla_v2":
+        from alohamini.learning.sharding import sharding_units
+
+        towers = model.model.qwenvl_with_expert
+        units = set(sharding_units(model, component.fsdp_classes))
+        assert all(layer.mlp in units for layer in towers.qwenvl.model.language_model.layers)
+        assert towers.qwen_expert.model.layers[1].mlp in units
     batch = model_batch(kind)
     if kind == "xiaomi_robotics1":
         batch.pop("action_is_pad")
@@ -343,27 +354,44 @@ def numeric_stats(kind):
 
 
 @pytest.mark.parametrize("kind", ["xiaomi_robotics1", "lingbot_vla_v2"])
-def test_real_processor_and_portable_assets(tmp_path, kind):
+def test_real_processor_and_portable_assets(tmp_path, kind, monkeypatch):
     torch.set_num_threads(2)
     component = algorithm(kind)
-    model = component.build(options(kind, tmp_path / "assets"))
+    config = options(kind, tmp_path / "assets")
     raw = raw_batch(kind)
+    if kind == "lingbot_vla_v2":
+        # Native two-view checkpoints predating named model slots packed two real views.
+        del config["input_features"]["observation.images.wrist_right"]
+        del raw["observation.images.wrist_right"]
+    model = component.build(config)
     stats = numeric_stats(kind)
     processor = component.processor(model, stats, "cpu")
     batch = processor(raw)
+    if kind == "lingbot_vla_v2":
+        assert batch["img_masks"].tolist() == [[True, True]] * 2
     loss, _ = model(batch)
     assert torch.isfinite(loss)
     model.eval()
     torch.manual_seed(63)
     expected = model.predict_action_chunk(batch)
     altered = {**raw, "action": raw["action"] + 100}
+    if kind == "xiaomi_robotics1":
+        prompt = Mock(wraps=processor._prompt)
+        monkeypatch.setattr(processor, "_prompt", prompt)
     torch.manual_seed(63)
-    actual = model.predict_action_chunk(processor(altered))
+    validation_batch = processor(altered)
+    if kind == "xiaomi_robotics1":
+        assert prompt.call_count == 1  # Only the loss prompt has been encoded.
+    actual = model.predict_action_chunk(validation_batch)
+    if kind == "xiaomi_robotics1":
+        assert prompt.call_count == 2  # Prediction requested the observation-only prompt.
     torch.testing.assert_close(actual, expected)
     path = tmp_path / "checkpoint"
     path.mkdir()
     manifest = {"config": asdict(model.config)}
     component.save(path, model, manifest)
+    if kind == "lingbot_vla_v2":
+        del manifest["config"]["camera_slots"], manifest["config"]["camera_mapping"]
     restored = component.build(
         component.checkpoint_options(path, manifest["config"], "cpu", None, "checkpoint")
     )
@@ -377,17 +405,20 @@ def test_real_processor_and_portable_assets(tmp_path, kind):
 def check_native_dataset_checkpoint(tmp_path, kind):
     import json
 
-    from tests.datasets.test_dataset import frame, jpeg, metadata
-
     from alohamini.datasets.record import _EpisodeWriter
     from alohamini.learning.data import AlohaMiniDataset
     from alohamini.learning.data_fields import prepare_fields
     from alohamini.learning.policy import NativePolicy, make_processor, save_checkpoint
     from alohamini.learning.statistics import training_statistics
     from alohamini.policies.lingbot_vla_v2.semantic import NAMES
+    from tests.datasets.test_dataset import frame, jpeg, metadata
 
-    cameras = ["forward", "wrist_left", "wrist_right"]
-    root = tmp_path / "three-view-recording"
+    cameras = (
+        ["forward", "wrist_right"]
+        if kind == "lingbot_vla_v2"
+        else ["forward", "wrist_left", "wrist_right"]
+    )
+    root = tmp_path / "recording"
     writer = _EpisodeWriter(root, fps=30, task="move cube", robot_metadata=metadata(cameras))
     for _ in range(2):
         writer.begin_episode()
@@ -420,7 +451,10 @@ def check_native_dataset_checkpoint(tmp_path, kind):
     cfg = options(kind, tmp_path / "assets")
     cfg.pop("kinematic_fields", None)
     cfg.pop("layout", None)
-    settings = component.apply_preset({})
+    settings = component.apply_preset({"dataset": str(root)} if kind == "lingbot_vla_v2" else {})
+    if kind == "lingbot_vla_v2":
+        cfg.update(settings["model"])
+        assert settings["cameras"] == cameras
     source = AlohaMiniDataset(
         root,
         episodes=[0],
@@ -438,6 +472,10 @@ def check_native_dataset_checkpoint(tmp_path, kind):
     processor = make_processor(model, stats, "cpu", data_fields=settings.get("data"))
     batch = next(iter(torch.utils.data.DataLoader(samples, batch_size=2)))
     prepared = processor(batch)
+    if kind == "lingbot_vla_v2":
+        assert prepared["img_masks"].tolist() == [[True, False, True]] * 2
+        assert prepared["images"][:, 1].eq(-1).all()
+        assert prepared["image_grid_thw"].shape[:2] == (2, 3)
     loss, _ = model(prepared)
     loss.backward()
     assert torch.isfinite(loss)
@@ -557,16 +595,78 @@ def test_missing_runtime_assets_fail_without_network(tmp_path, monkeypatch, kind
         component.processor(model, numeric_stats(kind), "cpu")
 
 
-def test_lingbot_inference_never_requests_teacher_frames():
+@pytest.mark.parametrize(
+    "cameras", [["forward", "wrist_left"], ["wrist_right", "forward"], ["forward"]]
+)
+def test_lingbot_inference_never_requests_teacher_frames(cameras):
     adapter = algorithm("lingbot_vla_v2")
-    cfg = {"chunk_size": 50, "align_params": {"mode": "query"}}
-    cameras = ["forward", "wrist_left", "wrist_right"]
+    settings = adapter.apply_preset({"cameras": cameras})
+    cfg = {**settings["model"], "chunk_size": 50, "align_params": {"mode": "query"}}
+    assert cfg["camera_mapping"]["camera_top"] == "forward"
+    assert settings["paper_preset"]["adaptations"]["teacher_camera"] == "forward"
     assert adapter.sample_spec(cfg, cameras=cameras)["delta_indices"][
         "observation.images.forward"
     ] == [0, 49]
     assert list(adapter.inference_spec(cfg, cameras=cameras)["delta_indices"]) == ["action"]
     assert adapter.evaluation_sample_spec(cfg, cameras=cameras) == adapter.inference_spec(
         cfg, cameras=cameras
+    )
+
+
+def test_lingbot_custom_camera_names_and_teacher(tmp_path):
+    import json
+
+    adapter = algorithm("lingbot_vla_v2")
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {"input_features": {"observation.images.overhead": {}, "observation.images.tool": {}}}
+        )
+    )
+    cfg = dict(
+        pretrained_path=str(tmp_path),
+        cameras=["side", "chest"],
+        model={"camera_mapping": {"tool": "side", "overhead": "chest"}},
+    )
+    preset = adapter.apply_preset(cfg)
+    assert preset["model"]["camera_slots"] == ["overhead", "tool"]
+    assert preset["paper_preset"]["adaptations"]["teacher_camera"] == "chest"
+    with pytest.raises(ValueError, match="every selected"):
+        adapter.apply_preset({**cfg, "cameras": ["side", "chest", "unexpected"]})
+    missing = adapter.apply_preset({"cameras": ["wrist_right"]})
+    with pytest.raises(ValueError, match="first slot"):
+        adapter.sample_spec(
+            {**missing["model"], "align_params": {"mode": "query"}}, cameras=missing["cameras"]
+        )
+
+    # The teacher and Qwen inputs follow slot order even if the wrist appears first
+    # in the dataset. Absent slots use the upstream -1 fill and a false mask.
+    from alohamini.policies.lingbot_vla_v2.processor import LingBotProcessor
+
+    kind = "lingbot_vla_v2"
+    config = options(kind, tmp_path / "assets")
+    features = config["input_features"]
+    wrist = features.pop("observation.images.wrist_left")
+    features.pop("observation.images.wrist_right")
+    main = features.pop("observation.images.forward")
+    features.update({"observation.images.side": wrist, "observation.images.chest": main})
+    config.update(
+        camera_slots=["overhead", "tool", "other"], camera_mapping=preset["model"]["camera_mapping"]
+    )
+    processor = LingBotProcessor(adapter.config_class(**config), numeric_stats(kind), "cpu")
+    raw = raw_batch(kind)
+    front = raw.pop("observation.images.forward")
+    wrist = raw.pop("observation.images.wrist_left")
+    raw.update(
+        {
+            "observation.images.side": wrist,
+            "observation.images.chest": torch.stack((front, 255 - front), dim=1),
+        }
+    )
+    prepared = processor(raw)
+    assert prepared["img_masks"].tolist() == [[True, True, False]] * 2
+    assert prepared["images"][:, 2].eq(-1).all()
+    torch.testing.assert_close(
+        prepared["teacher_images"], raw["observation.images.chest"].float() / 255
     )
 
 

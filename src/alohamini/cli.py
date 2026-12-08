@@ -63,6 +63,18 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.apps.collection.cli import main as collect_main
 
         return collect_main(argv[1:])
+    if argv[:2] in (["train", "fast_rua"], ["evaluate", "fast_rua"]):
+        from alohamini.rl.fast_rua.cli import main as fast_rua_main
+
+        return fast_rua_main(argv[2:], evaluate=argv[0] == "evaluate")
+    if argv[:2] in (["train", "dreamerv3"], ["evaluate", "dreamerv3"]):
+        from alohamini.rl.dreamerv3.cli import main as dreamer_main
+
+        return dreamer_main(argv[2:], evaluate=argv[0] == "evaluate")
+    if argv[:2] == ["train", "qplanning"]:
+        from alohamini.rl.qplanning.cli import main as train_qplanning
+
+        return train_qplanning(argv[2:])
     if argv[:2] in (["train", "sac"], ["evaluate", "sac"]):
         from alohamini.rl.sac.cli import main as sac_main
 
@@ -85,12 +97,17 @@ def _main(argv: list[str] | None = None) -> int:
         return train_policy(argv[1:])
     if argv[:1] == ["navigate"]:
         from alohamini.apps.navigation import main as navigate
+
         return navigate(argv[1:])
 
     if argv[:1] == ["inference"]:
         from alohamini.remote.cli import main as remote_inference
 
         return remote_inference(argv[1:])
+    if argv[:2] == ["dataset", "select"]:
+        from alohamini.learning.comp_selection import main as select_episodes
+
+        return select_episodes(argv[2:])
     if argv[:2] == ["dataset", "analyze"]:
         try:
             from alohamini.analysis.cli import main as analyze_dataset
@@ -113,7 +130,10 @@ def _main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("collect", help="策略交互采集、人工纠错和回合评分")
     commands.add_parser("env", help="检查或同步当前代码要求的环境依赖")
-    commands.add_parser("train", help="训练策略、在线 SAC（sac）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）")
+    commands.add_parser(
+        "train",
+        help="训练策略、在线 RL（sac、dreamerv3）、Q-Planning（qplanning）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）",
+    )
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
     commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")
     commands.add_parser("paths", help="显示工作文件保存路径，不创建目录或移动文件")
@@ -144,6 +164,7 @@ def _main(argv: list[str] | None = None) -> int:
     cameras.add_argument("--record-time-s", type=float, default=6.0, help="采样时长；0 表示仅列出")
     datasets = commands.add_parser("dataset", help="本地数据检查、修复、视频预览和导出")
     dataset_commands = datasets.add_subparsers(dest="operation", required=True)
+    dataset_commands.add_parser("select", help="拟合策略不确定性、评分与抽取微调示范")
     dataset_commands.add_parser("analyze", help="Rerun 同步查看评估数据，导出图表和报告")
     dataset_commands.add_parser(
         "edit", help="本地数据集编辑：删除、拆分、合并、任务、字段、统计和视频"
@@ -280,6 +301,10 @@ def _main(argv: list[str] | None = None) -> int:
     recorder.add_argument("--left_port", default="/dev/am_arm_leader_left")
     recorder.add_argument("--right_port", default="/dev/am_arm_leader_right")
     recorder.add_argument("--resume", action="store_true")
+    recorder.add_argument(
+        "--fixed-dataset",
+        help="从参考数据集恢复全部固定目标，填写工作区数据集名称或绝对路径",
+    )
     recorder.add_argument(
         "--fixed-dimensions",
         nargs="+",

@@ -59,7 +59,7 @@ from alohamini.learning.logging import (
     log_stage,
     training_logging,
 )
-from alohamini.learning.metrics import MetricAccumulator, format_metrics
+from alohamini.learning.metrics import MetricAccumulator, accumulation_dtype, format_metrics
 from alohamini.learning.optim import make_optimizer_and_scheduler, resolve_optimization
 from alohamini.learning.policy import NativePolicy, make_policy, make_processor
 from alohamini.learning.precision import resolve_tf32, tf32_context, validate_trainable_dtype
@@ -161,6 +161,7 @@ def offline_evaluate(
     persistent_workers=True,
     log_freq=50,
     loader=None,
+    reduce=None,
 ):
     """Physical-unit MAE per dimension, excluding padding; no robot connection.
 
@@ -189,12 +190,16 @@ def offline_evaluate(
         or (samples.selection.units if samples.selection else []) != policy.manifest["state_units"]
     ):
         raise ValueError("Offline dataset does not match checkpoint observation/action contract")
+    from torch.distributed.fsdp import FSDPModule
+
+    # Sharded collectives require version counters for gathered parameters.
+    grad_context = torch.no_grad if isinstance(policy.model, FSDPModule) else torch.inference_mode
     policy.reset()
 
     def predict(batch):
         # Offline chunks are independent observations, not a shared task phase.
         policy.reset()
-        with torch.inference_mode(), policy.inference_context():
+        with grad_context(), policy.inference_context():
             prepared = policy.processor(policy.fixed_input(batch))
             return policy.predict_prepared_actions(prepared).cpu()
 
@@ -217,6 +222,7 @@ def offline_evaluate(
         loader=loader,
         device=device,
         log_freq=log_freq,
+        reduce=reduce,
     )
 
 
@@ -265,7 +271,7 @@ def _offline_evaluate_chunks(
     if total is None:
         raise ValueError("Evaluation requires at least one batch")
     if reduce is not None:
-        total = reduce(total.to(device), reduction="sum").cpu()
+        total = reduce(total.to(device, dtype=accumulation_dtype(device)), reduction="sum").cpu()
     if not torch.isfinite(total).all():
         raise ValueError("Non-finite residual on a valid action")
     count = int(total[:, -1].sum())
@@ -318,7 +324,10 @@ def update_policy(model, batch, optimizer, grad_clip_norm, *, mixed_precision="n
     if callable(getattr(model, "update", None)):
         model.update()
     return {
-        **(output_dict or {}),
+        **{
+            k: v.item() if isinstance(v, torch.Tensor) and v.ndim == 0 else v
+            for k, v in (output_dict or {}).items()
+        },
         "loss": loss.item(),
         "grad_norm": grad_norm.item(),
         "lr": optimizer.param_groups[0]["lr"],
@@ -326,7 +335,7 @@ def update_policy(model, batch, optimizer, grad_clip_norm, *, mixed_precision="n
     }
 
 
-def train(settings):
+def train(settings, *, _torchrun_cli=False):
     validate_training_budget(settings)
     prepared = prepare_training(settings)
     settings = {
@@ -347,6 +356,9 @@ def train(settings):
         settings.get("mixed_precision", "none"),
         backend,
         fsdp_gather_dtype=settings.get("fsdp_gather_dtype"),
+        fsdp_reduce_dtype=settings.get("fsdp_reduce_dtype", "float32"),
+        fsdp_reshard_after_forward=settings.get("fsdp_reshard_after_forward", True),
+        fsdp_grad_sync=settings.get("fsdp_grad_sync", "microbatch"),
     )
     try:
         if settings.get("num_processes", execution.local_world_size) != execution.local_world_size:
@@ -354,9 +366,19 @@ def train(settings):
         with training_logging(execution.main, training=True), tf32_context(settings["tf32"]):
             logger.info("%s", pformat(settings))
             logger.info("Logs will be saved locally.")
-            return _train(settings, execution, prepared=prepared)
-    finally:
-        execution.close()
+            checkpoint = _train(settings, execution, prepared=prepared)
+    except BaseException:
+        # A failed standalone torchrun worker must exit promptly so the launcher
+        # can terminate peers. Embedded callers retain their process and must
+        # coordinate failure across ranks before attempting another run.
+        if execution.world_size == 1 or not _torchrun_cli:
+            try:
+                execution.close()
+            except Exception:
+                logger.exception("Failed to clean up training after a worker error")
+        raise
+    execution.close()
+    return checkpoint
 
 
 def _train(settings, execution, *, prepared=None):
@@ -385,6 +407,7 @@ def _train(settings, execution, *, prepared=None):
     torch.manual_seed(seed + execution.rank)
     torch.set_num_threads(cfg.get("cpu_threads", 4))
     device = str(execution.device)
+    construction_device = "cpu" if execution.sharded else device
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable in this environment; select cpu explicitly if needed")
     deterministic = cfg.get("cudnn_deterministic", False)
@@ -449,12 +472,10 @@ def _train(settings, execution, *, prepared=None):
     samples = prepare_fields(samples, cfg, components, options=options)
     if validation is not None:
         validation = prepare_fields(validation, cfg, components, options=options)
-    if cfg.get("drop_last", False) and len(samples) < batch_size:
-        raise ValueError("drop_last would discard every sample; reduce batch_size")
+    batch_count = batches_per_epoch(
+        len(samples), batch_size, execution.world_size, cfg.get("drop_last", False)
+    )
     if epochs is not None:
-        batch_count = batches_per_epoch(
-            len(samples), batch_size, execution.world_size, cfg.get("drop_last", False)
-        )
         steps = epochs * ((batch_count + accumulation - 1) // accumulation)
         cfg["steps"] = steps
         logger.info(
@@ -537,21 +558,21 @@ def _train(settings, execution, *, prepared=None):
                 # feature contracts and the complete resume configuration.
                 model_path = checkpoint_path / "pretrained_model"
                 restored_options = components.checkpoint_options(
-                    model_path, manifest["config"], device, None, "checkpoint"
+                    model_path, manifest["config"], construction_device, None, "checkpoint"
                 )
                 stats = manifest["stats"]
                 model = make_policy(
                     cfg["policy"], restored_options, stats, trainable_dtype=trainable_dtype
                 )
                 components.load(model_path, model)
-                model.to("cpu" if execution.sharded else device)
+                model.to(construction_device)
                 processor = make_processor(
                     model, stats, device, data_fields=manifest.get("data_fields")
                 )
             else:
                 policy = NativePolicy(
                     checkpoint_path / "pretrained_model",
-                    device="cpu" if execution.sharded else device,
+                    device=construction_device,
                 )
                 model, processor, stats = policy.model, policy.processor, manifest["stats"]
                 del policy
@@ -600,8 +621,13 @@ def _train(settings, execution, *, prepared=None):
                 policy_config = components.config_class(**options)
                 cfg["model"] = asdict(policy_config)
             with log_stage("Creating policy and processors"):
+                # Some policies place weights in their constructor. FSDP2 moves
+                # each CPU unit to its local shard; processors still use the GPU.
+                build_options = options
+                if execution.sharded and "device" in options:
+                    build_options = {**options, "device": construction_device}
                 model = make_policy(
-                    cfg.get("policy", "act"), options, stats, trainable_dtype=trainable_dtype
+                    cfg.get("policy", "act"), build_options, stats, trainable_dtype=trainable_dtype
                 )
                 if not execution.sharded:
                     model = model.to(device)
@@ -625,14 +651,31 @@ def _train(settings, execution, *, prepared=None):
                 )
         fsdp_runtime = {}
         if execution.sharded:
-            # A null param_dtype gathers each weight at its own storage dtype.
+            from alohamini.learning.sharding import gathered_parameter_dtypes
+
             gather_dtype = execution.fsdp_precision.param_dtype
             gathered = {
-                str(gather_dtype or p.dtype).removeprefix("torch.")
-                for p in model.parameters() if p.is_floating_point()
+                str(dtype).removeprefix("torch.")
+                for _, dtype in gathered_parameter_dtypes(model, gather_dtype)
+            }
+            reduce_dtype = execution.fsdp_precision.reduce_dtype
+            reduced = {
+                str(reduce_dtype or p.dtype).removeprefix("torch.")
+                for p in model.parameters()
+                if p.is_floating_point() and p.requires_grad
             }
             fsdp_runtime["fsdp_gather_dtypes"] = sorted(gathered)
-            logger.info("FSDP2 gathered weight dtype(s): %s", ", ".join(sorted(gathered)))
+            fsdp_runtime["fsdp_reduce_dtypes"] = sorted(reduced)
+            fsdp_runtime["fsdp_reshard_after_forward"] = execution.fsdp_reshard_after_forward
+            fsdp_runtime["fsdp_grad_sync"] = execution.fsdp_grad_sync
+            logger.info(
+                "FSDP2 gathered weight dtype(s): %s; reduce dtype(s): %s; "
+                "reshard_after_forward=%s; grad_sync=%s",
+                ", ".join(sorted(gathered)),
+                ", ".join(sorted(reduced)),
+                execution.fsdp_reshard_after_forward,
+                execution.fsdp_grad_sync,
+            )
         logger.info("Creating optimizer and scheduler")
         logger.info(
             "Trainable weight storage: %s; compute mixed_precision: %s", trainable_dtype, precision
@@ -675,26 +718,30 @@ def _train(settings, execution, *, prepared=None):
             consumed = resume_state.get("consumed_batches", start_step)
             if execution.scaler is not None and resume_state.get("scaler"):
                 execution.scaler.load_state_dict(resume_state["scaler"])
-        sampler_type = StreamingBatchSampler if cfg["dataset_streaming"] else RankBatchSampler
+        sampler_type = RankBatchSampler
+        population, sampler_options = len(samples), {}
         if cfg["dataset_streaming"]:
+            sampler_type = StreamingBatchSampler
+            population, sampler_options = samples, {"pool_size": cfg["streaming_episode_pool_size"]}
             logger.info(
                 "Streaming local samples: episode_pool_size=%d; bounded episode mixing; "
                 "ordered validation retained",
                 cfg["streaming_episode_pool_size"],
             )
+        elif cfg.get("episode_pools"):
+            from alohamini.learning.episode_mixture import EqualPoolBatchSampler
+
+            sampler_type = EqualPoolBatchSampler
+            population, sampler_options = samples, {"pools": cfg["episode_pools"]}
         sampler = sampler_type(
-            samples if cfg["dataset_streaming"] else len(samples),
+            population,
             batch_size,
             seed,
             execution.rank,
             execution.world_size,
             cfg.get("drop_last", False),
             consumed,
-            **(
-                {"pool_size": cfg["streaming_episode_pool_size"]}
-                if cfg["dataset_streaming"]
-                else {}
-            ),
+            **sampler_options,
         )
         if resume_state:
             logger.debug("Resuming at step %d; consumed microbatches=%d", start_step, consumed)
@@ -730,7 +777,7 @@ def _train(settings, execution, *, prepared=None):
             generator=loader_generator,
         )
         eval_loader = eval_totals = ref_loader = ref_totals = None
-        if validation is not None and (execution.main or execution.sharded):
+        if validation is not None:
             logger.debug(
                 "Creating reusable evaluation loader: batch_size=%d settings=%s",
                 eval_batch_size,
@@ -742,38 +789,46 @@ def _train(settings, execution, *, prepared=None):
                 batch_sampler=EvaluationBatchSampler(
                     len(validation),
                     eval_batch_size,
-                    rank=execution.rank if execution.sharded else 0,
-                    world_size=execution.world_size if execution.sharded else 1,
+                    rank=execution.rank,
+                    world_size=execution.world_size,
                 ),
                 **loader_options(cfg, evaluation=True),
                 generator=torch.Generator().manual_seed(seed),
             )
             if eval_steps:
-                eval_totals = loss_denominators(validation, loss_counts)
+                eval_totals = execution.main_process_call(
+                    lambda: loss_denominators(validation, loss_counts),
+                    label="Validation denominators",
+                )
                 logger.debug("Validation loss reduction: algorithm denominators %s", eval_totals)
             if ref_count:
                 reference = FixedTrainSubset(samples, ref_count)
-                ref_totals = loss_denominators(reference, loss_counts)
+                ref_totals = execution.main_process_call(
+                    lambda: loss_denominators(reference, loss_counts),
+                    label="Reference denominators",
+                )
                 ref_loader = make_loader(
                     reference,
                     device=device,
-                    num_workers=0,
+                    **loader_options(cfg, evaluation=True),
                     batch_sampler=EvaluationBatchSampler(
                         len(reference),
                         eval_batch_size,
-                        rank=execution.rank if execution.sharded else 0,
-                        world_size=execution.world_size if execution.sharded else 1,
+                        rank=execution.rank,
+                        world_size=execution.world_size,
                     ),
                     generator=torch.Generator().manual_seed(seed),
                 )
         with log_stage("Preparing execution backend"):
-            wrapped, optimizer = execution.prepare(model, optimizer)
+            wrapped, optimizer = execution.prepare(
+                model, optimizer, gradient_accumulation_steps=accumulation
+            )
         module_probe = ModuleUpdates(model, modules) if modules else None
-        ema = (
-            EMAManager(model, ema_config)
-            if ema_config.enable and (execution.main or execution.sharded)
-            else None
+        needs_ema = execution.main or execution.sharded or (
+            validation is not None and ema_config.use_for_eval
         )
+        ema = EMAManager(model, ema_config) if ema_config.enable and needs_ema else None
+        eval_reduce = execution.accelerator.reduce if execution.world_size > 1 else None
         if ema is not None:
             if resume_state and not execution.sharded:
                 ema.load_state_dict(resume_state["ema"])
@@ -786,6 +841,24 @@ def _train(settings, execution, *, prepared=None):
             execution.distributed_checkpoint(
                 checkpoint_path / "distributed", wrapped, optimizer, load=True, ema=ema
             )
+        raw_model = execution.accelerator.unwrap_model(wrapped)
+        if not execution.sharded and callable(getattr(raw_model, "prepare_runtime_cache", None)):
+            tasks = sorted(
+                {
+                    row["task"]
+                    for dataset in (samples, validation)
+                    if dataset is not None and getattr(dataset, "include_task", False)
+                    for row in dataset.rows
+                    if isinstance(row.get("task"), str) and row["task"].strip()
+                }
+            )
+            if tasks:
+                with log_stage(f"Precomputing frozen text features ({len(tasks)} unique tasks)"):
+                    with torch.no_grad(), execution.autocast():
+                        cached = raw_model.prepare_runtime_cache(
+                            tasks, batch_size=min(batch_size, 8)
+                        )
+                    logger.info("Cached %d frozen text feature entries", cached)
         with log_stage("Starting dataloader workers"):
             iterator = iter(loader)
         if (
@@ -828,6 +901,9 @@ def _train(settings, execution, *, prepared=None):
         }
         if validation:
             training["validation_table_sha256"] = validation.table_sha256
+        for key in ("episode_selection", "episode_pools"):
+            if key in cfg:
+                training[key] = cfg[key]
         if execution.main and not validation:
             logger.warning("No held-out episodes: training loss does not measure generalization.")
         metrics_name = (
@@ -924,8 +1000,10 @@ def _train(settings, execution, *, prepared=None):
                     batches.append(batch)
                     consumed += 1
                 data_s = time.perf_counter() - started
-                if execution.device.type == "cuda":
-                    torch.cuda.reset_peak_memory_stats(execution.device)
+                if execution.device.type in ("cuda", "npu"):
+                    torch.get_device_module(execution.device).reset_peak_memory_stats(
+                        execution.device
+                    )
                 while True:
                     update = execution.update(
                         wrapped,
@@ -980,9 +1058,10 @@ def _train(settings, execution, *, prepared=None):
                     "update_s": update_s,
                     "step_s": step_s,
                 }
-                if execution.device.type == "cuda":
+                if execution.device.type in ("cuda", "npu"):
                     record["gpu_mem_gb"] = (
-                        torch.cuda.max_memory_allocated(execution.device) / 1024**3
+                        torch.get_device_module(execution.device)
+                        .max_memory_allocated(execution.device) / 1024**3
                     )
                 count = consumed_samples(sampler, consumed)
                 window_count = count - consumed_samples(sampler, previous_consumed)
@@ -1020,12 +1099,7 @@ def _train(settings, execution, *, prepared=None):
                     )
                 if log_freq > 0 and step % log_freq == 0:
                     progress.log(step)
-                if (
-                    (execution.main or execution.sharded)
-                    and validation
-                    and eval_steps
-                    and step % eval_steps == 0
-                ):
+                if validation and eval_steps and step % eval_steps == 0:
                     # Evaluation must not perturb dropout/CVAE RNG for subsequent updates.
                     rng = rng_state()
                     try:
@@ -1035,11 +1109,10 @@ def _train(settings, execution, *, prepared=None):
                                 "%d ranks, batch_size=%d",
                                 len(validation),
                                 len(eval_loader),
-                                execution.world_size if execution.sharded else 1,
+                                execution.world_size,
                                 eval_batch_size,
                             )
                         model.eval()
-                        eval_reduce = execution.accelerator.reduce if execution.sharded else None
                         eval_metrics = MetricAccumulator(metric_specs, device=device, phase="eval")
                         use_ema = ema is not None and ema_config.use_for_eval
                         with (
@@ -1047,6 +1120,7 @@ def _train(settings, execution, *, prepared=None):
                             torch.no_grad(),
                             execution.autocast(),
                         ):
+                            execution.synchronize_evaluation_buffers(model)
                             eval_loss = evaluate_loss(
                                 model,
                                 processor,
@@ -1122,40 +1196,38 @@ def _train(settings, execution, *, prepared=None):
                             loader_next_rng=loader_generator.get_state(),
                         )
                     )
-                    if execution.main or execution.sharded:
-                        saved = save_training_checkpoint(
-                            output,
-                            step,
-                            cfg,
-                            model,
-                            optimizer,
-                            stats,
-                            samples,
-                            {**training, "steps": step},
-                            scheduler=scheduler,
-                            execution=execution,
-                            ema=ema,
-                            execution_state=dict(
-                                ranks=ranks,
-                                consumed_batches=consumed,
-                                scaler=execution.scaler.state_dict() if execution.scaler else {},
-                            ),
-                        )
-                        if execution.main:
-                            logger.debug("Saved checkpoint: %s", saved)
-                            if stream:
-                                stream.flush()
-                            if events_stream:
-                                events_stream.write(
-                                    {
-                                        "type": "checkpoint",
-                                        "step": step,
-                                        "elapsed_s": time.perf_counter() - loop_started,
-                                        "event_time_s": time.time(),
-                                    }
-                                )
-                                events_stream.flush()
-                    execution.barrier()
+                    saved = save_training_checkpoint(
+                        output,
+                        step,
+                        cfg,
+                        model,
+                        optimizer,
+                        stats,
+                        samples,
+                        {**training, "steps": step},
+                        scheduler=scheduler,
+                        execution=execution,
+                        ema=ema,
+                        execution_state=dict(
+                            ranks=ranks,
+                            consumed_batches=consumed,
+                            scaler=execution.scaler.state_dict() if execution.scaler else {},
+                        ),
+                    )
+                    if execution.main:
+                        logger.debug("Saved checkpoint: %s", saved)
+                        if stream:
+                            stream.flush()
+                        if events_stream:
+                            events_stream.write(
+                                {
+                                    "type": "checkpoint",
+                                    "step": step,
+                                    "elapsed_s": time.perf_counter() - loop_started,
+                                    "event_time_s": time.time(),
+                                }
+                            )
+                            events_stream.flush()
             if events_stream:
                 events_stream.write(
                     {
@@ -1176,51 +1248,67 @@ def _train(settings, execution, *, prepared=None):
         )
         if validation:
             logger.debug("Running final offline evaluation")
-        if (
-            validation
-            and action_evaluation
-            and (execution.sharded or (execution.main and samples.info.get("training_only")))
-        ):
-            from alohamini.learning.processor import scale_action
-
-            # FSDP ranks traverse disjoint samples with equal forward counts. Original
-            # LeRobot data uses this tensor-only path without a Host policy binding.
+        if validation and action_evaluation:
+            # The final checkpoint already owns the resumable optimizer and online
+            # weights. Release training-only state before allocating inference caches.
+            optimizer.state.clear()
+            del wrapped, optimizer, scheduler, resume_state
+            execution.accelerator.free_memory()
+            if ema is not None and ema_config.use_for_eval:
+                ema.copy_to(model)
+            del ema
             model.eval()
-            model.reset()
+            execution.synchronize_evaluation_buffers(model)
+            if samples.info.get("training_only"):
+                # Unannotated datasets can have policy-specific features without
+                # a deployment contract. Evaluate these through the tensor API.
+                from alohamini.learning.processor import scale_action
 
-            def predict(batch):
-                model.reset()
-                with torch.no_grad(), execution.autocast():
-                    prepared = processor(batch)
-                    decode = getattr(components, "predict_action_samples", None)
-                    actions = (
-                        decode(model, processor, prepared, fps=validation.info["fps"])
-                        if decode is not None
-                        else processor.action(
-                            model.predict_action_chunk(prepared),
-                            context=prepared.get("_action_context"),
+                def predict(batch):
+                    model.reset()
+                    with torch.no_grad(), execution.autocast():
+                        prepared = processor(batch)
+                        decode = getattr(components, "predict_action_samples", None)
+                        actions = (
+                            decode(model, processor, prepared, fps=validation.info["fps"])
+                            if decode is not None
+                            else processor.action(
+                                model.predict_action_chunk(prepared),
+                                context=prepared.get("_action_context"),
+                            )
                         )
-                    )
-                    return scale_action(
-                        actions,
-                        getattr(model.config, "inference_action_scale_dims", ()),
-                        getattr(model.config, "inference_action_scale", 1.0),
-                    ).cpu()
+                        return scale_action(
+                            actions,
+                            getattr(model.config, "inference_action_scale_dims", ()),
+                            getattr(model.config, "inference_action_scale", 1.0),
+                        ).cpu()
 
-            with (
-                ema.average_parameters(model)
-                if ema is not None and ema_config.use_for_eval
-                else nullcontext()
-            ):
                 metrics = _offline_evaluate_chunks(
                     validation,
                     predict,
                     validation.info["features"]["action"]["names"],
-                    batch_size=batch_size,
+                    batch_size=eval_batch_size,
                     loader=eval_loader,
                     device=device,
                     log_freq=eval_log_freq,
-                    reduce=execution.accelerator.reduce if execution.sharded else None,
+                    reduce=eval_reduce,
+                )
+            else:
+                # Apply the published contract, including fixed coordinates, to
+                # the same live online/EMA parameters used on the writer rank.
+                policy = NativePolicy(
+                    eval_checkpoint,
+                    device=device,
+                    offline=True,
+                    _evaluation_components=(model, processor),
+                )
+                metrics = offline_evaluate(
+                    policy,
+                    validation,
+                    batch_size=eval_batch_size,
+                    loader=eval_loader,
+                    log_freq=eval_log_freq,
+                    reduce=eval_reduce,
                 )
             if execution.main:
                 metrics["weights"] = "ema" if eval_checkpoint != checkpoint else "online"
@@ -1228,19 +1316,6 @@ def _train(settings, execution, *, prepared=None):
                     json.dumps(metrics, indent=2) + "\n"
                 )
                 logger.debug("Final offline evaluation: %s", json.dumps(metrics))
-        elif execution.main and validation and action_evaluation:
-            del wrapped, model, optimizer
-            policy = NativePolicy(eval_checkpoint, device=device)
-            metrics = offline_evaluate(
-                policy,
-                validation,
-                batch_size=eval_batch_size,
-                loader=eval_loader,
-                log_freq=eval_log_freq,
-            )
-            metrics["weights"] = "ema" if eval_checkpoint != checkpoint else "online"
-            (output / "offline-evaluation.json").write_text(json.dumps(metrics, indent=2) + "\n")
-            logger.debug("Final offline evaluation: %s", json.dumps(metrics))
         elif execution.main:
             logger.debug("No held-out evaluation or generalization claim.")
         if execution.main:
@@ -1262,7 +1337,7 @@ def main(argv=None):
             print("tail -f", shlex.quote(job["log"]))
             print("alohamini train monitor --runs-dir", shlex.quote(job["output_dir"]))
         else:
-            train(cfg)
+            train(cfg, _torchrun_cli=torch.distributed.is_torchelastic_launched())
     return 0
 
 

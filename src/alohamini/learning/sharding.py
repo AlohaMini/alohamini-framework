@@ -1,9 +1,34 @@
 """FSDP2 placement for native policies, without algorithm-specific execution paths."""
 
 import logging
+from dataclasses import replace
 
 import torch
 from torch import nn
+
+
+def _fp32_modules(model):
+    modules = set()
+    for module in model.modules():
+        mode = getattr(module, "_fsdp_keep_fp32", False)
+        if mode == "direct":
+            modules.add(module)
+        elif mode:
+            modules.update(module.modules())
+    return modules
+
+
+def gathered_parameter_dtypes(model, param_dtype):
+    """Yield parameters and their effective all-gather dtype before sharding."""
+    fp32 = {
+        id(p)
+        for module in _fp32_modules(model)
+        for p in module.parameters(recurse=False)
+    }
+    for parameter in model.parameters():
+        if parameter.is_floating_point():
+            dtype = torch.float32 if id(parameter) in fp32 else (param_dtype or parameter.dtype)
+            yield parameter, dtype
 
 
 def sharding_units(model, preferred=()):
@@ -13,6 +38,10 @@ def sharding_units(model, preferred=()):
     their Linear/Conv calls are valid boundaries even without block declarations.
     MultiheadAttention accesses out_proj.weight directly and must stay one unit.
     Shared parameters stay with their common ancestor (normally the policy root).
+    A module that computes explicitly in FP32 can set _fsdp_keep_fp32 on its
+    called forward boundary. Claim it before an enclosing compute-precision block.
+    Use "direct" when only its directly registered parameters need FP32. Each
+    parameterized child must then have a called forward boundary of its own.
     """
     primitive = (
         nn.Linear,
@@ -32,29 +61,89 @@ def sharding_units(model, preferred=()):
             owners.setdefault(id(param), set()).add(module)
     claimed, units = set(), []
 
-    def eligible(module):
+    def locally_owned(module):
         members = set(module.modules())
         parameters = [p for p in module.parameters() if id(p) not in claimed]
-        return (
-            bool(parameters)
-            and all(owners[id(p)] <= members for p in parameters)
-            and len({p.dtype for p in parameters if p.requires_grad}) <= 1
-        )
+        return parameters, bool(parameters) and all(owners[id(p)] <= members for p in parameters)
+
+    def eligible(module):
+        parameters, owned = locally_owned(module)
+        return owned and len({p.dtype for p in parameters if p.requires_grad}) <= 1
 
     def add(module):
         units.append(module)
         claimed.update(id(p) for p in module.parameters())
 
-    def visit(module):
+    precision_units = set()
+    for module in reversed(list(model.modules())):
+        mode = getattr(module, "_fsdp_keep_fp32", False)
+        if not mode:
+            continue
+        if mode == "direct":
+            for child in module.children():
+                if locally_owned(child)[0]:
+                    if not eligible(child):
+                        raise ValueError(
+                            f"Direct FP32 unit {type(module).__name__} requires separately "
+                            f"shardable children, including {type(child).__name__}"
+                        )
+                    add(child)
+                    precision_units.add(child)
+        if module is model:
+            continue
+        if not eligible(module):
+            raise ValueError(
+                f"FP32 FSDP2 unit {type(module).__name__} needs locally owned parameters "
+                "with one trainable storage dtype"
+            )
+        add(module)
+        precision_units.add(module)
+
+    def visit(module, *, allow_primitive=True, excluded_dtype=None):
+        if module in precision_units:
+            return
         declared = type(module).__name__ in preferred
         atomic = isinstance(module, nn.MultiheadAttention)
         if module is not model and (declared or atomic) and eligible(module):
             add(module)
             return
+        if module is not model and declared:
+            parameters, owned = locally_owned(module)
+            trainable = [p for p in parameters if p.requires_grad]
+            dtypes = {p.dtype for p in trainable}
+            if owned and len(dtypes) > 1:
+                # Claim nested declared/atomic units (e.g. FP32 RMSNorm) first so
+                # the enclosing block can stay one unit instead of shattering into
+                # per-Linear primitives.
+                for child in module.children():
+                    visit(child, allow_primitive=False)
+                if eligible(module):
+                    add(module)
+                    return
+                parameters, owned = locally_owned(module)
+                trainable = [p for p in parameters if p.requires_grad]
+                dtypes = {p.dtype for p in trainable}
+                if owned and len(dtypes) > 1:
+                    counts = {}
+                    for param in trainable:
+                        counts[param.dtype] = counts.get(param.dtype, 0) + param.numel()
+                    dominant = max(counts, key=counts.get)
+                    for child in module.children():
+                        visit(child, allow_primitive=True, excluded_dtype=dominant)
+                    if eligible(module):
+                        add(module)
+                        return
         for child in module.children():
-            visit(child)
-        if module is not model and (declared or isinstance(module, primitive)) and eligible(module):
-            add(module)
+            visit(child, allow_primitive=allow_primitive, excluded_dtype=excluded_dtype)
+        is_primitive = allow_primitive and isinstance(module, primitive)
+        if module is not model and (declared or is_primitive):
+            if excluded_dtype is not None and not declared:
+                parameters, _ = locally_owned(module)
+                trainable_dtypes = {p.dtype for p in parameters if p.requires_grad}
+                if excluded_dtype in trainable_dtypes:
+                    return
+            if eligible(module):
+                add(module)
 
     visit(model)
     remaining = [p for p in model.parameters() if id(p) not in claimed and p.requires_grad]
@@ -66,9 +155,37 @@ def sharding_units(model, preferred=()):
     return units
 
 
-def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
+def _configure_sequential_prefetch(model, declared_types, *, reshard_after_forward):
+    """Overlap adjacent FSDP2 all-gathers across uniform sequential ModuleList stacks."""
+    from torch.distributed.fsdp import FSDPModule
+
+    for name, module in model.named_modules():
+        if not isinstance(module, nn.ModuleList) or len(module) < 2:
+            continue
+        leaf = name.rsplit(".", 1)[-1].lower()
+        if "expert" in leaf:
+            continue
+        items = list(module)
+        types = [declared_types.get(id(item)) for item in items]
+        if any(t is None for t in types) or len(set(types)) != 1:
+            continue
+        if not all(isinstance(item, FSDPModule) for item in items):
+            continue
+        for current, following in zip(items[:-1], items[1:], strict=True):
+            current.set_modules_to_forward_prefetch([following])
+            if reshard_after_forward:
+                following.set_modules_to_backward_prefetch([current])
+
+
+def prepare_sharded_model(
+    model, optimizer, *, preferred=(), mp_policy=None, reshard_after_forward=True
+):
     """Shard one CPU unit at a time and keep optimizer references and native dtypes."""
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+    from torch.distributed.fsdp import (
+        MixedPrecisionPolicy,
+        fully_shard,
+        register_fsdp_forward_method,
+    )
     from torch.distributed.tensor import Shard
 
     if any(p.device.type != "cpu" for p in model.parameters()):
@@ -76,6 +193,9 @@ def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
     names = {id(p): name for name, p in model.named_parameters()}
     groups = [[names[id(p)] for p in group["params"]] for group in optimizer.param_groups]
     units = sharding_units(model, preferred)
+    declared_types = {
+        id(module): type(module).__name__ for module in units if type(module).__name__ in preferred
+    }
     # fully_shard replaces Parameters with DTensors. Keeping the old Parameters
     # in optimizer groups retains their full CUDA storage until every unit has
     # been processed, defeating CPU-to-shard initialization for large models.
@@ -86,6 +206,8 @@ def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
         group["params"] = []
     if mp_policy is None:
         mp_policy = MixedPrecisionPolicy(reduce_dtype=torch.float32, cast_forward_inputs=False)
+    fp32_policy = replace(mp_policy, param_dtype=torch.float32)
+    fp32_modules = _fp32_modules(model)
     world_size = torch.distributed.get_world_size()
 
     def placement(parameter):
@@ -97,18 +219,17 @@ def prepare_sharded_model(model, optimizer, *, preferred=(), mp_policy=None):
                     return Shard(dimension)
         return Shard(0)
 
-    for module in units:
+    for module in (*units, model):
         fully_shard(
             module,
-            reshard_after_forward=True,
-            mp_policy=mp_policy,
+            reshard_after_forward=False if module is model else reshard_after_forward,
+            mp_policy=fp32_policy if module in fp32_modules else mp_policy,
             shard_placement_fn=placement,
         )
-    fully_shard(
-        model,
-        reshard_after_forward=False,
-        mp_policy=mp_policy,
-        shard_placement_fn=placement,
+        for method in getattr(module, "_fsdp_forward_methods", ()):
+            register_fsdp_forward_method(module, method)
+    _configure_sequential_prefetch(
+        model, declared_types, reshard_after_forward=reshard_after_forward
     )
     # Parameters are already local CUDA shards. Run normal device hooks as well:
     # some policies own frozen runtime assets outside their registered state.

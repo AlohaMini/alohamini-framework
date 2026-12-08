@@ -8,11 +8,16 @@ from alohamini.learning.data_store import IndexSet
 
 
 def batches_per_epoch(size, batch_size, world_size, drop_last):
+    if size < 1:
+        raise ValueError("Training requires at least one sample")
     width = batch_size * world_size
     full, remainder = divmod(size, width)
     count = full + int(bool(remainder) and not drop_last)
     if not count:
-        raise ValueError("drop_last would discard every global batch")
+        raise ValueError(
+            f"drop_last would discard every global batch: {size} samples, "
+            f"{batch_size} per rank × {world_size} ranks = {width} required"
+        )
     return count
 
 

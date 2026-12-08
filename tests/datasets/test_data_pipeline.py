@@ -1,11 +1,30 @@
+import multiprocessing
+
 import numpy as np
 import pytest
 import torch
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.datasets.lerobotv3 import export_lerobot
 from alohamini.learning.data import AlohaMiniDataset, DatasetInspection
 from alohamini.learning.processor import Processor, image_tensor
+from tests.training.test_native_learning import recording as recording
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_camera_pool_can_be_opened_in_forked_worker():
+    from alohamini.learning import data
+
+    process = multiprocessing.get_context("fork").Process(target=data._camera_pool, args=(2,))
+    # Reproduce a worker fork while a parent thread is accessing the process-wide pool.
+    with data._CAMERA_POOL_LOCK:
+        process.start()
+    try:
+        process.join(timeout=3)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=3)
 
 
 @pytest.mark.parametrize("size", [(32, 32), (24, 48)])

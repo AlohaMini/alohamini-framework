@@ -56,6 +56,23 @@ def test_python_mismatch_is_reported(repository, monkeypatch):
     ]
 
 
+def test_ascend_uses_training_lock_and_matches_cpu_torch_build(repository, monkeypatch):
+    monkeypatch.setattr(env.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(env.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(env.sys, "prefix", "/envs/training")
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    (repository / "env/dependencies.toml").write_text(f'[ascend]\npython = "{version}"\n')
+    (repository / "env/ascend-linux-aarch64.lock").write_text(
+        "torch==2.9.0+cpu\ntorch-npu==2.9.0.post8\n"
+    )
+    installed = {"torch": "2.9.0+cpu", "torch-npu": "2.9.0.post8"}
+    monkeypatch.setattr(env, "installed_versions", lambda: installed)
+    assert env.inferred_role() == "ascend"
+    assert env.inspect_environment(repository, "ascend")["matched"]
+    installed["torch"] = "2.9.0+cu128"
+    assert env.inspect_environment(repository, "ascend")["differences"][0]["package"] == "torch"
+
+
 def test_runtime_scope_keeps_optional_models_out_of_recording():
     for command in ("record", "host", "teleoperate", "find-port"):
         assert not {"torch", "transformers"} & env.command_packages([command])

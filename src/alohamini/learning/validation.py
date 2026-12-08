@@ -7,6 +7,7 @@ import time
 import torch
 
 from alohamini.learning.loading import collate_samples
+from alohamini.learning.metrics import accumulation_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -53,31 +54,22 @@ def is_padding_batch(loader, number):
 
 
 def timed_batches(loader, *, device="cpu", label="Evaluation", log_freq=50, action_offsets=None):
-    """Time exposed loader waits and computation, including transfers/processing.
-
-    Synchronize CUDA at compute boundaries so kernel time is not mislabeled as
-    loader waiting. Prefetch can run concurrently; data_s is the exposed wait.
-    """
+    """Report host-side loader waits and step times while devices run asynchronously."""
     if type(log_freq) is not int or log_freq < 1:
         raise ValueError("eval_log_freq must be a positive integer")
-    device = torch.device(device)
     size = getattr(loader.batch_sampler, "real_samples", len(loader.dataset))
-    logger.info("%s: starting %d batches, %d local samples", label, len(loader), size)
+    logger.info("%s on %s: starting %d batches, %d local samples", label, device, len(loader), size)
     started = last_log = time.perf_counter()
     iterator = iter(loader)
-    data_s = compute_s = 0.0
+    data_s = host_step_s = 0.0
     samples = valid = 0
     for number in range(1, len(loader) + 1):
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
         before = time.perf_counter()
         batch = next(iterator)
         data_s += time.perf_counter() - before
         before = time.perf_counter()
         yield batch
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        compute_s += time.perf_counter() - before
+        host_step_s += time.perf_counter() - before
         padding = is_padding_batch(loader, number - 1)
         if not padding:
             samples += len(batch["action"])
@@ -91,14 +83,14 @@ def timed_batches(loader, *, device="cpu", label="Evaluation", log_freq=50, acti
             elapsed = now - started
             logger.info(
                 "%s batches:%d/%d samples:%d valid_action_steps:%d "
-                "data_s:%.3f compute_s:%.3f smp/s:%.1f eta_s:%.1f",
+                "loader_wait_s:%.3f host_step_s:%.3f host_smp/s:%.1f eta_s:%.1f",
                 label,
                 number,
                 len(loader),
                 samples,
                 valid,
                 data_s / number,
-                compute_s / number,
+                host_step_s / number,
                 samples / max(elapsed, 1e-9),
                 elapsed / number * (len(loader) - number),
             )
@@ -128,7 +120,7 @@ def evaluate_loss(
     model, processor, loader, reduction, totals, *, device, log_freq=50, metrics=None, reduce=None
 ):
     """Sum contributions using global denominators, including across FSDP ranks."""
-    loss_sum = torch.zeros((), dtype=torch.float64, device=device)
+    loss_sum = torch.zeros((), dtype=accumulation_dtype(device), device=device)
     batches = timed_batches(loader, device=device, label="Validation", log_freq=log_freq)
     for number, raw in enumerate(batches):
         padding = is_padding_batch(loader, number)
@@ -143,15 +135,13 @@ def evaluate_loss(
         loss, outputs = model(batch)
         if metrics is not None and not padding:
             metrics.add(outputs, raw, counts)
-        value = loss.detach().double()
-        invalid = (~torch.isfinite(value)).int()
-        if reduce is not None:
-            # Fail together before another collective model forward.
-            invalid = reduce(invalid, reduction="sum")
-        if invalid.item():
-            raise RuntimeError("Non-finite validation loss")
-        if not padding:
-            loss_sum += value
+        value = loss.detach().to(loss_sum.dtype)
+        # Padding contributes zero for every finite value. Preserve NaN/Inf
+        # from a failing placeholder so every rank reports it after the last forward.
+        loss_sum += value * 0 if padding else value
     if reduce is not None:
         loss_sum = reduce(loss_sum, reduction="sum")
-    return loss_sum.item()
+    result = loss_sum.item()
+    if not math.isfinite(result):
+        raise RuntimeError("Non-finite validation loss")
+    return result

@@ -201,6 +201,25 @@ class ImageShards:
         }
 
 
+def episode_video_path(episode: Path, camera: str, references) -> Path:
+    """Validate native video references and resolve their common path once per window."""
+    value = f"videos/{camera}.mp4"
+    for ref in references:
+        if not (
+            isinstance(ref, dict)
+            and set(ref) == {"path", "sha256", "frame_index"}
+            and ref["path"] == value
+            and re.fullmatch(r"[A-Za-z0-9_]+", camera)
+            and type(ref["frame_index"]) is int and ref["frame_index"] >= 0
+            and isinstance(ref["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", ref["sha256"])
+        ):
+            raise ValueError(f"Invalid video reference: {ref!r}")
+    path = episode / value
+    if not path.resolve().is_relative_to(episode.resolve()):
+        raise ValueError("Video reference escapes episode")
+    return path
+
+
 def image_path(episode: Path, camera: str, reference) -> Path:
     """Resolve temporary JPEG/PNG paths or bounded camera-specific references."""
     if isinstance(reference, str):
@@ -209,21 +228,7 @@ def image_path(episode: Path, camera: str, reference) -> Path:
     elif isinstance(reference, dict):
         value = reference.get("path")
         if "frame_index" in reference:
-            valid = (
-                set(reference) == {"path", "sha256", "frame_index"}
-                and value == f"videos/{camera}.mp4"
-                and re.fullmatch(r"[A-Za-z0-9_]+", camera)
-                and type(reference["frame_index"]) is int
-                and reference["frame_index"] >= 0
-                and isinstance(reference["sha256"], str)
-                and re.fullmatch(r"[0-9a-f]{64}", reference["sha256"])
-            )
-            if not valid:
-                raise ValueError(f"Invalid video reference: {reference!r}")
-            path = episode / value
-            if not path.resolve().is_relative_to(episode.resolve()):
-                raise ValueError("Video reference escapes episode")
-            return path
+            return episode_video_path(episode, camera, [reference])
         valid = (
             set(reference) == {"path", "member", "offset", "size", "sha256"}
             and isinstance(value, str)
@@ -291,15 +296,22 @@ def image_shape(episode: Path, camera: str, reference, *, decode=False) -> tuple
     return _host_image_shape(data) if isinstance(reference, str) else _shape(data, "JPEG")
 
 
+def indexed_video_stream(container):
+    stream = container.streams.video[0]
+    # DataLoader workers and camera readers already decode in parallel.
+    stream.codec_context.thread_count = 1
+    if not stream.average_rate or not stream.time_base:
+        raise ValueError("Video must have a fixed frame rate and timestamps")
+    return stream
+
+
 def video_rgb(path: Path, target: int) -> np.ndarray:
     """Read an indexed video frame in RGB, shared by platform and v3 datasets."""
     import av
 
     with av.open(str(path)) as container:
-        stream = container.streams.video[0]
+        stream = indexed_video_stream(container)
         rate = stream.average_rate
-        if not rate or not stream.time_base:
-            raise ValueError("Video must have a fixed frame rate and timestamps")
         container.seek(int(target / rate / stream.time_base), stream=stream, backward=True)
         for frame in container.decode(stream):
             if frame.pts is None:

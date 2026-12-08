@@ -29,6 +29,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5MLP,
     Qwen3_5RMSNorm,
     Qwen3_5TextRotaryEmbedding,
+    Qwen3_5VisionBlock,
     Qwen3_5VisionModel,
     Qwen3_5VisionRotaryEmbedding,
     apply_rotary_pos_emb_vision,
@@ -42,6 +43,7 @@ from transformers.vision_utils import (
     get_vision_position_ids,
 )
 
+from alohamini.policies.chunk import any_rank_active
 from alohamini.policies.flow_matching import (
     FlowConvention,
     make_flow_matching_inputs,
@@ -66,8 +68,44 @@ from .tokenizer_g05 import (
 ACTION = "action"
 
 
+class G05CausalConv1d(nn.Module):
+    """Own the Qwen convolution weights for full sequences and cached decoding."""
+
+    def __init__(self, conv: nn.Conv1d, activation: str):
+        super().__init__()
+        self.weight = conv.weight
+        self.bias = conv.bias
+        self.groups = conv.groups
+        self.activation = activation
+
+    def forward(self, x: Tensor, state: Tensor | None) -> Tensor:
+        if state is None:
+            return causal_conv1d_fn(
+                x, self.weight.squeeze(1), self.bias, activation=self.activation
+            )
+        if x.shape[-1] == 1:
+            return causal_conv1d_update(
+                x, state, self.weight.squeeze(1), self.bias, self.activation
+            )
+        conv_input = torch.cat((state[..., 1:], x), dim=-1)
+        output = functional.silu(
+            functional.conv1d(conv_input, self.weight, self.bias, groups=self.groups)
+        )
+        state.copy_(conv_input[..., -self.weight.shape[-1] :])
+        return output
+
+
 class G05GatedDeltaNet(Qwen3_5GatedDeltaNet):
     """Qwen3.5 linear attention with the numerical contract used by G0.5."""
+
+    # A_log and dt_bias belong to this mixer. Its projections use the usual
+    # compute precision; the gated norm is a separate FP32 forward boundary.
+    _fsdp_keep_fp32 = "direct"
+
+    def __init__(self, config, layer_idx: int):
+        super().__init__(config, layer_idx)
+        self.conv1d = G05CausalConv1d(self.conv1d, self.activation)
+        self.norm._fsdp_keep_fp32 = True
 
     def forward(
         self,
@@ -96,39 +134,12 @@ class G05GatedDeltaNet(Qwen3_5GatedDeltaNet):
         beta = self.in_proj_b(hidden_states).sigmoid()
         decay = self.in_proj_a(hidden_states)
 
-        if conv_state is not None:
-            if sequence_length == 1:
-                mixed_qkv = causal_conv1d_update(
-                    mixed_qkv,
-                    conv_state,
-                    self.conv1d.weight.squeeze(1),
-                    self.conv1d.bias,
-                    self.activation,
-                )
-            else:
-                conv_input = torch.cat((conv_state[..., 1:], mixed_qkv), dim=-1)
-                mixed_qkv = functional.silu(
-                    functional.conv1d(
-                        conv_input,
-                        self.conv1d.weight,
-                        self.conv1d.bias,
-                        groups=self.conv1d.groups,
-                    )
-                )
-                conv_state.copy_(conv_input[..., -self.conv_kernel_size :])
-        else:
-            if cache_params is not None:
-                conv_state = functional.pad(
-                    mixed_qkv,
-                    (self.conv_kernel_size - mixed_qkv.shape[-1], 0),
-                )
-                cache_params.update_conv_state(conv_state, self.layer_idx)
-            mixed_qkv = causal_conv1d_fn(
-                mixed_qkv,
-                self.conv1d.weight.squeeze(1),
-                self.conv1d.bias,
-                activation=self.activation,
+        if conv_state is None and cache_params is not None:
+            initial_state = functional.pad(
+                mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0)
             )
+            cache_params.update_conv_state(initial_state, self.layer_idx)
+        mixed_qkv = self.conv1d(mixed_qkv, conv_state)
 
         query, key, value = torch.split(
             mixed_qkv.transpose(1, 2),
@@ -292,6 +303,22 @@ class G05ProprioEmbedder(nn.Module):
             return self.mlp(proprio.float())
 
 
+class G05TextDecoderLayer(Qwen3_5DecoderLayer):
+    """Return the full-attention KV tensors used by the action loss for backpropagation."""
+
+    def __init__(self, config, layer_idx):
+        super().__init__(config, layer_idx)
+        if self.block_type == "linear_attention":
+            self.linear_attn = G05GatedDeltaNet(config, layer_idx)
+
+    def forward(self, hidden_states, *, past_key_values, **kwargs):
+        hidden_states = super().forward(hidden_states, past_key_values=past_key_values, **kwargs)
+        if self.block_type == "full_attention":
+            state = past_key_values.layers[self.self_attn.layer_idx]
+            return hidden_states, state.keys, state.values
+        return hidden_states, None, None
+
+
 class G05QwenTextModel(nn.Module):
     """Qwen3.5 text stack with G0.5's checkpoint-compatible module names."""
 
@@ -303,13 +330,10 @@ class G05QwenTextModel(nn.Module):
         self.input_proj = nn.Embedding(
             vocab_size, self.config.hidden_size, self.config.pad_token_id
         )
-        layers = []
-        for layer_idx in range(self.config.num_hidden_layers):
-            layer = Qwen3_5DecoderLayer(self.config, layer_idx)
-            if self.config.layer_types[layer_idx] == "linear_attention":
-                layer.linear_attn = G05GatedDeltaNet(self.config, layer_idx)
-            layers.append(layer)
-        self.layers = nn.ModuleList(layers)
+        self.layers = nn.ModuleList(
+            G05TextDecoderLayer(self.config, layer_idx)
+            for layer_idx in range(self.config.num_hidden_layers)
+        )
         self.norm = Qwen3_5RMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
         self.rotary_emb = Qwen3_5TextRotaryEmbedding(self.config)
 
@@ -341,7 +365,7 @@ class G05QwenTextModel(nn.Module):
                 if self.config.layer_types[layer_index] == "linear_attention"
                 else full_attention_mask
             )
-            hidden_states = layer(
+            hidden_states, keys, values = layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
@@ -349,6 +373,9 @@ class G05QwenTextModel(nn.Module):
                 past_key_values=cache,
                 use_cache=True,
             )
+            if keys is not None:
+                state = cache.layers[layer_index]
+                state.keys, state.values = keys, values
         return self.norm(hidden_states), cache
 
 
@@ -486,6 +513,103 @@ class G05ActionExpert(nn.Module):
             return self.output_proj(hidden_states.float())
 
 
+class G05VisionBlock(Qwen3_5VisionBlock):
+    """Run spatial or temporal attention through one checkpoint-compatible block."""
+
+    def __init__(self, block: Qwen3_5VisionBlock):
+        # Reuse Qwen's initialized parameters and checkpoint names.
+        nn.Module.__init__(self)
+        self.norm1 = block.norm1
+        self.norm2 = block.norm2
+        self.attn = block.attn
+        self.mlp = block.mlp
+
+    def forward(
+        self,
+        hidden_states,
+        cu_seqlens=None,
+        position_embeddings=None,
+        *,
+        temporal_pe=None,
+        **kwargs,
+    ):
+        if temporal_pe is None:
+            return super().forward(hidden_states, cu_seqlens, position_embeddings, **kwargs)
+        return self._vision_temporal_block(
+            hidden_states,
+            position_embeddings=position_embeddings,
+            temporal_pe=temporal_pe,
+            **kwargs,
+        )
+
+    def _vision_temporal_block(
+        self,
+        hidden_states: Tensor,
+        *,
+        position_embeddings: tuple[Tensor, Tensor],
+        batch_size: int,
+        num_frames: int,
+        patches_per_frame: int,
+        temporal_pe: Tensor,
+        temporal_mask: Tensor,
+    ) -> Tensor:
+        """Run one vision block with attention across frames."""
+        total, hidden_size = hidden_states.shape
+        num_heads = self.attn.num_heads
+        head_dim = self.attn.head_dim
+        residual = hidden_states
+        conditioned = (
+            hidden_states.view(batch_size, num_frames, patches_per_frame, hidden_size)
+            + temporal_pe[None, :, None, :]
+        ).reshape(total, hidden_size)
+        normed = self.norm1(conditioned)
+        query, key, value = (
+            self.attn.qkv(normed)
+            .reshape(total, 3, num_heads, head_dim)
+            .permute(1, 0, 2, 3)
+            .unbind(0)
+        )
+
+        def temporal_view(tensor: Tensor) -> Tensor:
+            """Reshape a tensor to attend across frames."""
+            return (
+                tensor.view(batch_size, num_frames, patches_per_frame, num_heads, head_dim)
+                .permute(0, 2, 3, 1, 4)
+                .reshape(batch_size * patches_per_frame, num_heads, num_frames, head_dim)
+            )
+
+        query_t, key_t, value_t = (temporal_view(tensor) for tensor in (query, key, value))
+        weights = torch.matmul(query_t, key_t.transpose(-2, -1)) * self.attn.scaling
+        weights = functional.softmax(
+            weights + temporal_mask[None, None], dim=-1, dtype=torch.float32
+        ).to(query_t.dtype)
+        mixed_value = torch.matmul(weights, value_t)
+        mixed_value = (
+            mixed_value.view(batch_size, patches_per_frame, num_heads, num_frames, head_dim)
+            .permute(0, 3, 1, 2, 4)
+            .reshape(total, num_heads, head_dim)
+        )
+
+        cosine, sine = position_embeddings
+        query, key = apply_rotary_pos_emb_vision(query, key, cosine, sine)
+        spatial_outputs = []
+        for start in range(0, total, patches_per_frame):
+            stop = start + patches_per_frame
+            spatial_outputs.append(
+                functional.scaled_dot_product_attention(
+                    query[start:stop].transpose(0, 1).unsqueeze(0),
+                    key[start:stop].transpose(0, 1).unsqueeze(0),
+                    mixed_value[start:stop].transpose(0, 1).unsqueeze(0),
+                    scale=self.attn.scaling,
+                )
+            )
+        spatial = (
+            torch.cat(spatial_outputs, dim=2).squeeze(0).transpose(0, 1).reshape(total, hidden_size)
+        )
+        hidden_states = residual + self.attn.proj(spatial)
+        return hidden_states + self.mlp(self.norm2(hidden_states))
+
+
 class G05NativeModel(nn.Module):
     """Weight-owning native G0.5 model assembled from serialized checkpoint config."""
 
@@ -494,6 +618,10 @@ class G05NativeModel(nn.Module):
         super().__init__()
 
         self.vision_tower = Qwen3_5VisionModel(_qwen_vision_config(model_config["vision"]))
+        if self.vision_tower.config.temporal_freq > 0:
+            self.vision_tower.blocks = nn.ModuleList(
+                G05VisionBlock(block) for block in self.vision_tower.blocks
+            )
         self.vlm = G05QwenTextModel(model_config["vlm"], vocab_size=vocab_size)
         self.action_expert = G05ActionExpert(model_config["action_expert"])
         self.proprio_embedder = G05ProprioEmbedder(
@@ -628,6 +756,20 @@ class G05NativeBackend(nn.Module):
             "action_expert.time_mlp",
             "proprio_embedder",
         )
+        # These complete modules are called inside FP32 regions, or own FP32
+        # parameters outside the decoder blocks (including the vision position table).
+        vision, expert = self.model.vision_tower, self.model.action_expert
+        for module in (
+            self.model.proprio_embedder,
+            vision.patch_embed.proj,
+            vision.pos_embed,
+            vision.merger,
+            self.model.vlm.norm,
+            expert.time_mlp_in,
+            expert.time_mlp_out,
+            expert.output_proj,
+        ):
+            module._fsdp_keep_fp32 = True
         for name, parameter in self.named_parameters():
             if any(pattern in name for pattern in patterns):
                 parameter.data = parameter.data.float()
@@ -738,6 +880,24 @@ class G05NativeBackend(nn.Module):
         batch_frames, channels, height, width = images.shape
         grid_h, grid_w = height // patch_size, width // patch_size
         temporal = images.unsqueeze(2).expand(-1, -1, temporal_patch_size, -1, -1)
+        if images.device.type == "npu":
+            # Ascend's strided copy accepts at most eight axes. Keep time and
+            # channels together until spatial patches are in checkpoint order.
+            patches = temporal.reshape(
+                batch_frames,
+                temporal_patch_size * channels,
+                grid_h // merge_size,
+                merge_size,
+                patch_size,
+                grid_w // merge_size,
+                merge_size,
+                patch_size,
+            ).permute(0, 2, 5, 3, 6, 1, 4, 7)
+            return (
+                patches.reshape(-1, temporal_patch_size, channels, patch_size, patch_size)
+                .transpose(1, 2)
+                .reshape(batch_frames * grid_h * grid_w, -1)
+            )
         return (
             temporal.reshape(
                 batch_frames,
@@ -753,74 +913,6 @@ class G05NativeBackend(nn.Module):
             .permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
             .reshape(batch_frames * grid_h * grid_w, -1)
         )
-
-    def _vision_temporal_block(
-        self,
-        block,
-        hidden_states: Tensor,
-        *,
-        position_embeddings: tuple[Tensor, Tensor],
-        batch_size: int,
-        num_frames: int,
-        patches_per_frame: int,
-        temporal_pe: Tensor,
-        temporal_mask: Tensor,
-    ) -> Tensor:
-        """Run one vision block with attention across frames."""
-        total, hidden_size = hidden_states.shape
-        num_heads = block.attn.num_heads
-        head_dim = block.attn.head_dim
-        residual = hidden_states
-        conditioned = (
-            hidden_states.view(batch_size, num_frames, patches_per_frame, hidden_size)
-            + temporal_pe[None, :, None, :]
-        ).reshape(total, hidden_size)
-        normed = block.norm1(conditioned)
-        query, key, value = (
-            block.attn.qkv(normed)
-            .reshape(total, 3, num_heads, head_dim)
-            .permute(1, 0, 2, 3)
-            .unbind(0)
-        )
-
-        def temporal_view(tensor: Tensor) -> Tensor:
-            """Reshape a tensor to attend across frames."""
-            return (
-                tensor.view(batch_size, num_frames, patches_per_frame, num_heads, head_dim)
-                .permute(0, 2, 3, 1, 4)
-                .reshape(batch_size * patches_per_frame, num_heads, num_frames, head_dim)
-            )
-
-        query_t, key_t, value_t = (temporal_view(tensor) for tensor in (query, key, value))
-        weights = torch.matmul(query_t, key_t.transpose(-2, -1)) * block.attn.scaling
-        weights = functional.softmax(
-            weights + temporal_mask[None, None], dim=-1, dtype=torch.float32
-        ).to(query_t.dtype)
-        mixed_value = torch.matmul(weights, value_t)
-        mixed_value = (
-            mixed_value.view(batch_size, patches_per_frame, num_heads, num_frames, head_dim)
-            .permute(0, 3, 1, 2, 4)
-            .reshape(total, num_heads, head_dim)
-        )
-
-        cosine, sine = position_embeddings
-        query, key = apply_rotary_pos_emb_vision(query, key, cosine, sine)
-        spatial_outputs = []
-        for start in range(0, total, patches_per_frame):
-            stop = start + patches_per_frame
-            spatial_outputs.append(
-                functional.scaled_dot_product_attention(
-                    query[start:stop].transpose(0, 1).unsqueeze(0),
-                    key[start:stop].transpose(0, 1).unsqueeze(0),
-                    mixed_value[start:stop].transpose(0, 1).unsqueeze(0),
-                    scale=block.attn.scaling,
-                )
-            )
-        spatial = (
-            torch.cat(spatial_outputs, dim=2).squeeze(0).transpose(0, 1).reshape(total, hidden_size)
-        )
-        hidden_states = residual + block.attn.proj(spatial)
-        return hidden_states + block.mlp(block.norm2(hidden_states))
 
     def _encode_camera_transformers(self, frames: Tensor) -> tuple[Tensor, tuple[int, int, int]]:
         """Encode a single-frame camera through Transformers' native Qwen3.5 vision forward."""
@@ -911,8 +1003,7 @@ class G05NativeBackend(nn.Module):
                 and (drop_layer - layer_index) % temporal_frequency == 0
             )
             if use_temporal:
-                hidden_states = self._vision_temporal_block(
-                    block,
+                hidden_states = block(
                     hidden_states,
                     position_embeddings=position_embeddings,
                     batch_size=batch_size,
@@ -1285,6 +1376,7 @@ class G05NativeBackend(nn.Module):
         initial_history_mask: Tensor | None = None,
         forced_first_tokens: Tensor | None = None,
         suppressed_tokens: tuple[int, int] | None = None,
+        sharded: bool = False,
     ) -> tuple[G05TextGeneration, Any, Tensor, Tensor, Tensor]:
         """Generate the chain-of-thought text tokens.
 
@@ -1304,6 +1396,7 @@ class G05NativeBackend(nn.Module):
         if track_history_mask and history is not None and history_mask is None:
             history_mask = torch.ones_like(history, dtype=torch.bool)
 
+        locally_finished = False
         for step in range(max_new_tokens):
             logits = self.model.vlm.logits(last_hidden)
             if suppressed_tokens is not None:
@@ -1311,21 +1404,37 @@ class G05NativeBackend(nn.Module):
                 logits[..., suppressed_tokens[0] : suppressed_tokens[1]] = torch.finfo(
                     logits.dtype
                 ).min
-            next_token = self._sample_next_token(logits, history, history_mask)
+            next_token = (
+                torch.full_like(stop_tokens, self.processor.pad_token_id)
+                if locally_finished
+                else self._sample_next_token(logits, history, history_mask)
+            )
             if step == 0 and forced_first_tokens is not None:
                 next_token = torch.where(forced_first_tokens.ge(0), forced_first_tokens, next_token)
             next_token = next_token.masked_fill(finished, self.processor.pad_token_id)
-            generated.append(next_token)
+            if not locally_finished:
+                generated.append(next_token)
 
             is_stop = torch.zeros_like(finished)
             for token_id in stop_ids:
                 is_stop |= next_token.eq(token_id)
             stop_tokens = torch.where(is_stop & (~finished), next_token, stop_tokens)
             finished |= is_stop
-            if bool(finished.all()):
-                break
-
             active = ~finished
+            if not any_rank_active(active, sharded=sharded):
+                break
+            locally_finished = sharded and not bool(active.any())
+            if locally_finished:
+                # Participate in the same decoder calls, keeping the exact KV cache,
+                # RoPE positions and sampling history consumed by the next action head.
+                self._decode_token(
+                    next_token, token_types=token_types, positions=positions, cache=cache,
+                    active_mask=active,
+                )
+                for layer in cache.layers:
+                    if not isinstance(layer, LinearAttentionCacheLayerMixin):
+                        layer.crop(-1)
+                continue
             history_token = next_token
             if track_history_mask:
                 history_token = history_token.masked_fill(~active, self.processor.pad_token_id)
@@ -1547,7 +1656,7 @@ class G05NativeBackend(nn.Module):
         loss = (weights * (predicted - target_velocity).square()).sum() / weights.sum().clamp_min(1)
         return loss * float(fm["fm_weight"])
 
-    def predict_action(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+    def predict_action(self, batch: Mapping[str, Any], *, sharded: bool = False) -> dict[str, Any]:
         """Predict one action chunk, optionally with chain of thought."""
         samples = list(batch["samples"])
         pixel_values = batch["pixel_values"]
@@ -1574,6 +1683,7 @@ class G05NativeBackend(nn.Module):
                 positions=positions,
                 cache=cache,
                 max_new_tokens=int(self.model_config["ar"].get("max_new_tokens", 300)),
+                sharded=sharded,
                 stop_token_ids=(self.processor.eov_token_id, self.processor.eos_token_id),
                 # Action codes only follow <EOV>; sampled inside the CoT they end up as the
                 # text of a subtask (seen on SO-101 autosteer).
@@ -1626,6 +1736,7 @@ class G05NativeBackend(nn.Module):
                     positions=positions,
                     cache=cache,
                     max_new_tokens=self.action_tokenizer.action_token_length + 32,
+                    sharded=sharded,
                     stop_token_ids=self.processor.eos_token_id,
                     initial_history=cot_generation.history if cot_generation is not None else None,
                     initial_history_mask=(

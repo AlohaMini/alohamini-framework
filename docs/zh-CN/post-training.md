@@ -9,6 +9,8 @@
 | 用人工纠错改进现有策略 | `alohamini collect dagger` | 合并原始示范与纠错片段，从原 checkpoint 监督微调 |
 | 用成功／失败奖励训练 π0.5 残差策略 | `alohamini collect rlt` | 用 RLT 评分回合离线训练 Actor/Critic |
 | 记录普通策略的完整交互与评分 | `alohamini collect scored` | 生成含执行回执和奖励的 v3 数据集 |
+| 从评分回合训练动作块价值函数 | `alohamini train qplanning` | [Q-Planning](../../src/alohamini/rl/qplanning/README.md) |
+| 使用世界模型进行在线连续控制 | `alohamini train dreamerv3` | [DreamerV3](../../src/alohamini/rl/dreamerv3/README.md) |
 | 在连续控制环境边交互边训练 | `alohamini train sac` | 从在线回放更新 SAC，再用 `alohamini evaluate sac` 评估 |
 
 ## DAgger 纠错与微调
@@ -108,3 +110,5 @@ alohamini evaluate sac --policy.path runs/sac/checkpoint --episodes 10
 ```
 
 回放参数、checkpoint 和续训见 [SAC 使用说明](../../src/alohamini/policies/gaussian_actor/README.md)。
+
+[Fast-RUA 仿真评估、SFT 和在线 GRPO](../../src/alohamini/rl/fast_rua/README.md)

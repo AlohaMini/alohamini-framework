@@ -263,3 +263,68 @@ def test_fsdp_gather_cli_and_legacy_checkpoint(tmp_path):
     checkpoint.write_text("{}")
     cfg, _ = parse_training_args([*args, "--config", str(checkpoint), "--resume=true"])
     assert cfg["fsdp_gather_dtype"] == "preserve"
+    assert cfg["fsdp_reduce_dtype"] == "float32"
+
+
+def test_fsdp_speed_options_cli_validation_and_resume_mutability(tmp_path):
+    from alohamini.learning.train_config import parse_training_args
+    from alohamini.learning.training_state import load_training_checkpoint
+
+    base = ["--dataset.root=/tmp/data", "--output_dir=/tmp/run"]
+    fsdp = [*base, "--distributed_backend=fsdp2", "--mixed_precision=bfloat16"]
+    cfg, _ = parse_training_args(
+        [
+            *fsdp,
+            "--fsdp_reduce_dtype=compute",
+            "--fsdp_reshard_after_forward=false",
+            "--fsdp_grad_sync=step",
+        ]
+    )
+    assert cfg["fsdp_reduce_dtype"] == "compute"
+    assert cfg["fsdp_reshard_after_forward"] is False
+    assert cfg["fsdp_grad_sync"] == "step"
+
+    for invalid in (
+        "--fsdp_reduce_dtype=compute",
+        "--fsdp_reshard_after_forward=false",
+        "--fsdp_grad_sync=step",
+    ):
+        with pytest.raises(ValueError, match="distributed_backend=fsdp2"):
+            parse_training_args([*base, "--distributed_backend=ddp", invalid])
+
+    checkpoint = tmp_path / "checkpoints/000001"
+    (checkpoint / "training_state").mkdir(parents=True)
+    (checkpoint / "pretrained_model").mkdir()
+    saved = dict(
+        output_dir=str(tmp_path),
+        steps=2,
+        optimizer={},
+        scheduler={"type": "none"},
+        world_size=2,
+        gradient_accumulation_steps=2,
+        distributed_backend="fsdp2",
+        mixed_precision="bfloat16",
+        fsdp_gather_dtype="compute",
+        fsdp_reduce_dtype="float32",
+        fsdp_reshard_after_forward=True,
+        fsdp_grad_sync="microbatch",
+    )
+    (checkpoint / "pretrained_model/train_config.json").write_text(json.dumps(saved))
+    (checkpoint / "pretrained_model/policy.json").write_text(
+        json.dumps(dict(sample_filter={}, table_sha256="same", training={}, config={}))
+    )
+    torch.save({"step": 1}, checkpoint / "training_state/state.pt")
+    samples = SimpleNamespace(sample_filter={}, table_sha256="same")
+    # Performance-only FSDP2 execution knobs may change on resume.
+    mutable_resume = {
+        **saved,
+        "fsdp_reshard_after_forward": False,
+        "fsdp_grad_sync": "step",
+        "resume": True,
+    }
+    assert load_training_checkpoint(checkpoint, mutable_resume, samples, None)[2]["step"] == 1
+    # Precision-affecting reduce_dtype cannot change on resume.
+    with pytest.raises(ValueError, match="fsdp_reduce_dtype"):
+        load_training_checkpoint(
+            checkpoint, {**saved, "fsdp_reduce_dtype": "compute", "resume": True}, samples, None
+        )

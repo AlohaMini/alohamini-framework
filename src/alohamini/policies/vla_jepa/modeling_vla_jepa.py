@@ -48,6 +48,22 @@ class VLAJEPAModel(nn.Module):
         width = qwen.text_config.hidden_size
         self.action_model = VLAJEPAActionHead(config, cross_attention_dim=width)
         self.action_model.model.gradient_checkpointing = config.gradient_checkpointing
+        # Flow and world prediction disable autocast. Gather their projections and
+        # each checkpointed block in FP32, keeping the transformer layers separate.
+        action = self.action_model
+        for module in (
+            action.action_encoder,
+            action.state_encoder,
+            action.action_decoder,
+            action.future_tokens,
+            action.position_embedding,
+            action.model.timestep_encoder,
+            *action.model.transformer_blocks,
+            action.model.proj_out_1,
+            action.model.proj_out_2,
+        ):
+            if module is not None:
+                module._fsdp_keep_fp32 = True
         if config.enable_world_model:
             video = VJEPA2Config(**deepcopy(config.jepa_config))
             self.video_encoder = VJEPA2Model._from_config(video, dtype=torch.float32)
@@ -73,6 +89,15 @@ class VLAJEPAModel(nn.Module):
                 rope_legacy=config.world_model_rope_legacy,
             )
             self.video_predictor.gradient_checkpointing = config.gradient_checkpointing
+            predictor = self.video_predictor
+            for module in (
+                predictor.predictor_embed,
+                predictor.action_encoder,
+                *predictor.predictor_blocks,
+                predictor.predictor_norm,
+                predictor.predictor_proj,
+            ):
+                module._fsdp_keep_fp32 = True
             if config.retain_unused_predictor_heads:
                 # Published policy weights retain these unused projections. Freeze them
                 # and preserve their exact names/shapes for strict portable loading.

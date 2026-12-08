@@ -84,6 +84,74 @@ def test_failed_save_keeps_previous_until_replacement_is_complete(tmp_path, monk
     assert (tmp_path / "checkpoints/last").resolve() == second
 
 
+def _sharded_asset_retention_worker(rank, root):
+    import os
+    import shutil
+    from pathlib import Path
+
+    import torch.distributed as dist
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from alohamini.learning import training_state as state
+    from alohamini.learning.execution import Execution
+
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE="2")
+    dist.init_process_group("gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2)
+    execution = Execution("cpu")
+    execution.sharded = True
+    try:
+        model = torch.nn.Linear(4, 4)
+        model.config = SimpleNamespace(tokenizer_path=str(root / "original-tokenizer"))
+        fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+        optimizer = execution.accelerator.prepare_optimizer(torch.optim.AdamW(model.parameters()))
+        cfg = {"steps": 2, "keep_last_checkpoints": 1}
+        options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+
+        def export(path, *args, model_state, **kwargs):
+            assert model_state["weight"].shape == (4, 4)
+            path.mkdir()
+            shutil.copyfile(model.config.tokenizer_path, path / "tokenizer.json")
+            asset = {"storage": "bundled", "path": "tokenizer.json"}
+            (path / "policy.json").write_text(json.dumps({"assets": {"tokenizer_path": asset}}))
+
+        def mark_rebind(model, path):
+            rebind(model, path)
+            (root / f"{path.parent.name}-rank-{rank}-rebound").touch()
+
+        def check_retention(output, keep):
+            newest = (output / "checkpoints/last").resolve()
+            assert (root / f"{newest.name}-rank-1-rebound").is_file()
+            return prune_checkpoints(output, keep)
+
+        rebind = state.rebind_checkpoint_assets
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(state, "save_checkpoint", export)
+            patch.setattr(state, "rebind_checkpoint_assets", mark_rebind)
+            patch.setattr(state, "prune_checkpoints", check_retention)
+            patch.setattr(execution.accelerator, "get_state_dict",
+                          lambda model: get_model_state_dict(model, options=options))
+            for step in (1, 2):
+                previous = Path(model.config.tokenizer_path)
+                checkpoint = state.save_training_checkpoint(
+                    root, step, cfg, model, optimizer, {}, None, {}, execution=execution,
+                )
+                rebound = Path(model.config.tokenizer_path)
+                assert rebound == checkpoint / "pretrained_model/tokenizer.json"
+                assert rebound.read_text() == "bundled tokenizer"
+                if step == 2:
+                    assert not previous.exists()
+    finally:
+        execution.close()
+        dist.destroy_process_group()
+
+
+def test_fsdp_rebinds_lazy_assets_on_every_rank_before_pruning(tmp_path):
+    (tmp_path / "original-tokenizer").write_text("bundled tokenizer")
+    torch.multiprocessing.spawn(_sharded_asset_retention_worker, args=(tmp_path,), nprocs=2)
+
+
 @pytest.mark.parametrize("different_directory", [False, True])
 def test_resume_compares_output_directory_identity(tmp_path, different_directory):
     storage = tmp_path / "data"

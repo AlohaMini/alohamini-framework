@@ -80,6 +80,16 @@ def test_native_model_forward_backward_and_reset(kind, use_state):
 
 
 @pytest.mark.parametrize("kind", ["act", "am_act"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_explicit_half_precision_action(kind, dtype):
+    model = make_policy(kind, model_options(state=False)).to(dtype=dtype)
+    observation = {"observation.images.forward": torch.rand(1, 3, 32, 32, dtype=dtype)}
+    action = model.select_action(observation)
+    assert action.shape == (1, 18) and action.dtype == dtype
+    assert torch.isfinite(action).all()
+
+
+@pytest.mark.parametrize("kind", ["act", "am_act"])
 def test_temporal_ensemble_and_reset(kind):
     options = model_options()
     options.update(n_action_steps=1, temporal_ensemble_coeff=0.01)
@@ -94,9 +104,9 @@ def test_temporal_ensemble_and_reset(kind):
 
 
 @pytest.fixture
-def recording(tmp_path, frames=4):
+def recording(tmp_path, frames=4, cameras=("forward",)):
     root = tmp_path / "dataset"
-    robot_metadata = metadata()
+    robot_metadata = metadata(cameras)
     for motor in robot_metadata["motors"].values():
         motor["drive_mode"] = 0
         motor["range_min"], motor["range_max"] = 0, 4095
@@ -127,11 +137,11 @@ def recording(tmp_path, frames=4):
                 },
                 "host_timing": {
                     "state_sample_monotonic_s": stamp,
-                    "camera_capture_monotonic_s": {"forward": stamp},
+                    "camera_capture_monotonic_s": dict.fromkeys(cameras, stamp),
                 },
                 "requested_action": dict.fromkeys(dataset.names, float(i + 10 * episode)),
             }
-            assert dataset.add_frame(value, {"forward": jpeg()}, record)
+            assert dataset.add_frame(value, dict.fromkeys(cameras, jpeg()), record)
         dataset.save_episode()
     dataset.close()
     return root
@@ -1092,7 +1102,9 @@ def test_processor_rejects_missing_or_invalid_selected_statistics(stats):
 
 
 @pytest.mark.parametrize("kind", ["act", "am_act"])
-def test_checkpoint_restores_processor_modes_and_execution_scaling(recording, tmp_path, kind):
+def test_checkpoint_restores_processor_modes_and_execution_scaling(
+    recording, tmp_path, kind, monkeypatch
+):
     data = samples(recording, episodes=[0])
     stats = data.statistics()
     options = model_options(
@@ -1116,6 +1128,11 @@ def test_checkpoint_restores_processor_modes_and_execution_scaling(recording, tm
         count += int(mask.sum())
     result = offline_evaluate(loaded, data)
     np.testing.assert_allclose(list(result["mae_by_action"].values()), total / count, rtol=1e-5)
+    # The trainer uses its live model/processor and the same exported action contract.
+    monkeypatch.setattr(loaded.algorithm, "load", lambda *args: pytest.fail("reloaded weights"))
+    live = NativePolicy(checkpoint, offline=True, _evaluation_components=(model, loaded.processor))
+    assert live.model is model and live.processor is loaded.processor
+    assert offline_evaluate(live, data) == result
 
 
 def test_am_act_discrete_centers_reject_incompatible_normalization():

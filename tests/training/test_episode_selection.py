@@ -197,3 +197,34 @@ def test_detached_training_uses_reviewed_episode_and_resumes_same_population(
     final, _ = run(resume)
     assert read_checkpoint(final)[1]["stats"] == manifest["stats"]
     assert final.parent.name == "000002"
+
+
+def test_equal_pool_sampling_is_global_and_resumes_by_consumed_batch():
+    from alohamini.learning.episode_mixture import EqualPoolBatchSampler
+
+    class Windows(SimpleNamespace):
+        def __len__(self):
+            return len(self.locations)
+
+    samples = Windows(
+        locations=[(ep, i) for ep, size in enumerate([1, 8]) for i in range(size)],
+        sample_indices=range(9),
+        segment_starts=[0] + [1] * 8,
+        segment_ends=[1] + [9] * 8,
+    )
+
+    def sampler(rank, world_size, consumed=0):
+        return EqualPoolBatchSampler(
+            samples, 1, 27, rank, world_size, False, consumed, pools=[[0], [1]]
+        )
+
+    ranks = [list(sampler(rank, 2)) for rank in range(2)]
+    assert all((a[0] == 0) != (b[0] == 0) for a, b in zip(*ranks, strict=True))
+    worker = sampler(1, 2)
+    expected = list(worker) + list(worker)
+    assert list(sampler(1, 2, 3)) == expected[3:5]
+    assert list(sampler(1, 2, 7)) == expected[7:]
+    # With odd global batch sizes the larger share alternates, also across epoch boundaries.
+    single = sampler(0, 1)
+    sequence = list(single) + list(single)
+    assert [v[0] == 0 for v in sequence] == [i % 2 == 0 for i in range(18)]

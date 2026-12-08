@@ -55,6 +55,28 @@ def test_exact_sequential_random_repeated_frames_and_bounded_eviction(video, tmp
     assert not cache.entries
 
 
+def test_pyav_decoder_thread_limit_and_pixels_with_and_without_cache(video, monkeypatch):
+    with av.open(str(video)) as reference:
+        expected = next(reference.decode(video=0)).to_ndarray(format="rgb24")
+
+    contexts = []
+    open_container = av.open
+
+    def record_context(path):
+        container = open_container(path)
+        contexts.append(container.streams.video[0].codec_context)
+        return container
+
+    monkeypatch.setattr(av, "open", record_context)
+    for capacity in (0, 1):
+        cache = VideoFrameCache(capacity, backend="pyav")
+        try:
+            np.testing.assert_array_equal(cache.read(video, 0), expected)
+        finally:
+            cache.close()
+    assert [context.thread_count for context in contexts] == [1, 1]
+
+
 def test_errors_invalidate_reader_and_zero_cache_matches_reference(video, tmp_path):
     cache = VideoFrameCache(1)
     with pytest.raises(ValueError, match="Missing video frame 70"):
@@ -153,6 +175,36 @@ def test_torchcodec_missing_and_bad_timestamp_frames_are_not_substituted(video, 
     with pytest.raises(ValueError, match="off the dataset timeline"):
         reader.read(0)
     reader.close()
+
+
+@pytest.mark.parametrize("capacity", [0, 2])
+def test_torchcodec_batch_preserves_order_and_rejects_bad_pts(video, monkeypatch, capacity):
+    decoder = pytest.importorskip("torchcodec.decoders").VideoDecoder
+    original = decoder.get_frames_at
+    requested = []
+    invalid = False
+
+    def tracked(instance, indices):
+        requested.append(list(indices))
+        result = original(instance, indices)
+        if invalid:
+            result.pts_seconds[1] += 1.0
+        return result
+
+    monkeypatch.setattr(decoder, "get_frames_at", tracked)
+    cache = VideoFrameCache(capacity, backend="torchcodec")
+    indices = [36, 0, 36, 3, 69]
+    actual = cache.map_tensors(video, indices, torch.Tensor.clone)
+    assert requested == [indices]
+    for target, frame in zip(indices, actual, strict=True):
+        expected = torch.from_numpy(video_rgb(video, target))
+        torch.testing.assert_close(frame, expected, atol=0, rtol=0)
+    invalid = True
+    with pytest.raises(ValueError, match="off the dataset timeline"):
+        cache.map_tensors(video, indices, torch.Tensor.clone)
+    assert not cache.entries
+    with pytest.raises(ValueError, match="Missing video frame"):
+        cache.map_tensors(video, [1, 70], torch.Tensor.clone)
 
 
 @pytest.mark.parametrize("failure", ["decoder", "metadata"])

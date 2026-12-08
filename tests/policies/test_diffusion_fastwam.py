@@ -365,6 +365,13 @@ def test_fastwam_real_core_loss_sampling_and_checkpoint(
     sample = model._batch_to_training_sample(batch)
     assert sample["image_is_pad"][0, -1]
     assert sample["video"].shape == (2, 3, 5, 32, 64)
+    with monkeypatch.context() as patch:
+        mask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]])
+        patch.setattr(model.model, "tokenizer", lambda *a, **kw: (mask, mask))
+        context, visible = model.model.encode_prompt(["short", "long"])
+        assert visible.all()
+        assert (context[0, :3] == 1).all() and (context[0, 3:] == 0).all()
+        assert (context[1] == 1).all()
     loss, metrics = model(batch)
     loss.backward()
     assert torch.isfinite(loss) and set(metrics) == {"loss_video", "loss_action"}
@@ -445,17 +452,23 @@ def test_diffusers_cosine_and_loss_denominators():
     assert algorithm("fastwam").loss_counts(batch) == {"_loss_weight": 2}
 
 
-@pytest.mark.parametrize("kind", ["diffusion", "fastwam"])
-def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize(
+    "kind,sharded", [("diffusion", False), ("fastwam", False), ("fastwam", True)]
+)
+def test_detached_training_resume(recording, tmp_path, monkeypatch, kind, sharded):
     from safetensors.torch import load_file, save_file
 
     from alohamini.learning.train_config import parse_training_args
 
+    if sharded and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
     options = diffusion_options() if kind == "diffusion" else fastwam_options()
     if kind == "diffusion":
         options["use_group_norm"] = False  # Trainer EMA supports the default BN backbone.
     if kind == "fastwam":
         fake_frozen_assets(monkeypatch)
+        if sharded:
+            options["torch_dtype"] = "bfloat16"
         for key in ("vae_model_id", "text_encoder_model_id", "tokenizer_model_id"):
             options[key] = str(tmp_path)
     base = tmp_path / "base"
@@ -487,9 +500,12 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
         config = tmp_path / f"{label}.json"
         log = tmp_path / f"{label}.log"
         config.write_text(json.dumps(settings))
+        launcher = [sys.executable]
+        if sharded:
+            launcher.extend(["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=1"])
         with log.open("wb") as stream:
             process = subprocess.Popen(
-                [sys.executable, "-m", "tests.policies.test_diffusion_fastwam", str(config)],
+                [*launcher, "-m", "tests.policies.test_diffusion_fastwam", str(config)],
                 stdin=subprocess.DEVNULL,
                 cwd=Path(__file__).resolve().parents[2],
                 stdout=stream,
@@ -505,6 +521,12 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
                 process.terminate()
                 process.wait(timeout=5)
 
+    if sharded:
+        cfg.update(
+            device="cuda", distributed_backend="fsdp2", mixed_precision="bfloat16",
+            batch_size=2, gradient_accumulation_steps=1, eval_steps=0,
+            val_episodes=[], ema={"enable": False},
+        )
     run({**cfg, "output_dir": str(tmp_path / "full")}, "full")
     run({**cfg, "output_dir": str(tmp_path / "resumed")}, "interrupted", stop=True)
     if kind == "fastwam":
@@ -527,6 +549,13 @@ def test_detached_training_resume(recording, tmp_path, monkeypatch, kind):
     assert left.keys() == right.keys()
     for key in left:
         torch.testing.assert_close(left[key], right[key], rtol=0, atol=0)
+    if sharded:
+        (resume_log,) = (tmp_path / "resumed").glob("metrics-from-1-*.jsonl")
+        for log in (tmp_path / "full/metrics.jsonl", resume_log):
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert records[-1]["step"] == 2 and records[-1]["optimizer_step"]
+            assert records[-1]["grad_norm"] > 0
+        return
     ema_states = [
         torch.load(path.resolve().parent / "training_state/state.pt", weights_only=True)["ema"]
         for path in (full, resumed)
@@ -599,3 +628,45 @@ if __name__ == "__main__":
 
             patch.setattr(training, "save_training_checkpoint", save_and_stop)
         training.train(json.loads(Path(sys.argv[-1]).read_text()))
+
+
+def just_action_options():
+    options = dict(
+        fastwam_options(),
+        readout_layer=1,
+        future_offsets=[1],
+        projector_width=24,
+        projector_heads=2,
+        projector_layers=1,
+    )
+    options["video_dit_config"].update(hidden_dim=32, attn_head_dim=16)
+    options["action_dit_config"]["attn_head_dim"] = 16
+    return options
+
+
+def test_just_action_uses_future_supervision_and_shares_candidate_context(recording, monkeypatch):
+    fake_frozen_assets(monkeypatch)
+    recipe = algorithm("just_action")
+    options = just_action_options()
+    data = AlohaMiniDataset(
+        recording,
+        episodes=[0, 1],
+        state="joint_position,base_velocity,lift_height",
+        image_size=(32, 32),
+        **recipe.sample_spec(options, cameras=["forward"]),
+    )
+    model = recipe.build(options)
+    processor = recipe.processor(model, recipe.statistics(data), "cpu")
+    batch = processor(next(iter(torch.utils.data.DataLoader(data, batch_size=2))))
+    loss, metrics = model(batch)
+    loss.backward()
+    assert torch.isfinite(loss) and "loss_foresight" in metrics
+    assert any(p.grad is not None for p in model.model.foresight_projectors.parameters())
+    model.eval()
+    predicted = model.predict_action_chunk(batch)
+    changed = deepcopy(batch)
+    changed["observation.images.forward"][:, 1:] = 0.33
+    torch.testing.assert_close(model.predict_action_chunk(changed), predicted)
+    candidates = model.sample_action_candidates(batch, 3, steps=2)
+    assert candidates.shape == (2, 3, 4, 18)
+    assert not torch.equal(candidates[:, 0], candidates[:, 1])

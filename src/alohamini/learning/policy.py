@@ -139,6 +139,7 @@ class NativePolicy:
         goal_images=None,
         time_scale=None,
         language_replan_interval_s=None,
+        _evaluation_components=None,
     ):
         if calibration_mode not in ("strict", "normalized", "legacy_normalized"):
             raise ValueError("calibration_mode must be strict, normalized or legacy_normalized")
@@ -215,11 +216,16 @@ class NativePolicy:
             if "time_scale" not in options:
                 raise ValueError("This policy does not declare an execution time scale")
             options["time_scale"] = time_scale
-        self.model = make_policy(
-            manifest["kind"],
-            options,
-            trainable_dtype=manifest.get("training", {}).get("trainable_dtype", "preserve"),
-        )
+        if _evaluation_components is None:
+            self.model = make_policy(
+                manifest["kind"],
+                options,
+                trainable_dtype=manifest.get("training", {}).get("trainable_dtype", "preserve"),
+            )
+        else:
+            self.model, self.processor = _evaluation_components
+            if not offline or self.model.name != manifest["kind"]:
+                raise ValueError("In-memory evaluation requires the exported offline policy type")
         self.config = self.model.config
         expected = {
             f"observation.images.{c}": ("VISUAL", (3, *manifest["image_size"]))
@@ -251,11 +257,13 @@ class NativePolicy:
         self.algorithm.validate_statistics(
             manifest["stats"], expected, action_names, manifest=manifest
         )
-        self.algorithm.load(path, self.model)
-        self.model.to(device).eval()
-        self.processor = make_processor(
-            self.model, manifest["stats"], device, data_fields=manifest.get("data_fields")
-        )
+        if _evaluation_components is None:
+            self.algorithm.load(path, self.model)
+            self.model.to(device)
+            self.processor = make_processor(
+                self.model, manifest["stats"], device, data_fields=manifest.get("data_fields")
+            )
+        self.model.eval()
         from alohamini.learning.fixed import configure
 
         if offline and self.robot_metadata is None:
@@ -392,6 +400,7 @@ class NativePolicy:
     def reset(self):
         self.model.reset()
         self._observation_history = None
+        self._applied_action_history = None
         self._execution_actions = deque()
         self._synchronous_plan = None
         if getattr(self, "_language_controller", None) is not None:
@@ -567,6 +576,15 @@ class NativePolicy:
             snapshot_auxiliary(snapshot.payload, self.config.input_features, self.source)
         )
         batch = {k: v[None] for k, v in observation.items()}
+        applied_steps = getattr(self.algorithm, "live_applied_action_steps", None)
+        if applied_steps is not None:
+            from alohamini.learning.observation_history import AppliedActionHistory
+
+            if self._applied_action_history is None:
+                self._applied_action_history = AppliedActionHistory(
+                    applied_steps(self.config), self.names
+                )
+            batch["past_action"] = self._applied_action_history.read(snapshot.payload["_safety"])
         history_spec = getattr(self.algorithm, "live_history_spec", None) if history else None
         if history_spec is not None:
             from alohamini.learning.observation_history import ObservationHistory

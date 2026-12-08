@@ -1,22 +1,25 @@
 """Training samples from AlohaMini recordings and their LeRobot v3 exports."""
 
+import atexit
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from copy import deepcopy
 from fractions import Fraction
 from functools import wraps
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset
 
-from alohamini.datasets.images import image_path, image_rgb
+from alohamini.datasets.images import episode_video_path, image_path, image_rgb
 from alohamini.datasets.record import StateSelection
 from alohamini.datasets.tools import check_dataset, dataset_info
 from alohamini.datasets.video_reader import VideoFrameCache
@@ -26,6 +29,41 @@ from alohamini.learning.logging import log_stage
 from alohamini.learning.processor import DEFAULT_IMAGE_SIZE, image_tensor
 from alohamini.paths import WorkspacePaths
 from alohamini.policies.configuration import PolicyFeature
+
+_CAMERA_POOLS: dict[tuple[int, int], ThreadPoolExecutor] = {}
+_CAMERA_POOL_LOCK = Lock()
+
+
+def _shutdown_camera_pools():
+    with _CAMERA_POOL_LOCK:
+        pools = list(_CAMERA_POOLS.values())
+        _CAMERA_POOLS.clear()
+    for pool in pools:
+        pool.shutdown(wait=False)
+
+
+atexit.register(_shutdown_camera_pools)
+
+
+def _reset_camera_pools_after_fork():
+    global _CAMERA_POOLS, _CAMERA_POOL_LOCK
+    # A parent thread may have held the lock at fork. Only the calling thread survives.
+    _CAMERA_POOLS = {}
+    _CAMERA_POOL_LOCK = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_camera_pools_after_fork)
+
+
+def _camera_pool(max_workers):
+    key = (os.getpid(), max_workers)
+    with _CAMERA_POOL_LOCK:
+        pool = _CAMERA_POOLS.get(key)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            _CAMERA_POOLS[key] = pool
+        return pool
 
 
 class DatasetInspection:
@@ -728,29 +766,51 @@ class AlohaMiniDataset(Dataset):
         row = self.rows[index]
         if key.startswith("observation.images."):
             camera = key.removeprefix("observation.images.")
+            return self._image_value(index, camera, row[key])
+        if key == "observation.state":
+            return torch.from_numpy(self.selection.frame(row))
+        # Preserve integer/bool labels; policy preprocessing owns normalization.
+        return torch.as_tensor(row[key], dtype=getattr(torch, self.info["features"][key]["dtype"]))
+
+    def _image_value(self, index, camera, reference):
+        if self._storage:
+            rgb = self._storage.image(reference, camera, video_reader=self.video_cache.read_tensor)
+        else:
             episode = self.root / "episodes" / f"episode_{self.locations[index][0]:06d}"
-            reference = row[key]
-            if self._storage:
-                rgb = self._storage.image(
-                    reference, camera, video_reader=self.video_cache.read_tensor
-                )
-            elif isinstance(reference, dict) and "frame_index" in reference:
+            if isinstance(reference, dict) and "frame_index" in reference:
                 rgb = self.video_cache.read_tensor(
                     image_path(episode, camera, reference), reference["frame_index"]
                 )
             else:
                 rgb = image_rgb(episode, camera, reference)
-            return image_tensor(
-                rgb,
-                self.image_size,
-                return_uint8=self.return_uint8,
-                resize_mode=self.image_resize_mode,
-                pad_value=self.image_pad_value,
-            )
-        if key == "observation.state":
-            return torch.from_numpy(self.selection.frame(row))
-        # Preserve integer/bool labels; policy preprocessing owns normalization.
-        return torch.as_tensor(row[key], dtype=getattr(torch, self.info["features"][key]["dtype"]))
+        return self._decoded_image(rgb)
+
+    def _decoded_image(self, rgb):
+        return image_tensor(
+            rgb, self.image_size, return_uint8=self.return_uint8,
+            resize_mode=self.image_resize_mode, pad_value=self.image_pad_value, owned=True,
+        )
+
+    def _image_window(self, key, indices):
+        camera = key.removeprefix("observation.images.")
+        unique = list(dict.fromkeys(indices))
+        refs = [self.rows[i][key] for i in unique]
+        if self._storage and all(ref[1] is None and ref[0] == refs[0][0] for ref in refs):
+            path, targets = refs[0][0], [ref[2] for ref in refs]
+        elif not self._storage and all(
+            isinstance(ref, dict) and "frame_index" in ref for ref in refs
+        ):
+            episode = self.root / "episodes" / f"episode_{self.locations[unique[0]][0]:06d}"
+            path = episode_video_path(episode, camera, refs)
+            targets = [ref["frame_index"] for ref in refs]
+        else:
+            values = {
+                i: self._image_value(i, camera, ref) for i, ref in zip(unique, refs, strict=True)
+            }
+            return torch.stack([values[i] for i in indices])
+        images = self.video_cache.map_tensors(path, targets, self._decoded_image)
+        values = dict(zip(unique, images, strict=True))
+        return torch.stack([values[i] for i in indices])
 
     def observation(self, index):
         """Return the current observation without temporal expansion."""
@@ -796,7 +856,8 @@ class AlohaMiniDataset(Dataset):
         def field(key):
             if key not in indices:
                 return self._value(index, key)
-            # Decode only the requested image rows, once each even when padded.
+            if key.startswith("observation.images."):
+                return self._image_window(key, indices[key])
             values = {i: self._value(i, key) for i in dict.fromkeys(indices[key])}
             return torch.stack([values[i] for i in indices[key]])
 
@@ -813,8 +874,11 @@ class AlohaMiniDataset(Dataset):
             sample[key] = field(key)
         if len(videos) > 1 and self.camera_workers > 1:
             self.video_cache.prepare_process()
-            with ThreadPoolExecutor(max_workers=min(self.camera_workers, len(videos))) as pool:
-                sample.update(zip(videos, pool.map(field, videos), strict=True))
+            pool = _camera_pool(min(self.camera_workers, len(videos)))
+            reads = {key: pool.submit(field, key) for key in videos}
+            # Finish all reads for this sample before propagating an individual failure.
+            wait(reads.values())
+            sample.update((key, read.result()) for key, read in reads.items())
         else:
             sample.update((key, field(key)) for key in videos)
         return sample

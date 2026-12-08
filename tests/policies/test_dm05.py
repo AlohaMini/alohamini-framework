@@ -101,6 +101,7 @@ def test_dm05_native_forward_padding_and_checkpoint(
     recording, tmp_path, monkeypatch, device, storage, precision
 ):
     from alohamini.learning.precision import apply_trainable_dtype
+    from alohamini.learning.sharding import sharding_units
     from alohamini.policies import registry
 
     if device == "cuda" and not torch.cuda.is_available():
@@ -119,6 +120,9 @@ def test_dm05_native_forward_padding_and_checkpoint(
     options.update(input_features=samples.input_features, output_features=samples.output_features)
     stats = recipe.statistics(samples, options)
     model = apply_trainable_dtype(recipe.build(options), storage).to(device)
+    expert = model.model.model.action_expert
+    units = set(sharding_units(model, recipe.fsdp_classes))
+    assert expert not in units and all(layer.mlp in units for layer in expert.layers)
     processor = recipe.processor(model, stats, device)
 
     def amp():

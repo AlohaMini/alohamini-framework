@@ -278,7 +278,7 @@ class AMACTPolicy(nn.Module):
                     valid_mask.sum() * len(active_group_dims)
                 ).clamp_min(1)
                 weight = self.config.action_loss_weights.get(name, 1.0)
-                loss_dict[f"l1_loss_{name}"] = group_loss.item()
+                loss_dict[f"l1_loss_{name}"] = group_loss.detach()
                 if weight > 0:
                     weighted_losses.append(group_loss * weight)
                     total_weight += weight
@@ -299,7 +299,7 @@ class AMACTPolicy(nn.Module):
                 valid_mask.sum() * len(active_dims)
             ).clamp_min(1)
 
-        loss_dict["l1_loss"] = l1_loss.item()
+        loss_dict["l1_loss"] = l1_loss.detach()
         discrete_losses = []
         for head_index, (dim, logits) in enumerate(
             zip(self.config.discrete_action_dims, discrete_logits, strict=True)
@@ -331,7 +331,7 @@ class AMACTPolicy(nn.Module):
                 per_step_loss * valid_mask.squeeze(-1)
             ).sum() / valid_mask.sum().clamp_min(1)
             discrete_losses.append(classification_loss)
-            loss_dict[f"classification_loss_dim_{dim}"] = classification_loss.item()
+            loss_dict[f"classification_loss_dim_{dim}"] = classification_loss.detach()
             loss_dict.update(
                 classification_metrics(logits.detach(), labels, valid_mask.squeeze(-1), dim)
             )
@@ -340,7 +340,7 @@ class AMACTPolicy(nn.Module):
             if discrete_losses
             else torch.zeros((), device=l1_loss.device)
         )
-        loss_dict["classification_loss"] = discrete_loss.item()
+        loss_dict["classification_loss"] = discrete_loss.detach()
         reconstruction_loss = l1_loss + self.config.discrete_action_loss_weight * discrete_loss
         reconstruction_loss = reconstruction_loss * batch.get("_reconstruction_weight", 1.0)
         if self.config.use_vae and log_sigma_x2_hat is not None:
@@ -357,7 +357,7 @@ class AMACTPolicy(nn.Module):
                     .sum(-1)
                     .mean()
                 )
-            loss_dict["kld_loss"] = mean_kld.item()
+            loss_dict["kld_loss"] = mean_kld.detach()
             beta = self.config.kl_weight
             if self.config.latent_kl_warmup_steps:
                 beta = beta * (
@@ -682,10 +682,13 @@ class ACT(nn.Module):
             if hasattr(self, "visual_pooling") and (self.training or latent_sample is None)
             else None
         )
-        prior_mu = torch.zeros((batch_size, self.config.latent_dim), device=batch_device)
-        prior_logvar = torch.zeros_like(prior_mu)
         if self.config.prior_type == "conditional_gaussian" and visual_tokens is not None:
             prior_mu, prior_logvar = self.latent_prior(visual_tokens)
+        else:
+            prior_mu = reference_tensor.new_zeros(
+                (batch_size, self.config.latent_dim), dtype=self.encoder_latent_input_proj.weight.dtype
+            )
+            prior_logvar = torch.zeros_like(prior_mu)
 
         # Prepare the latent for input to the transformer encoder.
         if self.config.use_vae and ACTION in batch and self.training:

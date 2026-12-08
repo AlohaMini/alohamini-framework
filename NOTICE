@@ -591,6 +591,18 @@ ROS package schemas in nav2_rviz_plugins/schema derive from REP-149,
 which places its specification in the public domain; SOURCE.json records
 the exact source revision.
 
+src/alohamini/policies/intact includes MIT-licensed INTACT-JEPA modules from
+https://github.com/zju3dv/INTACT-JEPA. The bundled notices cover INTACT and
+the underlying LeWM modules.
+
+src/alohamini/policies/sadl adapts the MIT-licensed reference-excitation loss
+from https://github.com/zju3dv/SADL. The implementation uses the platform's
+JEPA features, SIGReg endpoint and distributed batch.
+
+src/alohamini/policies/dpc_wam includes DPC code under CC BY-NC 4.0 from
+https://github.com/kdwonn/DPC. See LICENSE.dpc and NOTICE.md in that
+directory for the component-specific terms and third-party attributions.
+
 simulation/video2sim adapts alohamini_sim/video2sim from the Apache-2.0
 lerobot_alohamini repository (https://github.com/liyiteng/lerobot_alohamini)
 at d78dd5c0ee563566266d118538f77ba5bbe5c7c9. Changes add LingBot-Map 2.0

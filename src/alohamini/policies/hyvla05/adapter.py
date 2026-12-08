@@ -74,8 +74,8 @@ class HyVLA05Algorithm(ChunkAlgorithm):
     loss_terms = ("flow_loss",)
     config_class = HyVLA05Config
     apply_preset = staticmethod(apply_preset)
-    # Decoder blocks are called functionally; only the ViT blocks have forward boundaries.
-    fsdp_classes = ("_ViTBlock", "SpaceTimeBlock", "HunYuanVLMoTRMSNorm")
+    # Dual-tower decoding invokes the per-modality MLP and norm inside each layer.
+    fsdp_classes = ("_ViTBlock", "SpaceTimeBlock", "HunYuanVLMoTRMSNorm", "HunYuanVLMoTMLP")
 
     def options(self, settings, device):
         options = deepcopy(settings.get("model", {}))

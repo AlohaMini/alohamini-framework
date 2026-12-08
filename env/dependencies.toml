@@ -13,6 +13,10 @@ pins = [
   "packaging==25.0", "protobuf==7.36.2",
 ]
 
+[ascend]
+python = "3.11"
+pins = ["torch==2.9.0+cpu", "torchvision==0.24.0"]
+
 [groups]
 models = ["transformers", "tokenizers", "huggingface-hub", "accelerate", "diffusers", "sentencepiece", "safetensors", "einops", "timm", "ftfy", "num2words", "protobuf"]
 compute = ["torch", "torchvision", "torchcodec", "triton", "nvidia-*", "cuda-*", "av"]

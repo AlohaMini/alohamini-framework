@@ -76,20 +76,23 @@ def act_statistics(samples):
 
 
 def image_tensor(
-    rgb, size=DEFAULT_IMAGE_SIZE, *, return_uint8=False, resize_mode="stretch", pad_value=0.0
+    rgb, size=DEFAULT_IMAGE_SIZE, *, return_uint8=False, resize_mode="stretch", pad_value=0.0,
+    owned=False,
 ):
-    """Convert decoded HWC uint8 RGB to CHW float32 in [0, 1]."""
-    # Keep snapshot ownership while avoiding Tensor -> NumPy -> Tensor for video.
-    tensor = (
-        rgb.detach().clone()
-        if isinstance(rgb, torch.Tensor)
-        else torch.from_numpy(np.array(rgb, copy=True))
-    )
+    """Convert decoded HWC RGB to CHW. Set owned when the decoder transfers its pixels."""
+    if isinstance(rgb, torch.Tensor):
+        tensor = rgb.detach()
+    else:
+        rgb = np.asarray(rgb)
+        if not rgb.flags.writeable or any(stride < 0 for stride in rgb.strides):
+            rgb = rgb.copy()
+            owned = True
+        tensor = torch.from_numpy(rgb)
     tensor = tensor.permute(2, 0, 1)
     if resize_mode not in ("stretch", "pad") or not 0 <= pad_value <= 1:
         raise ValueError("image_resize_mode must be stretch/pad; image_pad_value must be in [0,1]")
     if return_uint8 and tuple(tensor.shape[1:]) == tuple(size):
-        return tensor
+        return tensor if owned else tensor.clone()
     # Resizing stays on the existing float path: uint8 interpolation/requantizing
     # would change model inputs and the empirical image statistics.
     tensor = tensor.float() / 255
@@ -234,6 +237,7 @@ class Processor:
 
     def __call__(self, batch):
         result = {}
+        non_blocking = self.device.type == "cuda"
         for key, value in batch.items():
             if not isinstance(value, torch.Tensor):
                 if key in self.modes or key.startswith("observation.images."):
@@ -244,10 +248,11 @@ class Processor:
                 if value.device.type == "cpu" and self.device.type == "cuda":
                     # Transfer one byte per pixel. A device divisor avoids CUDA's
                     # CPU-scalar reciprocal shortcut and retains CPU /255 rounding.
-                    value = value.to(self.device).float() / self._image_divisor
+                    value = value.to(self.device, non_blocking=True).float() / self._image_divisor
                 else:
                     value = value.float() / 255
-            value = value.to(self.device)
+            if value.device != self.device:
+                value = value.to(self.device, non_blocking=non_blocking)
             if key in self.normalization_windows and (
                 value.ndim != 3 or value.shape[1] != len(self.normalization_windows[key])
                 or value.shape[2] != next(iter(self.stats[key].values())).shape[1]

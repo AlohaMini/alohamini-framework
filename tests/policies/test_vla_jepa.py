@@ -6,13 +6,13 @@ from copy import deepcopy
 
 import pytest
 import torch
-from tests.policies.test_gr00t_lewm import groot_assets as groot_assets
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.loading import collate_samples
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.policies.vla_jepa.adapter import VLAJEPAAlgorithm
+from tests.policies.test_gr00t_lewm import groot_assets as groot_assets
+from tests.training.test_native_learning import recording as recording
 
 
 def tiny_options(qwen):
@@ -85,6 +85,7 @@ def test_native_world_action_backward_and_checkpoint(
     recording, groot_assets, tmp_path, monkeypatch, device, dtype, amp, storage
 ):
     from alohamini.learning.precision import apply_trainable_dtype
+    from alohamini.learning.sharding import sharding_units
     from alohamini.policies import registry
 
     if device == "cuda" and not torch.cuda.is_available():
@@ -93,6 +94,18 @@ def test_native_world_action_backward_and_checkpoint(
     options["dtype"] = dtype
     stats = recipe.statistics(data)
     model = apply_trainable_dtype(recipe.build(options), storage).to(device)
+    units = sharding_units(model, recipe.fsdp_classes)
+    fp32 = {
+        p for unit in units if getattr(unit, "_fsdp_keep_fp32", False) for p in unit.parameters()
+    }
+    assert fp32 == set(model.model.action_model.parameters()) | set(
+        model.model.video_predictor.parameters()
+    )
+    assert all(layer in units for layer in model.model.action_model.model.transformer_blocks)
+    assert all(layer in units for layer in model.model.video_predictor.predictor_blocks)
+    assert model.model.action_model.future_tokens in units
+    assert model.model.action_model.position_embedding in units
+    assert all(layer in units for layer in model.model.video_encoder.encoder.layer)
     processor = recipe.processor(model, stats, device)
     raw = collate_samples([data[0], data[1]])
     batch = processor(raw)

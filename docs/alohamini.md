@@ -294,7 +294,9 @@ Supported groups are `arm_left`, `arm_right` (including the gripper), `lift_axis
 Fixing the base commands zero velocity; it does not hold a world-frame position.
 To keep a wrist camera fixed in space, also select any parent axes that move it, such as the lift, as required by the task. Fixing an arm does not automatically lock the lift.
 
-When continuing with the same collection command and `--resume`, `--fixed-dimensions` can be omitted; saved targets are restored automatically.
+To start a new dataset with the same fixed targets, use `--dataset pickup_02 --fixed-dataset pickup_01`. The reference can be a workspace dataset name or an absolute path. Recording starts after feedback confirms that all saved targets have been reached within tolerance.
+
+When appending with `--resume`, the destination dataset supplies its own fixed targets.
 
 Recordings use the LeRobot v3 dataset format.
 

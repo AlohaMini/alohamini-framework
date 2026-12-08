@@ -45,3 +45,42 @@ class ObservationHistory:
                 device=batch[key].device,
             )[None].expand(batch[key].shape[0], -1)
         return result
+
+
+class AppliedActionHistory:
+    """Raw action rows from the Host's ordered command-result journal."""
+
+    def __init__(self, length, names):
+        self.names = tuple(names)
+        self.rows = deque(maxlen=length)
+        self.cursor = None
+        self.session = None
+
+    def read(self, safety):
+        if safety.get("command_result_schema") != 1:
+            raise ValueError("This policy requires a Host with applied command results")
+        results = safety["command_results"]
+        session = safety.get("host_session_id")
+        if self.cursor is not None and session != self.session:
+            raise ValueError("Host session changed; reset the policy")
+        self.session = session
+        if self.cursor is None:
+            # Opening or resetting a policy starts a new episode.
+            self.cursor = max((r["result_id"] for r in results), default=0)
+        for result in results:
+            rid = result["result_id"]
+            if rid <= self.cursor:
+                continue
+            if rid != self.cursor + 1:
+                raise ValueError("Host lost applied-action history; reset the policy")
+            if result["status"] == "applied":
+                targets = result["targets"]
+                if not all(n in targets and math.isfinite(targets[n]) for n in self.names):
+                    raise ValueError("Host receipt lacks the checkpoint's recorded action fields")
+                self.rows.append([targets[n] for n in self.names])
+            elif result["status"] not in {"rejected", "superseded"}:
+                raise ValueError("Unknown Host execution outcome; reset the policy")
+            self.cursor = rid
+        missing = self.rows.maxlen - len(self.rows)
+        rows = [[0.0] * len(self.names)] * missing + list(self.rows)
+        return torch.tensor(rows, dtype=torch.float32)[None]

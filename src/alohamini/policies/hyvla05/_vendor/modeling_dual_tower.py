@@ -371,6 +371,8 @@ class HyDualTower(PreTrainedModel):
         use_cache: Optional[bool] = None,
         fill_kv_cache: Optional[bool] = None,
         modality_masks: List[torch.FloatTensor] = None,
+        output_attentions: bool = True,
+        output_prefix_hidden_states: bool = True,
     ):
         models = [self.vlm.language_model.model, self.expert.model]
         att_vis_output = []
@@ -500,7 +502,9 @@ class HyDualTower(PreTrainedModel):
             )
 
             att_output = att_output.to(dtype=torch.bfloat16)  # (b, seq_vlm, ...)
-            att_vis_output.append(probs)  # probs (b, 8, seq, seq)
+            if output_attentions:
+                att_vis_output.append(probs)
+            del probs
 
             outputs_embeds = []
             start = 0
@@ -538,7 +542,8 @@ class HyDualTower(PreTrainedModel):
                 else:
                     outputs_embeds.append(None)
 
-            prefix_emb_layer_outputs.append(outputs_embeds[0])
+            if output_prefix_hidden_states:
+                prefix_emb_layer_outputs.append(outputs_embeds[0])
             inputs_embeds = outputs_embeds
 
         outputs_embeds = []

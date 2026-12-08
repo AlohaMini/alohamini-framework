@@ -100,20 +100,35 @@ def test_ema_partial_override_keeps_recipe_and_explicit_curve_replaces_it():
     assert not EMAConfig.from_dict(ema_settings(preset, None)).enable
 
 
-def test_fp32_shadow_preserves_small_updates_from_bfloat16():
-    model = torch.nn.Linear(1, 1, bias=False).bfloat16()
+def test_fp32_shadow_preserves_small_updates_from_bfloat16(monkeypatch):
+    model = torch.nn.ModuleDict({
+        "low": torch.nn.Linear(1, 1, dtype=torch.bfloat16),
+        "full": torch.nn.Linear(1, 1),
+    })
     with torch.no_grad():
-        model.weight.fill_(1)
+        for parameter in model.parameters():
+            parameter.fill_(1)
     ema = EMAManager(model, EMAConfig(enable=True, decay=0.999))
+    foreach_lerp = torch._foreach_lerp_
+    batched_sources = []
+
+    def track_lerp(shadows, sources, weight):
+        batched_sources.extend(source.data_ptr() for source in sources)
+        return foreach_lerp(shadows, sources, weight)
+
+    monkeypatch.setattr(torch, "_foreach_lerp_", track_lerp)
     with torch.no_grad():
-        model.weight.fill_(2)
+        for parameter in model.parameters():
+            parameter.fill_(2)
     ema.update(model)
-    shadow = ema.parameters["weight"]
-    assert shadow.dtype == torch.float32
-    assert shadow.item() == pytest.approx(1.001)
+    # The batched operation may only hold references to existing FP32 parameters.
+    assert batched_sources == [parameter.data_ptr() for parameter in model["full"].parameters()]
+    for shadow in ema.parameters.values():
+        assert shadow.dtype == torch.float32
+        assert shadow.item() == pytest.approx(1.001)
     with ema.average_parameters(model):
-        assert model.weight.dtype == torch.bfloat16
-    assert model.weight.item() == 2
+        assert model["low"].weight.dtype == torch.bfloat16
+    assert all(parameter.item() == 2 for parameter in model.parameters())
 
 
 def test_batchnorm_buffers_are_copied_and_swap_restores_on_failure():
@@ -251,3 +266,48 @@ def test_failed_ema_export_restores_online_model_and_does_not_publish(tmp_path, 
     assert not (tmp_path / "checkpoint").exists()
     assert not (tmp_path / "checkpoint-ema").exists()
     assert not (tmp_path / "checkpoints/last").exists()
+
+
+def test_sharded_ema_export_releases_online_cpu_weights_before_ema_gather(tmp_path, monkeypatch):
+    import weakref
+    from types import SimpleNamespace
+
+    import alohamini.learning.training_state as checkpointing
+
+    model = torch.nn.Linear(2, 1)
+    ema = EMAManager(model, EMAConfig(enable=True, decay=0.5))
+    ema.update(model)
+    with torch.no_grad():
+        model.weight.add_(2)
+    expected = {
+        "pretrained_model": model.weight.detach().clone(),
+        "ema_pretrained_model": ema.parameters["weight"].clone(),
+    }
+    gathered = []
+
+    def get_state_dict(live):
+        if gathered:
+            assert gathered[0]() is None
+        full_weight = live.weight.detach().clone()
+        gathered.append(weakref.ref(full_weight))
+        return {"weight": full_weight}
+
+    def save(path, *args, model_state, **kwargs):
+        path.mkdir()
+        torch.testing.assert_close(model_state["weight"], expected[path.name], rtol=0, atol=0)
+        (path / "policy.json").write_text("{}")
+
+    monkeypatch.setattr(checkpointing, "save_checkpoint", save)
+    execution = SimpleNamespace(
+        main=True, sharded=True, world_size=1,
+        accelerator=SimpleNamespace(get_state_dict=get_state_dict),
+        main_process_call=lambda f, **kwargs: f(),
+        distributed_checkpoint=lambda *args, **kwargs: None,
+    )
+    checkpoint = checkpointing.save_training_checkpoint(
+        tmp_path, 1, {"steps": 2, "ema": {"enable": True}}, model, None, {}, None, {},
+        execution=execution, ema=ema,
+    )
+    assert len(gathered) == 2
+    assert (tmp_path / "checkpoint-ema").resolve() == checkpoint / "ema_pretrained_model"
+    torch.testing.assert_close(model.weight, expected["pretrained_model"], rtol=0, atol=0)

@@ -42,7 +42,12 @@ class XiaomiPolicy(ChunkPolicy):
 
     @torch.no_grad()
     def predict_action_chunk(self, batch):
-        payload = dict(batch["inference_inputs"])
+        source = (
+            batch["inference_inputs"]
+            if "inference_inputs" in batch
+            else batch["_inference_inputs"]()
+        )
+        payload = dict(source)
         mask = torch.zeros_like(batch["action_mask"])
         # A target tail mask is training information and must not affect inference.
         from .semantic import XiaomiFields

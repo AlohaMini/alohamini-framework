@@ -76,6 +76,8 @@ def test_fast_ce_codec_checkpoint_and_malformed_prediction(
         pytest.skip("CUDA unavailable")
     recipe = PI0FastAlgorithm()
     options = tiny_options(tmp_path / "assets", monkeypatch)
+    if device == "cuda":
+        options["dtype"] = "bfloat16"
     data = AlohaMiniDataset(
         recording,
         episodes=[0],
@@ -86,6 +88,11 @@ def test_fast_ce_codec_checkpoint_and_malformed_prediction(
     options.update(input_features=data.input_features, output_features=data.output_features)
     stats = recipe.statistics(data, options)
     model = recipe.build(options).to(device)
+    if device == "cuda":
+        from alohamini.learning.sharding import sharding_units
+
+        units = sharding_units(model, recipe.fsdp_classes)
+        assert model.network.paligemma.language_model.norm in units
     processor = recipe.processor(model, stats, device)
     batch = processor(next(iter(torch.utils.data.DataLoader(data, batch_size=2))))
     assert batch["observation"].state.shape[-1] == batch["action"].shape[-1] == 18
@@ -169,3 +176,23 @@ def test_cached_generation_matches_full_teacher_forcing(tmp_path, monkeypatch):
             extended.long().cumsum(-1) - 1,
         )
     torch.testing.assert_close(step[:, -1], full[:, -1], rtol=1e-4, atol=1e-5)
+
+    from alohamini.policies.pi0_fast import modeling_pi0_fast
+
+    # A peer needs two more decoding steps after both local rows produce EOS.
+    pending = iter([True, True, False])
+    monkeypatch.setattr(type(model), "has_sharded_peers", property(lambda self: True))
+    monkeypatch.setattr(
+        modeling_pi0_fast, "any_rank_active", lambda mask, *, sharded: next(pending)
+    )
+    calls = []
+
+    def eos(module, args, logits):
+        calls.append(True)
+        logits.zero_()
+        logits[:, 2] = 1
+        return logits
+
+    model.network.paligemma.lm_head.register_forward_hook(eos)
+    assert model.generate_tokens(batch, eos_id=2) == [[2], [2]]
+    assert len(calls) == 3

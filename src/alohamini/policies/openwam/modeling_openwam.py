@@ -1,10 +1,13 @@
 """OpenWAM-alpha tensor path, using the platform's optimizer and distributed runtime."""
 
+import hashlib
 from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
+from torch.distributed.fsdp import FSDPModule
 
+from alohamini.learning.frozen_features import FrozenFeatureCache
 from alohamini.policies.chunk import ChunkPolicy
 
 from ._vendor.model.architectures.dual_system.joint_self_attn import DualSystemSelfAttnArchitecture
@@ -73,7 +76,109 @@ class OpenWAMPolicy(ChunkPolicy):
         for module in (self.network.video_backbone.vae, self.network.video_backbone.text_encoder):
             module.requires_grad_(False).eval()
         self.network.init_training_schedulers()
+        self._text_cache = FrozenFeatureCache(max_bytes=512 * 1024 * 1024)
+        self.network.video_backbone.text_encoder.register_load_state_dict_post_hook(
+            self._invalidate_text_cache
+        )
         self.reset()
+
+    def _invalidate_text_cache(self, *_args):
+        self._text_cache = FrozenFeatureCache(max_bytes=self._text_cache.max_bytes)
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse=recurse)
+        self._invalidate_text_cache()
+        return result
+
+    def _text_cache_precision(self, ref):
+        encoder = self.network.video_backbone.text_encoder
+        autocast_dtype = (
+            torch.get_autocast_dtype(ref.device.type)
+            if torch.is_autocast_enabled(ref.device.type)
+            else None
+        )
+        return ref.device, next(encoder.parameters()).dtype, autocast_dtype
+
+    @staticmethod
+    def _text_key(ids_row, mask_row, precision):
+        digest = hashlib.sha256()
+        digest.update(repr(precision).encode())
+        digest.update(b":")
+        digest.update(ids_row.contiguous().numpy().tobytes())
+        digest.update(b":")
+        digest.update(mask_row.contiguous().numpy().tobytes())
+        return digest.hexdigest()
+
+    @torch.no_grad()
+    def _run_text_encoder(self, ids_cpu, mask_cpu, device):
+        vb = self.network.video_backbone
+        ids = ids_cpu.to(device, non_blocking=True)
+        mask = mask_cpu.to(device, non_blocking=True)
+        return vb.text_encoder(ids, mask).masked_fill(~mask.bool()[..., None], 0)
+
+    @torch.no_grad()
+    def _encode_text(self, tasks, ref):
+        vb = self.network.video_backbone
+        ids_cpu, mask_cpu = vb._tokenizer(tasks, return_mask=True, add_special_tokens=True)
+        seq_lens = mask_cpu.sum(-1).to(ref.device, non_blocking=True)
+        if isinstance(self, FSDPModule):
+            # Every rank must run the sharded encoder collectives in the same order.
+            context = self._run_text_encoder(ids_cpu, mask_cpu, ref.device)
+            return context, seq_lens
+        precision = self._text_cache_precision(ref)
+        keys = [
+            self._text_key(ids_row, mask_row, precision)
+            for ids_row, mask_row in zip(ids_cpu, mask_cpu, strict=True)
+        ]
+        row_by_key = {}
+        for index, key in enumerate(keys):
+            row_by_key.setdefault(key, index)
+
+        def produce(missing):
+            indices = [row_by_key[key] for key in missing]
+            encoded = self._run_text_encoder(ids_cpu[indices], mask_cpu[indices], ref.device)
+            return list(encoded.unbind(0))
+
+        features = self._text_cache.get_many(keys, produce)
+        context = torch.stack(features, dim=0).to(ref.device, non_blocking=True)
+        return context, seq_lens
+
+    @torch.no_grad()
+    def prepare_runtime_cache(self, tasks, *, batch_size=8):
+        """Synchronously precompute frozen UMT5 features for known train/eval tasks."""
+        if isinstance(self, FSDPModule):
+            return 0
+        self._invalidate_text_cache()
+        unique_tasks = sorted({t for t in tasks if isinstance(t, str) and t.strip()})
+        if not unique_tasks:
+            return 0
+        ref = self._runtime()
+        vb = self.network.video_backbone
+        precision = self._text_cache_precision(ref)
+        ids_cpu, mask_cpu = vb._tokenizer(unique_tasks, return_mask=True, add_special_tokens=True)
+        # The final layer norm keeps the encoder output in its weight dtype under autocast.
+        elem_size = vb.text_encoder.norm.weight.element_size()
+        entry_bytes = ids_cpu.shape[1] * vb.text_encoder.dim * elem_size
+        keys = [
+            self._text_key(ids_row, mask_row, precision)
+            for ids_row, mask_row in zip(ids_cpu, mask_cpu, strict=True)
+        ]
+        unique_indices = list(dict.fromkeys(keys))
+        if len(unique_indices) * entry_bytes > self._text_cache.max_bytes:
+            return 0
+        row_by_key = {}
+        for index, key in enumerate(keys):
+            row_by_key.setdefault(key, index)
+        for start in range(0, len(unique_indices), batch_size):
+            chunk_keys = unique_indices[start : start + batch_size]
+
+            def produce(missing):
+                indices = [row_by_key[key] for key in missing]
+                encoded = self._run_text_encoder(ids_cpu[indices], mask_cpu[indices], ref.device)
+                return list(encoded.unbind(0))
+
+            self._text_cache.get_many(chunk_keys, produce)
+        return len(unique_indices)
 
     def train(self, mode=True):
         super().train(mode)
@@ -126,13 +231,11 @@ class OpenWAMPolicy(ChunkPolicy):
         vb = self.network.video_backbone
         pixels = self._canvas(batch).to(dtype=ref.dtype)
         latents = vb.vae.batch_encode(pixels, device=ref.device)
-        ids, mask = vb._tokenizer(batch["task"], return_mask=True, add_special_tokens=True)
-        ids, mask = ids.to(ref.device), mask.to(ref.device)
-        context = vb.text_encoder(ids, mask).masked_fill(~mask.bool()[..., None], 0)
+        context, seq_lens = self._encode_text(batch["task"], ref)
         return dict(
             input_latents=latents,
             context=context,
-            seq_lens=mask.sum(-1),
+            seq_lens=seq_lens,
             first_frame_latents=latents[:, :, :1],
             fuse_vae_embedding_in_latents=True,
         )

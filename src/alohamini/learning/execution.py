@@ -1,5 +1,7 @@
 """Accelerate execution; checkpoints are taken only between complete updates."""
 
+import importlib
+import math
 import os
 from contextlib import nullcontext
 from datetime import timedelta
@@ -8,6 +10,7 @@ from itertools import islice
 import torch
 import torch.distributed as dist
 from accelerate import Accelerator
+from accelerate.state import AcceleratorState, GradientState, PartialState
 from accelerate.utils import (
     DistributedDataParallelKwargs,
     DistributedType,
@@ -17,9 +20,10 @@ from accelerate.utils import (
     gather_object,
     patch_environment,
 )
+from packaging.version import Version
 
 from alohamini.learning.data_index import batches_per_epoch
-from alohamini.learning.metrics import MetricAccumulator
+from alohamini.learning.metrics import MetricAccumulator, accumulation_dtype
 from alohamini.learning.training_state import EpisodeAwareSampler
 
 
@@ -27,20 +31,40 @@ def validate_local_workers(processes, device):
     """Validate local launch capacity before creating run files or a process group."""
     if type(processes) is not int or processes < 1:
         raise ValueError("num_processes must be a positive integer")
+    if str(device).split(":")[0] == "npu" and not hasattr(torch, "npu"):
+        try:
+            importlib.import_module("torch_npu")
+        except ImportError as exc:
+            raise RuntimeError(
+                "Ascend training requires a matching torch_npu and CANN installation"
+            ) from exc
     device = torch.device(device)
-    if device.type == "cuda":
-        available = torch.cuda.device_count()
-        if not torch.cuda.is_available() or processes > available:
+    if device.type in ("cuda", "npu"):
+        runtime = torch.get_device_module(device)
+        unit = "NPU" if device.type == "npu" else "GPU"
+        available = runtime.device_count()
+        if not runtime.is_available() or processes > available:
             raise ValueError(
-                f"Requested {processes} CUDA worker(s), but only {available} GPU(s) are visible; "
-                "Distributed training requires one visible GPU per local worker"
+                f"Requested {processes} {device.type.upper()} worker(s), "
+                f"but only {available} {unit}(s) are visible; "
+                f"distributed training requires one visible {unit} per local worker"
             )
         if processes == 1 and device.index is not None and device.index >= available:
-            raise ValueError(f"Requested {device}, but only {available} GPU(s) are visible")
+            raise ValueError(f"Requested {device}, but only {available} {unit}(s) are visible")
 
 
 class Execution:
-    def __init__(self, device, precision="none", backend="ddp", *, fsdp_gather_dtype=None):
+    def __init__(
+        self,
+        device,
+        precision="none",
+        backend="ddp",
+        *,
+        fsdp_gather_dtype=None,
+        fsdp_reduce_dtype="float32",
+        fsdp_reshard_after_forward=True,
+        fsdp_grad_sync="microbatch",
+    ):
         if backend not in ("ddp", "fsdp2"):
             raise ValueError("distributed_backend must be ddp or fsdp2")
         self.sharded = backend == "fsdp2"
@@ -52,6 +76,20 @@ class Execution:
             raise ValueError("fsdp_gather_dtype must be preserve or compute")
         if fsdp_gather_dtype == "compute" and not self.sharded:
             raise ValueError("fsdp_gather_dtype=compute requires distributed_backend=fsdp2")
+        if fsdp_reduce_dtype not in ("float32", "compute"):
+            raise ValueError("fsdp_reduce_dtype must be float32 or compute")
+        if fsdp_reduce_dtype == "compute" and not self.sharded:
+            raise ValueError("fsdp_reduce_dtype=compute requires distributed_backend=fsdp2")
+        if type(fsdp_reshard_after_forward) is not bool:
+            raise ValueError("fsdp_reshard_after_forward must be a boolean")
+        if not fsdp_reshard_after_forward and not self.sharded:
+            raise ValueError("fsdp_reshard_after_forward=false requires distributed_backend=fsdp2")
+        if fsdp_grad_sync not in ("microbatch", "step"):
+            raise ValueError("fsdp_grad_sync must be microbatch or step")
+        if fsdp_grad_sync == "step" and not self.sharded:
+            raise ValueError("fsdp_grad_sync=step requires distributed_backend=fsdp2")
+        self.fsdp_reshard_after_forward = fsdp_reshard_after_forward
+        self.fsdp_grad_sync = fsdp_grad_sync
         for flag in (
             "ACCELERATE_USE_DEEPSPEED",
             "ACCELERATE_USE_MEGATRON_LM",
@@ -63,7 +101,7 @@ class Execution:
                 )
         if os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true" and not self.sharded:
             raise ValueError("Use distributed_backend=fsdp2 to enable FSDP training")
-        if self.sharded and (torch.device(device).type != "cuda" or "LOCAL_RANK" not in os.environ):
+        if self.sharded and (str(device).split(":")[0] != "cuda" or "LOCAL_RANK" not in os.environ):
             raise ValueError("FSDP2 requires CUDA and a torchrun launch; use --background")
         self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.rank = int(os.environ.get("RANK", "0"))
@@ -73,14 +111,13 @@ class Execution:
             raise ValueError("Invalid distributed rank configuration")
         validate_local_workers(self.local_world_size, device)
         self.device = torch.device(device)
-        if self.device.type == "cuda":
-            if not torch.cuda.is_available():
-                raise RuntimeError("CUDA unavailable in this environment")
+        if self.device.type in ("cuda", "npu"):
+            runtime = torch.get_device_module(self.device)
             if self.world_size > 1:
-                self.device = torch.device("cuda", local_rank)
+                self.device = torch.device(self.device.type, local_rank)
             elif self.device.index is None:
-                self.device = torch.device("cuda", torch.cuda.current_device())
-            torch.cuda.set_device(self.device)
+                self.device = torch.device(self.device.type, runtime.current_device())
+            runtime.set_device(self.device)
         if precision == "float16" and self.device.type != "cuda":
             raise ValueError("float16 training requires CUDA GradScaler")
         self.precision = precision
@@ -89,24 +126,28 @@ class Execution:
         if self.sharded:
             from torch.distributed.fsdp import MixedPrecisionPolicy
 
-            param_dtype = (
-                {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(precision)
-                if fsdp_gather_dtype == "compute"
-                else None
-            )
+            compute_dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(precision)
+            param_dtype = compute_dtype if fsdp_gather_dtype == "compute" else None
+            reduce_dtype = torch.float32 if fsdp_reduce_dtype == "float32" else compute_dtype
             self.fsdp_precision = MixedPrecisionPolicy(
-                param_dtype=param_dtype, reduce_dtype=torch.float32, cast_forward_inputs=False
+                param_dtype=param_dtype, reduce_dtype=reduce_dtype, cast_forward_inputs=False
             )
             plugin = FullyShardedDataParallelPlugin(
                 fsdp_version=2,
                 auto_wrap_policy="NO_WRAP",
-                reshard_after_forward=True,
+                reshard_after_forward=self.fsdp_reshard_after_forward,
                 cpu_offload=False,
                 cpu_ram_efficient_loading=False,
                 activation_checkpointing=False,
                 mixed_precision_policy=self.fsdp_precision,
             )
         # Respect the explicit device, including cuda:N, instead of auto-selecting GPU 0.
+        # Accelerate stores these process-wide. An embedded caller may have
+        # constructed some of them before starting this training run.
+        self._owned_states = [
+            state for state in (GradientState, AcceleratorState, PartialState)
+            if not state._shared_state
+        ]
         with patch_environment(
             ACCELERATE_TORCH_DEVICE=str(self.device),
             ACCELERATE_USE_FSDP=str(self.sharded).lower(),
@@ -126,7 +167,7 @@ class Execution:
                     DistributedDataParallelKwargs(find_unused_parameters=True),
                     InitProcessGroupKwargs(
                         backend=(
-                            ("nccl" if self.device.type == "cuda" else "gloo")
+                            {"cuda": "nccl", "npu": "hccl"}.get(self.device.type, "gloo")
                             if self.world_size > 1 or self.sharded
                             else None
                         ),
@@ -139,7 +180,12 @@ class Execution:
             not in (
                 (DistributedType.FSDP,)
                 if self.sharded
-                else (DistributedType.NO, DistributedType.MULTI_CPU, DistributedType.MULTI_GPU)
+                else (
+                    DistributedType.NO,
+                    DistributedType.MULTI_CPU,
+                    DistributedType.MULTI_GPU,
+                    DistributedType.MULTI_NPU,
+                )
             )
             or self.accelerator.device != self.device
             or self.accelerator.num_processes != self.world_size
@@ -156,12 +202,17 @@ class Execution:
         return self.accelerator.is_main_process
 
     def close(self):
-        if self._preparation_group is not None:
-            dist.destroy_process_group(self._preparation_group)
-            self._preparation_group = None
-        if self.owns_group:
-            self.accelerator.end_training()
-        self.accelerator.free_memory()
+        try:
+            if self._preparation_group is not None:
+                dist.destroy_process_group(self._preparation_group)
+                self._preparation_group = None
+            if self.owns_group:
+                self.accelerator.end_training()
+        finally:
+            self.accelerator.free_memory()
+            for state in self._owned_states:
+                state._reset_state()
+            self._owned_states.clear()
 
     def barrier(self):
         if self.accelerator.distributed_type == DistributedType.MULTI_CPU:
@@ -171,11 +222,20 @@ class Execution:
         else:
             self.accelerator.wait_for_everyone()
 
+    @torch.no_grad()
+    def synchronize_evaluation_buffers(self, model):
+        """Use the checkpoint writer's buffers for evaluation on every replica."""
+        if self.world_size < 2:
+            return
+        from alohamini.learning.buffers import synchronize_persistent_buffers
+
+        synchronize_persistent_buffers(model, self.device)
+
     def gather(self, value):
         return gather_object([value])
 
     def main_process_call(self, function, *, label, timeout_s=3600):
-        """Run startup work once; share its CPU result or failure with every rank.
+        """Run writer-only work once; share its CPU result or failure with every rank.
 
         Use a separate Gloo group: dataset scans can exceed the training group's
         five-minute timeout, and inspection reports/statistics need no GPU memory.
@@ -206,7 +266,7 @@ class Execution:
             raise RuntimeError(f"{label} failed on rank 0: {value}")
         return value
 
-    def prepare(self, model, optimizer):
+    def prepare(self, model, optimizer, *, gradient_accumulation_steps=None):
         if self.sharded:
             from torch.distributed.checkpoint.state_dict import (
                 StateDictOptions,
@@ -214,8 +274,28 @@ class Execution:
             )
             from torch.distributed.fsdp import register_fsdp_forward_method
 
-            from alohamini.learning.sharding import prepare_sharded_model
+            from alohamini.learning.sharding import gathered_parameter_dtypes, prepare_sharded_model
             from alohamini.policies.registry import algorithm
+
+            reduce_dtype = self.fsdp_precision.reduce_dtype
+            param_dtype = self.fsdp_precision.param_dtype
+            if (
+                self.fsdp_grad_sync == "step"
+                and self.world_size > 1
+                and gradient_accumulation_steps != 1
+                and reduce_dtype is not None
+                and Version(torch.__version__) < Version("2.15")
+                and any(
+                    p.requires_grad and dtype != reduce_dtype
+                    for p, dtype in gathered_parameter_dtypes(model, param_dtype)
+                )
+            ):
+                # Older FSDP2 combines accumulated and fresh gradients before casting
+                # them, which fails when a parameter is first used on the final microbatch.
+                raise ValueError(
+                    "FSDP2 step gradient sync with different parameter and reduction dtypes "
+                    "requires PyTorch 2.15 or newer; use fsdp_grad_sync=microbatch"
+                )
 
             # All ranks construct on CPU; synchronize rank-zero initialization only
             # after sharding, without materializing the full model on a single GPU.
@@ -226,6 +306,7 @@ class Execution:
                 optimizer,
                 preferred=getattr(component, "fsdp_classes", ()),
                 mp_policy=self.fsdp_precision,
+                reshard_after_forward=self.fsdp_reshard_after_forward,
             )
             model, optimizer = self.accelerator.prepare(model, optimizer)
             set_model_state_dict(
@@ -241,6 +322,10 @@ class Execution:
         # in successful updates, not batches or ranks. Neither is prepared twice.
         # Optimizer.load_state_dict already places moments correctly and keeps
         # non-capturable Adam step counters on CPU, just like a fresh optimizer.
+        if self.world_size > 1:
+            from alohamini.learning.buffers import prepare_ddp
+
+            return prepare_ddp(model, optimizer, self.accelerator, self.device)
         return self.accelerator.prepare(model, optimizer, device_placement=[True, False])
 
     def distributed_checkpoint(self, path, model, optimizer, *, load=False, ema=None):
@@ -315,45 +400,77 @@ class Execution:
         keys = tuple(local_counts[0])
         if not keys or any(tuple(counts) != keys for counts in local_counts):
             raise ValueError("Loss reduction terms must be identical across microbatches")
-        counts = torch.tensor(
-            [[counts[key] for key in keys] for counts in local_counts],
-            device=self.device,
-            dtype=torch.float64,
-        )
-        if not torch.isfinite(counts).all() or (counts < 0).any():
+        rows = [[counts[key] for key in keys] for counts in local_counts]
+        if any(not math.isfinite(value) or value < 0 for row in rows for value in row):
             raise ValueError("Loss denominators must be finite and nonnegative")
-        totals = self.accelerator.reduce(counts.sum(0), reduction="sum")
-        if not (totals > 0).any():
-            raise ValueError("At least one loss term needs a positive global denominator")
-        # An optional objective can have no valid targets in an update (e.g. a
-        # frequency loss that excludes incomplete chunks). Its contribution is zero.
-        weights = (self.world_size * counts / torch.where(totals > 0, totals, 1)).tolist()
-        metrics = torch.zeros((), device=self.device, dtype=torch.float64)
+        if self.world_size == 1:
+            totals_cpu = [sum(row[i] for row in rows) for i in range(len(keys))]
+            if not any(total > 0 for total in totals_cpu):
+                raise ValueError("At least one loss term needs a positive global denominator")
+            weights = [
+                [row[i] / totals_cpu[i] if totals_cpu[i] > 0 else 0.0 for i in range(len(keys))]
+                for row in rows
+            ]
+        else:
+            counts = torch.tensor(rows, device=self.device, dtype=accumulation_dtype(self.device))
+            totals = self.accelerator.reduce(counts.sum(0), reduction="sum")
+            # An optional objective can have no valid targets in an update (e.g. a
+            # frequency loss that excludes incomplete chunks). Its contribution is zero.
+            ratios = self.world_size * counts / torch.where(totals > 0, totals, 1)
+            totals_cpu, *weights = torch.cat((totals[None], ratios)).tolist()
+            if not any(total > 0 for total in totals_cpu):
+                raise ValueError("At least one loss term needs a positive global denominator")
+        metrics = torch.zeros((), device=self.device, dtype=accumulation_dtype(self.device))
         diagnostics = MetricAccumulator(metric_specs, device=self.device)
-        for index, raw in enumerate(batches):
-            batch = processor(raw)
-            batch.update(zip(keys, weights[index], strict=True))
-            synchronize = (
-                nullcontext()
-                if index == len(batches) - 1 or self.world_size == 1 or self.sharded
-                else self.accelerator.no_sync(model)
-            )
-            with synchronize, self.autocast():
-                loss, outputs = model(batch)
-                diagnostics.add(outputs, raw, local_counts[index])
-                finite = torch.isfinite(loss).int()
-                finite = self.accelerator.reduce(finite, reduction="sum")
-                if finite.item() != self.world_size:
-                    raise RuntimeError("Non-finite loss; no optimizer step performed")
-                metrics += loss.detach().double()
-                self.accelerator.backward(loss)
+        finite = torch.ones((), device=self.device, dtype=torch.int32)
+        defer_fsdp_sync = (
+            self.sharded
+            and self.world_size > 1
+            and self.fsdp_grad_sync == "step"
+            and len(batches) > 1
+        )
+        raw_sharded = self.accelerator.unwrap_model(model) if defer_fsdp_sync else None
+        try:
+            for index, raw in enumerate(batches):
+                batch = processor(raw)
+                batch.update(zip(keys, weights[index], strict=True))
+                is_last = index == len(batches) - 1
+                if defer_fsdp_sync:
+                    raw_sharded.set_requires_gradient_sync(is_last)
+                    raw_sharded.set_is_last_backward(is_last)
+                synchronize = (
+                    nullcontext()
+                    if is_last or self.world_size == 1 or self.sharded
+                    else self.accelerator.no_sync(model)
+                )
+                with synchronize, self.autocast():
+                    loss, outputs = model(batch)
+                    diagnostics.add(outputs, raw, local_counts[index])
+                    finite = finite & torch.isfinite(loss).int()
+                    metrics += loss.detach().to(metrics.dtype)
+                    self.accelerator.backward(loss)
+        finally:
+            if defer_fsdp_sync:
+                raw_sharded.set_requires_gradient_sync(True)
+                raw_sharded.set_is_last_backward(True)
+        # All entries are sums over the same ranks. Gradient norms have different
+        # reduction semantics and are computed separately during clipping below.
+        summary = torch.stack((metrics, finite.to(metrics.dtype)))
+        report = torch.cat((summary[None], diagnostics.totals))
+        if self.world_size > 1:
+            report = self.accelerator.reduce(report, reduction="sum")
+        (loss_sum, finite_ranks), *metric_rows = report.tolist()
+        if finite_ranks != self.world_size:
+            optimizer.zero_grad(set_to_none=True)
+            raise RuntimeError("Non-finite loss; no optimizer step performed")
         if module_probe is not None:
             snapshots = module_probe.capture(self.scaler.get_scale() if self.scaler else 1.0)
         norm = self.accelerator.clip_grad_norm_(
             model.parameters(),
             clip if clip > 0 else float("inf"),
         )
-        if self.scaler is None and not torch.isfinite(norm):
+        norm_value = norm.item()
+        if self.scaler is None and not math.isfinite(norm_value):
             raise RuntimeError("Non-finite gradients; no optimizer step performed")
         optimizer.step()
         applied = not optimizer.step_was_skipped
@@ -361,19 +478,18 @@ class Execution:
             module_probe.measure(snapshots) if module_probe is not None and applied else {}
         )
         optimizer.zero_grad(set_to_none=True)
-        metrics = self.accelerator.reduce(metrics, reduction="sum")
         raw_model = self.accelerator.unwrap_model(model)
         if applied and callable(getattr(raw_model, "update", None)):
             raw_model.update()
         if applied and ema is not None:
             ema.update(raw_model)
         return dict(
-            loss=metrics.item() / self.world_size,
-            grad_norm=norm.item() if torch.isfinite(norm) else None,
+            loss=loss_sum / self.world_size,
+            grad_norm=norm_value if math.isfinite(norm_value) else None,
             lr=optimizer.param_groups[0]["lr"],
             optimizer_step=applied,
             **measurements,
-            **diagnostics.result(self.accelerator.reduce),
+            **diagnostics.summarize(metric_rows),
         )
 
 

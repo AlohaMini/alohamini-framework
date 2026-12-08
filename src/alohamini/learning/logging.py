@@ -11,7 +11,7 @@ from datetime import datetime
 import torch
 from tqdm import tqdm
 
-from alohamini.learning.metrics import format_metrics
+from alohamini.learning.metrics import accumulation_dtype, format_metrics
 
 
 class _LeRobotFormatter(logging.Formatter):
@@ -158,7 +158,9 @@ class TrainingProgress:
         keys = [key for key in ("dataloading_s", "update_s", "gpu_mem_gb") if key in means]
         if self.execution.world_size > 1:
             values = torch.tensor(
-                [means[key] for key in keys], device=self.execution.device, dtype=torch.float64
+                [means[key] for key in keys],
+                device=self.execution.device,
+                dtype=accumulation_dtype(self.execution.device),
             )
             values = self.execution.accelerator.reduce(values, reduction="max").tolist()
             means.update(zip(keys, values, strict=True))

@@ -259,6 +259,32 @@ def test_language_counter_and_insulated_text_gradient(streaming_recording, tmp_p
     assert model.backend.model.vlm.input_proj.weight.grad.abs().sum() > 0
 
 
+def test_finished_rank_preserves_cot_cache_for_flow(streaming_recording, tmp_path, monkeypatch):
+    from alohamini.policies.g05 import core
+    from alohamini.policies.g05.tokenizer_g05 import G05_RUNTIME_PREDICT_COT
+
+    recipe, _, data, stats, model = assembled(streaming_recording, tmp_path / "assets")
+    batch = recipe.processor(model, stats, "cpu")(collate_samples([data[0]]))
+    batch[G05_RUNTIME_PREDICT_COT] = True
+    eos_id = model.backend.processor.eos_token_id
+
+    def eos(logits, *args):
+        return logits.new_full((len(logits),), eos_id, dtype=torch.long)
+
+    monkeypatch.setattr(model.backend, "_sample_next_token", eos)
+    torch.manual_seed(7)
+    expected = model.predict_action_chunk(batch)
+
+    # A peer decodes two more tokens. Locally the next head must see the same
+    # KV, rotary positions and recurrent state as it did right after EOS.
+    pending = iter([True, True, False])
+    monkeypatch.setattr(type(model), "has_sharded_peers", property(lambda self: True))
+    monkeypatch.setattr(core, "any_rank_active", lambda mask, *, sharded: next(pending))
+    torch.manual_seed(7)
+    torch.testing.assert_close(model.predict_action_chunk(batch), expected, rtol=0, atol=0)
+    assert next(pending, None) is None
+
+
 def test_native_trainer_and_resume(streaming_recording, tmp_path, monkeypatch, fresh_execution):
     import json
 
@@ -414,3 +440,69 @@ def test_actual_frozen_codec_text_count_and_flow_inference(
     monkeypatch.setattr(model.backend, "_infer_flow", forbidden)
     decoded = model.predict_action_chunk(batch)
     assert decoded.shape == (2, 4, 20) and torch.isfinite(decoded).all()
+
+
+@pytest.mark.parametrize("storage", ["float32", "preserve"])
+def test_sharded_temporal_flow_updates_prefix(streaming_recording, tmp_path, storage):
+    """The action-only loss must backpropagate through the full layer's returned KV."""
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    from alohamini.learning.precision import apply_trainable_dtype
+    from alohamini.learning.sharding import prepare_sharded_model
+
+    assets = tmp_path / "assets"
+    options = tiny_options(assets)
+    options["author_model_config"]["vision"].update(depth=2, temporal_freq=1)
+    options.update(n_obs_steps=3, dtype="bfloat16")
+    recipe, _, data, stats, model = assembled(streaming_recording, assets, **options)
+    model = apply_trainable_dtype(model, storage)
+    mixer = model.backend.model.vlm.layers[0].linear_attn
+    with torch.no_grad():
+        mixer.A_log.fill_(0.12345)
+        mixer.dt_bias.fill_(0.23456)
+        mixer.norm.weight.fill_(0.34567)
+    reference = tuple(p.detach().clone() for p in (mixer.A_log, mixer.dt_bias, mixer.norm.weight))
+    processor = recipe.processor(model, stats, "cuda")
+    optimizer = torch.optim.AdamW(model.get_optim_params(), lr=1e-4)
+    torch.distributed.init_process_group(
+        "nccl", init_method=(tmp_path / "nccl").as_uri(), rank=0, world_size=1
+    )
+    try:
+        model = prepare_sharded_model(
+            model,
+            optimizer,
+            preferred=recipe.fsdp_classes,
+            mp_policy=MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
+            ),
+        )
+        checked = []
+
+        def check_norm(module, _):
+            for value, expected in zip(
+                (mixer.A_log, mixer.dt_bias, module.weight), reference, strict=True
+            ):
+                torch.testing.assert_close(value, expected.to(value.device), rtol=0, atol=0)
+            checked.append(True)
+
+        projections = set()
+        mixer.norm.register_forward_pre_hook(check_norm)
+        mixer.in_proj_qkv.register_forward_pre_hook(
+            lambda module, _: projections.add(module.weight.dtype)
+        )
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, _ = model(processor(collate_samples([data[0], data[3]])))
+        loss.backward()
+        assert checked and projections == {torch.bfloat16}
+        vlm = model.backend.model.vlm
+        for weight in (
+            vlm.layers[1].self_attn.v_proj.weight,
+            vlm.layers[0].linear_attn.conv1d.weight,
+        ):
+            gradient = weight.grad.to_local()
+            assert torch.isfinite(gradient).all() and gradient.abs().max() > 0
+        optimizer.step()
+    finally:
+        torch.distributed.destroy_process_group()

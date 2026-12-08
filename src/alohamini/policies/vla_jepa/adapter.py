@@ -19,8 +19,11 @@ class VLAJEPAAlgorithm(ChunkAlgorithm):
     config_class = VLAJEPAConfig
     supports_field_transforms = True
     fsdp_classes = (
+        "Embedding",
         "Qwen3VLTextDecoderLayer",
         "Qwen3VLVisionBlock",
+        # The frozen video encoder calls each Transformer layer as a module.
+        "VJEPA2Layer",
         "BasicTransformerBlock",
         "ACBlock",
     )

@@ -822,6 +822,7 @@ class MoT(nn.Module):
         freqs_all: dict[str, torch.Tensor],
         context_all: dict[str, dict | None],
         t_mod_all: dict[str, torch.Tensor],
+        return_video_hidden_layers=None,
     ):
         missing = [k for k in self.expert_order if k not in embeds_all]
         if missing:
@@ -845,7 +846,11 @@ class MoT(nn.Module):
         # Each layer is a MoTLayer module; entering via __call__ lets FSDP all-gather that
         # layer's params (the whole point of the per-layer split).
         tokens_all = dict(embeds_all)
-        for layer in self.layers:
+        requested = set(return_video_hidden_layers or ())
+        if not requested.issubset(range(1, len(self.layers) + 1)):
+            raise ValueError("Video readout layers must use 1-based block depths")
+        hidden = {}
+        for depth, layer in enumerate(self.layers, 1):
             tokens_all = layer(
                 mode="joint",
                 tokens_all=tokens_all,
@@ -854,7 +859,9 @@ class MoT(nn.Module):
                 context_all=context_all,
                 t_mod_all=t_mod_all,
             )
-        return tokens_all
+            if depth in requested:
+                hidden[depth] = tokens_all["video"]
+        return (tokens_all, hidden) if return_video_hidden_layers is not None else tokens_all
 
 
 class FastWAM(torch.nn.Module):
@@ -1069,9 +1076,9 @@ class FastWAM(torch.nn.Module):
         ids = ids.to(self.device)
         mask = mask.to(self.device, dtype=torch.bool)
         prompt_emb = self.text_encoder(ids, mask)
-        seq_lens = mask.gt(0).sum(dim=1).long()
-        for i, v in enumerate(seq_lens):
-            prompt_emb[i, v:] = 0
+        lengths = mask.sum(dim=1, keepdim=True).to(prompt_emb.device)
+        positions = torch.arange(prompt_emb.shape[1], device=prompt_emb.device)
+        prompt_emb.masked_fill_((positions >= lengths).unsqueeze(-1), 0)
         # Match FastWAM/Wan2.2 context semantics: padding embeddings are zeroed,
         # while cross-attention still sees a fixed-length context.
         mask = torch.ones_like(mask)
@@ -1725,10 +1732,12 @@ class FastWAM(torch.nn.Module):
         context_mask = context_mask.to(device=self.device, dtype=torch.bool, non_blocking=True)
         return context, context_mask
 
-    def _make_action_latents(self, action_horizon: int, seed: int | None, rand_device: str):
+    def _make_action_latents(
+        self, action_horizon: int, seed: int | None, rand_device: str, *, count=1
+    ):
         generator = None if seed is None else torch.Generator(device=rand_device).manual_seed(seed)
         return torch.randn(
-            (1, action_horizon, self.action_expert.action_dim),
+            (count, action_horizon, self.action_expert.action_dim),
             generator=generator,
             device=rand_device,
             dtype=torch.float32,
@@ -1890,6 +1899,7 @@ class FastWAM(torch.nn.Module):
         seed: int | None = None,
         rand_device: str = "cpu",
         tiled: bool = False,
+        candidates: int = 1,
     ) -> dict[str, Any]:
         self.eval()
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
@@ -1899,7 +1909,11 @@ class FastWAM(torch.nn.Module):
 
         input_image, _, _ = self._normalize_infer_input_image(input_image)
         proprio = self._normalize_infer_proprio(proprio)
-        latents_action = self._make_action_latents(action_horizon, seed, rand_device)
+        if type(candidates) is not int or candidates < 1:
+            raise ValueError("Candidate count must be positive")
+        latents_action = self._make_action_latents(
+            action_horizon, seed, rand_device, count=candidates
+        )
 
         input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
         first_frame_latents = self._encode_input_image_latents_tensor(
@@ -1948,10 +1962,17 @@ class FastWAM(torch.nn.Module):
                 shift_override=sigma_shift,
             )
         )
+        if candidates > 1:
+            context = context.expand(candidates, -1, -1)
+            context_mask = context_mask.expand(candidates, -1)
+            video_kv_cache = [
+                {k: v.expand(candidates, *v.shape[1:]) for k, v in cache.items()}
+                for cache in video_kv_cache
+            ]
         for step_t_action, step_delta_action in zip(
             infer_timesteps_action, infer_deltas_action, strict=True
         ):
-            timestep_action = step_t_action.unsqueeze(0).to(
+            timestep_action = step_t_action.expand(candidates).to(
                 dtype=latents_action.dtype, device=self.device
             )
 
@@ -1970,7 +1991,9 @@ class FastWAM(torch.nn.Module):
             )
 
         return {
-            "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),
+            "action": (latents_action[0] if candidates == 1 else latents_action)
+            .detach()
+            .to(device="cpu", dtype=torch.float32),
         }
 
     @torch.no_grad()

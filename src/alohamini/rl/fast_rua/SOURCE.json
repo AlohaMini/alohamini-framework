@@ -1,0 +1,1 @@
+{"source":"https://github.com/roboterax/Fast-RUA","revision":"172d879753d07ed73526185e2f9de4a3bc79bb11","model":"Haodong082399/Fast-RUA-27B-RL","sft":"sft/scripts/run_sft_qwen27b.sh","grpo":"rl/scripts/run_rl_libero.sh","evaluation":"harness/src/rua_harness/benches/run.py","license":"Apache-2.0; external installation"}

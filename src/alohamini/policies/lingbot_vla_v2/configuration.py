@@ -6,6 +6,50 @@ from alohamini.policies.configuration import PolicyConfig
 
 from .semantic import JOINTS, validate_layout
 
+# Each group names one physical role across AlohaMini, the base and RoboTwin.
+CAMERA_ALIASES = (
+    ("forward", "camera_top", "cam_high"),
+    ("wrist_left", "camera_wrist_left", "cam_left_wrist"),
+    ("wrist_right", "camera_wrist_right", "cam_right_wrist"),
+)
+
+
+def camera_aliases(slot):
+    return next((group for group in CAMERA_ALIASES if slot in group), (slot,))
+
+
+def resolve_camera_mapping(slots, cameras, mapping):
+    """Bind sources by name, keeping the checkpoint's ordered visual slots."""
+    for names in (slots, cameras):
+        if (
+            not isinstance(names, (list, tuple))
+            or not names
+            or not all(isinstance(name, str) and name.strip() for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("LingBot camera names must be a nonempty list of unique names")
+    if not isinstance(mapping, dict) or mapping.keys() - set(slots):
+        raise ValueError("LingBot camera_mapping keys must be declared camera slots")
+    resolved = {}
+    for slot in slots:
+        if slot in mapping:
+            source = mapping[slot]
+            if source not in cameras:
+                raise ValueError(
+                    f"LingBot camera slot {slot!r} refers to an unavailable source {source!r}"
+                )
+            resolved[slot] = source
+        else:
+            aliases = camera_aliases(slot)
+            matches = [c for c in cameras if c in aliases and c not in mapping.values()]
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous sources for {slot!r}; set --policy.camera_mapping")
+            if matches:
+                resolved[slot] = matches[0]
+    if not resolved or len(set(resolved.values())) != len(resolved):
+        raise ValueError("LingBot needs at least one mapped camera and a distinct source per slot")
+    return resolved
+
 
 @dataclass
 class LingBotConfig(PolicyConfig):
@@ -36,6 +80,8 @@ class LingBotConfig(PolicyConfig):
     resize_imgs_with_padding: tuple[int, int] = (256, 256)
     image_max_pixels: int = 65536
     image_min_pixels: int = 65536
+    camera_slots: list[str] = field(default_factory=list)
+    camera_mapping: dict[str, str] = field(default_factory=dict)
     num_steps: int = 10
     dtype: str = "float32"
     canonical_joints: dict[str, int] = field(default_factory=lambda: dict(JOINTS))
@@ -150,5 +196,18 @@ class LingBotConfig(PolicyConfig):
             raise ValueError(
                 "LingBot AlohaMini preset requires the complete named 18D state/action"
             )
-        if self.max_action_dim != 55 or self.max_state_dim != 55 or len(self.image_features) != 3:
-            raise ValueError("LingBot requires the released 55D boundary and three ordered cameras")
+        if self.max_action_dim != 55 or self.max_state_dim != 55:
+            raise ValueError("LingBot requires the released 55D boundary")
+        cameras = [key.removeprefix("observation.images.") for key in self.image_features]
+        # Older native checkpoints packed exactly their recorded views, in feature order.
+        if not self.camera_slots:
+            self.camera_slots = cameras.copy()
+            if not self.camera_mapping:
+                self.camera_mapping = {name: name for name in cameras}
+        self.camera_mapping = resolve_camera_mapping(
+            self.camera_slots, cameras, self.camera_mapping
+        )
+        if set(self.camera_mapping.values()) != set(cameras):
+            raise ValueError("LingBot camera_mapping must account for every selected camera")
+        if self.align_params and self.camera_slots[0] not in self.camera_mapping:
+            raise ValueError("LingBot teacher supervision requires a real camera in the first slot")

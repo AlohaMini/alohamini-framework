@@ -502,14 +502,25 @@ class SelfAttentionTransformer(ModelMixin, ConfigMixin):
         self,
         hidden_states: torch.Tensor,  # Shape: (B, T, D)
         return_all_hidden_states: bool = False,
+        *,
+        attention_mask: Optional[torch.Tensor] = None,
     ):
+        if attention_mask is not None:
+            if attention_mask.shape != hidden_states.shape[:2]:
+                raise ValueError(
+                    f"attention_mask must have shape {tuple(hidden_states.shape[:2])}, "
+                    f"got {tuple(attention_mask.shape)}"
+                )
+            # Diffusers broadcasts the key mask over all query positions.
+            attention_mask = attention_mask.to(device=hidden_states.device, dtype=torch.bool)
+            attention_mask = attention_mask.unsqueeze(1)
         # Process through transformer blocks - single pass through the blocks
         hidden_states = hidden_states.contiguous()
         all_hidden_states = [hidden_states]
 
         # Process through transformer blocks
-        for idx, block in enumerate(self.transformer_blocks):
-            hidden_states = _run_block(self, block,hidden_states)
+        for block in self.transformer_blocks:
+            hidden_states = _run_block(self, block, hidden_states, attention_mask=attention_mask)
             all_hidden_states.append(hidden_states)
 
         if return_all_hidden_states:

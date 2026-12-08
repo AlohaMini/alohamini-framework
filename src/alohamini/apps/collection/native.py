@@ -18,6 +18,8 @@ class CollectionConfig:
     host: str = "127.0.0.1"
     device: str = "cuda"
     calibration_mode: str = "strict"
+    qplanner_path: str | None = None
+    planner_options: dict | None = None
     goal_images: dict[str, str] | None = None
     intervention: str | None = None
     left_port: str = "/dev/am_arm_leader_left"
@@ -45,6 +47,11 @@ def load(config, initial):
         calibration_mode=config.calibration_mode,
         goal_images=config.goal_images,
     )
+    critic_digest = None
+    if config.qplanner_path:
+        from alohamini.rl.qplanning.deployment import attach
+
+        critic_digest = attach(native, config.qplanner_path, **(config.planner_options or {}))
     native.bind_robot(initial)
     policy = prepare_execution(native, control_fps=native.fps)
     fixed = (native.fixed_dimensions or {}).get("targets", {})
@@ -70,6 +77,9 @@ def load(config, initial):
             for name, path in (config.goal_images or {}).items()
         },
     )
+    if critic_digest:
+        contract["qplanner_sha256"] = critic_digest
+        contract["qplanner_options"] = config.planner_options or {}
     ready = dict(
         names=native.names,
         fps=native.fps,

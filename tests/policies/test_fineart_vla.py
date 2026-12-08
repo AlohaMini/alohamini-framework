@@ -149,6 +149,8 @@ def check_native_dataset_checkpoint(
 
 
 def test_fineart_independent_flow_blocks_never_read_fast_targets(recording, tmp_path, monkeypatch):
+    from alohamini.policies.fineart_vla import modeling_fineart_vla
+
     recipe = FineARTVLAAlgorithm()
     options = tiny_options(tmp_path / "assets", monkeypatch)
     data = AlohaMiniDataset(
@@ -181,6 +183,16 @@ def test_fineart_independent_flow_blocks_never_read_fast_targets(recording, tmp_
             for i in (0, 2)
         ]
         torch.testing.assert_close(flow, torch.stack(independent).mean(0), rtol=2e-5, atol=2e-6)
+
+    # This rank has only text; another rank has flow targets. Its expert must
+    # take part in backward with zero local gradient.
+    monkeypatch.setattr(type(model), "has_sharded_peers", property(lambda self: True))
+    monkeypatch.setattr(modeling_fineart_vla, "any_rank_active", lambda mask, *, sharded: sharded)
+    loss, terms = model({**batch, "predict_actions": torch.zeros_like(batch["predict_actions"])})
+    loss.backward()
+    assert terms["flow_loss"] == 0
+    gradient = model.network.action_out_proj.weight.grad
+    assert gradient is not None and torch.count_nonzero(gradient) == 0
 
 
 def test_text_token_mean_matches_unequal_microbatches(recording, tmp_path, monkeypatch):

@@ -11,7 +11,24 @@ from alohamini.learning.processor import Processor, limits_statistics, validate_
 from alohamini.learning.resources import ResourceAlgorithm
 
 
+def any_rank_active(mask, *, sharded):
+    """Agree on a data-dependent branch before entering sharded modules."""
+    active = mask.any()
+    if sharded:
+        active = active.to(torch.int32)
+        torch.distributed.all_reduce(active, op=torch.distributed.ReduceOp.MAX)
+    return bool(active)
+
+
 class ChunkPolicy(nn.Module):
+    @property
+    def has_sharded_peers(self):
+        if not torch.distributed.is_initialized():
+            return False
+        from torch.distributed.fsdp import FSDPModule
+
+        return isinstance(self, FSDPModule) and torch.distributed.get_world_size() > 1
+
     def reset(self):
         self._actions = deque()
 
@@ -34,9 +51,11 @@ class TaskProcessor:
 
     def __call__(self, batch):
         tasks = batch.get("task")
+        reference = next((batch[k] for k in self.numeric.modes if k in batch), None)
         if (
             not isinstance(tasks, (list, tuple))
-            or len(tasks) != len(batch["observation.state"])
+            or reference is None
+            or len(tasks) != len(reference)
             or any(not isinstance(task, str) or not task.strip() for task in tasks)
         ):
             raise ValueError("A nonempty task is required for every sample")
