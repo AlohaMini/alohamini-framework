@@ -229,6 +229,7 @@ TCP 数据须保留关节观测，即使模型使用 `--state=none`。TCP 推理
 | [π0-FAST](../../src/alohamini/policies/pi0_fast/README.md) | `pi0_fast` |
 | [EO-1](../../src/alohamini/policies/eo1/README.md) | `eo1` |
 | [EVO1](../../src/alohamini/policies/evo1/README.md) | `evo1` |
+| [JAM (joint embedding)](../../src/alohamini/policies/jam/README.md) | `jam` |
 | [X-VLA](../../src/alohamini/policies/xvla/README.md) | `xvla` |
 | [DM0.5](../../src/alohamini/policies/dm05/README.md) | `dm05` |
 | [FineART-VLA](../../src/alohamini/policies/fineart_vla/README.md) | `fineart_vla` |

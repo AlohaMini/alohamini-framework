@@ -3,6 +3,7 @@
 from importlib import import_module
 
 ALGORITHMS = {
+    "jam": ("alohamini.policies.jam.adapter", "JAMAlgorithm"),
     "g05": ("alohamini.policies.g05.adapter", "G05Algorithm"),
     "cosmos3_nano": ("alohamini.policies.cosmos3.adapter", "Cosmos3NanoAlgorithm"),
     "cosmos3_edge": ("alohamini.policies.cosmos3.adapter", "Cosmos3EdgeAlgorithm"),

@@ -34,9 +34,11 @@ class TaskProcessor:
 
     def __call__(self, batch):
         tasks = batch.get("task")
+        reference = next((batch[k] for k in self.numeric.modes if k in batch), None)
         if (
             not isinstance(tasks, (list, tuple))
-            or len(tasks) != len(batch["observation.state"])
+            or reference is None
+            or len(tasks) != len(reference)
             or any(not isinstance(task, str) or not task.strip() for task in tasks)
         ):
             raise ValueError("A nonempty task is required for every sample")

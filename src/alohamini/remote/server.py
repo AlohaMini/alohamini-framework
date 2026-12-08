@@ -41,6 +41,9 @@ class NativePlanPolicy:
         component = algorithm(manifest["kind"])
         if not getattr(component, "supports_remote_chunks", False):
             raise ValueError(f"{manifest['kind']} does not declare remote action-chunk support")
+        validate = getattr(component, "validate_remote_config", None)
+        if validate is not None:
+            validate(manifest["config"])
         if chunk_size is not None and (type(chunk_size) is not int or not 1 <= chunk_size <= 512):
             raise ValueError("chunk_size must be an integer in [1, 512]")
         options = dict(overrides or {})
