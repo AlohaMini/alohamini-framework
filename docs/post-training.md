@@ -9,6 +9,7 @@ Activate the `alohamini` environment. For robot collection, prepare a native che
 | Improve a policy with human corrections | `alohamini collect dagger` | Merge corrections with the original demonstrations and fine-tune from the original checkpoint |
 | Train a residual policy for π0.5 using success or failure rewards | `alohamini collect rlt` | Train the actor and critic offline on scored RLT episodes |
 | Record complete, scored interactions from a native policy | `alohamini collect scored` | Publish a v3 dataset with command receipts and rewards |
+| Score candidate action chunks from rewarded episodes | `alohamini train qplanning` | [Q-Planning](../src/alohamini/rl/qplanning/README.md) |
 | Learn online in a continuous control environment | `alohamini train sac` | Update SAC from replay and evaluate with `alohamini evaluate sac` |
 
 ## DAgger corrections and fine-tuning

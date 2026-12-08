@@ -63,6 +63,10 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.apps.collection.cli import main as collect_main
 
         return collect_main(argv[1:])
+    if argv[:2] == ["train", "qplanning"]:
+        from alohamini.rl.qplanning.cli import main as train_qplanning
+
+        return train_qplanning(argv[2:])
     if argv[:2] in (["train", "sac"], ["evaluate", "sac"]):
         from alohamini.rl.sac.cli import main as sac_main
 
@@ -117,7 +121,10 @@ def _main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("collect", help="策略交互采集、人工纠错和回合评分")
     commands.add_parser("env", help="检查或同步当前代码要求的环境依赖")
-    commands.add_parser("train", help="训练策略、在线 SAC（sac）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）")
+    commands.add_parser(
+        "train",
+        help="训练策略、在线 SAC（sac）、Q-Planning（qplanning）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）",
+    )
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
     commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")
     commands.add_parser("paths", help="显示工作文件保存路径，不创建目录或移动文件")

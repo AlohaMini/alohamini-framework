@@ -9,7 +9,9 @@ from alohamini.model import robot_models
 
 def add_policy_arguments(parser, *, dataset_required=False):
     from alohamini.cli import _HOST_ADDRESS_HELP, _ensemble_coefficient
+    from alohamini.rl.qplanning.configuration import add_planner_options
 
+    add_planner_options(parser)
     parser.add_argument(
         "--host", "--robot.remote_ip", dest="host", required=True, help=_HOST_ADDRESS_HELP
     )
@@ -113,6 +115,10 @@ def run_policy(options, *, dagger=None):
     from alohamini.trajectory_execution import pop_inference_options
 
     execution = pop_inference_options(options)
+    from alohamini.rl.qplanning.configuration import pop_planner_options
+
+    planner_options = pop_planner_options(options)
+    qplanner_path = options.pop("qplanner_path", None)
     overrides = {
         key: options.pop(key)
         for key in (
@@ -150,12 +156,16 @@ def run_policy(options, *, dagger=None):
                 ),
                 **overrides,
             )
+            if qplanner_path:
+                from alohamini.rl.qplanning.deployment import attach
+
+                attach(policy, qplanner_path, **planner_options)
             from alohamini.learning.trajectory_execution import prepare_execution
 
             return prepare_execution(policy, execution, control_fps=options["fps"])
 
         options["policy_factory"] = load_checkpoint
-    elif device is not None or overrides or execution != type(execution)():
+    elif qplanner_path or device is not None or overrides or execution != type(execution)():
         raise ValueError("Checkpoint options require --policy.path, not --policy")
     evaluate(**options)
     return 0
