@@ -65,14 +65,24 @@ def dataset_info(root):
     return info
 
 
-def recording_config(root, selection, robot_model, *, resume):
+def recording_config(root, selection, robot_model, *, resume, reference_info=None):
     selected = dimensions(selection, robot_model)
-    if not resume:
+    if not resume and reference_info is None:
         return None, selected
-    saved = dataset_info(root).get("fixed_dimensions")
+    reference = None
+    if reference_info is not None:
+        metadata = reference_info.get("robot_metadata")
+        if not isinstance(metadata, dict) or metadata.get("robot_model") != robot_model:
+            raise ValueError("Fixed reference dataset does not match the requested robot model")
+        reference = reference_info.get("fixed_dimensions")
+        if not validate(reference, robot_model):
+            raise ValueError("Fixed reference dataset has no saved fixed targets")
+    saved = dataset_info(root).get("fixed_dimensions") if resume else reference
     targets = validate(saved, robot_model)
+    if resume and reference is not None and targets != reference["targets"]:
+        raise ValueError("Resume must retain the destination dataset's fixed targets")
     if selection is not None and set(selected) != set(targets):
-        raise ValueError("Resume must retain the dataset's fixed dimensions; use a new dataset")
+        raise ValueError("Recording must retain the dataset's fixed dimensions")
     return saved, list(targets)
 
 

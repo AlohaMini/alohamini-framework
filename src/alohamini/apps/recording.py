@@ -538,6 +538,7 @@ def record(
     display_data=False,
     profile_timing=False,
     fixed_dimensions=None,
+    fixed_dataset=None,
     video_encoding_workers=None,
     video_encoder="cpu",
     background_video_encoding=True,
@@ -573,10 +574,16 @@ def record(
         raise ValueError("Dataset root must be absolute")
     if path.exists() and not resume:
         raise FileExistsError(f"Dataset already exists: {path}; use --resume or another name")
-    from alohamini.fixed import capture, recording_config
+    from alohamini.fixed import capture, dataset_info, recording_config
 
+    reference_info = None
+    if fixed_dataset is not None:
+        reference_path = Path(fixed_dataset).expanduser()
+        if not reference_path.is_absolute():
+            reference_path = WorkspacePaths().dataset(str(fixed_dataset))
+        reference_info = dataset_info(reference_path)
     fixed_config, selected_fixed = recording_config(
-        path, fixed_dimensions, robot_model, resume=resume
+        path, fixed_dimensions, robot_model, resume=resume, reference_info=reference_info
     )
     from alohamini.datasets.record import state_names
 
@@ -606,7 +613,11 @@ def record(
             raise RuntimeError("Host not ready after Leader setup; recording has not started")
         keyboard = cleanup.enter_context(RecordingKeyboard())
         metadata = initial.payload["_robot_metadata"]
-        if selected_fixed and not resume:
+        if reference_info is not None:
+            from alohamini.apps.replay import check_recorded_coordinates
+
+            check_recorded_coordinates(reference_info["robot_metadata"], initial)
+        if selected_fixed and fixed_config is None:
             fixed_config = capture(initial, selected_fixed)
         dataset = LocalDataset(
             path,

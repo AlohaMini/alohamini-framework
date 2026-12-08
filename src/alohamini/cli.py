@@ -281,6 +281,10 @@ def _main(argv: list[str] | None = None) -> int:
     recorder.add_argument("--right_port", default="/dev/am_arm_leader_right")
     recorder.add_argument("--resume", action="store_true")
     recorder.add_argument(
+        "--fixed-dataset",
+        help="从参考数据集恢复全部固定目标，填写工作区数据集名称或绝对路径",
+    )
+    recorder.add_argument(
         "--fixed-dimensions",
         nargs="+",
         help="固定具名维度或 arm_left/arm_right/lift_axis/base；首次保存当前位置，续录继承",

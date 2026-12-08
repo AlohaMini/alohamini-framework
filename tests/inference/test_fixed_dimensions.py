@@ -3,16 +3,14 @@
 import copy
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
 import torch
-from tests.training.test_native_learning import model_options
-from tests.training.test_native_learning import recording as recording
-from tests.recording.test_recording_storage import add_episode, metadata, rows
-from tests.inference.test_replay import Client, Clock
 
+from alohamini.apps.recording import RecordingKeyboard
+from alohamini.cli import main
 from alohamini.datasets.record import LocalDataset, StateSelection, state_names
 from alohamini.fixed import (
     FixedGuard,
@@ -27,6 +25,10 @@ from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.fixed import configure, dataset_summary, summarize
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.policies.registry import algorithm
+from tests.inference.test_replay import Client, Clock
+from tests.recording.test_recording_storage import add_episode, metadata, rows
+from tests.training.test_native_learning import model_options
+from tests.training.test_native_learning import recording as recording
 
 MODEL = "alohamini2pro"
 JOINT = "arm_right_shoulder_pan.pos"
@@ -63,6 +65,20 @@ def test_record_capture_resume_and_v3_preserve_raw_feedback(tmp_path):
     with_dataset.close()
     info = dataset_info(root)
     assert info["fixed_dimensions"] == fixed
+    inherited = recording_config(tmp_path / "new", None, MODEL, resume=False, reference_info=info)
+    assert inherited == (fixed, list(fixed["targets"]))
+    with pytest.raises(ValueError, match="no saved fixed targets"):
+        recording_config(
+            root, None, MODEL, resume=False, reference_info={**info, "fixed_dimensions": None}
+        )
+    with pytest.raises(ValueError, match="retain.*fixed targets"):
+        recording_config(
+            root,
+            None,
+            MODEL,
+            resume=True,
+            reference_info={**info, "fixed_dimensions": config(**{JOINT: 1})},
+        )
     assert len(rows(root)[0]["observation.state"]) == 18
     assert recording_config(root, None, MODEL, resume=True) == (fixed, list(fixed["targets"]))
     with pytest.raises(ValueError, match="retain"):
@@ -79,6 +95,60 @@ def test_record_capture_resume_and_v3_preserve_raw_feedback(tmp_path):
     learning = AlohaMiniDataset(root, episodes=[0], chunk_size=1, image_size=(32, 32))
     assert learning.info["fixed_dimensions"] == fixed
     assert JOINT not in learning.selection.feature["names"]
+
+
+def test_record_cli_restores_reference_targets_instead_of_recapturing(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    state = Client(Clock()).state
+    selected = dimensions(["arm_right", "lift_axis"], MODEL)
+    fixed = capture(state, selected)
+    fixed["targets"]["lift_axis.height_mm"] = state.payload["lift_axis.height_mm"] + 10
+    meta = tmp_path / "datasets" / "previous" / "meta"
+    meta.mkdir(parents=True)
+    info = {"fixed_dimensions": fixed, "robot_metadata": state.payload["_robot_metadata"]}
+    (meta / "info.json").write_text(json.dumps(info))
+
+    host = MagicMock()
+    client = host.return_value.__enter__.return_value
+    client.client_id = "client"
+    client.connect_control.return_value = state
+    leader = MagicMock()
+    keys = MagicMock()
+    keys.return_value.__enter__.return_value = RecordingKeyboard()
+    writer = Mock(num_episodes=0, submitted=1)
+    writer.save_episode.side_effect = lambda: setattr(writer, "num_episodes", 1)
+    create = Mock(return_value=writer)
+    loop = Mock()
+    monkeypatch.setattr("alohamini.apps.recording.HostClient", host)
+    monkeypatch.setattr("alohamini.apps.recording.BimanualLeader", leader)
+    monkeypatch.setattr("alohamini.apps.recording.RecordingKeyboard", keys)
+    monkeypatch.setattr("alohamini.datasets.record.LocalDataset", create)
+    monkeypatch.setattr("alohamini.apps.recording.record_loop", loop)
+    args = [
+        "record",
+        "--host",
+        "pi",
+        "--robot_model",
+        MODEL,
+        "--task",
+        "pick",
+        "--dataset",
+        "new",
+        "--fixed-dataset",
+        "previous",
+        "--reset_time",
+        "0",
+    ]
+    assert main(args) == 0
+    assert leader.call_args.kwargs["active_sides"] == ("left",)
+    assert create.call_args.args == (tmp_path / "datasets" / "new",)
+    assert create.call_args.kwargs["fixed_dimensions"] == fixed
+    assert loop.call_args.kwargs["fixed_dimensions"] == fixed
+
+    state.payload["_robot_metadata"]["motors"]["arm_right_shoulder_pan"]["homing_offset"] += 1
+    assert main(args) != 0
+    create.assert_called_once()
+    loop.assert_called_once()
 
 
 @pytest.fixture
@@ -263,9 +333,8 @@ def test_record_loop_overrides_leader_and_keyboard_after_preparation(hardware, m
 
 
 def test_evaluator_prepares_before_policy_and_enforces_fixed_targets(hardware, monkeypatch):
-    from tests.inference.test_evaluation import EvaluationClient
-
     from alohamini.apps.evaluation import run_evaluation
+    from tests.inference.test_evaluation import EvaluationClient
 
     clock, _, _ = hardware
     client = EvaluationClient(clock)

@@ -205,15 +205,19 @@ def load_episode(root, episode=0):
 
 def check_coordinates(episode, snapshot):
     """A matching model name is insufficient when calibration or units changed."""
-    if episode.metadata.get("reference_calibration") is not None:
-        from alohamini.learning.calibration import reference_binding
-
-        reference_binding(episode.metadata, snapshot)
-    else:
-        check_calibration(episode.metadata, snapshot)
+    check_recorded_coordinates(episode.metadata, snapshot)
     TargetRanges(episode.names, snapshot).check(
         episode.actions, host_requests=episode.host_requests
     )
+
+
+def check_recorded_coordinates(metadata, snapshot):
+    if metadata.get("reference_calibration") is not None:
+        from alohamini.learning.calibration import reference_binding
+
+        reference_binding(metadata, snapshot)
+    else:
+        check_calibration(metadata, snapshot)
 
 
 def check_calibration(metadata, snapshot):
