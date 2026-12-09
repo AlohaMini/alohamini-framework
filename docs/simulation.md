@@ -6,26 +6,53 @@ Complete [simulation environment installation](install.md#4-simulation) first. R
 
 ## EmbodiChain tabletop tasks
 
-`alohamini sim` uses EmbodiChain and the platform's AlohaMini2Pro model. In the simulation environment, run a task in the viewer or collect successful demonstrations headlessly.
+`alohamini sim` uses EmbodiChain and the platform's AlohaMini2Pro model. From the `alohamini` environment, run a task in the viewer or collect successful demonstrations headlessly.
 
 ```bash
+conda activate alohamini
 alohamini sim demo reach
 alohamini sim demo push
 alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_push
 ```
 
-In `reach` the right gripper stops above the blue block. In `push` the whole block must finish inside the orange square. Use `--headless` on either demo to run the same check without a window. `alohamini sim generate --seed 42 --episodes 2` prints the two layouts. Set `--ordinal` to replay a specific layout.
+In `reach` the right gripper holds its starting opening and moves its tool center to a target 7 cm above the blue block. The episode fails if the block moves over 6 mm from its start. In `push` the whole block must finish inside the orange square. Use `--headless` to run a demo without a window.
 
-Collection writes a new LeRobot v3 directory. Each 20 Hz frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=recorded`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
+**Printed tasks.** Prepare the meshes once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the left arm inserts the three pieces in order. Both tasks use the same black table and curtain. The default mesh directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another directory.
+
+Find the required 3MF files on [MakerWorld](https://makerworld.com.cn/zh) using the titles and designers below. Pass the paths to your downloads.
+
+| Option | Model and designer | Print profile |
+| --- | --- | --- |
+| `--tangram` | *蒙特梭利宝宝形状配对盒*, Invent Daily | `Shape_shorter_Coloured.3mf`, 235 mm three-slot board |
+| `--blocks` | *早教益智积木*, 缪佳波 | 12-block set (12 款积木) |
+| `--basket` | *可堆叠 收纳框*, 比个赞 | Large (大号), 230 × 150 × 85 mm |
+
+```bash
+alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
+  --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
+alohamini sim demo color-sort
+alohamini sim demo tangram
+alohamini sim collect tangram --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_tangram
+alohamini sim collect color-sort --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_color_sort
+```
+
+`alohamini sim generate tangram --seed 42 --episodes 2` prints the starting layouts for two physics episodes. Use the same `--seed` and `--ordinal` to reproduce a layout in a demo or collection. The demonstration controller reads simulated object poses to guide grasping and placement. Both printed tasks finish when the pieces have settled and the arms and grippers have returned to the model's folded calibration posture.
+
+In the demo window, drag with the left or middle mouse button to orbit, drag with the right button to pan, and scroll to zoom. The final scene stays open until you close the window. The dataset camera stays fixed.
+
+**Recorded replay.** `alohamini sim demo color-sort --replay` plays the joint and object tracks from the bundle in `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/`. Use `--recording DIR` for another bundle of the same task. Replay follows recorded poses and does not evaluate grasp success.
+
+Collection writes a new LeRobot v3 directory. Each 20 Hz frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Images are 640×480 for the printed tasks and 320×240 for `reach` and `push`. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=recorded`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
 
 **Generated scenes.** With the upstream GenSim model services and Blender worker configured, generate a scene from a tabletop photo and inspect it beside AlohaMini. The scene viewer accepts USD, USDZ and GenSim scene packages. Use `--translate X Y Z` (metres) and `--yaw-deg` for alignment.
 
 ```bash
-embodichain gensim scene generate --image table.png --output generated
+alohamini sim gensim services validate
+alohamini sim gensim scene generate --image table.png --output generated
 alohamini sim scene generated/scene_package.zip
 ```
 
-To include an object from an aligned scene in demonstration images, pass `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup` to `demo` or `collect`. Replace the prim with the actual object path. The prop uses its authored pose and appearance. The built-in table and block supply task contacts.
+To include an object from an aligned scene in physics demonstrations or collection, add `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup` to the physics demo or collection command. Replace the prim with the actual object path. The prop uses its authored pose and appearance. The built-in table and block supply task contacts.
 
 **Sim-to-real comparison.** Replay a measured joint-command trace offline and report simulation versus real feedback error in degrees.
 

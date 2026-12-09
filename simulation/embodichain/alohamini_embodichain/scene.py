@@ -18,8 +18,10 @@ from embodichain.lab.sim.shapes import CubeCfg
 
 from alohamini.simulation.assets.provenance import file_sha256
 
+from . import PRINTED_TASKS, TASKS, printed_task
+from .studio import TABLE_Z
+
 RECIPE = "alohamini_tabletop_v1"
-TABLE_Z = 0.75
 BLOCK_HALF = 0.03
 GOAL_HALF = 0.07
 
@@ -48,6 +50,14 @@ class VisualProp:
 
 def box(size, color):
     return CubeCfg(size=list(size), visual_material=VisualMaterialCfg(base_color=[*color, 1.0]))
+
+
+def make_scene(task, seed, ordinal, asset_dir=None):
+    if task in PRINTED_TASKS:
+        return printed_task(task).make_scene(asset_dir, seed, ordinal)
+    if task not in TASKS:
+        raise ValueError(f"Unknown tabletop task: {task}")
+    return tabletop(seed, ordinal)
 
 
 @dataclass(frozen=True)

@@ -60,14 +60,8 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["sim"]:
-        try:
-            from alohamini_embodichain.cli import main as simulate
-        except ModuleNotFoundError as exc:
-            if exc.name != "alohamini_embodichain":
-                raise
-            raise RuntimeError(
-                "Install the EmbodiChain simulation environment from docs/install.md, section 4."
-            ) from exc
+        from alohamini.simulation.cli import main as simulate
+
         return simulate(argv[1:])
     if argv[:1] == ["collect"]:
         from alohamini.apps.collection.cli import main as collect_main

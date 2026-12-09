@@ -5,18 +5,21 @@ import time
 import numpy as np
 import torch
 
-from . import TASKS
+from . import PRINTED_TASKS, TASKS, printed_task
 from .runtime import FPS, PHYSICS_HZ
 from .scene import BLOCK_HALF, GOAL_HALF, TABLE_Z
 
 
 def _trajectory(world, scene, task):
     x, y = scene.block_xy
+    posture = world.drive[0, world.indices].cpu().numpy().copy()
+    keys, times = [posture.copy()], [0.0]
     if task == "reach":
-        goal = (x, y, TABLE_Z + 0.13)
+        goal = (x, y, TABLE_Z + 2 * BLOCK_HALF + 0.07)
         waypoints = [(1.5, goal)]
     else:
         # The fixed jaw contacts the near side of the block during the lateral sweep.
+        posture[world.names.index("right_gripper")] = -0.15
         goal = (*scene.goal_xy, TABLE_Z + BLOCK_HALF)
         start_y, end_y = y + 0.08, scene.goal_xy[1] + 0.070
         tip_x, push_z = x - 0.014, TABLE_Z + 0.029
@@ -26,8 +29,6 @@ def _trajectory(world, scene, task):
             (3.7, (tip_x, end_y, push_z)),
             (4.8, (tip_x, end_y, 0.88)),
         ]
-    current = world.drive[0, world.indices].cpu().numpy().copy()
-    keys, times = [current], [0.0]
     seed = world.robot.get_qpos(name="right_arm")
     indices = [world.names.index(n) for n in world.robot.cfg.control_parts["right_arm"]]
     for t, xyz in waypoints:
@@ -36,9 +37,8 @@ def _trajectory(world, scene, task):
         ok, seed = world.robot.compute_ik(pose[None], joint_seed=seed, name="right_arm")
         if not ok.item():
             raise RuntimeError(f"Right-arm IK failed at {xyz} m")
-        current = current.copy()
+        current = posture.copy()
         current[indices] = seed[0].detach().cpu().numpy()
-        current[world.names.index("right_gripper")] = -0.15
         for joint, value in zip(world.space.joints.values(), current, strict=True):
             lo, hi = joint.position_limits
             if not lo <= value <= hi:
@@ -50,6 +50,9 @@ def _trajectory(world, scene, task):
 
 def rollout(world, scene, task, *, capture=None, viewer=False):
     """Frame k observes state and RGB before the command held on [k/fps, (k+1)/fps)."""
+    if task in PRINTED_TASKS:
+        result = printed_task(task).rollout(world, scene, capture=capture, viewer=viewer)
+        return {"mode": "physics", **result}
     if task not in TASKS:
         raise ValueError(f"Unknown tabletop task: {task}")
     substeps = PHYSICS_HZ // FPS
@@ -58,6 +61,7 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
     times, keys, goal = _trajectory(world, scene, task)
     frames = round((times[-1] + 0.6) * FPS)
     tail, footprints = [], []
+    max_block_displacement = 0.0
     deadline = time.monotonic()
     for k in range(frames):
         t = k / FPS
@@ -66,13 +70,16 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
             capture(world.joints(), target.copy(), world.rgb())
         world.command(target)
         world.sim.update(step=substeps, render_final_step=viewer)
-        if k >= frames - 5:
-            if task == "reach":
+        if task == "reach":
+            max_block_displacement = np.maximum(
+                max_block_displacement, np.linalg.norm(world.block_xyz() - initial)
+            )
+            if k >= frames - 5:
                 tail.append(world.tcp_xyz())
-            else:
-                pose = world.block.get_local_pose(to_matrix=True)[0].cpu().numpy()
-                tail.append(pose[:3, 3].copy())
-                footprints.append(BLOCK_HALF * np.abs(pose[:2, :3]).sum(axis=1))
+        elif k >= frames - 5:
+            pose = world.block.get_local_pose(to_matrix=True)[0].cpu().numpy()
+            tail.append(pose[:3, 3].copy())
+            footprints.append(BLOCK_HALF * np.abs(pose[:2, :3]).sum(axis=1))
         if viewer:
             if not world.sim.is_viewer_open:
                 raise RuntimeError("Viewer closed before the task finished")
@@ -82,7 +89,7 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
     block = world.block_xyz()
     displacement = float(np.linalg.norm(block[:2] - initial[:2]))
     if task == "reach":
-        success = error <= 0.01 and displacement <= 0.006
+        success = error <= 0.01 and max_block_displacement <= 0.006
     else:
         # Check the rotated block's entire XY footprint over the final five ticks.
         tail = np.asarray(tail)
@@ -91,8 +98,9 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
             and np.abs(tail[:, 2] - goal[2]).max() <= 0.005
             and displacement >= 0.07
         )
-    return {
+    report = {
         **scene.description(),
+        "mode": "physics",
         "task": task,
         "success": bool(success),
         "frames": frames,
@@ -103,3 +111,6 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
         "block_travel_xy_m": displacement,
         "tcp_end_m": world.tcp_xyz().tolist(),
     }
+    if task == "reach":
+        report["max_block_displacement_m"] = float(max_block_displacement)
+    return report

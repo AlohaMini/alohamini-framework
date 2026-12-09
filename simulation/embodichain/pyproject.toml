@@ -10,7 +10,13 @@ requires-python = ">=3.12"
 dependencies = [
     "alohamini-platform[simulation]",
     "embodichain @ git+https://github.com/annncatto/EmbodiChain.git@32bb13b7426f1599c2e7cbdaf09e3028c77ce4bc",
+    "trimesh>=4.12.2,<5",
+    "lxml>=4",
+    "networkx>=3",
 ]
 
 [tool.setuptools.packages.find]
 include = ["alohamini_embodichain*"]
+
+[tool.setuptools.package-data]
+alohamini_embodichain = ["materials/*.png"]

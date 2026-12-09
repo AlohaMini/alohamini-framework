@@ -6,26 +6,53 @@
 
 ## EmbodiChain 桌面任务
 
-`alohamini sim` 默认使用 EmbodiChain 和平台的 AlohaMini2Pro 模型。在仿真环境中运行演示，或无窗口采集成功回合。
+`alohamini sim` 默认使用 EmbodiChain 和平台的 AlohaMini2Pro 模型。在 `alohamini` 环境中运行演示，或无窗口采集成功回合。
 
 ```bash
+conda activate alohamini
 alohamini sim demo reach
 alohamini sim demo push
 alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_push
 ```
 
-`reach` 要求右爪停在蓝色方块上方，`push` 要求整个方块停进橙色目标区。演示加 `--headless` 可无窗口执行同一判定。`alohamini sim generate --seed 42 --episodes 2` 列出两个布局，用 `--ordinal` 可单独复现其中一个。
+`reach` 保持右爪的起始开度，将工具中心移到蓝色方块顶面上方 7 cm。方块相对起点移动超过 6 mm 即判定失败。`push` 要求整个方块停进橙色目标区。演示加 `--headless` 可无窗口执行同一判定。
 
-采集输出到新的 LeRobot v3 目录。每帧保存动作前的工作区 RGB 图像、15 维实测关节位置、下一控制周期的位置目标，帧率为 20 Hz。双臂和夹爪使用弧度，升降使用米。平台训练时使用 `--dataset.allow_unannotated=true --state=recorded`。回合种子、坐标定义和成功判定保存在 `meta/simulation.json`。
+**打印件任务。** 首次使用时从原始 3MF 准备网格。`color-sort` 在两个筐内各放一个颜色样例，两臂同步抓起桌上的积木，按颜色分筐。`tangram` 用左臂依次将三件模块插入对应槽位。两个任务共用黑色工作桌和幕布。默认网格目录为 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`，可用 `--asset-dir` 指定。
+
+在 [MakerWorld](https://makerworld.com.cn/zh) 上按作品名和作者下载所需任务的 3MF，命令中的文件名可替换为下载路径。
+
+| 参数 | 作品与作者 | 打印配置 |
+| --- | --- | --- |
+| `--tangram` | 《蒙特梭利宝宝形状配对盒》，Invent Daily | `Shape_shorter_Coloured.3mf`，三槽底板长 235 mm |
+| `--blocks` | 《早教益智积木》，缪佳波 | 12 款积木 |
+| `--basket` | 《可堆叠 收纳框》，比个赞 | 大号，230 × 150 × 85 mm |
+
+```bash
+alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
+  --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
+alohamini sim demo color-sort
+alohamini sim demo tangram
+alohamini sim collect tangram --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_tangram
+alohamini sim collect color-sort --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_color_sort
+```
+
+`alohamini sim generate tangram --seed 42 --episodes 2` 可查看两个物理回合的起始布局。用相同的 `--seed` 和 `--ordinal` 可在演示或采集中复现指定布局。示范控制器读取仿真器中的物体位姿，引导抓取和放置。两个打印件任务均从机型标定规定的折叠姿态启动，双臂和夹爪收回、物体在目标位置稳定后才判定成功。
+
+演示窗口支持左键或中键拖动旋转、右键拖动平移、滚轮缩放。动作完成后可继续检查摆放结果，关闭窗口即退出。采集相机的视角固定。
+
+**实录回放。** `alohamini sim demo color-sort --replay` 读取 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/` 内的单回合包。用 `--recording 目录` 可选择同一任务的其他回合。该模式按记录的位姿播放。
+
+采集输出到新的 LeRobot v3 目录。每帧保存动作前的工作区 RGB 图像、15 维实测关节位置、下一控制周期的位置目标，帧率为 20 Hz。打印件任务的图像为 640×480，`reach` 和 `push` 为 320×240。双臂和夹爪使用弧度，升降使用米。平台训练时使用 `--dataset.allow_unannotated=true --state=recorded`。回合种子、坐标定义和成功判定保存在 `meta/simulation.json`。
 
 **生成场景。** 配好上游 GenSim 的模型服务和 Blender 环境后，可从桌面照片生成场景，与 AlohaMini 一起查看。支持 USD、USDZ 与 GenSim 场景包。可用 `--translate X Y Z`（米）和 `--yaw-deg` 对齐场景。
 
 ```bash
-embodichain gensim scene generate --image table.png --output generated
+alohamini sim gensim services validate
+alohamini sim gensim scene generate --image table.png --output generated
 alohamini sim scene generated/scene_package.zip
 ```
 
-要把已对齐场景中的物品加入示范画面，在 `demo` 或 `collect` 后加 `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup`，将 prim 替换为该物品在 USD 中的实际路径。物品使用场景中原有的位姿和外观，任务接触由内置桌面和方块承担。
+要把已对齐场景中的物品加入物理示范或采集画面，在物理演示命令或 `collect` 后加 `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup`，将 prim 替换为该物品在 USD 中的实际路径。物品使用场景中原有的位姿和外观，任务接触由内置桌面和方块承担。
 
 **仿真与真机对照。** 离线回放真机关节目标，输出仿真位置与实测反馈的角度误差。
 

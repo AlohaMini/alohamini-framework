@@ -7,14 +7,36 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tests.support import state_payload
-
 from alohamini.cli import main
 from alohamini.errors import ResponseTimeoutError
 from alohamini.protocol import HostSnapshot
+from tests.support import state_payload
 
 
 class CliTests(unittest.TestCase):
+    def test_sim_delegates_to_isolated_python_and_returns_its_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_root = Path(directory) / "sim env"
+            python = env_root / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            python.touch(mode=0o755)
+            (env_root / "pyvenv.cfg").touch()
+            with (
+                patch.dict(os.environ, {"ALOHAMINI_EMBODICHAIN_PYTHON": str(python)}),
+                patch("alohamini.simulation.cli.subprocess.run") as run,
+            ):
+                run.return_value.returncode = 7
+                args = ["gensim", "scene", "generate", "--image", "a photo.png"]
+                self.assertEqual(main(["sim", *args]), 7)
+                self.assertEqual(
+                    run.call_args.args[0],
+                    [str(python), "-I", "-m", "alohamini_embodichain.cli", *args],
+                )
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["VIRTUAL_ENV"], str(env_root))
+                self.assertEqual(env["PATH"].split(os.pathsep)[0], str(python.parent))
+                self.assertNotIn("PYTHONPATH", env)
+
     def test_preview_can_create_check_and_reset_a_new_users_vulkan_preference(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "alohamini" / "rerun.json"

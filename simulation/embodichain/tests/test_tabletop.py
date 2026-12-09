@@ -14,6 +14,7 @@ from alohamini_embodichain.validation import read_trace
 
 from alohamini.learning.lerobot import LeRobotSource
 from alohamini.model import get_robot_model
+from alohamini.model.joint_spec import ModelJointSpecification
 
 
 def test_native_import_resolves_every_original_visual_and_collision_mesh(tmp_path):
@@ -31,6 +32,27 @@ def test_native_import_resolves_every_original_visual_and_collision_mesh(tmp_pat
     assert "right_gripper" in joints
 
 
+def test_robot_finishes_cover_each_visual_link_of_the_imported_model_once():
+    from alohamini_embodichain.appearance import apply_robot_finishes
+
+    finishes = {}
+
+    def bind(material, *, link_names, shared, update_default):
+        assert shared and update_default
+        for name in link_names:
+            assert name not in finishes
+            finishes[name] = material.base_color
+
+    apply_robot_finishes(
+        SimpleNamespace(create_visual_material=lambda cfg: cfg),
+        SimpleNamespace(set_visual_material=bind),
+    )
+    root = get_robot_model(MODEL).description_tree("collision")
+    assert set(finishes) == {n.attrib["name"] for n in root.findall("link") if n.findall("visual")}
+    assert finishes["left_Upper_Arm"] == finishes["right_Upper_Arm"]
+    assert max(finishes["left_Upper_Arm"][:3]) < min(finishes["base_cad_link"][:3])
+
+
 def test_generated_layout_replays_by_seed_and_ordinal():
     scene = tabletop(42, 1)
     assert scene.description() == tabletop(42, 1).description()
@@ -41,12 +63,13 @@ def test_generated_layout_replays_by_seed_and_ordinal():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native RGB capture uses CUDA")
-def test_push_collection_reads_back_with_the_platform_reader(tmp_path):
-    root = tmp_path / "push"
-    collect(root, "push", 42, 0, 1)
+@pytest.mark.parametrize("task", ["reach", "push"])
+def test_collection_reads_back_the_task_actions(tmp_path, task):
+    root = tmp_path / task
+    collect(root, task, 42, 0, 1)
     meta = json.loads((root / "meta/simulation.json").read_text())
     episode = meta["episodes"][0]
-    assert episode["success"] and episode["block_travel_xy_m"] >= 0.07
+    assert episode["success"]
     assert meta["frame"] == "pre_action"
     info = json.loads((root / "meta/info.json").read_text())
     source = LeRobotSource(root, info, allow_unannotated=True)
@@ -54,9 +77,20 @@ def test_push_collection_reads_back_with_the_platform_reader(tmp_path):
     assert len(rows) == episode["frames"]
     names = info["features"]["action"]["names"]
     assert names == info["features"]["observation.state"]["names"]
+    for name, angle in ModelJointSpecification.from_model(MODEL).capture_positions.items():
+        assert rows[0]["action"][names.index(name)] == pytest.approx(angle)
+    gripper = names.index("right_gripper")
+    commands = np.array([r["action"][gripper] for r in rows])
+    if task == "reach":
+        assert commands[0] == pytest.approx(rows[0]["observation.state"][gripper], abs=1e-4)
+        np.testing.assert_array_equal(commands, commands[0])
+        assert episode["max_block_displacement_m"] <= 0.006
+    else:
+        assert commands[-1] == pytest.approx(-0.15)
+        assert episode["block_travel_xy_m"] >= 0.07
     lift = names.index("vertical_move")
     assert info["features"]["action"]["units"][lift] == "m"
-    assert rows[0]["action"][lift] == pytest.approx(0.20)
+    assert rows[0]["action"][lift] == pytest.approx(0.24)
     np.testing.assert_allclose([r["timestamp"] for r in rows], np.arange(len(rows)) / meta["fps"])
     camera = "observation.images.workspace"
     first = source.image(rows[0][camera], "workspace")
@@ -64,7 +98,31 @@ def test_push_collection_reads_back_with_the_platform_reader(tmp_path):
     assert first.shape == (240, 320, 3) and first.dtype == np.uint8
     assert np.mean(np.abs(first.astype(float) - middle)) > 1
     with pytest.raises(FileExistsError):
-        collect(root, "push", 42, 0, 1)
+        collect(root, task, 42, 0, 1)
+
+
+def test_reach_rejects_a_block_lifted_then_returned_to_its_start(monkeypatch):
+    from alohamini_embodichain import tasks
+
+    goal = np.array([0.30, -0.18, 0.88])
+    start = np.array([0.30, -0.18, 0.78])
+    tick = 0
+
+    def command(target):
+        nonlocal tick
+        tick += 1
+
+    world = SimpleNamespace(
+        command=command,
+        sim=SimpleNamespace(update=lambda **kwargs: None),
+        tcp_xyz=lambda: goal,
+        block_xyz=lambda: start + [0, 0, 0.02 if tick == 3 else 0],
+    )
+    monkeypatch.setattr(tasks, "_trajectory", lambda *args: ([0.0], np.zeros((1, 1)), goal))
+    report = tasks.rollout(world, SimpleNamespace(description=dict), "reach")
+    assert report["block_end_m"] == report["block_start_m"]
+    assert report["max_block_displacement_m"] == pytest.approx(0.02)
+    assert not report["success"]
 
 
 def test_trace_rejects_discontinuous_or_faulted_feedback(tmp_path):
