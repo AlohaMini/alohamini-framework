@@ -18,6 +18,7 @@ from alohamini.apps.teleop_monitor import TeleopMonitor, tracking_rows
 from alohamini.apps.teleoperation import (
     KeyboardInput,
     KeyboardTargets,
+    LiftHeightEntry,
     _same_control_session,
     ready_units,
     run_loop,
@@ -580,6 +581,48 @@ class LeaderTests(unittest.TestCase):
 
 
 class KeyboardTests(unittest.TestCase):
+    def test_confirm_edit_cancel_override_and_reset_absolute_lift(self):
+        entry = LiftHeightEntry()
+        mapper = KeyboardTargets(entry)
+        keyboard = KeyboardInput(entry)
+        keyboard._listener = Mock(is_alive=Mock(return_value=True))
+        payload = snapshot().payload
+
+        def height():
+            return mapper.targets(keyboard.read(), payload, now=1)["lift_axis.height_mm"]
+
+        def tap(key):
+            keyboard.update(key, True)
+            keyboard.update(key, False)
+
+        self.assertEqual(height(), 100)
+        for key in ("h", "6", "0", "1", "enter"):
+            tap(key)
+        self.assertEqual(height(), 100)
+        for key in ("3", "1", "backspace", "0", "0", ".", "5"):
+            tap(key)
+        self.assertEqual(height(), 100)
+        tap("enter")
+        self.assertEqual(height(), 300.5)
+        payload["lift_axis.height_mm"] = 120
+        keyboard.update("w", True)
+        self.assertEqual(mapper.targets(keyboard.read(), payload, now=2)["x.vel"], 0.15)
+        self.assertEqual(height(), 300.5)
+        tap("space")
+        self.assertEqual(height(), 120)
+        for key in ("h", "0", "enter"):
+            tap(key)
+        self.assertEqual(height(), 0)
+        keyboard.update("u", True)
+        self.assertEqual(height(), 123)
+        keyboard.update("u", False)
+        self.assertEqual(height(), 120)
+        for key in ("h", "6", "0", "0", "enter"):
+            tap(key)
+        self.assertEqual(height(), 600)
+        mapper.reset()
+        self.assertEqual(height(), 120)
+
     def test_axis_signs_and_speed_levels(self):
         mapper = KeyboardTargets()
         payload = snapshot().payload
@@ -695,12 +738,16 @@ class TeleoperationTests(unittest.TestCase):
     def test_loop_resamples_leader_after_watchdog_without_confirmation(self):
         before, stopped = self.watchdog_states()
         client, keyboard, leader = Mock(client_id="client"), Mock(), Mock()
+        entry = LiftHeightEntry()
         event = threading.Event()
         client.read.side_effect = [before, ResponseTimeoutError("late"), stopped]
         keyboard.read.return_value = set()
         leader.read.side_effect = [{"arm_left_gripper.pos": v} for v in (10, 15, 20)]
 
         def send(_action, *, based_on):
+            if client.send_command.call_count == 1:
+                for key in ("h", "3", "0", "0", "enter"):
+                    entry.press(key)
             if based_on is stopped:
                 event.set()
             return CommandIdentity(
@@ -712,8 +759,12 @@ class TeleoperationTests(unittest.TestCase):
 
         client.send_command.side_effect = send
         with patch("alohamini.apps.teleoperation.stop_owned_robot"):
-            run_loop(client, "alohamini2pro", leader, keyboard, stop_event=event)
+            run_loop(client, "alohamini2pro", leader, keyboard, stop_event=event, lift_entry=entry)
         self.assertEqual(client.send_command.call_count, 3)
+        self.assertEqual(
+            [call.args[0]["lift_axis.height_mm"] for call in client.send_command.call_args_list],
+            [100, 300, 100],
+        )
         self.assertEqual(leader.read.call_count, 3)
         client.refresh.assert_not_called()
         self.assertEqual(client.send_command.call_args.args[0]["arm_left_gripper.pos"], 20)

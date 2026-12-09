@@ -33,6 +33,7 @@ from alohamini.datasets.images import (
     image_bytes,
     image_rgb,
 )
+from alohamini.datasets.lift_labels import RELEASE_ENDPOINT
 from alohamini.datasets.record import StateSelection, _write_json, dataset_schema
 from alohamini.datasets.statistics import ExactQuantileStats, RunningQuantileStats
 from alohamini.datasets.tools import IntegrityChecker, _read_lock
@@ -180,7 +181,24 @@ def _arrow_schema(features):
     )
 
 
-def _selected_rows(episode, info, selection, *, batch_size=8):
+def _selected_rows(episode, info, selection, *, batch_size=8, lift_samples=None):
+    lift_labels = {}
+    method = info.get("keyboard_lift_labels")
+    if method in (RELEASE_ENDPOINT, "settled_endpoint_v1"):
+        from alohamini.datasets.lift_labels import (
+            keyboard_lift_labels,
+            read_keyboard_lift_samples,
+            settled_keyboard_lift_labels,
+        )
+
+        if lift_samples is None:
+            lift_samples = read_keyboard_lift_samples(episode / "safety.jsonl")
+        lift_labels = (
+            keyboard_lift_labels(lift_samples)
+            if method == RELEASE_ENDPOINT
+            else settled_keyboard_lift_labels(lift_samples, info["fps"])
+        )
+        lift_index = info["features"]["action"]["names"].index("lift_axis.height_mm")
     for batch in pq.ParquetFile(episode / "frames.parquet").iter_batches(batch_size=batch_size):
         for row in batch.to_pylist():
             try:
@@ -188,6 +206,9 @@ def _selected_rows(episode, info, selection, *, batch_size=8):
             except ValueError as exc:
                 raise ValueError(f"{episode.name} frame {row['frame_index']}: {exc}") from exc
             result = {key: row[key] for key in info["features"]}
+            if row["frame_index"] in lift_labels:
+                result["action"] = list(row["action"])
+                result["action"][lift_index] = float(np.float32(lift_labels[row["frame_index"]]))
             if selection.feature != info["features"]["observation.state"]:
                 result["observation.source_state"] = row["observation.state"]
             result["observation.state"] = (
@@ -352,7 +373,11 @@ def _write_dataset(
                             else iter(container.decode(video=0))
                         )
                 for original, row in _selected_rows(
-                    episode, checker.info, selection, batch_size=batch_size
+                    episode,
+                    checker.info,
+                    selection,
+                    batch_size=batch_size,
+                    lift_samples=getattr(checker, "keyboard_lift_samples", None),
                 ):
                     for camera in () if image_summary is not None else checker.cameras:
                         key = f"observation.images.{camera}"
@@ -474,7 +499,11 @@ def _write_dataset(
             "source_info": getattr(checker, "source_info", checker.info),
             "state_groups": selection.groups,
             "state_units": selection.units,
-            "action": "unchanged submitted Host targets, not measured motion",
+            "action": (
+                "Host targets with keyboard lift labels bounded by recorded release heights (mm)"
+                if checker.info.get("keyboard_lift_labels")
+                else "unchanged submitted Host targets, not measured motion"
+            ),
             "joint_velocity": (
                 "signed feedback ticks/s scaled to the recorded Host position coordinate per second"
             ),
@@ -579,6 +608,7 @@ def publish_recorded_episode(dataset):
         total_frames=dataset.total_frames + dataset.saved,
         episode_paths={dataset.num_episodes: episode},
         recording=True,
+        keyboard_lift_samples=getattr(dataset, "keyboard_lift_samples", None),
         save_timings=getattr(dataset, "save_timings", None),
         report=lambda: {"training_review": "required"},
     )

@@ -359,7 +359,8 @@ class IntegrityChecker:
             (row.get("safety") or {}).get("joint_holds")
             or (row.get("safety") or {}).get("watchdog_active")
             or (row.get("safety") or {}).get("fault")
-            or (row.get("event") or {}).get("type") not in (None, "recorder_closed")
+            or (row.get("event") or {}).get("type")
+            not in (None, "recorder_closed", "keyboard_lift_endpoint")
             for row in rows
         ):
             self.warning("SAFETY_REVIEW_REQUIRED", f"{episode.name}: protection/capture events")

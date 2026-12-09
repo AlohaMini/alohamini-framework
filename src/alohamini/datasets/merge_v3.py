@@ -19,8 +19,8 @@ from alohamini.datasets.lerobot_tools import (
 )
 from alohamini.datasets.lerobotv3 import DATA_PATH, EPISODE_PATH, VIDEO_PATH, _Stats
 from alohamini.datasets.record import _recording_contract, _write_json
-from alohamini.datasets.v3_extensions import action_validity_fields, merge_handlers
 from alohamini.datasets.tools import _read_lock
+from alohamini.datasets.v3_extensions import action_validity_fields, merge_handlers
 
 
 def merge_v3(roots, output):
@@ -234,6 +234,15 @@ def merge_v3(roots, output):
             _write_json(meta / "stats.json", stats)
             if annotations[0] is not None:
                 annotation = deepcopy(annotations[0])
+                lift_methods = [
+                    item["source_info"].get("keyboard_lift_labels", "requested")
+                    for item in annotations
+                ]
+                if len(set(lift_methods)) > 1:
+                    for entry, method in zip(provenance, lift_methods, strict=True):
+                        entry["keyboard_lift_labels"] = method
+                    annotation["source_info"]["keyboard_lift_labels"] = "mixed"
+                    annotation["action"] = "Host targets; keyboard lift labeling varies by source"
                 annotation.update(source=[str(root) for root in roots], merged_sources=provenance)
                 annotation["image_quantiles"] = (
                     "linear quantiles of merged source RGB histograms"

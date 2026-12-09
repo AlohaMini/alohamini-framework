@@ -12,6 +12,7 @@ from tests.datasets.test_dataset import metadata
 from tests.robots.test_teleoperation import snapshot
 
 from alohamini.apps.recording import RecordingKeyboard, record, record_loop
+from alohamini.apps.teleoperation import LiftHeightEntry
 from alohamini.datasets.record import motor_feedback_features, state_names
 from alohamini.errors import ResponseTimeoutError
 from alohamini.schema import CommandIdentity
@@ -89,7 +90,7 @@ class RecordingLoopTests(unittest.TestCase):
         self.calls.append("send")
         return CommandIdentity("client", self.clock.count, "session", 0)
 
-    def run_loop(self, duration=0.1, fps=30, *, on_frame=None):
+    def run_loop(self, duration=0.1, fps=30, *, on_frame=None, lift_entry=None):
         def sleep(seconds):
             self.clock.now += seconds
 
@@ -111,6 +112,7 @@ class RecordingLoopTests(unittest.TestCase):
                     metadata=self.meta,
                     dataset=self.dataset,
                     on_frame=on_frame,
+                    lift_entry=lift_entry,
                 )
             finally:
                 self.stop_call = stop.call_args
@@ -132,6 +134,77 @@ class RecordingLoopTests(unittest.TestCase):
             )
         )
         self.client.prefetch.assert_not_called()
+
+    def test_lift_key_reversal_and_release_follow_the_submitted_command(self):
+        self.dataset.label_keyboard_lift = True
+        self.dataset.keyboard_lift_method = "release_endpoint_v2"
+        self.keyboard.read.side_effect = lambda: (
+            {"u"} if self.clock.now < 0.06 else {"j"} if self.clock.now < 0.12 else set()
+        )
+        self.run_loop(duration=0.22)
+        markers = [record["keyboard_lift"] for _, _, record in self.frames]
+        up, down, idle = (
+            [m["start"] for m in markers if m["direction"] == sign] for sign in (1, -1, 0)
+        )
+        self.assertTrue(up and down and idle)
+        self.assertGreater(down[0], up[-1])
+        self.assertEqual(set(idle), set(down))
+        for values, _, record in self.frames:
+            i = self.dataset.features["action"]["names"].index("lift_axis.height_mm")
+            self.assertEqual(values["action"][i], record["requested_action"]["lift_axis.height_mm"])
+
+    def test_lift_release_after_last_camera_frame_is_recorded(self):
+        self.dataset.label_keyboard_lift = True
+        self.dataset.keyboard_lift_method = "release_endpoint_v2"
+        self.keyboard.read.side_effect = lambda: {"u"} if self.clock.now < 0.04 else set()
+        self.run_loop(duration=0.18, fps=1)
+        self.assertEqual(len(self.frames), 1)
+        marker = self.frames[0][2]["keyboard_lift"]
+        self.assertEqual(marker["direction"], 1)
+        self.dataset.event.assert_any_call(
+            {"type": "keyboard_lift_endpoint", "start": marker["start"],
+             "height_mm": marker["measured_mm"]}
+        )
+
+    def test_typed_lift_target_survives_save_between_manual_presses(self):
+        import pyarrow.parquet as pq
+
+        from alohamini.datasets.record import LocalDataset
+
+        self.meta = metadata(())
+        entry = LiftHeightEntry()
+        self.keyboard = RecordingKeyboard(entry)
+        self.keyboard._listener = Mock(is_alive=Mock(return_value=True))
+        # Start a manual segment, enter a target, then take over manually and end the episode.
+        sequence = {1: ["u"], 2: [], 3: ["h", "3", "0", "0", "enter"], 7: ["j"], 10: ["right"]}
+
+        def input_with_keys(units):
+            i = self.clock.count
+            if i == 2:
+                self.keyboard.update("u", False)
+            if i == 8:
+                self.keyboard.update("j", False)
+            for key in sequence.get(i, []):
+                self.keyboard.update(key, True)
+                if key not in ("u", "j"):
+                    self.keyboard.update(key, False)
+            return self.input(units)
+
+        self.leader.read.side_effect = input_with_keys
+        with tempfile.TemporaryDirectory() as tmp, contextlib.closing(
+            LocalDataset(Path(tmp) / "data", fps=30, task="lift", robot_metadata=self.meta,
+                         label_keyboard_lift=True)
+        ) as dataset:
+            self.dataset = dataset
+            dataset.begin_episode()
+            self.run_loop(duration=0.5, lift_entry=entry)
+            dataset.save_episode()
+            table = pq.read_table(next((dataset.root / "data").rglob("*.parquet")))
+            lift = dataset.names.index("lift_axis.height_mm")
+            heights = [row[lift] for row in table["action"].to_pylist()]
+            self.assertEqual(heights, [100, 300, 300, 300, 100])
+            self.assertEqual([row[lift] for row in table["observation.state"].to_pylist()],
+                             [100] * len(heights))
 
     def test_camera_cleanup_failure_still_attempts_owned_stop(self):
         def camera_mode(enabled):

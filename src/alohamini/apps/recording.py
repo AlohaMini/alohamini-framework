@@ -19,11 +19,13 @@ from alohamini._validation import finite_number
 from alohamini.apps.teleoperation import (
     KeyboardInput,
     KeyboardTargets,
+    LiftHeightEntry,
     _same_control_session,
     ready_units,
     stop_owned_robot,
 )
 from alohamini.client import HostClient, control_feedback_valid
+from alohamini.datasets.lift_labels import RELEASE_ENDPOINT
 from alohamini.errors import ResponseTimeoutError
 from alohamini.hardware.leader import BimanualLeader, leader_sides
 from alohamini.paths import WorkspacePaths
@@ -148,8 +150,8 @@ def _advance_deadline(deadline: float, interval: float, now: float) -> float:
 class RecordingKeyboard(KeyboardInput):
     """Existing held-key teleoperation plus original episode controls."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, lift_entry=None):
+        super().__init__(lift_entry)
         self.events = dict(exit_early=False, rerecord_episode=False, stop_recording=False)
 
     def update(self, name, pressed):
@@ -191,6 +193,7 @@ def record_loop(
     profile_timing=False,
     on_frame=None,
     fixed_dimensions=None,
+    lift_entry=None,
 ):
     """Source observe -> fresh input -> send -> image/state pair -> save sequence.
 
@@ -206,6 +209,14 @@ def record_loop(
 
     fixed_targets = validate(fixed_dimensions, robot_model)
     fixed_guard = FixedGuard(fixed_dimensions, metadata)
+    label_lift = (
+        getattr(dataset, "label_keyboard_lift", False)
+        and "lift_axis.height_mm" not in fixed_targets
+    )
+    track_release = (
+        label_lift and getattr(dataset, "keyboard_lift_method", None) == RELEASE_ENDPOINT
+    )
+    last_release = None
     start_episode_t = time.perf_counter()
     deadline = start_episode_t + duration_s
     control_interval, dataset_interval = 1 / 50, 1 / fps
@@ -221,7 +232,7 @@ def record_loop(
         else None
     )
     names = state_names(robot_model)
-    mapper = KeyboardTargets()
+    mapper = KeyboardTargets(lift_entry if "lift_axis.height_mm" not in fixed_targets else None)
     identity = context = previous = last_recovery_reason = None
     feedback_warning = False
     waiting_response = False
@@ -371,6 +382,14 @@ def record_loop(
             identity = submitted
             context = current_context
             command_sent_t = time.monotonic()
+            if track_release and new_response and mapper.lift_segment_start is not None:
+                if ("u" in keys) == ("j" in keys):
+                    height = action["lift_axis.height_mm"]
+                    release = (mapper.lift_segment_start, height)
+                    if release != last_release and dataset.event(
+                        {"type": "keyboard_lift_endpoint", "start": release[0], "height_mm": height}
+                    ):
+                        last_release = release
             send_action_done_t = time.perf_counter()
             if send_action_done_t >= deadline:
                 break
@@ -439,6 +458,13 @@ def record_loop(
                     "action": [action[name] for name in names],
                     **feedback_frame,
                 }
+                lift_marker = {}
+                if label_lift and mapper.lift_segment_start is not None:
+                    lift_marker["keyboard_lift"] = {
+                        "start": mapper.lift_segment_start,
+                        "measured_mm": payload["lift_axis.height_mm"],
+                        "direction": int("u" in keys) - int("j" in keys),
+                    }
                 accepted = dataset.add_frame(
                     frame,
                     {name: snapshot.images[name] for name in expected_cameras},
@@ -447,6 +473,7 @@ def record_loop(
                         "motor_feedback": selected_sample.motor_feedback,
                         "robot_metadata": metadata,
                         "requested_action": action,
+                        **lift_marker,
                         "issued_command": asdict(identity),
                         "alignment_error_s": alignment_error_s,
                         "client_timing": {
@@ -507,6 +534,7 @@ def record_loop(
                 report_started = loop_done_t
     finally:
         primary = sys.exc_info()[1]
+        mapper.reset()
         try:
             client.set_recording_cameras(False)
         except Exception as exc:
@@ -611,7 +639,8 @@ def record(
         initial = client.connect_control()
         if ready_units(initial, robot_model, client.client_id) is None:
             raise RuntimeError("Host not ready after Leader setup; recording has not started")
-        keyboard = cleanup.enter_context(RecordingKeyboard())
+        lift_entry = None if "lift_axis.height_mm" in selected_fixed else LiftHeightEntry()
+        keyboard = cleanup.enter_context(RecordingKeyboard(lift_entry))
         metadata = initial.payload["_robot_metadata"]
         if reference_info is not None:
             from alohamini.apps.replay import check_recorded_coordinates
@@ -630,6 +659,7 @@ def record(
             background_video_encoding=background_video_encoding,
             video_encoding_memory_mib=video_encoding_memory_mib,
             profile_timing=profile_timing,
+            label_keyboard_lift="lift_axis.height_mm" not in selected_fixed,
             **({"fixed_dimensions": fixed_config} if fixed_config else {}),
         )
         dataset_cleanup.enter_context(preserve_dataset(dataset))
@@ -672,6 +702,7 @@ def record(
                 dataset=dataset,
                 episode_number=episode_number,
                 profile_timing=profile_timing,
+                lift_entry=lift_entry,
                 on_frame=on_frame,
                 **({"fixed_dimensions": fixed_config} if fixed_config else {}),
             )
@@ -691,6 +722,7 @@ def record(
                     keyboard,
                     fps=fps,
                     duration_s=reset_time_s,
+                    lift_entry=lift_entry,
                     metadata=metadata,
                     episode_number=episode_number,
                     on_frame=on_frame,
