@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from alohamini.calibration.reference import (
     PROTOCOL,
+    UnrecognizedCalibration,
     calibration_bytes,
     json_bytes,
     load_reference_profile,
@@ -64,7 +65,7 @@ def ensure_calibration(buses, calibrations, paths):
 
 
 @contextmanager
-def _connected_bus(bus, session):
+def _connected_bus(bus, session, *, read_only=False):
     primary = None
     try:
         bus.connect(session)
@@ -75,7 +76,7 @@ def _connected_bus(bus, session):
     finally:
         failures = {}
         operations = []
-        if bus.is_open:
+        if bus.is_open and not read_only:
             operations.append(("disable torque", bus.disable_torque))
         operations.append(("close", bus.close))
         for label, operation in operations:
@@ -105,6 +106,66 @@ def _capture(bus, names, policy):
             raise ValueError(f"{name}: reference pose moved; hold it still and retry calibration")
         result[name] = round(first + sum(offsets) / len(offsets)) % 4096
     return result
+
+
+def _save_reference(spec, target, paths, actuators, values, reference_ticks, mappings):
+    leader = target == "leader"
+    if leader:
+        motor_payloads = {paths[side]: calibration_bytes(values[side]) for side in paths}
+        motor_files = {paths[side]: actuators[side] for side in paths}
+    else:
+        all_values = {name: value for side in paths for name, value in values[side].items()}
+        motor_payloads = {paths["left"]: calibration_bytes(all_values)}
+        motor_files = {paths["left"]: spec.model.actuators}
+    profile = dict(
+        schema_version=1,
+        protocol=PROTOCOL,
+        robot_model=spec.model.model_id,
+        role=target,
+        reference_pose=spec.descriptor["reference_pose"],
+        capture_pose=spec.descriptor["calibration_pose"]["name"],
+        capture_ticks={
+            f"arm_{side}_{suffix}": entry["capture_tick"]
+            for side, mapping in mappings.items()
+            for suffix, entry in mapping["joints"].items()
+        },
+        specification_sha256=spec.signature,
+        boundary_policy=spec.descriptor["boundary_policy"],
+        reference_ticks=reference_ticks,
+        arms=mappings,
+        calibration_sha256={
+            path.name: hashlib.sha256(data).hexdigest() for path, data in motor_payloads.items()
+        },
+    )
+    payloads = dict(motor_payloads)
+    for path in motor_payloads:
+        payloads[path.with_name(f"{path.stem}.reference.json")] = json_bytes(profile)
+    save_bundle(payloads, motor_files)
+
+
+def _import_leader(spec, paths, actuators, ports):
+    values, ticks, mappings = {}, {}, {}
+    with ExitStack() as cleanup:
+        for side, port in zip(("left", "right"), ports, strict=True):
+            bus = FeetechBusDevice(
+                port, actuators[side], position_calibrations={}, velocity_limits={}
+            )
+            cleanup.enter_context(_connected_bus(bus, uuid4().hex, read_only=True))
+            installed = bus.read_calibration()
+            try:
+                values[side], references, mappings[side] = side_calibration(
+                    spec, side, actuators[side], None, leader=True, installed=installed
+                )
+            except UnrecognizedCalibration as error:
+                print(f"Cannot import leader calibration: {error}.")
+                return False
+            if not bus.has_single_turn_leader_modes():
+                print(f"Cannot import {side} leader: expected single-turn position mode.")
+                return False
+            ticks.update(references)
+    _save_reference(spec, "leader", paths, actuators, values, ticks, mappings)
+    print(f"Imported both leaders' calibration from servos: {paths['left'].parent}")
+    return True
 
 
 def calibrate(
@@ -179,6 +240,13 @@ def calibrate(
         existing[side] = (
             load_motor_calibration(paths[side], expected) if paths[side].exists() else {}
         )
+    if (
+        leader
+        and not any(existing.values())
+        and not any(path.with_suffix(".reference.json").exists() for path in paths.values())
+    ):
+        if _import_leader(spec, paths, actuators, ports):
+            return
     reuse = False
     upgrade = None
     if all(existing.values()):
@@ -266,37 +334,6 @@ def calibrate(
                             "still and retry; if this persists, power-cycle servo power"
                         )
                 print(f"{side.capitalize()} {label} calibration written and verified.")
-            if leader:
-                motor_payloads = {paths[side]: calibration_bytes(values[side]) for side in buses}
-                motor_files = {paths[side]: actuators[side] for side in buses}
-            else:
-                all_values = {name: value for side in buses for name, value in values[side].items()}
-                motor_payloads = {paths["left"]: calibration_bytes(all_values)}
-                motor_files = {paths["left"]: model.actuators}
-            profile = dict(
-                schema_version=1,
-                protocol=PROTOCOL,
-                robot_model=robot_model,
-                role=target,
-                reference_pose=spec.descriptor["reference_pose"],
-                capture_pose=spec.descriptor["calibration_pose"]["name"],
-                capture_ticks={
-                    f"arm_{side}_{suffix}": entry["capture_tick"]
-                    for side, mapping in mappings.items()
-                    for suffix, entry in mapping["joints"].items()
-                },
-                specification_sha256=spec.signature,
-                boundary_policy=spec.descriptor["boundary_policy"],
-                reference_ticks=reference_ticks,
-                arms=mappings,
-                calibration_sha256={
-                    path.name: hashlib.sha256(data).hexdigest()
-                    for path, data in motor_payloads.items()
-                },
-            )
-            payloads = dict(motor_payloads)
-            for path in motor_payloads:
-                payloads[path.with_name(f"{path.stem}.reference.json")] = json_bytes(profile)
-            save_bundle(payloads, motor_files)
-            for path in motor_payloads:
+            _save_reference(spec, target, paths, actuators, values, reference_ticks, mappings)
+            for path in dict.fromkeys(paths.values()):
                 print(f"Calibration saved: {path}")

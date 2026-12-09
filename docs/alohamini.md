@@ -89,7 +89,7 @@ On first use, follow the prompts to register both leader USB controller serial n
 
 One PC can store multiple leader sets. Register and calibrate a new set with the command above; previously registered leaders automatically use their saved records when reconnected. Connect only one set at a time.
 
-For first-time or repeated calibration, place both leaders at Home together, hold them still, and press Enter once. Changing the paired robot does not require recalibrating the leaders.
+On a new PC, if both leaders match the current model specification, USB registration is followed by calibration import from the servos. No original files or Home pose are needed. If the settings do not match or you choose to recalibrate, place both leaders at Home, hold still, and press Enter. Changing the paired robot does not require recalibrating the leaders.
 
 ### Follower calibration and serial-number registration (Raspberry Pi)
 

@@ -10,13 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests.robots.test_feetech_device import DelayedRegisterSerial, RegisterSerial
-
 from alohamini.calibration.procedure import calibrate
 from alohamini.calibration.reference import load_reference_profile
 from alohamini.calibration.servo import load_motor_calibration
 from alohamini.model import ActuatorSpec, get_robot_model
 from alohamini.model.joint_spec import ModelJointSpecification
+from tests.robots.test_feetech_device import DelayedRegisterSerial, RegisterSerial
 
 
 class CalibrationSerial(RegisterSerial):
@@ -320,7 +319,7 @@ class CalibrationProcedureTests(unittest.TestCase):
     def test_partial_motor_verification_still_unloads_verified_motors(self):
         from alohamini.hardware.feetech_device import DeviceOperationError
 
-        self.configure()
+        self.configure("robot")
         serial = self.serials["/dev/test-left"]
         serial.set(1, 40, 1, 1)
         serial.set(2, 3, 2, 0)  # The first motor verifies, the second has the wrong model.
@@ -495,6 +494,29 @@ class CalibrationProcedureTests(unittest.TestCase):
                 },
             )
         self.assert_passive_and_closed()
+
+    def test_new_pc_imports_both_leaders_without_pose_or_writes(self):
+        self.configure()
+        self.serials["/dev/test-left"].set(1, 56, 2, 122)  # Exercise the 2048 reference branch.
+        self.run_calibration()
+        expected = {p.name: p.read_bytes() for p in self.root.glob("*.json")}
+        self.root = self.root / "new-pc"
+        for serial in self.serials.values():
+            serial.requests.clear()
+            for motor_id in serial.registers:
+                serial.set(motor_id, 56, 2, 2400)
+        self.run_calibration([]).assert_not_called()
+        self.assertEqual({p.name: p.read_bytes() for p in self.root.glob("*.json")}, expected)
+        for serial in self.serials.values():
+            self.assertTrue(serial.requests)
+            self.assertTrue(all(packet[4] == 2 for packet in serial.requests))
+            self.assertFalse(serial.is_open)
+        # A different right wrist range must not install even the matching left side.
+        self.root = self.root / "other"
+        self.serials["/dev/test-right"].set(4, 11, 2, 3000)
+        with self.assertRaisesRegex(InterruptedError, "cancelled"):
+            self.run_calibration("cancel")
+        self.assertFalse(list(self.root.glob("*.json")))
 
     def test_counter_endpoints_can_be_zeroed_without_an_offset_overflow(self):
         self.configure()

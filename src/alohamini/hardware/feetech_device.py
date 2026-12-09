@@ -706,6 +706,18 @@ class FeetechBusDevice(MotorsBus):
                         interrupts.append(exc)
         _finish_cleanup(failures, interrupts)
 
+    def has_single_turn_leader_modes(self) -> bool:
+        """Check the position mode and STS3215 Phase bit set by Home calibration."""
+        self._check_thread()
+        if self._reader is None or self._verified != self._ids.keys():
+            raise ConnectionError("Verify every motor before inspecting leader modes")
+        return all(
+            motor.motor_model == "sts3215"
+            and self._read_register(motor.name, 33, 1) == 0
+            and not self._read_register(motor.name, 18, 1) & 0x10
+            for motor in self.actuators
+        )
+
     def read_calibration(self) -> dict[str, MotorCalibration]:
         """Read verified motors' EEPROM offsets/ranges without writing registers.
 
