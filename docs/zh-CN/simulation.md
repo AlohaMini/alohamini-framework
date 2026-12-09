@@ -4,6 +4,37 @@
 
 先完成[仿真环境安装](install.md#4-仿真)。以下命令在仓库根目录、对应环境中执行。
 
+## EmbodiChain 桌面任务
+
+`alohamini sim` 默认使用 EmbodiChain 和平台的 AlohaMini2Pro 模型。在仿真环境中运行演示，或无窗口采集成功回合。
+
+```bash
+alohamini sim demo reach
+alohamini sim demo push
+alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_push
+```
+
+`reach` 要求右爪停在蓝色方块上方，`push` 要求整个方块停进橙色目标区。演示加 `--headless` 可无窗口执行同一判定。`alohamini sim generate --seed 42 --episodes 2` 列出两个布局，用 `--ordinal` 可单独复现其中一个。
+
+采集输出到新的 LeRobot v3 目录。每帧保存动作前的工作区 RGB 图像、15 维实测关节位置、下一控制周期的位置目标，帧率为 20 Hz。双臂和夹爪使用弧度，升降使用米。平台训练时使用 `--dataset.allow_unannotated=true --state=recorded`。回合种子、坐标定义和成功判定保存在 `meta/simulation.json`。
+
+**生成场景。** 配好上游 GenSim 的模型服务和 Blender 环境后，可从桌面照片生成场景，与 AlohaMini 一起查看。支持 USD、USDZ 与 GenSim 场景包。可用 `--translate X Y Z`（米）和 `--yaw-deg` 对齐场景。
+
+```bash
+embodichain gensim scene generate --image table.png --output generated
+alohamini sim scene generated/scene_package.zip
+```
+
+要把已对齐场景中的物品加入示范画面，在 `demo` 或 `collect` 后加 `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup`，将 prim 替换为该物品在 USD 中的实际路径。物品使用场景中原有的位姿和外观，任务接触由内置桌面和方块承担。
+
+**仿真与真机对照。** 离线回放真机关节目标，输出仿真位置与实测反馈的角度误差。
+
+```bash
+alohamini sim compare-trace samples.csv --phase pulse_12 --output comparison.json
+```
+
+选择反馈有效的一段连续动作。CSV 需要 `phase`、`elapsed_s`、`frame_fault`，以及每个关节的 `<URDF 关节名>.target_rad` 与 `<URDF 关节名>.actual_rad`。回放从实测姿态启动，每个目标保持至下一次采样。对照使用固定底盘和默认仿真驱动，结果对应所选关节运动。
+
 ## MuJoCo
 
 打开整机并使用 EGL 设备 0 渲染：

@@ -4,6 +4,37 @@
 
 Complete [simulation environment installation](install.md#4-simulation) first. Run these commands from the repository root in the corresponding environment.
 
+## EmbodiChain tabletop tasks
+
+`alohamini sim` uses EmbodiChain and the platform's AlohaMini2Pro model. In the simulation environment, run a task in the viewer or collect successful demonstrations headlessly.
+
+```bash
+alohamini sim demo reach
+alohamini sim demo push
+alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_push
+```
+
+In `reach` the right gripper stops above the blue block. In `push` the whole block must finish inside the orange square. Use `--headless` on either demo to run the same check without a window. `alohamini sim generate --seed 42 --episodes 2` prints the two layouts. Set `--ordinal` to replay a specific layout.
+
+Collection writes a new LeRobot v3 directory. Each 20 Hz frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=recorded`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
+
+**Generated scenes.** With the upstream GenSim model services and Blender worker configured, generate a scene from a tabletop photo and inspect it beside AlohaMini. The scene viewer accepts USD, USDZ and GenSim scene packages. Use `--translate X Y Z` (metres) and `--yaw-deg` for alignment.
+
+```bash
+embodichain gensim scene generate --image table.png --output generated
+alohamini sim scene generated/scene_package.zip
+```
+
+To include an object from an aligned scene in demonstration images, pass `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup` to `demo` or `collect`. Replace the prim with the actual object path. The prop uses its authored pose and appearance. The built-in table and block supply task contacts.
+
+**Sim-to-real comparison.** Replay a measured joint-command trace offline and report simulation versus real feedback error in degrees.
+
+```bash
+alohamini sim compare-trace samples.csv --phase pulse_12 --output comparison.json
+```
+
+Select one contiguous phase with valid feedback. The CSV needs `phase`, `elapsed_s`, `frame_fault` and a `<URDF joint>.target_rad` / `<URDF joint>.actual_rad` pair per recorded joint. Replay starts at the measured pose and holds each target until the next sample. The fixed base and default simulated drives limit the comparison to the recorded joint motion.
+
 ## MuJoCo
 
 Open the full robot with EGL device 0 for rendering:

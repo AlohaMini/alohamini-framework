@@ -140,6 +140,21 @@ python -m pip install --no-build-isolation -e '.[navigation]'
 
 ## 4. 仿真
 
+### EmbodiChain（默认任务后端）
+
+在配有 NVIDIA 显卡的 Linux x86-64 PC 上，为仿真单独建立 Python 3.12 环境。在仓库根目录执行以下命令。
+
+```bash
+python3.12 -m venv ~/.venvs/embodichain
+source ~/.venvs/embodichain/bin/activate
+python -m pip install -e . -e ./simulation/embodichain \
+  --extra-index-url http://pyp.open3dv.site:2345/simple/ --trusted-host pyp.open3dv.site
+python -c "import torch; assert torch.cuda.is_available(), 'RGB capture requires CUDA-enabled PyTorch'"
+alohamini sim demo reach
+```
+
+安装时从 DexForce 索引获取原生引擎，首次启动会下载公共仿真资源。显卡驱动要求及可选的照片生成场景服务见 [EmbodiChain 安装说明](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html)。
+
 ### MuJoCo
 
 在 PC 环境安装：
