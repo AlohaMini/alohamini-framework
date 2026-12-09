@@ -281,6 +281,8 @@ Teleoperation remains available during reset, but data is not recorded. On exit,
 
 Data defaults to `~/Alohamini_workspace/datasets/pickup_01/`. Use `--root` for another location or `--resume` to append to an existing dataset; model, calibration, cameras, task, and frame rate must match.
 
+When saving an episode, the recorder uses the last lift height observed after releasing `u` or `j` and before the next press or episode end. This height caps ascent targets and sets a lower bound for descent targets. If no release was observed, the original targets are kept. Resuming a dataset preserves its labeling method.
+
 Use `dataset check --decode-videos` for a full content check.
 
 To fix selected joints for a task, first place the robot by teleoperation, exit teleoperation, and append the following to the collection command:

@@ -85,10 +85,128 @@ def test_recording_is_complete_v3_without_intermediate_dataset(tmp_path):
     np.testing.assert_array_equal((samples[1]["observation.images.forward"].numpy() * 255).round().astype(np.uint8).transpose(1, 2, 0), image)
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_keyboard_lift_publication_uses_last_release_height(tmp_path, interrupted):
+    root = tmp_path / "lift"
+    height = "lift_axis.height_mm"
+    # The first pause precedes further travel. The second press ends during a camera gap.
+    segments = [
+        (1, [203, 270, 340], [300, 300.1, 300.2, 300.3, 302, 304.8, 304.8]),
+        (1, [340], []),
+        (-1, [295, 210, 180], [220, 220, 220, 220]),
+        (-1, [170], []),  # Immediate reversal without a release observation.
+        (1, [225, 340], [295]),  # Episode ends immediately after release.
+    ]
+    expected = [
+        203, 270, 304.8, 300, 300.1, 300.2, 300.3, 302, 304.8, 304.8,
+        300,
+        295, 220, 220, 220, 220, 220, 220,
+        170, 225, 295, 295,
+    ]
+    requested = []
+    with contextlib.closing(
+        LocalDataset(
+            root,
+            fps=10,
+            task="lift",
+            robot_metadata=metadata(()),
+            label_keyboard_lift=True,
+        )
+    ) as writer:
+        writer.begin_episode()
+        lift = writer.names.index(height)
+        gap = 0.0
+        for segment, (direction, held, released) in enumerate(segments):
+            for step, target in enumerate(held + released):
+                t = 10 + len(requested) / 10 + gap
+                value = frame(writer)
+                value["observation.state"][lift] = len(requested)
+                value["action"][lift] = target
+                requested.append(target)
+                writer.add_frame(
+                    value,
+                    {},
+                    {
+                        "keyboard_lift": {
+                            "start": segment,
+                            "measured_mm": target if step >= len(held) else 230,
+                            "direction": direction if step < len(held) else 0,
+                        },
+                        "client_timing": {
+                            "observation_received_monotonic_s": t,
+                            "action_sample_started_monotonic_s": t,
+                            "action_sample_finished_monotonic_s": t,
+                            "command_sent_monotonic_s": t,
+                        },
+                        "requested_action": dict(
+                            zip(writer.names, value["action"].tolist(), strict=True)
+                        ),
+                    },
+                )
+            if segment == 1:
+                gap += 0.24
+                with patch("time.monotonic", return_value=t + gap):
+                    assert writer.event(
+                        {"type": "keyboard_lift_endpoint", "start": segment, "height_mm": 300}
+                    )
+        if interrupted:
+            with (
+                patch(
+                    "alohamini.datasets.lerobotv3.publish_recorded_episode",
+                    side_effect=OSError("interrupted"),
+                ),
+                pytest.raises(OSError),
+            ):
+                writer.save_episode()
+        else:
+            with patch(
+                "alohamini.datasets.lift_labels.read_keyboard_lift_samples",
+                side_effect=AssertionError("Saving a live episode reread the safety log"),
+            ):
+                writer.save_episode()
+    if interrupted:
+        recovered = tmp_path / "recovered"
+        assert recover_recording(root, recovered)["valid"]
+        root = recovered
+    assert check_dataset(root)["valid"]
+    saved = rows(root)
+    np.testing.assert_allclose([v["action"][lift] for v in saved], expected)
+    assert all(v["action"][0] == 1 for v in saved)
+    assert [v["observation.state"][lift] for v in saved] == list(range(len(expected)))
+    safety = (root / "meta/safety/episode_000000.jsonl").read_text().splitlines()
+    np.testing.assert_allclose(
+        [r["requested_action"][height] for r in map(json.loads, safety) if r["frame_index"] is not None],
+        requested,
+    )
+    stats = json.loads((root / "meta/stats.json").read_text())
+    assert stats["action"]["mean"][lift] == pytest.approx(np.mean(expected))
+    with contextlib.closing(
+        LocalDataset(
+            root,
+            fps=10,
+            task="lift",
+            robot_metadata=metadata(()),
+            label_keyboard_lift=True,
+            resume=True,
+        )
+    ) as resumed:
+        assert resumed.label_keyboard_lift
+
+
 def test_resume_and_state_projection_keep_media_and_action(tmp_path):
     root = create(tmp_path / "record", episodes=1)
     previous = hashes(root)
-    with contextlib.closing(LocalDataset(root, fps=30, task="pick", robot_metadata=metadata(("forward", "wrist")), resume=True)) as dataset:
+    with contextlib.closing(
+        LocalDataset(
+            root,
+            fps=30,
+            task="pick",
+            robot_metadata=metadata(("forward", "wrist")),
+            label_keyboard_lift=True,
+            resume=True,
+        )
+    ) as dataset:
+        assert not dataset.label_keyboard_lift
         assert dataset.num_episodes == 1 and dataset.total_frames == 3
         add_episode(dataset, 2)
         dataset.save_episode()

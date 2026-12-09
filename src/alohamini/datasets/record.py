@@ -27,6 +27,7 @@ from alohamini.datasets.images import (
     image_type,
     prepare_recording_image,
 )
+from alohamini.datasets.lift_labels import RELEASE_ENDPOINT, keyboard_lift_sample
 from alohamini.model import get_robot_model
 
 # Per-frame action is a submitted request, including values saturated by Host.
@@ -350,6 +351,7 @@ class _EpisodeWriter:
         robot_metadata: dict,
         resume=False,
         fixed_dimensions=None,
+        label_keyboard_lift=False,
         video_encoding_workers=None,
         video_encoder="cpu",
         background_video_encoding=False,
@@ -435,6 +437,12 @@ class _EpisodeWriter:
         self.fixed_dimensions = deepcopy(fixed_dimensions)
         if fixed_dimensions is not None:
             info["fixed_dimensions"] = deepcopy(fixed_dimensions)
+        if label_keyboard_lift and (_source_info is None or "keyboard_lift_labels" in _source_info):
+            info["keyboard_lift_labels"] = (
+                RELEASE_ENDPOINT if _source_info is None else _source_info["keyboard_lift_labels"]
+            )
+        self.keyboard_lift_method = info.get("keyboard_lift_labels")
+        self.label_keyboard_lift = "keyboard_lift_labels" in info
         if _source_info is not None:
             if _recording_contract(_source_info) != _recording_contract(info):
                 raise ValueError(
@@ -598,7 +606,7 @@ class _EpisodeWriter:
     def event(self, event: dict, safety: dict | None = None):
         self.check_writer()
         if self._pending is None or self._closing.is_set():
-            return
+            return False
         row = _json(
             {
                 "episode_index": self.num_episodes,
@@ -612,9 +620,10 @@ class _EpisodeWriter:
         with self._mutex:
             if self._queued_bytes + size > self.QUEUE_BYTES or self._queue.full():
                 self.queue_overflows += 1
-                return
+                return False
             self._queued_bytes += size
             self._queue.put_nowait((None, None, None, row, size))
+            return True
 
     def _write_loop(self):
         shapes = self._image_shapes
@@ -751,6 +760,7 @@ class _EpisodeWriter:
             import pyarrow.parquet as pq
 
             started = time.perf_counter()
+            lift_samples = [] if self.label_keyboard_lift else None
             with (
                 (self._pending / "journal.jsonl").open() as journal,
                 (self._pending / "safety.jsonl").open("x", encoding="utf-8") as safety,
@@ -766,6 +776,10 @@ class _EpisodeWriter:
                     safety.write(_json(item["record"]))
                     if "frame" in item:
                         rows.append(item["frame"])
+                    if lift_samples is not None:
+                        sample = keyboard_lift_sample(item["record"])
+                        if sample is not None:
+                            lift_samples.append(sample)
                     if len(rows) >= 128:
                         writer.write_table(pa.Table.from_pylist(rows, schema=writer.schema))
                         rows.clear()
@@ -843,6 +857,7 @@ class _EpisodeWriter:
             except OSError:
                 logging.warning("Temporary images retained at %s", destination)
             self.last_save_timings["temporary_cleanup"] = time.perf_counter() - started
+            return lift_samples
         except BaseException:
             self._stop_video_encoder()
             self.save_failed = True
@@ -890,6 +905,7 @@ class LocalDataset:
         robot_metadata: dict,
         resume=False,
         fixed_dimensions=None,
+        label_keyboard_lift=False,
         video_encoding_workers=None,
         video_encoder="cpu",
         background_video_encoding=False,
@@ -952,6 +968,7 @@ class LocalDataset:
                 robot_metadata=robot_metadata,
                 resume=staging.exists(),
                 fixed_dimensions=fixed_dimensions,
+                label_keyboard_lift=label_keyboard_lift,
                 video_encoding_workers=video_encoding_workers,
                 video_encoder=video_encoder,
                 background_video_encoding=background_video_encoding,
@@ -994,7 +1011,7 @@ class LocalDataset:
         previous = self._writer.num_episodes
         started = time.perf_counter()
         try:
-            self._writer.save_episode()
+            lift_samples = self._writer.save_episode()
             if self._writer.num_episodes == previous:
                 self.discard_episode()
                 return
@@ -1019,6 +1036,7 @@ class LocalDataset:
                 total_frames=self.total_frames - self.saved,
                 saved=self.saved,
                 save_timings=self._writer.last_save_timings,
+                keyboard_lift_samples=lift_samples,
             )
             publish_recorded_episode(transaction)
             self._v3_stats = transaction._v3_stats

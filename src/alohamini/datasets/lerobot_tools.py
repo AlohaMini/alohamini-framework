@@ -371,7 +371,8 @@ class IntegrityChecker:
                 if any(
                     (row.get("safety") or {}).get("joint_holds")
                     or (row.get("safety") or {}).get("watchdog_active")
-                    or ((row.get("event") or {}).get("type") not in (None, "recorder_closed"))
+                    or (row.get("event") or {}).get("type")
+                    not in (None, "recorder_closed", "keyboard_lift_endpoint")
                     for row in rows
                 ):
                     self.warning(

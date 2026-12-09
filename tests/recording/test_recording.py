@@ -133,6 +133,37 @@ class RecordingLoopTests(unittest.TestCase):
         )
         self.client.prefetch.assert_not_called()
 
+    def test_lift_key_reversal_and_release_follow_the_submitted_command(self):
+        self.dataset.label_keyboard_lift = True
+        self.dataset.keyboard_lift_method = "release_endpoint_v2"
+        self.keyboard.read.side_effect = lambda: (
+            {"u"} if self.clock.now < 0.06 else {"j"} if self.clock.now < 0.12 else set()
+        )
+        self.run_loop(duration=0.22)
+        markers = [record["keyboard_lift"] for _, _, record in self.frames]
+        up, down, idle = (
+            [m["start"] for m in markers if m["direction"] == sign] for sign in (1, -1, 0)
+        )
+        self.assertTrue(up and down and idle)
+        self.assertGreater(down[0], up[-1])
+        self.assertEqual(set(idle), set(down))
+        for values, _, record in self.frames:
+            i = self.dataset.features["action"]["names"].index("lift_axis.height_mm")
+            self.assertEqual(values["action"][i], record["requested_action"]["lift_axis.height_mm"])
+
+    def test_lift_release_after_last_camera_frame_is_recorded(self):
+        self.dataset.label_keyboard_lift = True
+        self.dataset.keyboard_lift_method = "release_endpoint_v2"
+        self.keyboard.read.side_effect = lambda: {"u"} if self.clock.now < 0.04 else set()
+        self.run_loop(duration=0.18, fps=1)
+        self.assertEqual(len(self.frames), 1)
+        marker = self.frames[0][2]["keyboard_lift"]
+        self.assertEqual(marker["direction"], 1)
+        self.dataset.event.assert_any_call(
+            {"type": "keyboard_lift_endpoint", "start": marker["start"],
+             "height_mm": marker["measured_mm"]}
+        )
+
     def test_camera_cleanup_failure_still_attempts_owned_stop(self):
         def camera_mode(enabled):
             if not enabled:

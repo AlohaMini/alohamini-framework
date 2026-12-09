@@ -13,11 +13,12 @@ from alohamini.datasets.record import LocalDataset
 from alohamini.learning.data import AlohaMiniDataset
 
 
-def capture(root, task, value, *, offset=0):
+def capture(root, task, value, *, offset=0, label_keyboard_lift=False):
     metadata = copy.deepcopy(replay_snapshot().payload["_robot_metadata"])
     metadata["cameras"] = ["forward"]
     metadata["motors"]["arm_left_shoulder_pan"]["homing_offset"] += offset
-    data = LocalDataset(root, fps=30, task=task, robot_metadata=metadata)
+    data = LocalDataset(root, fps=30, task=task, robot_metadata=metadata,
+                        label_keyboard_lift=label_keyboard_lift)
     try:
         data.begin_episode()
         for index in range(3):
@@ -63,11 +64,16 @@ def hashes(root):
 
 def test_v3_merge_preserves_media_actions_timing_and_remaps_tasks(tmp_path):
     first = capture(tmp_path / "first", "demo", 10)
-    second = capture(tmp_path / "second", "correct", 20)
+    second = capture(tmp_path / "second", "correct", 20, label_keyboard_lift=True)
     output = tmp_path / "merged"
     source_hashes = hashes(first) + hashes(second)
     report = merge([first, second], output)
     assert report["valid"]
+    annotation = json.loads((output / "meta/alohamini.json").read_text())
+    assert annotation["source_info"]["keyboard_lift_labels"] == "mixed"
+    assert [s["keyboard_lift_labels"] for s in annotation["merged_sources"]] == [
+        "requested", "release_endpoint_v2"
+    ]
     assert hashes(output) == sorted(source_hashes)
     assert hashes(first) + hashes(second) == source_hashes
     data = AlohaMiniDataset(

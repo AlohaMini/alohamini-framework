@@ -94,10 +94,10 @@ class KeyboardTargets:
 
     def __init__(self):
         self.speed_index = 0
-        self._height = self._last_time = None
-        self._direction = 0
+        self.reset()
 
     def reset(self):
+        self.lift_segment_start = None
         self._height = self._last_time = None
         self._direction = 0
 
@@ -128,6 +128,7 @@ class KeyboardTargets:
         else:
             relatch = self._height is None or direction != self._direction
             if relatch:
+                self.lift_segment_start = now
                 self._height = h_now
             dt = (
                 1 / 50
