@@ -29,6 +29,16 @@ Map 2.0 的竖屏视频可加 `--orientation portrait`，横屏可用 `--orienta
 
 ## 在 Isaac Sim 中查看
 
+### 打开并检查已保存的场景
+
+在 Isaac Sim 中启用 `omni.usd.schema.omni_nurec_types` 扩展，通过 **File → Open** 打开重建工作目录中的 `scene/scene.usd`。
+
+从原视频选取几个不同视角的画面，以固定物体为参照，将视口调到相近位置，对照物体轮廓和颜色。再绕到物体另一侧，检查原先被遮挡的表面有无空洞或模糊。
+
+移到另一台机器时，一起复制 `scene/scene.usd` 和 `export/scene.usdz`，保留两个文件的相对位置。如已加入机器人，还需按原相对路径复制机器人 USD 和它引用的资源。
+
+### 生成场景
+
 在几何重建环境安装 PyCOLMAP、SciPy 和支持 CUDA 的 gsplat（已验证 1.5.3）。NuRec 导出环境需要 PyTorch、OpenUSD、NumPy、msgpack、plyfile 和 NVIDIA NCore。查看场景使用已配置许可的 Isaac Sim。
 
 将本地 [3DGRUT 源码目录](https://github.com/nv-tlabs/3dgrut/tree/dfd3d54c8c612003fb7948443edf7778f2bcd5ec)的路径写入 `room-visuals.yaml`。
@@ -39,7 +49,7 @@ stage_args:
     threedgrut-root: /path/to/3dgrut
 ```
 
-生成碰撞体后，在同一工作目录训练高斯模型、导出 NuRec 并打开 GUI。请替换为各自的解释器路径。
+生成碰撞体后，沿用同一工作目录。`to_colmap` 将 LingBot 预测的相机位姿、内参和融合得到的点云写成 COLMAP 格式。以下命令用这些数据初始化高斯训练，随后导出 NuRec 并打开场景。请替换为各自的解释器路径。
 
 ```bash
 alohamini-video2sim run --workdir runs/room --from to_colmap --gui \
@@ -49,16 +59,16 @@ alohamini-video2sim run --workdir runs/room --from to_colmap --gui \
 
 只保存 USD 时，将 `--gui` 替换为 `--until scene`。这一步也可以使用装有 OpenUSD（`usd-core`）的解释器。如需加入机器人，添加 `--robot /path/to/robot.usd`。
 
-再次查看已完成的工作目录时，沿用生成时的解释器和场景配置，只运行最后一步。
+### 重新组装场景
+
+`scene` 阶段使用原工作目录中的 `final_align.npz`、`collider.npz` 和 `export/scene.usdz` 重新生成并替换 `scene/scene.usd`。如果在该文件中添加过相机或做过其他编辑，重新组装前请在同一目录另存一份。
 
 ```bash
 alohamini-video2sim run --workdir runs/room --from scene --gui \
   --isaac-python /path/to/isaac-sim/python.sh
 ```
 
-如果先前用 OpenUSD 解释器保存了场景，现在切换到 Isaac Sim，在上述命令中加上 `--force` 即可用新解释器重新组装 USD。
-
-移到另一台机器时，一起复制 `scene/scene.usd` 和 `export/scene.usdz`，保留两个文件的相对位置。在 Isaac Sim 中启用 `omni.usd.schema.omni_nurec_types` 扩展，打开 `scene/scene.usd`。如已加入机器人，还需按原相对路径复制机器人 USD 和它引用的资源。
+如生成时指定了 `--robot` 或配置了 `stage_args.scene`，重新组装时沿用这些设置。更换场景解释器或修改场景参数时，加上 `--force`。
 
 ## 测试
 

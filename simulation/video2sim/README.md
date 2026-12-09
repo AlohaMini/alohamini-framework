@@ -29,6 +29,16 @@ Repeat the same command to resume completed stages. Use a separate work director
 
 ## Optional Isaac Sim scene
 
+### Open and inspect a saved scene
+
+In Isaac Sim, enable `omni.usd.schema.omni_nurec_types`, then use **File → Open** to open `scene/scene.usd` from the reconstruction work directory.
+
+Use fixed landmarks to match the viewport to several frames from the source video. Compare object outlines and colors, then orbit the objects to check partly occluded surfaces for holes or smearing.
+
+To move the scene to another machine, copy `scene/scene.usd` and `export/scene.usdz` with the same relative layout. If you added a robot, include its USD and referenced assets at their relative paths.
+
+### Build a scene
+
 Install PyCOLMAP, SciPy and CUDA-enabled gsplat (tested with 1.5.3) in the geometry environment. The NuRec export interpreter needs PyTorch, OpenUSD, NumPy, msgpack, plyfile and NVIDIA NCore. The viewer uses Isaac Sim with its license configured.
 
 Save the path to your [3DGRUT checkout](https://github.com/nv-tlabs/3dgrut/tree/dfd3d54c8c612003fb7948443edf7778f2bcd5ec) in `room-visuals.yaml`.
@@ -39,7 +49,7 @@ stage_args:
     threedgrut-root: /path/to/3dgrut
 ```
 
-After generating the collider, use its work directory to train the Gaussian model, export NuRec and open the GUI. Replace the interpreter paths with your installations.
+After generating the collider, reuse its work directory. The `to_colmap` stage writes LingBot's predicted camera poses and intrinsics together with the fused point cloud in COLMAP format. The command below uses these to initialize Gaussian training, exports the model to NuRec and opens the scene. Replace the interpreter paths with your installations.
 
 ```bash
 alohamini-video2sim run --workdir runs/room --from to_colmap --gui \
@@ -49,16 +59,16 @@ alohamini-video2sim run --workdir runs/room --from to_colmap --gui \
 
 To save the USD without opening a window, replace `--gui` with `--until scene`. An OpenUSD interpreter (`usd-core`) also supports this step. Add `--robot /path/to/robot.usd` to reference a robot.
 
-To reopen the completed work directory with the same interpreter and scene settings, run only the scene stage.
+### Rebuild a scene
+
+The `scene` stage uses `final_align.npz`, `collider.npz` and `export/scene.usdz` in the build work directory to replace `scene/scene.usd`. If you have added cameras or edited this file, save a copy under another name in the same directory before rebuilding.
 
 ```bash
 alohamini-video2sim run --workdir runs/room --from scene --gui \
   --isaac-python /path/to/isaac-sim/python.sh
 ```
 
-When switching from an OpenUSD interpreter to Isaac Sim, add `--force` to the scene-only command to rebuild the USD with the new interpreter.
-
-To move the scene to another machine, copy `scene/scene.usd` and `export/scene.usdz` with the same relative layout. In Isaac Sim, enable `omni.usd.schema.omni_nurec_types` and open `scene/scene.usd`. If you added a robot, include its USD and referenced assets at their relative paths.
+Reuse any `--robot` path or `stage_args.scene` settings from the original build. Add `--force` when changing the scene interpreter or its settings.
 
 ## Tests
 
