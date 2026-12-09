@@ -144,6 +144,8 @@ def test_record_cli_restores_reference_targets_instead_of_recapturing(tmp_path, 
     assert create.call_args.args == (tmp_path / "datasets" / "new",)
     assert create.call_args.kwargs["fixed_dimensions"] == fixed
     assert loop.call_args.kwargs["fixed_dimensions"] == fixed
+    assert loop.call_args.kwargs["lift_entry"] is None
+    keys.assert_called_once_with(None)
 
     state.payload["_robot_metadata"]["motors"]["arm_right_shoulder_pan"]["homing_offset"] += 1
     assert main(args) != 0

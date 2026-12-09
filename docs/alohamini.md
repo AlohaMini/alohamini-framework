@@ -215,6 +215,7 @@ Use the same `--teleop.id` as calibration. Defaults are 50 Hz control, 30 Hz ima
 | `a` / `d` | Base rotate left / right |
 | `t` / `g` | Increase / decrease speed level |
 | `u` / `j` | Lift up / down |
+| `h` → type a height → Enter | Move to and hold an absolute height in mm. Backspace edits, Space cancels, and `u` / `j` take over |
 | `q`, Esc, Ctrl+C | Exit teleoperation |
 
 **Keyboard control requires an X11 desktop.**
@@ -282,6 +283,8 @@ Teleoperation remains available during reset, but data is not recorded. On exit,
 Data defaults to `~/Alohamini_workspace/datasets/pickup_01/`. Use `--root` for another location or `--resume` to append to an existing dataset; model, calibration, cameras, task, and frame rate must match.
 
 When saving an episode, the recorder uses the last lift height observed after releasing `u` or `j` and before the next press or episode end. This height caps ascent targets and sets a lower bound for descent targets. If no release was observed, the original targets are kept. Resuming a dataset preserves its labeling method.
+
+During recording, press `h` to enter a height. The confirmed height is recorded as the lift action until canceled or overridden manually. Fixing `lift_axis` disables height entry.
 
 Use `dataset check --decode-videos` for a full content check.
 
