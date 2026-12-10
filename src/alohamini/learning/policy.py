@@ -175,10 +175,19 @@ class NativePolicy:
             if legacy_binding
             else deepcopy(self.source.get("robot_metadata"))
         )
+        from alohamini.learning.calibration import can_bind_model
+
+        self.target_robot_model = robot_model
         if robot_model is not None and (
             self.robot_metadata is None or robot_model != self.robot_metadata["robot_model"]
         ):
-            raise ValueError("Declared robot model differs from checkpoint")
+            if not (
+                not offline
+                and calibration_mode == "strict"
+                and self.robot_metadata
+                and can_bind_model(self.robot_metadata, robot_model)
+            ):
+                raise ValueError("Declared robot model differs from checkpoint")
         self.fps = manifest.get("temporal_sampling", {}).get("fps", self.source["fps"])
         self.names = self.source["features"]["action"]["names"]
         if not offline and self.names != state_names(self.robot_metadata["robot_model"]):
@@ -303,6 +312,13 @@ class NativePolicy:
         """Bind once before execution; later changes always require strict matching."""
         if getattr(self, "offline", False):
             raise ValueError("Offline policy cannot bind to a robot")
+        target = getattr(self, "target_robot_model", None)
+        if target is not None and target != snapshot.robot_model:
+            raise ValueError("Declared deployment robot model differs from Host")
+        cameras = snapshot.payload["_robot_metadata"].get("cameras", ())
+        missing = [name for name in self.manifest.get("cameras", ()) if name not in cameras]
+        if missing:
+            raise ValueError(f"Host is missing required policy cameras: {', '.join(missing)}")
         if self._robot_bound:
             self._check_calibration(snapshot)
             return None
@@ -803,7 +819,7 @@ def evaluate_robot(
     )
     return evaluate(
         host,
-        policy.robot_metadata["robot_model"],
+        robot_model or policy.robot_metadata["robot_model"],
         policy_factory=lambda: policy,
         fps=policy.fps,
         **kwargs,

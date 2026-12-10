@@ -622,6 +622,8 @@ SmolVLA/π0.5/FastWAM/Spirit evaluation also requires `--task "pick up the objec
 `--dataset eval_01 --task "pick up the object"` saves evaluation episodes. Ctrl+C ends evaluation. Prolonged feedback interruption or joint protection pauses execution; recovery clears old policy caches before resuming. Host restart, calibration changes, or control takeover by another client ends evaluation.
 Inference latency limits the actual execution rate.
 
+For standard Home calibration, Pro and EDU checkpoints can run on either model. Set `--robot_model` to the target Host and enable the camera views required by the checkpoint.
+
 When moving between machines, copy the complete checkpoint directory, not only symbolic links.
 See [Client API](host-protocol.md#python-policy-evaluation) for custom policies and `examples/learning/custom_policy.py` for an example.
 See the [notebook examples on the project home page](../README.md#notebooks) for data inspection and training.

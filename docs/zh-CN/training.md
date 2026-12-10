@@ -620,6 +620,8 @@ SmolVLA／π0.5／FastWAM／Spirit 评估须增加 `--task "拿起物体"`。Dif
 `--dataset eval_01 --task "拿起物体"` 保存评估回合。Ctrl+C 结束。持续反馈中断或关节保护时暂停，恢复后清空旧策略缓存并继续；Host 重启、标定变化或其他客户端接管时结束评估。
 推理耗时限制实际执行频率。
 
+使用标准 Home 标定的 Pro 和 EDU 可跨机推理。`--robot_model` 填目标 Host 型号，启用 checkpoint 所需视角；其他相机可选。
+
 跨机器使用时复制完整 checkpoint 目录，勿只复制符号链接。
 自定义策略接口见 [客户端接口](host-protocol.md#python-策略评估)，示例为 `examples/learning/custom_policy.py`。
 数据检查和训练示例见[项目首页的 Notebook](../../README.zh-CN.md#notebook)。

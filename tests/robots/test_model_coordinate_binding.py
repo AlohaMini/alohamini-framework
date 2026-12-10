@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -108,9 +109,10 @@ def test_raw_readings_without_reference_profiles_are_not_treated_as_standard_dat
         reference_binding(trained, standard_robot(4095))
 
 
-def test_direct_inference_check_binds_new_model_coordinates_once():
+@pytest.mark.parametrize("target", ["alohamini2pro", "alohamini2edu"])
+def test_direct_inference_check_binds_new_model_coordinates_once(target):
     trained = standard_robot(1300).payload["_robot_metadata"]
-    snapshot = standard_robot(4095)
+    snapshot = standard_robot(4095, model=target)
     policy = policy_for(trained, "strict")
     policy._check_calibration(snapshot)
     assert policy._robot_bound
@@ -137,8 +139,6 @@ def test_bound_reference_change_is_rejected_without_raw_motor_changes():
 
 
 def test_recorded_replay_accepts_equivalent_new_coordinates_without_changing_actions():
-    from pathlib import Path
-
     import numpy as np
 
     from alohamini.apps.replay import ReplayEpisode, check_coordinates
@@ -173,14 +173,15 @@ def test_standard_variant_replay_uses_target_host_and_unchanged_actions(source, 
         metadata=standard_robot(1300, model=source).payload["_robot_metadata"],
     )
     with (
-        patch("alohamini.apps.replay.load_episode", return_value=data),
+        patch("alohamini.apps.replay.load_episode", return_value=data) as load,
         patch("alohamini.apps.replay.HostClient") as ctor,
         patch("alohamini.apps.replay.time.monotonic", lambda: clock.now),
         patch("alohamini.apps.replay.time.sleep", clock.sleep),
         patch("alohamini.apps.replay.stop_owned_robot") as stop,
     ):
         ctor.return_value.__enter__.return_value = client
-        replay("fixture", "localhost", target)
+        replay("/datasets/fixture", "localhost", target)
+        assert load.call_args.args == (Path("/datasets/fixture"), 0)
         assert ctor.call_args.kwargs["expected_model"] == target
         assert client.sent[0][1] == dict(zip(data.names, data.actions[0], strict=True))
         stop.assert_called_with(client, target, client.sent[-1][2])
@@ -224,8 +225,9 @@ def test_tcp_field_transforms_and_spirit_keep_the_frozen_training_coordinates():
     assert policy.field_transform.configuration == original
 
 
+@pytest.mark.parametrize("target", ["alohamini2pro", "alohamini2edu"])
 def test_evaluator_binds_model_coordinates_without_requesting_a_transfer_mode(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, target
 ):
     from types import SimpleNamespace
 
@@ -236,7 +238,9 @@ def test_evaluator_binds_model_coordinates_without_requesting_a_transfer_mode(
 
     clock = Clock()
     client = EvaluationClient(clock)
-    client.state.payload["_robot_metadata"] = standard_robot(4095).payload["_robot_metadata"]
+    client.state.payload["_robot_metadata"] = standard_robot(4095, model=target).payload[
+        "_robot_metadata"
+    ]
     policy = policy_for(standard_robot(1300).payload["_robot_metadata"], "strict")
     policy.manifest["cameras"] = []
     policy.reset = Mock()
@@ -254,5 +258,10 @@ def test_evaluator_binds_model_coordinates_without_requesting_a_transfer_mode(
     monkeypatch.setattr(
         "alohamini.apps.evaluation.WorkspacePaths", lambda: SimpleNamespace(logs=tmp_path)
     )
-    assert run_evaluation(client, policy, "alohamini2pro", duration_s=0.1) >= 2
+    assert run_evaluation(client, policy, target, duration_s=0.1) >= 2
     assert seen == [0.0] * len(seen)
+    client.sent.clear()
+    policy.manifest["cameras"] = ["wrist_right"]
+    with pytest.raises(ValueError, match="wrist_right"):
+        run_evaluation(client, policy, target, duration_s=0.1)
+    assert not client.sent

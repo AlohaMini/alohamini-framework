@@ -205,17 +205,17 @@ def load_episode(root, episode=0):
 
 def check_coordinates(episode, snapshot):
     """A matching model name is insufficient when calibration or units changed."""
-    check_recorded_coordinates(episode.metadata, snapshot, replay_variants=True)
+    check_recorded_coordinates(episode.metadata, snapshot)
     TargetRanges(episode.names, snapshot).check(
         episode.actions, host_requests=episode.host_requests
     )
 
 
-def check_recorded_coordinates(metadata, snapshot, *, replay_variants=False):
+def check_recorded_coordinates(metadata, snapshot):
     if metadata.get("reference_calibration") is not None:
         from alohamini.learning.calibration import reference_binding
 
-        reference_binding(metadata, snapshot, replay_variants=replay_variants)
+        reference_binding(metadata, snapshot)
     else:
         check_calibration(metadata, snapshot)
 
@@ -504,14 +504,13 @@ def replay(
     speed=1.0,
     verbose_actions=False,
 ):
-    path = Path(root).expanduser() if root is not None else WorkspacePaths().dataset(dataset_name)
+    path = Path(root if root is not None else dataset_name).expanduser()
+    if root is None and not path.is_absolute():
+        path = WorkspacePaths().dataset(dataset_name)
     data = load_episode(path, episode)
-    from alohamini.learning.calibration import replay_model_pair
+    from alohamini.learning.calibration import can_bind_model
 
-    if data.robot_model != robot_model and not (
-        replay_model_pair(data.robot_model, robot_model)
-        and data.metadata.get("reference_calibration") is not None
-    ):
+    if not can_bind_model(data.metadata, robot_model):
         raise ValueError("Dataset robot_model does not match --robot_model")
     with HostClient(
         host, expected_model=robot_model, timeout_s=0.2, prefetch_before_decode=True
