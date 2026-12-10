@@ -2,7 +2,11 @@
 
 [English](../simulation.md) | **简体中文**
 
-先完成[仿真环境安装](install.md#4-仿真)。以下命令在仓库根目录、对应环境中执行。
+以下命令在仓库根目录执行。使用 MuJoCo、ManiSkill 或 RoboTwin 时，先安装[对应的仿真环境](install.md#4-仿真)。
+
+## 视频场景重建
+
+[视频场景重建指南](../../simulation/video2sim/README.zh-CN.md)介绍如何安装 LingBot-Map 2.0、从视频生成碰撞网格，以及在 Isaac Sim 中打开可选的高斯场景。
 
 ## EmbodiChain 桌面任务
 
