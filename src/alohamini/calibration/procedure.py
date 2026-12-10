@@ -210,7 +210,11 @@ def calibrate(
     elif left_port is None and right_port is None:
         from alohamini.hardware.usb_setup import ensure_arm_ports
 
-        left_port, right_port = ensure_arm_ports("follower", workspace=workspace)
+        left_port, right_port = ensure_arm_ports(
+            "follower",
+            workspace=workspace,
+            calibration_file=directory / workspace.calibration_file(role, device_id).name,
+        )
     ports = (
         left_port or f"/dev/am_arm_{'leader' if leader else 'follower'}_left",
         right_port or f"/dev/am_arm_{'leader' if leader else 'follower'}_right",

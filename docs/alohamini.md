@@ -100,7 +100,7 @@ alohamini calibrate robot --robot_model <MODEL>
 
 On first use, follow the prompts to register both follower USB controller serial numbers and bind device names: unplug both follower USB connections and press Enter; connect the left arm first, leave it connected after identification, then connect the right arm. Enter the system `sudo` password when prompted to create `/dev/am_arm_follower_left` and `/dev/am_arm_follower_right`.
 
-Bindings are stored in `calibration/devices/follower.json` in the Raspberry Pi workspace; udev rules are installed in `/etc/udev/rules.d/`. Serial numbers identify the same arms after port changes or restarts, so left/right confirmation is not repeated. Register again when replacing a controller.
+Bindings are stored in `calibration/devices/follower.json` in the Raspberry Pi workspace; udev rules are installed in `/etc/udev/rules.d/`. Serial numbers identify the same arms after port changes or restarts, so left/right confirmation is not repeated. If both boards are replaced with new ones of the same USB type, run calibration again to register left and right. The previous calibration is backed up before Home calibration. If only one board is missing, reconnect the saved board.
 
 Home calibration starts only after USB binding completes. For first-time or repeated calibration, place both followers at Home together, hold them still, and press Enter once.
 
