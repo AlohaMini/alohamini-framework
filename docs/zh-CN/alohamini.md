@@ -375,7 +375,7 @@ alohamini replay --dataset pickup_01 \
   --host <PI_IP> --robot_model <型号> --episode 0
 ```
 
-自定义目录用 `--root`。按 action 执行，型号、动作单位和标定须与 Host 一致。
+自定义目录用 `--root`。`--robot_model` 填目标 Host 型号。AlohaMini2Pro 与 AlohaMini2EDU 的标准 Home 标定数据可互相回放，关节坐标规格、执行器单位和升降标定须匹配。其他型号组合或缺少 Home 标定信息的数据不支持跨型号回放。
 
 默认按数据集帧率回放；`--fps` 覆盖帧率，`--speed` 调整倍率。低频或跳帧可能漏掉关键动作，无法保证底盘路径精确复现。
 

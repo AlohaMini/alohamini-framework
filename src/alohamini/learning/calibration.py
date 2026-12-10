@@ -10,12 +10,48 @@ from alohamini.datasets.record import state_names
 from alohamini.model import get_robot_model
 
 
-def reference_binding(trained, snapshot):
+def replay_model_pair(source, target):
+    return {source, target} == {"alohamini2pro", "alohamini2edu"}
+
+
+def _matching_replay_variants(source, target, source_signature, target_signature):
+    from alohamini.model.joint_spec import ModelJointSpecification
+
+    if not replay_model_pair(source, target):
+        return False
+
+    def contract(model, signature):
+        spec = ModelJointSpecification.from_signature(model, signature)
+        descriptor = spec.descriptor
+        # Each registered model signs its own identity and asset provenance.
+        # All other fields, including Home, direction, limits and margins, must agree.
+        del descriptor["robot_model"], descriptor["sources"]
+        robot = spec.model
+        return (
+            descriptor,
+            robot.actuators,
+            robot.wheel_radius_m,
+            robot.base_radius_m,
+            robot.lift_lead_m_per_rev,
+            state_names(model),
+        )
+
+    return contract(source, source_signature) == contract(target, target_signature)
+
+
+def reference_binding(trained, snapshot, *, replay_variants=False):
     """Bind equivalent model coordinates; no observation, action or statistic is changed."""
     live = snapshot.payload["_robot_metadata"]
     source_signature, source = reference_coordinates(trained)
     target_signature, target = reference_coordinates(live)
-    if source_signature != target_signature or source.keys() != target.keys():
+    if live.get("robot_model") != snapshot.robot_model:
+        raise ValueError("Host model and calibration metadata differ")
+    cross_variant = replay_variants and _matching_replay_variants(
+        trained["robot_model"], snapshot.robot_model, source_signature, target_signature
+    )
+    if (
+        source_signature != target_signature and not cross_variant
+    ) or source.keys() != target.keys():
         raise ValueError("Training and Host use different model coordinate specifications")
     for name, old in source.items():
         new = target[name]
@@ -34,6 +70,8 @@ def reference_binding(trained, snapshot):
         if changes:
             differences[name] = changes
         old.update({key: new[key] for key in fields})
+    if cross_variant:
+        candidate["robot_model"] = snapshot.robot_model
     check_calibration(candidate, snapshot)
     return deepcopy(live), dict(
         mode="model_coordinates",

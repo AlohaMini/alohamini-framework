@@ -375,7 +375,7 @@ alohamini replay --dataset pickup_01 \
   --host <PI_IP> --robot_model <MODEL> --episode 0
 ```
 
-Use `--root` for a custom directory. Replay executes actions; model, action units, and calibration must match the Host.
+Use `--root` for a custom directory. Set `--robot_model` to the Host model. AlohaMini2Pro and AlohaMini2EDU can replay each other’s standard Home-calibrated datasets when their coordinate specifications, actuator units and lift calibration match. Other model pairs and cross-model recordings without Home metadata are rejected.
 
 Replay defaults to the dataset frame rate. Override it with `--fps`, or adjust speed with `--speed`. Low rates or skipped frames may miss critical actions, and exact base-path reproduction is not guaranteed.
 

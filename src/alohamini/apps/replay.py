@@ -205,17 +205,17 @@ def load_episode(root, episode=0):
 
 def check_coordinates(episode, snapshot):
     """A matching model name is insufficient when calibration or units changed."""
-    check_recorded_coordinates(episode.metadata, snapshot)
+    check_recorded_coordinates(episode.metadata, snapshot, replay_variants=True)
     TargetRanges(episode.names, snapshot).check(
         episode.actions, host_requests=episode.host_requests
     )
 
 
-def check_recorded_coordinates(metadata, snapshot):
+def check_recorded_coordinates(metadata, snapshot, *, replay_variants=False):
     if metadata.get("reference_calibration") is not None:
         from alohamini.learning.calibration import reference_binding
 
-        reference_binding(metadata, snapshot)
+        reference_binding(metadata, snapshot, replay_variants=replay_variants)
     else:
         check_calibration(metadata, snapshot)
 
@@ -368,7 +368,7 @@ class ReplayGuard:
             self._initial_idle = False
 
 
-def run_replay(client, episode, *, fps=None, speed=1.0, verbose_actions=False):
+def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbose_actions=False):
     """Absolute-time playback with feedback supervision, not per-row ACK blocking.
 
     Overdue rows are skipped rather than burst or replayed for extra time.
@@ -381,7 +381,8 @@ def run_replay(client, episode, *, fps=None, speed=1.0, verbose_actions=False):
     if base_fps <= 0 or speed <= 0 or not math.isfinite(rate) or not 0 < rate <= 50:
         raise ValueError("Effective replay rate must be in (0, 50] Hz")
     interval = 1 / rate
-    guard = ReplayGuard(client, episode.robot_model)
+    target_model = target_model or episode.robot_model
+    guard = ReplayGuard(client, target_model)
     identity = None
     try:
         snapshot = client.read()
@@ -489,7 +490,7 @@ def run_replay(client, episode, *, fps=None, speed=1.0, verbose_actions=False):
             flush=True,
         )
     finally:
-        stop_owned_robot(client, episode.robot_model, identity)
+        stop_owned_robot(client, target_model, identity)
 
 
 def replay(
@@ -505,10 +506,22 @@ def replay(
 ):
     path = Path(root).expanduser() if root is not None else WorkspacePaths().dataset(dataset_name)
     data = load_episode(path, episode)
-    if data.robot_model != robot_model:
+    from alohamini.learning.calibration import replay_model_pair
+
+    if data.robot_model != robot_model and not (
+        replay_model_pair(data.robot_model, robot_model)
+        and data.metadata.get("reference_calibration") is not None
+    ):
         raise ValueError("Dataset robot_model does not match --robot_model")
     with HostClient(
         host, expected_model=robot_model, timeout_s=0.2, prefetch_before_decode=True
     ) as client:
         client.connect_control()
-        run_replay(client, data, fps=fps, speed=speed, verbose_actions=verbose_actions)
+        run_replay(
+            client,
+            data,
+            target_model=robot_model,
+            fps=fps,
+            speed=speed,
+            verbose_actions=verbose_actions,
+        )

@@ -5,18 +5,18 @@ from dataclasses import asdict
 from unittest.mock import Mock
 
 import pytest
-from tests.robots.test_calibration_transfer import policy_for
-from tests.inference.test_replay import replay_snapshot
 
 from alohamini.calibration.reference import PROTOCOL, side_calibration
 from alohamini.learning.calibration import reference_binding
 from alohamini.model.joint_spec import ModelJointSpecification
+from tests.inference.test_replay import replay_snapshot
+from tests.robots.test_calibration_transfer import policy_for
 
 
-def standard_robot(raw, *, version=None):
-    snapshot = replay_snapshot()
+def standard_robot(raw, *, version=None, model="alohamini2pro"):
+    snapshot = replay_snapshot(model)
     metadata = snapshot.payload["_robot_metadata"]
-    spec = ModelJointSpecification.from_model(version=version)
+    spec = ModelJointSpecification.from_model(model, version=version)
     arms, references, captures = {}, {}, {}
     for side in ("left", "right"):
         motors = tuple(
@@ -154,6 +154,43 @@ def test_recorded_replay_accepts_equivalent_new_coordinates_without_changing_act
     np.testing.assert_array_equal(episode.actions, np.zeros((2, 18)))
 
 
+@pytest.mark.parametrize(
+    ("source", "target"), [("alohamini2pro", "alohamini2edu"), ("alohamini2edu", "alohamini2pro")]
+)
+def test_standard_variant_replay_uses_target_host_and_unchanged_actions(source, target):
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from alohamini.apps.replay import replay
+    from tests.inference.test_replay import Client, Clock, episode_fixture
+
+    clock = Clock()
+    client = Client(clock)
+    client.state = standard_robot(4095, model=target)
+    client.connect_control = Mock()
+    data = replace(
+        episode_fixture(3, source),
+        metadata=standard_robot(1300, model=source).payload["_robot_metadata"],
+    )
+    with (
+        patch("alohamini.apps.replay.load_episode", return_value=data),
+        patch("alohamini.apps.replay.HostClient") as ctor,
+        patch("alohamini.apps.replay.time.monotonic", lambda: clock.now),
+        patch("alohamini.apps.replay.time.sleep", clock.sleep),
+        patch("alohamini.apps.replay.stop_owned_robot") as stop,
+    ):
+        ctor.return_value.__enter__.return_value = client
+        replay("fixture", "localhost", target)
+        assert ctor.call_args.kwargs["expected_model"] == target
+        assert client.sent[0][1] == dict(zip(data.names, data.actions[0], strict=True))
+        stop.assert_called_with(client, target, client.sent[-1][2])
+        client.sent.clear()
+        client.state.payload["_robot_metadata"]["lift_axis"]["soft_max_mm"] += 1
+        with pytest.raises(ValueError, match="lift geometry"):
+            replay("fixture", "localhost", target)
+        assert not client.sent
+
+
 def test_tcp_field_transforms_and_spirit_keep_the_frozen_training_coordinates():
     from types import SimpleNamespace
 
@@ -192,11 +229,10 @@ def test_evaluator_binds_model_coordinates_without_requesting_a_transfer_mode(
 ):
     from types import SimpleNamespace
 
-    from tests.inference.test_evaluation import EvaluationClient
-    from tests.inference.test_replay import Clock
-
     from alohamini.apps.evaluation import run_evaluation
     from alohamini.datasets.record import state_names
+    from tests.inference.test_evaluation import EvaluationClient
+    from tests.inference.test_replay import Clock
 
     clock = Clock()
     client = EvaluationClient(clock)
