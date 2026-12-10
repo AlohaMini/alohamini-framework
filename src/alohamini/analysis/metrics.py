@@ -90,6 +90,7 @@ def analyze(
     assumed_nas=None,
     first_command=None,
     no_resets=False,
+    include_unmatched_state=False,
 ) -> Analysis:
     raw, segments, basis, warnings = timeline(data)
     indices = np.flatnonzero(segments == segment)
@@ -225,8 +226,8 @@ def analyze(
         feature_names(data, "observation.state", state.shape[1]) if state is not None else []
     )
     if action is not None:
-        names = feature_names(data, "action", action.shape[1])
-        for j, name in enumerate(names):
+        action_names = feature_names(data, "action", action.shape[1])
+        for j, name in enumerate(action_names):
             target = action[indices, j]
             difference = np.abs(np.diff(target))
             metrics[name] = {
@@ -259,6 +260,10 @@ def analyze(
                     detail=f"unit={unit(data, name)}; dt={delta_time[previous]:.6f}s; "
                     f"command_interval={gap}; 每维前三大变化，不是故障判定",
                 )
+    if include_unmatched_state and state is not None:
+        for j, name in enumerate(state_names):
+            if name not in metrics:
+                series[f"state/{name}"] = {"observed": state[indices, j]}
     currents = numeric(data, "observation.motor_current_ma")
     validity = numeric(data, "motor_feedback.current_ma_valid")
     if currents is not None:

@@ -356,6 +356,16 @@ Default state includes both arm joint positions, base velocity, and lift height 
 
 Videos in current-format datasets are copied unchanged during export, without re-encoding. Recovery and export require new directories; `.pending-*` marks an incomplete export.
 
+### Recording playback
+
+On the PC, open a recorded episode in Rerun.
+
+```bash
+alohamini dataset view ~/Alohamini_workspace/datasets/pickup_01 --episode 0
+```
+
+The timeline synchronizes the saved camera views, action targets, measured joint positions, and motor current when recorded. Playback works offline and leaves the dataset intact. Episode numbers start at 0. Use `--cameras forward wrist_right` to select views or `--time-range 5 15` to play seconds 5 through 15.
+
 ### Action replay
 
 Replay moves the robot; it does not just play video. Exit teleoperation or recording, place the robot at the demonstration starting pose, and clear the motion area.

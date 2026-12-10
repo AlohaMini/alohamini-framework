@@ -162,6 +162,8 @@ def command_packages(argv):
     if argv[:2] == ["inference", "run"]:
         return {"numpy", "pyzmq", "opencv-python-headless"}
     if command == "dataset":
+        if argv[1:2] == ["view"]:
+            return {"numpy", "pyarrow", "pillow", "rerun-sdk"}
         if argv[1:2] == ["export"] and platform.system() != "Linux":
             return set()  # Offline exports also run outside the Linux deployment environment.
         packages = {"numpy", "pyarrow", "pandas", "opencv-python-headless", "av"}

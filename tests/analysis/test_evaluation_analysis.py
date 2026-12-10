@@ -217,6 +217,43 @@ class EvaluationAnalysisTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             main([str(self.root), "--viewer", "none", "--output", str(self.root / "report")])
 
+    def test_dataset_view_opens_recorded_episode_without_checkpoint_or_report(self):
+        from alohamini.analysis.media import MediaReader
+        from alohamini.cli import main
+
+        self.info["features"]["observation.state"]["names"][0] = "measured_only.vel"
+        self.write_info()
+
+        def source_snapshot():
+            return {p: p.read_bytes() if p.is_file() else None for p in self.root.rglob("*")}
+
+        before = source_snapshot()
+        workspace = self.base / "workspace"
+        with (
+            patch.dict("os.environ", {"ALOHAMINI_WORKSPACE": str(workspace)}),
+            patch(
+                "alohamini.analysis.provenance.resolve_context",
+                side_effect=AssertionError("dataset view must not resolve a checkpoint"),
+            ),
+            patch("alohamini.analysis.viewer.show") as show,
+        ):
+            args = ["dataset", "view", str(self.root), "--episode", "1", "--cameras", "wrist_left"]
+            self.assertEqual(main(args), 0)
+
+        show.assert_called_once()
+        result, reader = show.call_args.args
+        self.assertIsInstance(reader, MediaReader)
+        self.assertEqual(result.data.index, 1)
+        self.assertEqual(show.call_args.kwargs["cameras"], ["wrist_left"])
+        self.assertEqual(show.call_args.kwargs["media_budget_mb"], 256)
+        self.assertTrue(show.call_args.kwargs["dataset_view"])
+        series = result.series["actions/arm_left_joint.pos"]
+        self.assertEqual(series["recorded_action"].tolist(), [0, 2, 4, 6])
+        self.assertEqual(series["observed_before_request"].tolist(), [100, 101, 102, 103])
+        self.assertEqual(result.series["state/measured_only.vel"]["observed"].tolist(), [0] * 4)
+        self.assertFalse((workspace / "reports").exists())
+        self.assertEqual(source_snapshot(), before)
+
     def test_native_missing_camera_frame(self):
         import pyarrow as pa
         import pyarrow.parquet as pq

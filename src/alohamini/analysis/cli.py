@@ -13,12 +13,28 @@ from uuid import uuid4
 from alohamini.paths import WorkspacePaths
 
 
-def parser():
+def _episode_parser(operation, description):
     command = argparse.ArgumentParser(
-        prog="alohamini dataset analyze", description="关联评估 checkpoint，对比训练示范与模型动作"
+        prog=f"alohamini dataset {operation}", description=description
     )
     command.add_argument("root", type=Path, help="本地原生或 LeRobot v3 数据集目录")
-    command.add_argument("--episode", type=int, default=0)
+    command.add_argument("--episode", type=int, default=0, help="回合编号，默认 0")
+    command.add_argument("--segment", type=int, default=0, help="时钟重置后的时间段编号，默认 0")
+    command.add_argument(
+        "--time-range", nargs=2, type=float, metavar=("START", "END"), help="所选时间段内的起止秒数"
+    )
+    command.add_argument("--cameras", nargs="+", help="选择相机与显示顺序，默认显示全部")
+    command.add_argument(
+        "--media-budget-mb",
+        type=int,
+        default=256,
+        help="Rerun 压缩媒体累计预算 MiB；共享 MP4 分片需整文件加载",
+    )
+    return command
+
+
+def parser():
+    command = _episode_parser("analyze", "关联评估 checkpoint，对比训练示范与模型动作")
     command.add_argument(
         "--checkpoint", type=Path, help="旧评估补充模型关联，或重定位已记录的 checkpoint"
     )
@@ -51,10 +67,6 @@ def parser():
     )
     command.add_argument("--probe-device", default="cpu", choices=("cpu", "cuda"))
     command.add_argument("--probe-seed", type=int, default=0)
-    command.add_argument("--segment", type=int, default=0, help="时钟重置后的时间段编号，默认 0")
-    command.add_argument(
-        "--time-range", nargs=2, type=float, metavar=("START", "END"), help="所选时间段内的起止秒数"
-    )
     command.add_argument("--viewer", choices=("rerun", "none"), default="rerun")
     command.add_argument("--output", type=Path, help="数据集外的新报告目录")
     command.add_argument("--export-html", action="store_true", help="导出 HTML 报告和动作图表")
@@ -70,13 +82,6 @@ def parser():
         "--save-rrd",
         action="store_true",
         help="保存可在 Rerun 打开的 recording.rrd（包含所选压缩媒体）",
-    )
-    command.add_argument("--cameras", nargs="+", help="要显示/导出的相机名称，按给定顺序排列")
-    command.add_argument(
-        "--media-budget-mb",
-        type=int,
-        default=256,
-        help="Rerun 压缩媒体累计预算 MiB；共享 MP4 分片需整文件加载",
     )
     command.add_argument(
         "--assume-n-action-steps",
@@ -94,6 +99,52 @@ def parser():
         help="确认整段无队列重置、每 tick 一个命令、关闭时序融合",
     )
     return command
+
+
+def _lock_recording(root, stack):
+    path = root / "recording.lock"
+    if path.is_file():
+        lock = stack.enter_context(path.open("rb"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("数据集正在录制或编辑，请结束后查看") from exc
+
+
+def _validate_cameras(data, cameras):
+    if cameras and (len(set(cameras)) != len(cameras) or any(c not in data.media for c in cameras)):
+        raise ValueError(f"相机不存在或重复，可选相机为 {', '.join(data.media)}")
+
+
+def view(argv=None):
+    args = _episode_parser("view", "在 Rerun 回放录制的相机画面和关节曲线").parse_args(argv)
+    if args.media_budget_mb <= 0:
+        raise ValueError("--media-budget-mb 必须大于 0")
+    from .media import MediaReader
+    from .metrics import analyze
+    from .source import load_episode
+    from .viewer import show
+
+    root = args.root.expanduser().resolve()
+    with ExitStack() as stack:
+        _lock_recording(root, stack)
+        data = load_episode(root, args.episode)
+        _validate_cameras(data, args.cameras)
+        result = analyze(
+            data, segment=args.segment, time_range=args.time_range, include_unmatched_state=True
+        )
+        reader = MediaReader(WorkspacePaths().root / "cache/evaluation-keyframes")
+        stack.callback(reader.close)
+        show(
+            result,
+            reader,
+            cameras=args.cameras,
+            media_budget_mb=args.media_budget_mb,
+            dataset_view=True,
+        )
+        data.unchanged()
+    for warning in dict.fromkeys(result.summary["warnings"]):
+        print(f"提示 {warning}")
 
 
 def main(argv=None):
@@ -120,12 +171,7 @@ def main(argv=None):
         raise ValueError(f"输出目录已存在，请指定新目录：{output}")
     started = time.perf_counter()
     with ExitStack() as stack:
-        if (root / "recording.lock").is_file():
-            lock = stack.enter_context((root / "recording.lock").open("rb"))
-            try:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError("数据集正在录制/编辑，请结束后分析") from exc
+        _lock_recording(root, stack)
         from .comparison import prepare
         from .media import MediaReader
         from .metrics import analyze
@@ -178,11 +224,7 @@ def main(argv=None):
             )
 
         data = load_episode(root, args.episode)
-        if args.cameras and (
-            len(set(args.cameras)) != len(args.cameras)
-            or any(c not in data.media for c in args.cameras)
-        ):
-            raise ValueError(f"相机不存在或重复；可选：{', '.join(data.media)}")
+        _validate_cameras(data, args.cameras)
         result = analyze(
             data,
             segment=args.segment,

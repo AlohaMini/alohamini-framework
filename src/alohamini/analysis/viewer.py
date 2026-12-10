@@ -1,4 +1,4 @@
-"""Checkpoint-centered Rerun views: recorded evaluation and reference demonstration."""
+"""Rerun playback of recorded episodes and evaluation comparisons."""
 
 from __future__ import annotations
 
@@ -7,20 +7,25 @@ import json
 import numpy as np
 
 from .provenance import display_config
-from .source import file_signature
+from .source import file_signature, unit
 
 
-def show(analysis, reader, *, spawn=True, rrd=None, cameras=None, media_budget_mb=256):
+def show(
+    analysis,
+    reader,
+    *,
+    spawn=True,
+    rrd=None,
+    cameras=None,
+    media_budget_mb=256,
+    dataset_view=False,
+):
     import rerun as rr
     import rerun.blueprint as rrb
 
     cameras = list(analysis.data.media) if cameras is None else cameras
-    stream = rr.RecordingStream("alohamini-evaluation")
-    if rrd:
-        stream.save(str(rrd))
-    elif spawn:
-        stream.spawn(memory_limit="25%")
-    runs = [("evaluation", "评估", analysis)]
+    primary, label = ("recording", "录制") if dataset_view else ("evaluation", "评估")
+    runs = [(primary, label, analysis)]
     if analysis.reference is not None:
         runs.append(("reference", "示范", analysis.reference))
     images = rrb.Grid(
@@ -37,7 +42,12 @@ def show(analysis, reader, *, spawn=True, rrd=None, cameras=None, media_budget_m
         if path.startswith("actions/"):
             name = path.split("/", 1)[1]
             units = analysis.summary["actions"][name]["unit"]
-            views.append(rrb.TimeSeriesView(origin=f"comparison/{path}", name=f"{name} [{units}]"))
+            origin = primary if dataset_view else "comparison"
+            views.append(rrb.TimeSeriesView(origin=f"{origin}/{path}", name=f"{name} [{units}]"))
+        elif dataset_view and path.startswith("state/"):
+            name = path.split("/", 1)[1]
+            units = unit(analysis.data, name, column="observation.state")
+            views.append(rrb.TimeSeriesView(origin=f"{primary}/{path}", name=f"{name} [{units}]"))
     if analysis.reference is not None:
         for field in analysis.summary.get("comparison", {}).get(
             "unverified_or_incompatible_fields", []
@@ -48,25 +58,37 @@ def show(analysis, reader, *, spawn=True, rrd=None, cameras=None, media_budget_m
                         origin=f"reference/actions/{field}", name=f"示范 · {field}（单独单位）"
                     )
                 )
-    if analysis.summary.get("control_diagnostics", True):
-        views.extend(
-            rrb.TimeSeriesView(origin=f"evaluation/{path}", name=path)
-            for path in ("currents_ma", "timing/select_action_ms", "recording/command_sequence")
-        )
-    stream.send_blueprint(
-        rrb.Blueprint(
-            rrb.Vertical(
-                images,
-                rrb.Tabs(*views),
-                rrb.Horizontal(
-                    rrb.TextLogView(origin="evaluation/events", name="动作变化 / 当前帧"),
-                    rrb.TextDocumentView(origin="summary", name="模型与示范"),
-                ),
-                row_shares=[4, 3, 2],
+    if dataset_view:
+        if any(path.startswith("currents_ma/") for path in analysis.series):
+            views.append(rrb.TimeSeriesView(origin=f"{primary}/currents_ma", name="舵机电流 [mA]"))
+        sections = [images] if cameras else []
+        if views:
+            sections.append(rrb.Tabs(*views))
+        if not sections:
+            raise ValueError("所选回合没有可显示的相机或曲线")
+        layout = rrb.Vertical(*sections)
+    else:
+        if analysis.summary.get("control_diagnostics", True):
+            views.extend(
+                rrb.TimeSeriesView(origin=f"evaluation/{path}", name=path)
+                for path in ("currents_ma", "timing/select_action_ms", "recording/command_sequence")
+            )
+        layout = rrb.Vertical(
+            images,
+            rrb.Tabs(*views),
+            rrb.Horizontal(
+                rrb.TextLogView(origin="evaluation/events", name="动作变化 / 当前帧"),
+                rrb.TextDocumentView(origin="summary", name="模型与示范"),
             ),
-            rrb.TimePanel(timeline="comparison_time"),
+            row_shares=[4, 3, 2],
         )
-    )
+
+    stream = rr.RecordingStream("alohamini-dataset" if dataset_view else "alohamini-evaluation")
+    if rrd:
+        stream.save(str(rrd))
+    elif spawn:
+        stream.spawn(memory_limit="25%")
+    stream.send_blueprint(rrb.Blueprint(layout, rrb.TimePanel(timeline="comparison_time")))
     budget = int(media_budget_mb * 1024 * 1024)
     assets = {}
     for prefix, _, run in runs:
@@ -81,6 +103,10 @@ def show(analysis, reader, *, spawn=True, rrd=None, cameras=None, media_budget_m
             analysis.summary.get("comparison", {}).get("comparable_fields", []),
             assets,
         )
+    if dataset_view:
+        stream.flush()
+        return stream
+
     context = analysis.summary.get("model_context", {})
     checkpoint = context.get("checkpoint") or {}
     details = {
@@ -119,7 +145,10 @@ def _log_run(stream, analysis, reader, prefix, cameras, budget, comparable, load
             destination = (
                 f"comparison/{path}/{prefix}_{name}"
                 if path.startswith("actions/")
-                and (prefix == "evaluation" or path.split("/", 1)[1] in comparable)
+                and (
+                    prefix == "evaluation"
+                    or (prefix == "reference" and path.split("/", 1)[1] in comparable)
+                )
                 else f"{prefix}/{path}/{name}"
             )
             stream.send_columns(

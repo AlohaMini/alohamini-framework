@@ -112,11 +112,12 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.learning.comp_selection import main as select_episodes
 
         return select_episodes(argv[2:])
-    if argv[:2] == ["dataset", "analyze"]:
+    if argv[:2] in (["dataset", "analyze"], ["dataset", "view"]):
         try:
-            from alohamini.analysis.cli import main as analyze_dataset
+            from alohamini.analysis import cli as dataset_analysis
 
-            analyze_dataset(argv[2:])
+            command = dataset_analysis.view if argv[1] == "view" else dataset_analysis.main
+            command(argv[2:])
             return 0
         except (OSError, ValueError, RuntimeError, ImportError) as exc:
             print(f"alohamini: {exc}", file=sys.stderr)
@@ -170,6 +171,7 @@ def _main(argv: list[str] | None = None) -> int:
     datasets = commands.add_parser("dataset", help="本地数据检查、修复、视频预览和导出")
     dataset_commands = datasets.add_subparsers(dest="operation", required=True)
     dataset_commands.add_parser("select", help="拟合策略不确定性、评分与抽取微调示范")
+    dataset_commands.add_parser("view", help="在 Rerun 同步回放一条录制的画面和关节曲线")
     dataset_commands.add_parser("analyze", help="Rerun 同步查看评估数据，导出图表和报告")
     dataset_commands.add_parser(
         "edit", help="本地数据集编辑：删除、拆分、合并、任务、字段、统计和视频"

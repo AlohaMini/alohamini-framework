@@ -356,6 +356,16 @@ alohamini dataset export ~/Alohamini_workspace/datasets/pickup_01 \
 
 当前数据的视频在导出时原样复制，不重新编码。恢复与导出须使用新目录；`.pending-*` 表示导出未完成。
 
+### 录制回放
+
+在 PC 上用 Rerun 查看已保存的回合。
+
+```bash
+alohamini dataset view ~/Alohamini_workspace/datasets/pickup_01 --episode 0
+```
+
+时间轴同步显示已记录的相机画面、动作目标、实测关节位置和舵机电流。回放在本地运行，源数据集只读。回合编号从 0 开始。可用 `--cameras forward wrist_right` 选择相机，或用 `--time-range 5 15` 查看第 5 到 15 秒。
+
 ### 动作回放
 
 回放会驱动整机，不是播放视频。先退出遥操或数采，将机器人置于示教起始姿态，并清空运动区域。
