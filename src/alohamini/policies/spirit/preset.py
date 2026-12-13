@@ -18,7 +18,7 @@ def apply_preset(settings):
         for key in ("kinematics_path", "kinematic_fields"):
             cfg["model"].pop(key, None)
     for key, value in dict(
-        state="joint_position,base_velocity,lift_height",
+        state="auto",
         image_size=[240, 320],
         batch_size=32,
         steps=40000,

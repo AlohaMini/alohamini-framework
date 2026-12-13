@@ -426,7 +426,7 @@ class PI05Algorithm(ResourceAlgorithm):
             batch_size=32,
             save_freq=1000,
             log_freq=100,
-            state="joint_position,base_velocity,lift_height",
+            state="auto",
             # OpenPI casts selected model weights to BF16 and retains FP32
             # projections/norms; its trainer does not wrap forward in autocast.
             mixed_precision="none",

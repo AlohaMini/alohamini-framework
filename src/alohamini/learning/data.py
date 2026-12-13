@@ -27,6 +27,7 @@ from alohamini.learning.data_index import EpisodeLayout, ordered_indices, record
 from alohamini.learning.data_store import FileBackedIntSequence, IndexSet, RowStore
 from alohamini.learning.logging import log_stage
 from alohamini.learning.processor import DEFAULT_IMAGE_SIZE, image_tensor
+from alohamini.learning.state import resolve_state, select_state
 from alohamini.paths import WorkspacePaths
 from alohamini.policies.configuration import PolicyFeature
 
@@ -446,19 +447,19 @@ class AlohaMiniDataset(Dataset):
             if "action" in self.delta_indices:
                 raise ValueError("Specify either chunk_size or action delta_indices, not both")
             self.delta_indices["action"] = list(range(chunk_size))
-        self.state = state
+        self.state = resolve_state(self.info, state)
         if (
             self._storage
-            and state != "none"
+            and self.state != "none"
             and (self.info["features"].get("observation.state") != self._storage.original_state)
         ):
             raise ValueError(
                 "Selected dataset has no original state coordinates; "
                 "use state='none' or export default state"
             )
-        from alohamini.learning.state import select_state
-
-        self.selection = select_state(self.info, state, exclude_fixed=self.fixed_state_excluded)
+        self.selection = select_state(
+            self.info, self.state, exclude_fixed=self.fixed_state_excluded
+        )
         available_cameras = self.info.get("cameras")
         if available_cameras is None:
             available_cameras = self.info["robot_metadata"]["cameras"]

@@ -73,8 +73,8 @@ Datasets use the LeRobot v3 format:
 | `videos/` | MP4 files per camera; readers locate frames using episode metadata and time indices |
 | `meta/` | Field definitions, tasks, statistics, episode indices, and platform extensions such as calibration and actual sample times |
 
-For external v3 data lacking platform calibration and safety records, train with `--dataset.allow_unannotated=true`.
-Use `--state=recorded` to read the original state vector with field order and values preserved, or `--state=none` for vision-only tasks.
+Platform v3 recordings store calibration and fixed dimensions in `meta/alohamini.json`.
+For external v3 datasets without this file, train with `--dataset.allow_unannotated=true`.
 External data retains the recorded episode pairing of images, tasks, and numeric fields. Verify action fields, units, and calibration for the target robot before deployment. Each policy README lists its supported external checkpoint formats.
 
 ### Export and vision-only copies
@@ -94,15 +94,16 @@ Vision-only copies retain videos and actions while removing numeric observation 
 
 | Argument | Meaning |
 | --- | --- |
-| Omit `--state` | Follow the algorithm preset; automatic mode reads original state from external v3 data, or uses vision only if no state exists |
+| Omit `--state` | Follow the checkpoint or policy preset. Standard state inputs use `auto`. Vision-only presets use `none` |
+| `--state=auto` | Use joint positions, base velocity and lift height for platform data. Read the vector in recorded field order for external v3. Use `none` if the state is absent |
 | `--state=none` | Vision only, without creating a separate dataset copy |
-| `--state=recorded` | Original external v3 state vector without unit conversion |
-| `--state=joint_position,base_velocity,lift_height` | 18 dimensions of positions, base velocity, and height |
+| `--state=joint_position,base_velocity,lift_height` | Explicitly select joint positions, base velocity and lift height |
 | `--state=joint_velocity,joint_current` | 28 arm velocity/current dimensions, including grippers |
 | `--cameras='["forward","wrist_right"]'` | Select cameras in the specified order; when omitted, follow the algorithm preset or use all recorded cameras if none is defined |
 
-Platform fields are assembled in argument order. Joint positions use calibrated coordinates, joint velocities use the corresponding coordinate units per second, and current uses A;
-base velocities use m/s and deg/s, and lift height uses mm. Actions contain absolute arm-position targets, base velocities, and lift-height targets.
+Platform fields follow argument order. State inputs exclude fixed dimensions by default. Policies requiring the full state, such as π0.5, retain those dimensions. Each policy checks its required inputs.
+Joint positions use calibrated coordinates, joint velocities use the corresponding coordinate units per second, and current uses A.
+Base velocities use m/s and deg/s, and lift height uses mm. Actions contain absolute arm-position targets, base velocities, and lift-height targets.
 
 ### Joint, TCP, and relative targets
 
@@ -110,7 +111,7 @@ base velocities use m/s and deg/s, and lift height uses mm. Actions contain abso
 
 | Argument | Options and purpose |
 | --- | --- |
-| `--data.state_representation` | `recorded`: original input; `tcp`: replace arm joint positions with end-effector poses |
+| `--data.state_representation` | `recorded` keeps the selected coordinates. `tcp` converts arm joint positions to end-effector poses. Policy normalization can apply to either representation |
 | `--data.action_representation` | `recorded`: original control targets; `joint_delta`: relative joint targets; `tcp_absolute`: absolute end-effector targets; `tcp_delta`: relative end-effector targets |
 | `--data.joint_delta_fields` | JSON mapping from action fields to observation fields for external data; platform joints match automatically; coordinates and units must agree |
 | `--data.rotation_representation` | `rotvec` (default, 3 dimensions) or `rotation_6d` (6 dimensions) |

@@ -73,8 +73,8 @@ alohamini dataset check /path/to/dataset_repaired --decode-images --decode-video
 | `videos/` | 各相机的 MP4；读取器按 episode 元数据和时间索引取帧 |
 | `meta/` | 字段定义、任务、统计、episode 索引，以及标定和实际采样时间等平台扩展信息 |
 
-缺少平台标定和安全记录的外部 v3 数据，训练时加 `--dataset.allow_unannotated=true`。
-有 state 时可用 `--state=recorded` 读取原向量，保留字段顺序和数值；纯视觉任务使用 `--state=none`。
+平台采集的 v3 数据在 `meta/alohamini.json` 中保存标定和固定维度等信息。
+外部 v3 数据缺少该文件时，训练需加 `--dataset.allow_unannotated=true`。
 外部数据保留原回合的图像、任务与数值配对。真机部署前须核对目标机器的动作字段、单位和标定。外部权重的加载格式见各策略 README。
 
 ### 导出与纯视觉副本
@@ -94,14 +94,15 @@ alohamini dataset export ~/Alohamini_workspace/datasets/task_demo_ready \
 
 | 参数 | 含义 |
 | --- | --- |
-| 省略 `--state` | 按算法预设选择；自动模式在外部 v3 中读取原 state，无 state 时使用纯视觉 |
+| 省略 `--state` | 沿用检查点或算法预设。常规状态输入使用 `auto`，纯视觉预设使用 `none` |
+| `--state=auto` | 平台数据选关节位置、底盘速度和升降高度。外部 v3 按原字段顺序读取状态向量。缺少状态时按 `none` 处理 |
 | `--state=none` | 纯视觉，无需另存数据副本 |
-| `--state=recorded` | 外部 v3 的原始 state 向量，不做单位换算 |
-| `--state=joint_position,base_velocity,lift_height` | 18 维位置、底盘速度与高度 |
+| `--state=joint_position,base_velocity,lift_height` | 显式选择关节位置、底盘速度和升降高度 |
 | `--state=joint_velocity,joint_current` | 双臂 28 维速度/电流，含夹爪 |
 | `--cameras='["forward","wrist_right"]'` | 按给定顺序选择相机；省略时按算法预设选择，无预设则使用全部记录相机 |
 
-平台字段按参数顺序组装。关节位置使用标定坐标，关节速度为对应坐标单位/秒，电流为 A；
+平台字段按参数顺序组装。默认从状态输入中排除固定维度，要求完整状态的策略（如 π0.5）保留这些维度。策略仍会校验必需的输入字段。
+关节位置使用标定坐标，关节速度为对应坐标单位/秒，电流为 A；
 底盘速度为 m/s、deg/s，升降高度为 mm。action 为双臂绝对位置目标、底盘速度及升降高度目标。
 
 ### 关节、TCP 与相对目标
@@ -110,7 +111,7 @@ alohamini dataset export ~/Alohamini_workspace/datasets/task_demo_ready \
 
 | 参数 | 选项与用途 |
 | --- | --- |
-| `--data.state_representation` | `recorded`：原始输入；`tcp`：将臂关节位置改为末端位姿 |
+| `--data.state_representation` | `recorded` 保留所选字段的坐标，`tcp` 将臂关节位置转换为末端位姿。两者均可继续使用策略的归一化 |
 | `--data.action_representation` | `recorded`：原始控制目标；`joint_delta`：相对关节目标；`tcp_absolute`：绝对末端目标；`tcp_delta`：相对末端目标 |
 | `--data.joint_delta_fields` | 外部数据的动作字段到观测字段 JSON 映射；平台关节自动匹配，双方坐标与单位须一致 |
 | `--data.rotation_representation` | `rotvec`（默认，3 维）或 `rotation_6d`（6 维） |

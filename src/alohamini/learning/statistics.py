@@ -11,6 +11,7 @@ from alohamini.learning.checkpoint import resolve_pretrained, validate_pretraine
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.data_fields import active, prepare_fields
 from alohamini.learning.processor import DEFAULT_IMAGE_SIZE
+from alohamini.learning.state import resolve_state
 from alohamini.policies.registry import algorithm
 
 
@@ -18,21 +19,7 @@ def sample_arguments(cfg, components, options):
     """Shared field/window/episode selection for statistics and training."""
     root = Path(cfg["dataset"]).expanduser().resolve()
     info = dataset_info(root)
-    state = cfg.get("state", "none")
-    if state == "auto":
-        state = (
-            (
-                "recorded"
-                if info.get("training_only")
-                or (
-                    info.get("codebase_version") == "v3.0"
-                    and not (root / "meta/alohamini.json").is_file()
-                )
-                else "joint_position,base_velocity,lift_height"
-            )
-            if "observation.state" in info["features"]
-            else "none"
-        )
+    state = resolve_state(info, cfg.get("state", "auto"), root=root)
     cameras = cfg.get("cameras")
     if cameras is None:
         cameras = info.get(
@@ -252,8 +239,6 @@ def prepare_statistics(root, output, *, config=None):
         kind = cfg.get("policy", "act")
         components = algorithm(kind)
         cfg = components.apply_preset({**cfg, "dataset": str(root)})
-        # Same defaults as the public training CLI; no model is built or downloaded.
-        cfg.setdefault("state", "auto")
         options = components.options(cfg, "cpu")
         args, episodes, _ = sample_arguments(cfg, components, options)
         samples = AlohaMiniDataset(**args, episodes=episodes)

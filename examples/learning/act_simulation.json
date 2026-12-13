@@ -3,7 +3,7 @@
   "policy": "act",
   "run_name": "act_spatial_01",
   "device": "cuda",
-  "state": "recorded",
+  "state": "auto",
   "image_size": [128, 128],
   "cameras": ["agentview", "left_wrist", "right_wrist"],
   "steps": 100000,

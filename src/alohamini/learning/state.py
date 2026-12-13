@@ -5,6 +5,26 @@ import numpy as np
 from alohamini.datasets.record import StateSelection
 
 
+def resolve_state(info, selection="auto", *, root=None):
+    """Resolve input fields before saving a statistics or checkpoint contract."""
+    if selection not in ("auto", "recorded"):
+        return selection
+    if "observation.state" not in info["features"]:
+        if selection == "recorded":
+            raise ValueError("Recorded state requires observation.state")
+        return "none"
+    # Before the v3 reader opens the dataset, only the sidecar distinguishes
+    # platform recordings from external vectors. The reader sets training_only.
+    if info.get("training_only") or (
+        root is not None
+        and info.get("codebase_version") == "v3.0"
+        and not (root / "meta/alohamini.json").is_file()
+    ):
+        return "recorded"
+    # Legacy "recorded" configs also keep calibrated units and fixed-axis rules.
+    return StateSelection.DEFAULT
+
+
 class RecordedStateSelection:
     """Read recorded coordinates without inventing calibration or derived feedback."""
 
