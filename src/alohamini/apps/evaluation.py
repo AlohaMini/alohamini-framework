@@ -18,7 +18,7 @@ from pathlib import Path
 from alohamini._validation import finite_number
 from alohamini.apps.replay import TargetRanges, check_calibration
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
-from alohamini.client import HostClient, control_feedback_valid
+from alohamini.client import CameraReadiness, HostClient, control_feedback_valid
 from alohamini.datasets.record import (
     HOST_REQUEST_SEMANTICS,
     LocalDataset,
@@ -282,7 +282,7 @@ def run_evaluation(
         manifest = getattr(policy, "manifest", None)
         policy_cameras = tuple(manifest["cameras"]) if isinstance(manifest, Mapping) else cameras
         camera_startup_deadline = min(deadline, started + 1.0)
-        received_policy_images = False
+        camera_startup = CameraReadiness(policy_cameras, fps=fps)
         print("Starting evaluation", flush=True)
         restart_pending = False
         report_started = started
@@ -332,16 +332,18 @@ def run_evaluation(
             else:
                 manual_action = None
             if policy_cameras and manual_action is None:
-                missing = [name for name in policy_cameras if name not in observation.images]
-                if missing:
-                    # The first MJPEG requests can return state before the camera stream is ready.
-                    next_tick = loop_started + 1 / fps
+                if camera_startup is not None:
+                    missing = camera_startup.pending(observation)
+                    next_tick = loop_started + camera_startup.retry_period_s
                     now = time.monotonic()
-                    if not received_policy_images and max(now, next_tick) < camera_startup_deadline:
+                    if missing and max(now, next_tick) < camera_startup_deadline:
                         time.sleep(max(0, next_tick - now))
                         continue
+                    camera_startup = None
+                else:
+                    missing = [name for name in policy_cameras if name not in observation.images]
+                if missing:
                     raise ValueError("Missing policy camera: " + ", ".join(missing))
-                received_policy_images = True
                 timing = observation.payload.get("_host_timing", {})
                 stamps = timing.get("camera_capture_monotonic_s", {})
                 # Camera/state skew is a diagnostic, not a policy queue reset.
