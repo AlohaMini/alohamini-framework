@@ -100,10 +100,22 @@ Vision-only copies retain videos and actions while removing numeric observation 
 | `--state=joint_position,base_velocity,lift_height` | Explicitly select joint positions, base velocity and lift height |
 | `--state=joint_velocity,joint_current` | 28 arm velocity/current dimensions, including grippers |
 | `--cameras='["forward","wrist_right"]'` | Select cameras in the specified order; when omitted, follow the algorithm preset or use all recorded cameras if none is defined |
+| `--fixed-dimensions arm_right base lift_axis` | Add fixed groups or individual field names to a platform recording for this training run |
 
-Platform fields follow argument order. State inputs exclude fixed dimensions by default. Policies requiring the full state, such as π0.5, retain those dimensions. Each policy checks its required inputs.
+State groups follow argument order. State inputs omit fixed fields by default. Policies requiring full state, such as π0.5, retain them.
+Actions keep recorded order. Mean/std normalization maps zero-variance fields to zero, including padded action history.
 Joint positions use calibrated coordinates, joint velocities use the corresponding coordinate units per second, and current uses A.
 Base velocities use m/s and deg/s, and lift height uses mm. Actions contain absolute arm-position targets, base velocities, and lift-height targets.
+
+### Fixed training dimensions
+
+Use `--fixed-dimensions` with `arm_left`, `arm_right`, `base`, `lift_axis` or named fields such as `arm_right_wrist_yaw.pos`. JSON configs use `"fixed_dimensions": ["arm_right", "base", "lift_axis"]`. The recording stays unchanged.
+
+- Recorded fixed targets take precedence. Additional positions use the mean of unique training action rows. Fixed base velocities are zero. Keep at least one action field active.
+- The platform selects the action layout automatically. ACT and B-Spline train smaller heads. SmolVLA and π0.5 mask fixed coordinates. G0.5 keeps the pretrained slot order and marks fixed slots inactive.
+- Joint token sequences such as π0-FAST retain their native loss. Fixed coordinates can contribute to this loss. The training log reports the selected layout.
+- The checkpoint stores field order and selection. Resume keeps the same layout and targets. Earlier checkpoints retain their saved heads. Evaluation restores full physical commands and reports errors on active fields for runs with saved selections.
+- A TCP pose stays active while any joint in its chain is active. Host TCP tracking requires all arm joints to be movable. Choose joint actions for deployment with fixed arm joints.
 
 ### Joint, TCP, and relative targets
 
@@ -591,7 +603,7 @@ python -m alohamini.learning.evaluate \
   --output ~/Alohamini_workspace/runs/act_01/offline-review.json
 ```
 
-Evaluation uses checkpoint cameras, fields, image sizes, and normalization statistics, reporting per-action-dimension MAE in original units and a data-validation report.
+Evaluation uses checkpoint cameras, fields, image sizes and normalization statistics. The report includes MAE, bias, RMSE and prediction/target standard deviations per active action field in original units. These statistics cover the same valid, unpadded steps.
 Data must retain matching calibration, action semantics, and FPS; validation episodes must not duplicate training demonstrations. Offline error is not hardware task success rate.
 
 ## 7. Hardware evaluation

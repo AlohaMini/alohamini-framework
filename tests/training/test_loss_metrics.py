@@ -162,9 +162,51 @@ def test_flow_and_fastwam_do_not_inherit_act_padding_or_double_weight():
         assert all(t["count"] == 2 for t in result["metric_totals"].values())
 
 
-def test_smolvla_intermediate_means_keep_zero_padding_denominator():
+def test_fixed_action_losses_respect_padding_and_named_channels():
+    from alohamini.learning.action_fields import ActionFields
+    from alohamini.policies.g05.processor import G05LossCounter
+    from alohamini.policies.pi05.adapter import PI05TrainModel
+
+    fields = ActionFields(("left", "lift", "right"), {"lift": 570.0}, "mask")
+    # Test the reduction with per-coordinate errors, including a padded network slot.
+    errors = torch.tensor([[[1.0, 800.0, 3.0, 50.0]]], requires_grad=True)
+
+    class LossTable:
+        action_in_proj = torch.nn.Linear(4, 1)
+
+        def __call__(self, observation, action):
+            return errors
+
+    model = SimpleNamespace(
+        network=LossTable(), config=SimpleNamespace(training_recipe="flow", flow_loss_weight=1.0)
+    )
+    algorithm("pi05").bind_action_fields(model, SimpleNamespace(), fields)
+    loss, _ = PI05TrainModel.forward(model, {"observation": None, "action": None})
+    loss.backward()
+    assert loss.item() == 2.0
+    assert errors.grad.tolist() == [[[0.5, 0.0, 0.5, 0.0]]]
+
+    raw = {"action": torch.zeros(1, 2, 3), "action_is_pad": torch.tensor([[False, True]])}
+    config = SimpleNamespace(
+        active_slot_indices=fields.active, action_names=fields.names, policy_action_dim=4,
+        chunk_size=2, num_flow_samples=1, text_loss_weight=0.0,
+        train_flow_actions=True, flow_loss_weight=1.0,
+        author_model_config={"fm": {"padding_action_weight": 0.25}},
+    )
+    count = algorithm("wall_oss_05").make_loss_counter(config, {})
+    assert count(raw)["_flow_weight"] == 2
+    # 2 active channels + 2 padded timesteps/channels + 2 unused network slots.
+    counter = G05LossCounter.__new__(G05LossCounter)
+    counter.config = config
+    assert counter(raw)["_flow_weight"] == 3.0
+
+
+@pytest.mark.parametrize("width", [18, 7])
+def test_smolvla_intermediate_means_keep_zero_padding_denominator(width):
     recipe = algorithm("smolvla")
     config = recipe.config_class(output_features=model_options()["output_features"])
+    if width == 7:
+        config.active_action_indices = tuple(range(7))
     accumulator = MetricAccumulator(recipe.metric_specs(config))
     raw = batch()
     outputs = {
@@ -175,8 +217,8 @@ def test_smolvla_intermediate_means_keep_zero_padding_denominator():
     }
     accumulator.add(outputs, raw, recipe.loss_counts(raw))
     counts = accumulator.result()["metric_totals"]
-    assert counts["loss_flow"]["count"] == 90
-    assert counts["losses_after_rm_padding"]["count"] == 108
+    assert counts["loss_flow"]["count"] == 5 * width
+    assert counts["losses_after_rm_padding"]["count"] == 6 * width
 
 
 def test_missing_or_invalid_metrics_fail_explicitly():

@@ -164,6 +164,9 @@ def configure(policy, selection=None, dataset=None, current=None):
     model = policy.robot_metadata["robot_model"]
     inherited = manifest["source_info"].get("fixed_dimensions")
     targets = validate(inherited, model)
+    fields = getattr(policy, "action_fields", None)
+    if fields is not None:
+        targets.update(fields.targets)
     chosen = dimensions(selection, model)
     policy.fixed_current = dimensions(current, model)
     policy._fixed_current_bound = False

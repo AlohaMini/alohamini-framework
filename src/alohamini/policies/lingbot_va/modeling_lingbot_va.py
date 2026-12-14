@@ -379,7 +379,10 @@ class LingBotVAPolicy(ChunkPolicy):
             )
         # Author alignment: one physical-zero bootstrap group before real commands.
         actions = torch.cat((batch["action.bootstrap"], batch["action"]), dim=1)
-        slots = NamedSlots(cfg.action_names, cfg.action_slots, cfg.action_dim)
+        slots = NamedSlots(
+            cfg.action_names, cfg.action_slots, cfg.action_dim,
+            active=getattr(cfg, "active_slot_indices", None),
+        )
         full = slots.pack(actions)
         size = len(full)
         full = full.reshape(size, frames, cfg.action_per_frame, cfg.action_dim)
@@ -551,7 +554,8 @@ class LingBotVAPolicy(ChunkPolicy):
             from alohamini.policies.slots import NamedSlots
 
             slots = NamedSlots(
-                self.config.action_names, self.config.action_slots, self.config.action_dim
+                self.config.action_names, self.config.action_slots, self.config.action_dim,
+                active=getattr(self.config, "active_slot_indices", None),
             )
             initial = slots.pack(batch["action.bootstrap"])
             self._bootstrap_action = (
@@ -833,7 +837,9 @@ class LingBotVAPolicy(ChunkPolicy):
     @property
     def _action_mask(self):
         mask = torch.zeros([self.config.action_dim], dtype=torch.bool)
-        mask[self.config.used_action_channel_ids] = True
+        slots = self.config.used_action_channel_ids
+        indices = getattr(self.config, "active_slot_indices", range(len(slots)))
+        mask[[slots[i] for i in indices]] = True
         return mask
 
     # Action conditioning (executed action history) (de)normalization

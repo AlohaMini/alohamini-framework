@@ -213,6 +213,8 @@ class NativeHost:
         self._last_identity = None
         self._accepted_at = None
         self._requested = {}
+        # A short applied-only history is independent of command ownership and rejection handling.
+        self._applied_actions = deque(maxlen=8)
         self._last_error = None
         self._rejected = self._dropped_responses = self._overruns = 0
         # Diagnostics only; the supervisor remains the sole watchdog authority.
@@ -475,6 +477,23 @@ class NativeHost:
             positions.update({f"{name}.pos": value for name, value in converted.items()})
         return positions
 
+    def _record_applied_action(self) -> None:
+        """Snapshot controller targets after acceptance, in the recording's physical units."""
+        targets = self._wire_positions(self.control.arms.sent_targets)
+        base = self.control.base_lift.base_target
+        if base is not None:
+            body = base.body_velocity
+            targets.update({
+                "x.vel": body.x_m_s,
+                "y.vel": body.y_m_s,
+                "theta.vel": math.degrees(body.yaw_rad_s),
+            })
+        height = self.control.base_lift.lift_target_height_m
+        if height is not None:
+            targets["lift_axis.height_mm"] = height * 1000
+        number = self._applied_actions[-1]["result_id"] + 1 if self._applied_actions else 1
+        self._applied_actions.append({"result_id": number, "status": "applied", "targets": targets})
+
     def _payload(self, result: CycleResult) -> dict:
         status = result.status
         feedback_valid = status.phase in (HostPhase.READY, HostPhase.ACTIVE)
@@ -567,6 +586,7 @@ class NativeHost:
                 "command": asdict(self._last_identity) if self._last_identity else {},
                 "target_source": self._target_source,
                 "requested_targets": dict(self._requested),
+                "applied_actions": list(self._applied_actions),
                 "accepted_targets": self._wire_positions(self.control.arms.sent_targets),
                 "accepted_at_monotonic_s": self._accepted_at,
                 "joint_holds": {
@@ -694,6 +714,7 @@ class NativeHost:
                 and self._last_identity.control_epoch != result.status.control_epoch
             ):
                 self._last_identity = None
+                self._applied_actions.clear()
                 self._requested.clear()
                 self._accepted_at = None
                 if self._target_source != "idle" or result.status.watchdog_events > watchdog_events:
@@ -706,6 +727,7 @@ class NativeHost:
                     self._accepted_at = None
                 else:
                     self._target_source = "command"
+                    self._record_applied_action()
                     self._requested.update(targets)
                     self._requested.update(
                         {key: targets.get(key, 0.0) for key in ("x.vel", "y.vel", "theta.vel")}

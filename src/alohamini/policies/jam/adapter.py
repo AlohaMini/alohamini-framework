@@ -11,6 +11,12 @@ from .configuration_jam import JAMConfig
 
 
 class JAMAlgorithm(ChunkAlgorithm):
+    action_field_mode = "compact"
+
+    @staticmethod
+    def select_action_field_mode(options):
+        return "compact" if options.get("action_protocol", "recorded") == "recorded" else "native"
+
     config_class = JAMConfig
     asset_fields = ("assets_path",)
     visual_backbone_modules = ("model.vision_backbone",)

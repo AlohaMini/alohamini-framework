@@ -192,6 +192,37 @@ def test_reset_discards_inflight_plan_and_resets_model_in_worker_only():
     executor.close()
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_expired_startup_spline_needs_new_observation_before_deadline(timeout, caplog):
+    clock = SimpleNamespace(now=100.0)
+    worker = Worker()
+    executor = TrajectoryExecutor(
+        continuity_policy("phase"),
+        ExecutionConfig(enabled=True, continuity="phase", startup_timeout_s=2.0),
+        clock=lambda: clock.now,
+        executor=worker,
+    )
+    first = SimpleNamespace(request_started_s=100.0)
+    assert executor.select_action(first) is None
+    clock.now = 101.1
+    worker.complete()
+    assert executor.select_action(first) is None
+    assert executor.plan is None and len(worker.jobs) == 1
+    assert "worker_s=1.1000" in caplog.text
+    fresh = SimpleNamespace(request_started_s=clock.now)
+    assert executor.select_action(fresh) is None
+    assert len(worker.jobs) == 2
+    clock.now = 102.2 if timeout else 101.2
+    worker.complete()
+    if timeout:
+        with pytest.raises(RuntimeError, match="startup timed out.*plan_end_s=1.0000"):
+            executor.select_action(fresh)
+        assert executor.plan is None
+    else:
+        assert executor.select_action(fresh) is not None
+        assert executor.plan_sampled_s == fresh.request_started_s
+
+
 def test_expired_plan_and_unsupported_continuity_are_rejected():
     executor, policy, clock, worker = setup_executor()
     executor.select_action(SimpleNamespace(request_started_s=100.0))

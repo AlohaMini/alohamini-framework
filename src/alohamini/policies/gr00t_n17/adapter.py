@@ -26,6 +26,7 @@ def _vl_uses_absolute_positions(network):
 
 
 class GR00TN17Algorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
     visual_backbone_modules = ("backbone.model.model.visual",)
 
     processor_kwargs = {"use_fast": False}
@@ -177,7 +178,9 @@ class GR00TN17Algorithm(ChunkAlgorithm):
                 "flow_loss",
                 "flow_loss",
                 "valid_action_coordinates",
-                loss_count("_loss_weight", config.action_feature.shape[0]),
+                loss_count(
+                    "_loss_weight", len(getattr(config, "active_slot_indices", config.action_names))
+                ),
                 console="flow",
             )
         ]

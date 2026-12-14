@@ -2,12 +2,12 @@
 
 import pytest
 import torch
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.metrics import MetricAccumulator
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.policies.registry import algorithm
+from tests.training.test_native_learning import recording as recording
 
 
 def tiny_options():
@@ -114,10 +114,17 @@ def test_stage_counter_changes_only_after_success_and_survives_reload(recording,
     assert torch.isfinite(loss) and "classification_loss" in diagnostics
     assert clone.vqbet.policy.lm_head.weight.grad is not None
     clone.eval()
+    state = torch.get_rng_state()
     action = clone.predict_action_chunk(batch)
     assert action.shape == (1, 2, 18)
-    predicted = recipe.predict_action_samples(clone, processor, batch, fps=30)
-    assert predicted.shape == batch["action"].shape and torch.isfinite(predicted).all()
+    torch.set_rng_state(state)
+    predicted = restored.predict_prepared_actions(batch)
+    torch.testing.assert_close(predicted, processor.action(action))
+    from alohamini.learning.train import offline_evaluate
+
+    report = offline_evaluate(restored, data, batch_size=2)
+    assert [step["offset"] for step in report["by_horizon"]] == [0, 1]
+    assert report["valid_action_steps"] == len(data) * clone.config.action_chunk_size
 
 
 def test_quantizer_stage_honors_unequal_microbatch_sample_weights(recording):

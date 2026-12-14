@@ -1653,6 +1653,8 @@ class G05NativeBackend(nn.Module):
                 repeated_dim_mask[:, None],
                 float(fm["padding_action_weight"]),
             )
+        if fixed := getattr(self, "fixed_action_slots", ()):
+            weights[..., fixed] = 0
         loss = (weights * (predicted - target_velocity).square()).sum() / weights.sum().clamp_min(1)
         return loss * float(fm["fm_weight"])
 

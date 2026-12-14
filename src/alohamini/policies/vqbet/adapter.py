@@ -150,14 +150,10 @@ class VQBeTAlgorithm(DiffusionAlgorithm):
         return VQBeTPolicy(self.config_class(**deepcopy(options)))
 
     @staticmethod
-    def predict_action_samples(model, processor, batch, *, fps):
-        import torch
-
-        windows = model.predict_action_chunk(batch, all_windows=True)
-        # Each query supplies its aligned first action; the final query supplies
-        # the remaining tail. Every value is predicted without future observations.
-        result = torch.cat((windows[:, :, 0], windows[:, -1, 1:]), dim=1)
-        return processor.action(result, context=batch.get("_action_context"))
+    def evaluation_action_slice(config):
+        # Training uses overlapping windows. Deployment queues only the current query.
+        start = config.n_obs_steps - 1
+        return slice(start, start + config.action_chunk_size)
 
     @staticmethod
     def checkpoint_options(path, options, device, n_action_steps, temporal_ensemble_coeff):

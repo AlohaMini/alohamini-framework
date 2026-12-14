@@ -47,6 +47,8 @@ class DreamZeroConfig(PolicyConfig):
 
 
 class DreamZeroAlgorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+
     config_class = DreamZeroConfig
     loss_terms = ("video", "action")
     asset_fields = ("assets_path",)

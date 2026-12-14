@@ -15,4 +15,5 @@ For random vision initialization, explicitly set `--policy.pretrained_backbone_w
 Defaults: 5 historical frames and 3 prediction positions, each predicting 5 action steps. Incomplete windows at both episode ends are excluded.
 The quantizer trains for the first 20000 successful optimizer updates, followed by the action-prediction network. Stage/counters are saved with checkpoints.
 Total training steps must exceed `--policy.n_vqvae_training_steps`.
+Offline action errors use the current query's queued actions (offsets 0–4 by default). Training uses all overlapping windows.
 Synchronous action queues are supported; remote action chunks, asynchronous execution, and RTC are currently unsupported.

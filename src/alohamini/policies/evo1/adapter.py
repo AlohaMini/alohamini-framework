@@ -21,6 +21,8 @@ class Evo1Processor(TaskProcessor):
 
 
 class Evo1Algorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+
     training_parameter_fields = {
         "nheads": "num_heads",
         "enc_layers": "vlm_num_layers",
@@ -118,7 +120,11 @@ class Evo1Algorithm(ChunkAlgorithm):
                 "flow_loss",
                 "loss",
                 "valid_action_elements",
-                loss_count("_loss_weight", config.action_feature.shape[0]),
+                loss_count(
+                    "_loss_weight",
+                    config.action_feature.shape[0]
+                    - len(getattr(config, "fixed_action_indices", ())),
+                ),
             ),
             MetricSpec(
                 "active_action_dims",

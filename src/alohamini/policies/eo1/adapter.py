@@ -11,6 +11,9 @@ from .configuration_eo1 import EO1Config
 
 
 class EO1Algorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+    action_input_projection = "model.action_in_proj"
+
     training_parameter_fields = {"dec_layers": "num_action_layers"}
     visual_backbone_modules = ("model.vlm_backbone.model.visual",)
 

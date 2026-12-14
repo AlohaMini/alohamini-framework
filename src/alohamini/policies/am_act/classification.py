@@ -52,8 +52,14 @@ def prepare_options(options, samples):
                 f"Base classification needs named Host coordinates {sorted(missing)}; "
                 "set base_classification=false for other datasets"
             )
-        options["discrete_action_dims"] = [names.index(name) for name in BASE_CLASSES]
-        options["discrete_action_values"] = list(BASE_CLASSES.values())
+        axes = {
+            names.index(name): values for name, values in BASE_CLASSES.items()
+            if names.index(name) not in options.get("fixed_action_dims", ())
+        }
+        options["discrete_action_dims"] = list(axes)
+        options["discrete_action_values"] = list(axes.values())
+        if not axes:
+            options["base_classification"] = False
     dims = options.get("discrete_action_dims", [])
     if not dims:
         return

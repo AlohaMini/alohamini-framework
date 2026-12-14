@@ -194,6 +194,10 @@ def parse_training_args(argv=None):
     parser.add_argument("--fps", type=int, help="Trajectory FPS (default: recorded)")
     parser.add_argument("--downsample_rate", type=int, help="Stride between eligible window starts")
     parser.add_argument("--drop_last", type=boolean)
+    parser.add_argument(
+        "--fixed-dimensions", nargs="+",
+        help="Additional fixed action fields or groups: arm_left, arm_right, base, lift_axis",
+    )
     parser.add_argument("--cameras", type=json.loads)
     parser.add_argument("--image_size", type=json.loads)
     parser.add_argument("--image_resize_mode", choices=("stretch", "pad"))

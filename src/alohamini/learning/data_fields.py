@@ -234,8 +234,16 @@ class FieldDataset(torch.utils.data.Dataset):
 class FieldProcessor:
     """Apply the same field view to live observations and invert after model decoding."""
 
-    def __init__(self, processor, transform, device):
+    def __init__(self, processor, transform, device, *, action_fields=None):
         self.processor, self.field_transform, self.device = processor, transform, device
+        self.action_fields = action_fields
+        self.held_tcp = ()
+        if (
+            action_fields and action_fields.mode != "native"
+            and transform.action in ("tcp_absolute", "tcp_delta")
+        ):
+            active = set(action_fields.model_indices(transform))
+            self.held_tcp = tuple(i for i in range(transform.geometry.width) if i not in active)
         self.decode_before_queue = (
             transform.action != "recorded" or getattr(processor, "decode_before_queue", False)
         )
@@ -278,8 +286,25 @@ class FieldProcessor:
         result["_action_context"] = anchor.to(self.device)
         return result
 
-    def action(self, tensor, *, context=None):
+    def _physical_fields(self, tensor, context):
         values = self.processor.action(tensor, context=context)
+        if not self.held_tcp:
+            return values
+        if context is None:
+            raise ValueError("Fixed TCP coordinates require the original joint observation")
+        # A masked rotation (e.g. six zeros) is not a pose. Fill it before decoding or IK.
+        anchor = context.detach().float().cpu().numpy()
+        held = anchor.copy()
+        for i in self.action_fields.fixed:
+            held[..., i] = self.action_fields.targets[self.action_fields.names[i]]
+        reference = self.field_transform.encode_actions(anchor, held[:, None])
+        fill = values.new_tensor(reference[..., self.held_tcp])
+        values = values.clone()
+        values[..., self.held_tcp] = fill[:, 0] if values.ndim == 2 else fill
+        return values
+
+    def action(self, tensor, *, context=None):
+        values = self._physical_fields(tensor, context)
         if self.field_transform.action == "recorded":
             return values
         if context is None:
@@ -297,7 +322,7 @@ class FieldProcessor:
         transform = self.field_transform
         if transform.action not in ("tcp_absolute", "tcp_delta"):
             raise ValueError("TCP references require TCP action fields")
-        values = self.processor.action(tensor, context=context).detach().float().cpu().numpy()
+        values = self._physical_fields(tensor, context).detach().float().cpu().numpy()
         if transform.action == "tcp_delta":
             if context is None:
                 raise ValueError("TCP deltas require the original observation anchor")

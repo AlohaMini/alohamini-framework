@@ -116,7 +116,11 @@ class SpiritProcessor:
             )
             padding = batch["action_is_pad"].to(self.device)
             result["action_is_pad"] = padding
-            result["action_mask"] = (~padding)[..., None].expand_as(result["action"])
+            mask = (~padding)[..., None].expand_as(result["action"])
+            if fixed := getattr(self.config, "fixed_action_indices", ()):
+                mask = mask.clone()
+                mask[..., fixed] = False
+            result["action_mask"] = mask
         return result
 
     def action(self, tensor, *, context=None):

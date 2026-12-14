@@ -20,9 +20,9 @@ Defaults: 2 observation frames, 16 spline-parameter rows, cubic splines, 16 DDIM
 Episodes require at least `degree+1` frames; separate training and validation by episode.
 
 Parameter caches default to the system temporary directory; use `--policy.parameter_cache_dir` for persistent storage.
-Caches store numeric labels only, without modifying source data. Changes to fit accuracy, parameter rows, or data create separate caches automatically.
+Fitting uses active action coordinates and one knot-time column. Changes to the active fields, fit accuracy, parameter rows or data create separate caches.
 
 Evaluate with `--inference.type=async`, which defaults to phase alignment; add
 `--inference.continuity=none` to disable it.
 `--policy.time_scale 1.0` is the default time scale; values greater than 1 shorten trajectories.
-BSP uses neither ACT temporal ensembling nor dense-action RTC guidance. Keep the time scale at 1 for initial use.
+At startup, expired splines are discarded. A newer observation can trigger another prediction within `--inference.startup_timeout_s`. During execution an expired prediction stops evaluation.

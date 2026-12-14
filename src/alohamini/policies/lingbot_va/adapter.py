@@ -12,6 +12,7 @@ from .configuration_lingbot_va import LingBotVAConfig
 
 
 class LingBotVAAlgorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
     training_parameter_fields = {
         "chunk_size": "frame_chunk_size",
         "nheads": "num_attention_heads",

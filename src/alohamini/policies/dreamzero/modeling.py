@@ -4,6 +4,7 @@ import torch
 from torch.nn import functional as F
 from transformers import AutoTokenizer
 
+from alohamini.learning.action_fields import active_action_values, zero_fixed_actions
 from alohamini.policies.chunk import ChunkPolicy
 
 from ._vendor.flow_match_scheduler import FlowMatchScheduler
@@ -119,12 +120,13 @@ class DreamZeroPolicy(ChunkPolicy):
             seq_len=frames * self.model.frame_seqlen,
             state=self.state(batch),
             embodiment_id=idx[:, 0] * 0,
-            action=actions.lerp(az, ac),
+            action=zero_fixed_actions(actions.lerp(az, ac), self.config),
             timestep_action=at,
             clean_x=latents,
         )
         vl = ((vid.float() - (vz - latents).float()).square().mean((1, 3, 4)) * weights[vi]).mean()
-        error = (act[:, :, :width].float() - (az - actions)[:, :, :width].float()).square().mean(-1)
+        residual = act[:, :, :width].float() - (az - actions)[:, :, :width].float()
+        error = active_action_values(residual, self.config).square().mean(-1)
         valid = ~batch.get("action_is_pad", torch.zeros_like(ai, dtype=torch.bool))
         al = (error * weights[ai] * valid).sum() / valid.sum().clamp_min(1)
         return (vl + al) * batch.get("_loss_weight", 1.0), dict(
@@ -165,7 +167,7 @@ class DreamZeroPolicy(ChunkPolicy):
                 seq_len=m.frame_seqlen * frames,
                 kv_cache=cache,
                 current_start_frame=1,
-                action=a,
+                action=zero_fixed_actions(a, self.config),
                 timestep_action=t.expand(b, a.size(1)),
                 state=state,
                 embodiment_id=zeros[:, 0].long(),

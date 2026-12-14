@@ -95,7 +95,10 @@ class DPCPolicy(ChunkPolicy):
         )
 
     def forward(self, batch):
-        a, mask = pack(batch["action"], self.config.u80_layout["action"]["slots"])
+        slots = self.config.u80_layout["action"]["slots"]
+        active = getattr(self.config, "active_slot_indices", range(len(slots)))
+        selected = [slot if i in active else None for i, slot in enumerate(slots)]
+        a, mask = pack(batch["action"], selected)
         valid = ~batch["action_is_pad"]
         out = self.core(
             video=self._video(batch),
@@ -117,7 +120,8 @@ class DPCPolicy(ChunkPolicy):
         K = self.core.action_chunk_size
         dummy = z.new_zeros(len(z), (self.core.num_frames - 1) * K, 80)
         mask = torch.zeros(80, dtype=torch.bool, device=z.device)
-        mask[slots] = True
+        active = getattr(self.config, "active_slot_indices", range(len(slots)))
+        mask[[slots[i] for i in active]] = True
         blocks = (
             math.ceil(self.config.chunk_size / (K * self.core.frames_per_block))
             * self.core.frames_per_block

@@ -3,7 +3,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tests.training.test_native_learning import batch, model_options
 
 from alohamini.learning.metrics import MetricAccumulator
 from alohamini.learning.policy import make_policy
@@ -15,6 +14,7 @@ from alohamini.policies.am_act.classification import (
 )
 from alohamini.policies.am_act.latent_prior import gaussian_kl
 from alohamini.policies.registry import algorithm
+from tests.training.test_native_learning import batch, model_options
 
 
 def conditional_options(**overrides):
@@ -54,6 +54,14 @@ def test_auto_classes_use_named_unique_numeric_rows_only():
     options["discrete_action_weight_source"] = "manual"
     prepare_options(options, data)
     assert options["discrete_action_class_weights"] == [[2, 1, 3]] * 3
+
+    partial = {"fixed_action_dims": [2]}
+    prepare_options(partial, data)
+    assert partial["discrete_action_dims"] == [3, 0]
+    fixed = {"fixed_action_dims": [0, 2, 3]}
+    prepare_options(fixed, data)
+    assert fixed["discrete_action_dims"] == []
+    assert not fixed["base_classification"]
 
 
 def test_absent_classes_resolve_once_and_reactivate_with_new_training_data():

@@ -50,17 +50,21 @@ class ObservationHistory:
 class AppliedActionHistory:
     """Raw action rows from the Host's ordered command-result journal."""
 
-    def __init__(self, length, names):
+    def __init__(self, length, names, *, active=None):
         self.names = tuple(names)
+        self.active = tuple(range(len(names))) if active is None else active
         self.rows = deque(maxlen=length)
         self.cursor = None
         self.session = None
 
     def read(self, safety):
-        if safety.get("command_result_schema") != 1:
+        if safety.get("command_result_schema") == 1:
+            results = safety["command_results"]
+        elif "applied_actions" in safety:
+            results = safety["applied_actions"]
+        else:
             raise ValueError("This policy requires a Host with applied command results")
-        results = safety["command_results"]
-        session = safety.get("host_session_id")
+        session = (safety.get("host_session_id"), safety.get("control_epoch"))
         if self.cursor is not None and session != self.session:
             raise ValueError("Host session changed; reset the policy")
         self.session = session
@@ -75,9 +79,15 @@ class AppliedActionHistory:
                 raise ValueError("Host lost applied-action history; reset the policy")
             if result["status"] == "applied":
                 targets = result["targets"]
-                if not all(n in targets and math.isfinite(targets[n]) for n in self.names):
-                    raise ValueError("Host receipt lacks the checkpoint's recorded action fields")
-                self.rows.append([targets[n] for n in self.names])
+                row = [0.0] * len(self.names)
+                for i in self.active:
+                    name = self.names[i]
+                    if name not in targets or not math.isfinite(targets[name]):
+                        raise ValueError(
+                            "Host receipt lacks the checkpoint's recorded action fields"
+                        )
+                    row[i] = targets[name]
+                self.rows.append(row)
             elif result["status"] not in {"rejected", "superseded"}:
                 raise ValueError("Unknown Host execution outcome; reset the policy")
             self.cursor = rid

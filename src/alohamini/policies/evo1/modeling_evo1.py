@@ -244,6 +244,9 @@ class Evo1Policy(ChunkPolicy):
                 )
             in_episode = ~action_is_pad.to(device=device, dtype=torch.bool)
             mask = mask & in_episode.unsqueeze(-1)
+        if fixed := getattr(self.config, "fixed_action_indices", ()):
+            mask[..., fixed] = False
+            padded[..., fixed] = 0
         return padded.to(dtype=self._compute_dtype), mask
 
     def _prepare_inference_action_mask(self, batch_size: int) -> Tensor:
@@ -254,6 +257,8 @@ class Evo1Policy(ChunkPolicy):
             device=self._device,
         )
         mask[:, : self._env_action_dim] = True
+        if fixed := getattr(self.config, "fixed_action_indices", ()):
+            mask[:, fixed] = False
         return mask
 
     def _get_embodiment_ids(self, batch: dict[str, Tensor], batch_size: int) -> Tensor:

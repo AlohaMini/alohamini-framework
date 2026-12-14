@@ -33,6 +33,7 @@ import numpy as np
 import torch
 from accelerate import __version__ as accelerate_version
 
+from alohamini.learning.action_fields import configure_action_fields
 from alohamini.learning.checkpoint import (
     initialize_policy,
     read_checkpoint,
@@ -218,6 +219,8 @@ def offline_evaluate(
         samples,
         predict,
         policy.names,
+        action_fields=getattr(policy, "action_fields", None),
+        action_window=_evaluation_window(getattr(policy, "algorithm", None), policy.model),
         batch_size=batch_size,
         loader=loader,
         device=device,
@@ -226,11 +229,18 @@ def offline_evaluate(
     )
 
 
+def _evaluation_window(component, model):
+    select = getattr(component, "evaluation_action_slice", None)
+    return select(model.config) if select else slice(None)
+
+
 def _offline_evaluate_chunks(
     samples,
     predict,
     names,
     *,
+    action_fields=None,
+    action_window=slice(None),
     batch_size,
     loader=None,
     device="cpu",
@@ -239,7 +249,11 @@ def _offline_evaluate_chunks(
 ):
     """Aggregate physical-unit residuals over valid action targets and horizons."""
     total = None
+    if action_fields is not None:
+        names = [names[i] for i in action_fields.active]
     offsets = samples.delta_indices.get("action")
+    if offsets is not None:
+        offsets = offsets[action_window]
     if loader is None:
         loader = make_loader(samples, device=device, batch_size=batch_size)
     batches = timed_batches(
@@ -248,25 +262,33 @@ def _offline_evaluate_chunks(
         label="Offline MAE",
         log_freq=log_freq,
         action_offsets=offsets,
+        action_window=action_window,
     )
     for number, batch in enumerate(batches):
-        mask = ~batch["action_is_pad"]
+        mask = ~batch["action_is_pad"][:, action_window]
         if offsets is not None:
             mask = mask & (torch.tensor(offsets) >= 0)[None]
         predicted = predict(batch)
-        targets = batch.get("_recorded_action", batch["action"])
+        targets = batch.get("_recorded_action", batch["action"])[:, action_window]
         if predicted.shape != targets.shape:
             raise ValueError("Evaluation chunk_size must match checkpoint")
         if total is None:
-            # Horizon x (absolute, signed, squared residuals by channel, valid count).
-            total = torch.zeros((mask.shape[1], 3 * len(names) + 1), dtype=torch.float64)
+            # Residuals and prediction/target moments share the same valid steps and reduction.
+            total = torch.zeros((mask.shape[1], 7 * len(names) + 1), dtype=torch.float64)
         if is_padding_batch(loader, number):
             continue
-        residual = (predicted.double() - targets.double()).masked_fill(~mask[..., None], 0)
-        absolute, signed, squared = total[:, :-1].split(len(names), dim=1)
-        absolute.add_(residual.abs().sum(0))
-        signed.add_(residual.sum(0))
-        squared.add_(residual.square().sum(0))
+        if action_fields is not None:
+            predicted = predicted[..., action_fields.active]
+            targets = targets[..., action_fields.active]
+        prediction = predicted.double().masked_fill(~mask[..., None], 0)
+        target = targets.double().masked_fill(~mask[..., None], 0)
+        residual = prediction - target
+        values = (
+            residual.abs(), residual, residual.square(),
+            prediction, prediction.square(), target, target.square(),
+        )
+        for column, value in zip(total[:, :-1].split(len(names), dim=1), values, strict=True):
+            column.add_(value.sum(0))
         total[:, -1].add_(mask.sum(0))
     if total is None:
         raise ValueError("Evaluation requires at least one batch")
@@ -281,12 +303,16 @@ def _offline_evaluate_chunks(
     def channels(values):
         return dict(zip(names, values.tolist(), strict=True))
 
-    absolute, signed, squared = (total[:, :-1].sum(0) / count).split(len(names))
+    absolute, signed, squared, pred, pred2, ref, ref2 = (
+        total[:, :-1].sum(0) / count
+    ).split(len(names))
     return {
         "valid_action_steps": count,
         "mae_by_action": channels(absolute),
         "bias_by_action": channels(signed),
         "rmse_by_action": channels(squared.sqrt()),
+        "prediction_std_by_action": channels((pred2 - pred.square()).clamp_min(0).sqrt()),
+        "target_std_by_action": channels((ref2 - ref.square()).clamp_min(0).sqrt()),
         "by_horizon": [
             {
                 "index": i,
@@ -486,8 +512,12 @@ def _train(settings, execution, *, prepared=None):
             accumulation,
         )
     pretrained_manifest = validate_pretrained(cfg, samples)
-    options["input_features"] = samples.input_features
-    options["output_features"] = samples.output_features
+    configure_action_fields(
+        samples, components, options, cfg,
+        checkpoint=saved_manifest if cfg.get("resume") else pretrained_manifest,
+    )
+    if validation is not None:
+        validation.action_fields = samples.action_fields
     if not cfg.get("resume") and hasattr(components, "prepare_options"):
         components.prepare_options(options, samples)
     output = (
@@ -567,7 +597,8 @@ def _train(settings, execution, *, prepared=None):
                 components.load(model_path, model)
                 model.to(construction_device)
                 processor = make_processor(
-                    model, stats, device, data_fields=manifest.get("data_fields")
+                    model, stats, device, data_fields=manifest.get("data_fields"),
+                    action_fields=samples.action_fields,
                 )
             else:
                 policy = NativePolicy(
@@ -578,7 +609,8 @@ def _train(settings, execution, *, prepared=None):
                 del policy
             if execution.sharded:
                 processor = make_processor(
-                    model, stats, device, data_fields=manifest.get("data_fields")
+                    model, stats, device, data_fields=manifest.get("data_fields"),
+                    action_fields=samples.action_fields,
                 )
         else:
             with log_stage(
@@ -634,7 +666,10 @@ def _train(settings, execution, *, prepared=None):
                 if cfg.get("pretrained_path"):
                     logger.debug("Loading initial policy weights: %s", cfg["pretrained_path"])
                 initialize_policy(components, model, cfg)
-                processor = make_processor(model, stats, device, data_fields=cfg.get("data"))
+                processor = make_processor(
+                    model, stats, device, data_fields=cfg.get("data"),
+                    action_fields=samples.action_fields,
+                )
         attempt = time.time_ns()
         config_name = (
             "train.json"
@@ -1287,6 +1322,7 @@ def _train(settings, execution, *, prepared=None):
                     validation,
                     predict,
                     validation.info["features"]["action"]["names"],
+                    action_window=_evaluation_window(components, model),
                     batch_size=eval_batch_size,
                     loader=eval_loader,
                     device=device,
