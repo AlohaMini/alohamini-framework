@@ -5,11 +5,12 @@ from copy import deepcopy
 from unittest.mock import patch
 
 import pytest
-from tests.robots.test_feetech_device import RegisterSerial, SimulatedClock
 
 from alohamini.calibration import EncoderCalibration
 from alohamini.hardware.feetech_device import FeetechBusDevice
 from alohamini.model import ActuatorSpec
+from alohamini.runtime.lift_control import LiftAxisSpec, LiftHoming
+from tests.robots.test_feetech_device import RegisterSerial, SimulatedClock
 
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("scservo_sdk") is None, reason="optional Feetech SDK not installed"
@@ -62,11 +63,13 @@ def make_device():
     def create(serial=None):
         serial = RegisterSerial() if serial is None else serial
         serial.registers[3] = deepcopy(serial.registers[2])
+        serial.set(1, 3, 2, 777)
+        serial.set(3, 3, 2, 2569)
         serial.set(3, 46, 2, 1000)
         actuators = [
-            ActuatorSpec("joint", "left", 1, "sts3250"),
+            ActuatorSpec("joint", "left", 1, "sts3215"),
             ActuatorSpec("wheel", "left", 2, "sts3250"),
-            ActuatorSpec("lift_axis", "left", 3, "sts3250"),
+            ActuatorSpec("lift_axis", "left", 3, "sts3095"),
         ]
         device = FeetechBusDevice(
             "/dev/in-memory",
@@ -131,10 +134,50 @@ def test_previously_read_full_block_does_not_make_long_replies_required(
     assert not result.failures
     sample = result.samples[name]
     assert sample.registers == required
-    assert sample.current_a == pytest.approx(0x8001 * 0.0065)
+    assert sample.current_a == pytest.approx(-0.0065)
     assert sample.field_errors["temperature_raw"] == "Full feedback block unavailable"
     assert all(width < 15 for _, _, width in singles(serial))
     assert_no_writes(serial)
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["block", "fallback"])
+@pytest.mark.parametrize(
+    "raw,expected_a,abort",
+    [
+        (0x0000, 0.0, False),
+        (0x8000, 0.0, False),
+        (0x8002, -0.013, False),
+        (0x0133, 1.9955, False),
+        (0x8133, -1.9955, False),
+        (0x0134, 2.002, True),
+        (0x8134, -2.002, True),
+    ],
+)
+def test_first_lift_feedback_preserves_current_direction_and_abort_limit(
+    make_device, fallback, raw, expected_a, abort
+):
+    device, serial = make_device(UsbLatencySerial())
+    lift = device.actuators[2]
+    serial.set(lift.motor_id, 56, 2, 840)
+    serial.set(lift.motor_id, 69, 2, raw)
+    if fallback:
+        serial.drop.add((lift.motor_id, 0x82, 56))
+    with patch("time.monotonic", side_effect=serial.clock):
+        batch = device.read_feedback()
+    assert not batch.failures
+    assert ((lift.motor_id, 69, 2) in singles(serial)) == fallback
+    sample = batch.samples[lift.name]
+    assert sample.registers["current_raw"] == raw
+    assert sample.current_a == pytest.approx(expected_a)
+
+    home = LiftHoming(LiftAxisSpec(lift, 0.131, -1, 4096))
+    if abort:
+        with pytest.raises(RuntimeError, match="current abort"):
+            home.update(batch)
+        assert home.phase == "failed"
+    else:
+        home.update(batch)
+        assert home.phase == "seeking"
 
 
 @pytest.mark.parametrize("prior_full_success", [False, True])

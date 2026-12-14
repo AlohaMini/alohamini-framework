@@ -24,6 +24,7 @@ from alohamini.hardware.feetech import (
     _START,
     FeetechFeedbackReader,
     _PacketPort,
+    decode_current_a,
 )
 from alohamini.hardware.motors_bus import MotorsBus
 from alohamini.model import ActuatorSpec
@@ -462,7 +463,7 @@ class FeetechBusDevice(MotorsBus):
                     values[field] = value
                 samples[name] = MotorFeedback(
                     values,
-                    current_a=values["current_raw"] * 0.0065,
+                    current_a=decode_current_a(values["current_raw"]),
                     field_errors={
                         field: "Full feedback block unavailable"
                         for field in fields

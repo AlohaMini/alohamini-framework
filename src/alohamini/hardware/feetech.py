@@ -23,7 +23,7 @@ _INPUT_VOLTAGE_HINT = (
     "Servo reported input voltage outside its configured limits; "
     "check voltage at the servo and configured voltage limits"
 )
-# name, offset within the block, width, sign-magnitude bit (if encoded)
+# Name, block offset, width, sign bit to decode in the stored register value.
 _FIELDS = (
     ("position_raw", 0, 2, 15),
     ("velocity_raw", 2, 2, 15),
@@ -32,12 +32,18 @@ _FIELDS = (
     ("temperature_raw", 7, 1, None),
     ("status_raw", 9, 1, None),
     ("moving", 10, 1, None),
-    ("current_raw", 13, 2, None),
+    ("current_raw", 13, 2, None),  # Preserve the full word for diagnostics and recording.
 )
 
 
+def decode_current_a(raw: int) -> float:
+    """STS register 69 uses bit 15 for direction and 6.5 mA per count."""
+    magnitude = raw & 0x7FFF
+    return (-magnitude if raw & 0x8000 else magnitude) * 0.0065
+
+
 def decode_feedback(block: bytes, *, packet_error: int = 0) -> MotorFeedback:
-    """Decode the shared STS block; current is unsigned, load is not joint torque."""
+    """Decode the shared STS block, retaining the raw current alongside signed amperes."""
     if not isinstance(block, bytes) or len(block) != _SIZE:
         raise ValueError("Expected exactly 15 feedback bytes")
     values = {}
@@ -46,7 +52,7 @@ def decode_feedback(block: bytes, *, packet_error: int = 0) -> MotorFeedback:
         if sign_bit is not None:
             value = (value & ((1 << sign_bit) - 1)) * (-1 if value & (1 << sign_bit) else 1)
         values[name] = value
-    return MotorFeedback(values, packet_error, current_a=values["current_raw"] * 0.0065)
+    return MotorFeedback(values, packet_error, current_a=decode_current_a(values["current_raw"]))
 
 
 class SerialConnection(Protocol):
