@@ -1,0 +1,41 @@
+﻿# BlackStudioBooth — EmbodiChain Environment Assets
+
+Photorealistic dark-curtain tabletop studio booth environment assets for **EmbodiChain / DexSim** (work desk, spherical softbox paper lantern & stand, black velvet curtains, speckled studio carpet, aluminum booth frame, and studio weights).
+
+> **Scope**: Pure static environment assets only (no robot URDF/meshes or task objects). Compatible with any tabletop robot embodiment in `alohamini-framework`.
+
+## Directory Layout
+
+```text
+simulation/embodichain/assets/black_studio_booth/
+├── meshes/                   # 13 static studio environment meshes (.obj, Z-up, meters)
+│   ├── booth_desk_top.obj
+│   ├── booth_desk_frame.obj
+│   ├── booth_desk_accessories.obj
+│   ├── booth_lantern_shell.obj
+│   ├── booth_lantern_ribs.obj
+│   ├── booth_lantern_stand.obj
+│   ├── booth_curtain_back.obj
+│   ├── booth_curtain_left.obj
+│   ├── booth_curtain_right.obj
+│   ├── booth_curtain_rear.obj
+│   ├── booth_carpet_floor.obj
+│   ├── booth_frame_alu.obj
+│   └── booth_weights_blue.obj
+├── textures/
+│   ├── pbr/                  # 36 unpacked PBR maps (RGB / Normal / ORM / AO / Roughness / Metallic)
+│   └── photoreal/            # 8 ray-tracing calibrated maps + black_booth_studio.hdr
+├── baked_cycles/             # Blender Cycles 96-spp 8-bounce baked GI lightmaps (12),
+│                             # 6 Smart-UV meshes, hybrid desk indirect GI, and 360° HDRI probe
+├── scene_manifest.json       # Coordinate system, desk collider bounds, cameras, and light presets
+└── README.md
+```
+
+## Workspace & Coordinate System
+
+- **Units / Axes**: Meters, `+Z` up, `+X` forward across the desk.
+- **Work Desk Collider**: Box `[0.70, 1.40, 0.025]` centered at `(0.40, 0.0, 0.7375)` → tabletop surface at `Z = 0.75 m`.
+- **Recommended Robot Base Pose**: `(-0.089, 0.0, 0.0)` facing `+X`.
+- **Lighting Options**:
+  - **OfflineRT PBR (`rt`)**: Use `meshes/` + `textures/pbr/` + `textures/photoreal/` (`black_booth_studio.hdr`).
+  - **Real-Time Baked-GI Fusion (`fast-rt` + `DLSS_RR`)**: Use `baked_cycles/` lightmaps + `baked_booth_probe.hdr` + hybrid shadow-receiving desk for Cycles-like lighting at real-time frame rates.

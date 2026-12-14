@@ -1,0 +1,336 @@
+{
+  "schema_version": 1,
+  "name": "BlackStudioBooth",
+  "version": "1.0.0",
+  "description": "Photorealistic dark-curtain tabletop robotics studio booth environment (black velvet curtains, speckled studio carpet, height-adjustable satin work desk at Z=0.75m, aluminum booth frame, studio weights, and spherical softbox paper lantern). Includes unpacked PBR maps, photoreal ray-tracing textures, and optional Blender Cycles offline-baked GI lightmaps + 360-deg HDRI radiance probe for real-time FastRT + DLSS_RR.",
+  "coordinate_system": {
+    "units": "meters",
+    "up_axis": "+Z",
+    "front_axis": "+X"
+  },
+  "workspace": {
+    "table_collider_size_xyz": [
+      0.7,
+      1.4,
+      0.025
+    ],
+    "table_collider_center_xyz": [
+      0.4,
+      0.0,
+      0.7375
+    ],
+    "table_top_z": 0.75,
+    "recommended_robot_base_xyz": [
+      -0.089,
+      0.0,
+      0.0
+    ],
+    "table_physics": {
+      "dynamic_friction": 0.75,
+      "static_friction": 0.8,
+      "restitution": 0.01
+    }
+  },
+  "recommended_cameras": {
+    "behind_3p": {
+      "eye": [
+        -0.7,
+        0.74,
+        1.56
+      ],
+      "target": [
+        0.18,
+        0.14,
+        0.84
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "fovy_deg": 44.0
+    },
+    "front_oblique_3p": {
+      "eye": [
+        0.72,
+        -0.68,
+        1.24
+      ],
+      "target": [
+        0.12,
+        0.12,
+        0.86
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "fovy_deg": 43.0
+    }
+  },
+  "lighting": {
+    "hdri_probe_baked": "baked_cycles/baked_booth_probe.hdr",
+    "hdri_studio_rt": "textures/photoreal/black_booth_studio.hdr",
+    "live_lights": [
+      {
+        "uid": "live_lantern_shadow_key",
+        "light_type": "rect",
+        "init_pos": [
+          0.24,
+          0.72,
+          1.98
+        ],
+        "direction": [
+          0.1,
+          -0.5,
+          -0.86
+        ],
+        "rect_width": 1.35,
+        "rect_height": 1.35,
+        "color": [
+          1.0,
+          0.96,
+          0.905
+        ],
+        "intensity": 62.0,
+        "enable_shadow": true
+      },
+      {
+        "uid": "live_arm_rim",
+        "light_type": "rect",
+        "init_pos": [
+          -0.78,
+          -0.42,
+          2.15
+        ],
+        "direction": [
+          0.55,
+          0.36,
+          -0.75
+        ],
+        "rect_width": 1.35,
+        "rect_height": 1.35,
+        "color": [
+          0.95,
+          0.975,
+          1.0
+        ],
+        "intensity": 20.0,
+        "enable_shadow": false
+      },
+      {
+        "uid": "live_front_fill",
+        "light_type": "rect",
+        "init_pos": [
+          0.95,
+          -0.82,
+          2.08
+        ],
+        "direction": [
+          -0.56,
+          0.48,
+          -0.67
+        ],
+        "rect_width": 1.35,
+        "rect_height": 1.35,
+        "color": [
+          0.96,
+          0.975,
+          1.0
+        ],
+        "intensity": 14.4,
+        "enable_shadow": false
+      }
+    ]
+  },
+  "assets": {
+    "meshes": {
+      "booth_carpet_floor.obj": {
+        "path": "meshes/booth_carpet_floor.obj",
+        "min": [
+          -2.4,
+          -2.4,
+          0.0
+        ],
+        "max": [
+          2.4,
+          2.4,
+          0.0
+        ],
+        "vertices": 4
+      },
+      "booth_curtain_back.obj": {
+        "path": "meshes/booth_curtain_back.obj",
+        "min": [
+          0.777,
+          -1.16,
+          0.01
+        ],
+        "max": [
+          0.8571,
+          1.48,
+          2.18
+        ],
+        "vertices": 2993
+      },
+      "booth_curtain_left.obj": {
+        "path": "meshes/booth_curtain_left.obj",
+        "min": [
+          -1.78,
+          1.4317,
+          0.01
+        ],
+        "max": [
+          0.82,
+          1.5063,
+          2.18
+        ],
+        "vertices": 2993
+      },
+      "booth_curtain_rear.obj": {
+        "path": "meshes/booth_curtain_rear.obj",
+        "min": [
+          -1.8438,
+          -1.16,
+          0.01
+        ],
+        "max": [
+          -1.7577,
+          1.48,
+          2.18
+        ],
+        "vertices": 2993
+      },
+      "booth_curtain_right.obj": {
+        "path": "meshes/booth_curtain_right.obj",
+        "min": [
+          -1.78,
+          -1.184,
+          0.01
+        ],
+        "max": [
+          0.82,
+          -1.1173,
+          2.18
+        ],
+        "vertices": 2993
+      },
+      "booth_desk_accessories.obj": {
+        "path": "meshes/booth_desk_accessories.obj",
+        "min": [
+          0.0445,
+          -0.8428,
+          0.0005
+        ],
+        "max": [
+          0.782,
+          0.528,
+          0.724
+        ],
+        "vertices": 1824
+      },
+      "booth_desk_frame.obj": {
+        "path": "meshes/booth_desk_frame.obj",
+        "min": [
+          0.09,
+          -0.596,
+          0.0
+        ],
+        "max": [
+          0.71,
+          0.596,
+          0.725
+        ],
+        "vertices": 1056
+      },
+      "booth_desk_top.obj": {
+        "path": "meshes/booth_desk_top.obj",
+        "min": [
+          -0.35,
+          -0.7,
+          -0.0125
+        ],
+        "max": [
+          0.35,
+          0.7,
+          0.0125
+        ],
+        "vertices": 520
+      },
+      "booth_frame_alu.obj": {
+        "path": "meshes/booth_frame_alu.obj",
+        "min": [
+          -1.78,
+          -1.183,
+          0.0
+        ],
+        "max": [
+          0.8528,
+          1.503,
+          2.22
+        ],
+        "vertices": 180
+      },
+      "booth_lantern_ribs.obj": {
+        "path": "meshes/booth_lantern_ribs.obj",
+        "min": [
+          -0.0939,
+          0.5511,
+          1.1934
+        ],
+        "max": [
+          0.554,
+          1.1495,
+          1.8061
+        ],
+        "vertices": 2400
+      },
+      "booth_lantern_shell.obj": {
+        "path": "meshes/booth_lantern_shell.obj",
+        "min": [
+          -0.1038,
+          0.5455,
+          1.1945
+        ],
+        "max": [
+          0.5638,
+          1.1545,
+          1.8055
+        ],
+        "vertices": 2297
+      },
+      "booth_lantern_stand.obj": {
+        "path": "meshes/booth_lantern_stand.obj",
+        "min": [
+          -0.3151,
+          0.5749,
+          -0.0011
+        ],
+        "max": [
+          0.791,
+          1.471,
+          2.2
+        ],
+        "vertices": 604
+      },
+      "booth_weights_blue.obj": {
+        "path": "meshes/booth_weights_blue.obj",
+        "min": [
+          0.7058,
+          1.2637,
+          0.0
+        ],
+        "max": [
+          0.8497,
+          1.4615,
+          0.09
+        ],
+        "vertices": 192
+      }
+    },
+    "pbr_textures_count": 36,
+    "photoreal_textures_count": 9,
+    "baked_cycles_count": 20
+  }
+}
