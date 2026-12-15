@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/simulation.md)
 
-Complete [simulation environment installation](install.md#4-simulation) first. Run these commands from the repository root in the corresponding environment.
+Run these commands from the repository root. Follow the [simulation installation guide](install.md#4-simulation) to set up the default EmbodiChain backend or another simulator.
 
 ## EmbodiChain tabletop tasks
 
@@ -61,6 +61,10 @@ alohamini sim compare-trace samples.csv --phase pulse_12 --output comparison.jso
 ```
 
 Select one contiguous phase with valid feedback. The CSV needs `phase`, `elapsed_s`, `frame_fault` and a `<URDF joint>.target_rad` / `<URDF joint>.actual_rad` pair per recorded joint. Replay starts at the measured pose and holds each target until the next sample. The fixed base and default simulated drives limit the comparison to the recorded joint motion.
+
+## Video reconstruction
+
+Use `alohamini-video2sim` to reconstruct a static scene from video with LingBot-Map 2.0. The [video reconstruction guide](../simulation/video2sim/README.md) covers installation, collision mesh generation and optional NuRec visualization in Isaac Sim.
 
 ## MuJoCo
 

@@ -2,7 +2,7 @@
 
 [English](../simulation.md) | **简体中文**
 
-先完成[仿真环境安装](install.md#4-仿真)。以下命令在仓库根目录、对应环境中执行。
+以下命令在仓库根目录执行。默认后端 EmbodiChain 和其他仿真环境的安装步骤见[仿真环境安装](install.md#4-仿真)。
 
 ## EmbodiChain 桌面任务
 
@@ -61,6 +61,10 @@ alohamini sim compare-trace samples.csv --phase pulse_12 --output comparison.jso
 ```
 
 选择反馈有效的一段连续动作。CSV 需要 `phase`、`elapsed_s`、`frame_fault`，以及每个关节的 `<URDF 关节名>.target_rad` 与 `<URDF 关节名>.actual_rad`。回放从实测姿态启动，每个目标保持至下一次采样。对照使用固定底盘和默认仿真驱动，结果对应所选关节运动。
+
+## 视频场景重建
+
+`alohamini-video2sim` 使用 LingBot-Map 2.0 从视频重建静态场景。安装、生成碰撞网格和在 Isaac Sim 中查看 NuRec 场景的步骤见[视频场景重建指南](../../simulation/video2sim/README.zh-CN.md)。
 
 ## MuJoCo
 

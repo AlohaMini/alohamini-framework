@@ -1,0 +1,8 @@
+# Optional lower-memory LingBot-Map 2.0 settings for the geometry stage.
+lingbot_backend: v2
+stage_args:
+  lingbot_infer:
+    width: 384
+    height: 224
+    keyframe-interval: 2
+    offload-kv: true
