@@ -17,6 +17,7 @@ from alohamini.client import HostClient, control_feedback_valid
 from alohamini.client import control_session_compatible as _same_control_session
 from alohamini.errors import ResponseTimeoutError
 from alohamini.hardware.leader import BimanualLeader
+from alohamini.inputs.keyboard import BASE_SPEED_LEVELS
 from alohamini.model import get_robot_model
 from alohamini.protocol import HostSnapshot, decode_command_context
 from alohamini.runtime.handover import measured_hold_targets
@@ -154,7 +155,7 @@ class KeyboardTargets:
     """Original key map, speed levels and feedback-latched absolute lift target."""
 
     def __init__(self, lift_entry=None):
-        self.speed_index = 0
+        self.speed_index = 1
         self.lift_entry = lift_entry
         self.reset()
 
@@ -167,10 +168,10 @@ class KeyboardTargets:
 
     def base_targets(self, keys) -> dict[str, float]:
         if "t" in keys:
-            self.speed_index = min(self.speed_index + 1, 2)
+            self.speed_index = min(self.speed_index + 1, len(BASE_SPEED_LEVELS) - 1)
         if "g" in keys:
             self.speed_index = max(self.speed_index - 1, 0)
-        xy, theta = ((0.15, 45), (0.2, 60), (0.25, 75))[self.speed_index]
+        xy, theta = BASE_SPEED_LEVELS[self.speed_index]
         return {
             "x.vel": (int("w" in keys) - int("s" in keys)) * xy,
             "y.vel": (int("z" in keys) - int("x" in keys)) * xy,

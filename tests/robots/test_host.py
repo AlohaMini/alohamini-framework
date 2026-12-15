@@ -1365,7 +1365,7 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(len(frames), 12)
         self.assertTrue(all(not s.images for s, _ in frames))
         self.assertTrue(all(len(action) == 18 for _, action in frames))
-        self.assertTrue(all(action["x.vel"] == 0.15 for _, action in frames))
+        self.assertTrue(all(action["x.vel"] == 0.20 for _, action in frames))
         self.assertIn(2200, register_targets)
         stopped = self.client.read().payload["_safety"]
         self.assertEqual(stopped["rejected_commands"], 0)

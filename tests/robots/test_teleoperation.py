@@ -606,7 +606,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(height(), 300.5)
         payload["lift_axis.height_mm"] = 120
         keyboard.update("w", True)
-        self.assertEqual(mapper.targets(keyboard.read(), payload, now=2)["x.vel"], 0.15)
+        self.assertEqual(mapper.targets(keyboard.read(), payload, now=2)["x.vel"], 0.20)
         self.assertEqual(height(), 300.5)
         tap("space")
         self.assertEqual(height(), 120)
@@ -628,12 +628,17 @@ class KeyboardTests(unittest.TestCase):
         payload = snapshot().payload
         self.assertEqual(
             mapper.targets(set("wza"), payload, now=0),
-            {"x.vel": 0.15, "y.vel": 0.15, "theta.vel": 45, "lift_axis.height_mm": 100},
+            {"x.vel": 0.20, "y.vel": 0.20, "theta.vel": 60, "lift_axis.height_mm": 100},
         )
         action = mapper.targets(set("sxdt"), payload, now=0.02)
-        self.assertEqual((action["x.vel"], action["y.vel"], action["theta.vel"]), (-0.2, -0.2, -60))
-        mapper.targets({"t"}, payload, now=0.04)
-        self.assertEqual(mapper.speed_index, 2)
+        self.assertEqual(
+            (action["x.vel"], action["y.vel"], action["theta.vel"]), (-0.25, -0.25, -75)
+        )
+        for key, xy, yaw in (("t", 0.25, 75), ("g", 0.20, 60), ("g", 0.15, 45), ("g", 0.15, 45)):
+            self.assertEqual(
+                mapper.base_targets({"w", "z", "a", key}),
+                {"x.vel": xy, "y.vel": xy, "theta.vel": yaw},
+            )
         self.assertEqual(mapper.targets(set("wszxaduj"), payload, now=0.06)["x.vel"], 0)
 
     def test_lift_release_reversal_lead_and_limits(self):
@@ -1210,7 +1215,7 @@ class TeleoperationTests(unittest.TestCase):
         self.assertIn("[TELEOP ACTION]", output.getvalue())
         self.assertIsNone(preview.call_args.args[0])
         action = preview.call_args.args[1]
-        self.assertEqual(action["x.vel"], 0.15)
+        self.assertEqual(action["x.vel"], 0.20)
         self.assertNotIn("lift_axis.height_mm", action)
 
     def test_no_robot_no_preview_app_skips_host_and_viewer(self):

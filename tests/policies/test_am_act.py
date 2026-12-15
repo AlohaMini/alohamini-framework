@@ -64,6 +64,58 @@ def test_auto_classes_use_named_unique_numeric_rows_only():
     assert not fixed["base_classification"]
 
 
+def test_base_speeds_follow_selected_training_targets_per_axis():
+    names = ["theta.vel", "arm", "y.vel", "x.vel"]
+    data = SimpleNamespace(
+        info={"features": {"action": {"names": names}}},
+        rows=[
+            {"action": [45, 0, 0.20000001, -0.15]},
+            {"action": [-75, 0, -0.20, 0.20]},
+            {"action": [0, 0, 0, 0.25]},
+            {"action": [0, 0, 0, 0]},
+            {"action": [60, 0, 0.25, -0.25]},  # Held out.
+        ],
+        _used_rows={"action": {0, 1, 2, 3}},
+    )
+    options = {"discrete_action_mask_absent_classes": True}
+    algorithm("am_act").prepare_options(options, data)
+    assert options["discrete_action_dims"] == [3, 2, 0]
+    assert options["discrete_action_values"] == [
+        [-0.25, -0.20, -0.15, 0, 0.15, 0.20, 0.25],
+        [-0.20, 0, 0.20],
+        [-75, -45, 0, 45, 75],
+    ]
+    assert options["discrete_action_class_counts"] == [
+        [0, 0, 1, 1, 0, 1, 1],
+        [1, 2, 1],
+        [1, 0, 2, 1, 0],
+    ]
+    assert options["discrete_action_active_classes"][2] == [True, False, True, True, False]
+
+    # A saved or manually configured head must keep its shape and physical speeds.
+    data._used_rows["action"].add(4)
+    prepare_options(options, data)
+    assert options["discrete_action_values"][1] == [-0.20, 0, 0.20]
+    assert options["discrete_action_class_counts"][1] == [1, 2, 2]
+    custom = {"discrete_action_dims": [3], "discrete_action_values": [[-0.1, 0, 0.1]]}
+    prepare_options(custom, data)
+    assert custom["discrete_action_values"] == [[-0.1, 0, 0.1]]
+    assert custom["discrete_action_class_counts"] == [[2, 1, 2]]
+
+
+def test_base_detection_rejects_nonfinite_targets_and_skips_disabled_axes():
+    data = SimpleNamespace(
+        info={"features": {"action": {"names": list(BASE_CLASSES)}}},
+        rows=[{"action": [float("nan"), 0, 0]}],
+        _used_rows={"action": {0}},
+    )
+    with pytest.raises(ValueError, match="x.vel.*finite"):
+        prepare_options({}, data)
+    options = {"base_classification": False}
+    prepare_options(options, data)
+    assert "discrete_action_values" not in options
+
+
 def test_absent_classes_resolve_once_and_reactivate_with_new_training_data():
     data = SimpleNamespace(
         info={"features": {"action": {"names": list(BASE_CLASSES)}}},

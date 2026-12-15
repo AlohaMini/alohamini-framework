@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from tests.datasets.test_kinematic_fields import planar_spec
 
 from alohamini.datasets.kinematic_fields import KinematicFields
 from alohamini.datasets.statistics import ExactQuantileStats
@@ -14,6 +13,7 @@ from alohamini.learning.data_store import IndexSet
 from alohamini.policies.am_act import classification
 from alohamini.policies.gr00t_n17 import adapter as groot
 from alohamini.policies.spirit import processor_spirit as spirit
+from tests.datasets.test_kinematic_fields import planar_spec
 
 
 class ObservedIndices(IndexSet):
@@ -220,17 +220,23 @@ def test_am_act_class_counts_match_unique_frame_oracle_without_collecting_all_in
         return [
             [-45.0, 0.0, 45.0, -22.5, 22.5][index % 5],
             index / 19,
-            [-0.15, 0.0, 0.15][index % 3],
-            [-0.15, 0.0, 0.15, -0.075, 0.075][index % 5],
+            [-0.20, 0.0, 0.20][index % 3],
+            # The last block adds a level. Earlier off-grid values must use the final centers.
+            0.25 if index == selected[-1] else [-0.15, 0.0, 0.15, -0.21, 0.075][index % 5],
         ]
 
     old_values = torch.tensor([action(index) for index in selected], dtype=torch.float32)
+    expected_centers = {
+        "x.vel": [-0.25, -0.15, 0, 0.15, 0.25],
+        "y.vel": [-0.20, 0, 0.20],
+        "theta.vel": [-45, 0, 45],
+    }
     expected = [
         torch.bincount(
             classification.nearest_class(old_values[:, names.index(name)], centers),
             minlength=len(centers),
         ).tolist()
-        for name, centers in classification.BASE_CLASSES.items()
+        for name, centers in expected_centers.items()
     ]
     read_count = 0
 
@@ -250,12 +256,14 @@ def test_am_act_class_counts_match_unique_frame_oracle_without_collecting_all_in
     options = {"discrete_action_mask_absent_classes": True}
     classification.prepare_options(options, samples)
     assert read_count == len(selected)
+    assert options["discrete_action_values"] == list(expected_centers.values())
     assert options["discrete_action_class_counts"] == expected
     assert options["discrete_action_active_classes"] == [
         [count > 0 for count in row] for row in expected
     ]
     assert options["discrete_action_class_weights"] == [
-        classification.class_weights(counts, reference_index=1) for counts in expected
+        classification.class_weights(counts, reference_index=len(counts) // 2)
+        for counts in expected
     ]
     assert options["discrete_action_weight_source"] == "training_frames"
     indices.close()

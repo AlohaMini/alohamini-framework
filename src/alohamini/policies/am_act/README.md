@@ -17,13 +17,16 @@ python -m alohamini.learning.train \
 ```
 
 State-containing data is also supported. For velocity/current experiments, use data retaining feedback and add `--state=joint_velocity,joint_current`.
-New AM-ACT training defaults to three-class classification for each of `x.vel`, `y.vel`, and `theta.vel` in `action.names`:
+New AM-ACT runs detect keyboard speeds separately for each unfixed base axis in the training actions.
+Each detected speed adds both directions alongside stop. One, two or three speeds give 3, 5 or 7 classes.
 
-| Field | Class order: negative, stop, positive | Unit |
+| Field | Recognized speeds | Unit |
 | --- | --- | --- |
-| `x.vel` | `[-0.15, 0, 0.15]` | m/s |
-| `y.vel` | `[-0.15, 0, 0.15]` | m/s |
-| `theta.vel` | `[-45, 0, 45]` | deg/s |
+| `x.vel`, `y.vel` | 0.15, 0.20, 0.25 | m/s |
+| `theta.vel` | 45, 60, 75 | deg/s |
+
+Other targets map to the nearest class. An axis with no recognized speed uses level 1 and stop.
+For continuous velocities, use `--policy.base_classification=false`.
 
 Select weighting with `--policy.discrete_action_weighting=none|inverse_frequency|sqrt_inverse_frequency`
 and adjust its cap with `--policy.discrete_action_max_weight_ratio`.
@@ -36,9 +39,9 @@ Common options:
 | `--policy.discrete_action_mask_absent_classes=true` | Mask classes absent from training data; disabled by default |
 | `--policy.discrete_action_values='[[-0.15,0,0.15]]'` | Custom class values; also requires `discrete_action_dims` |
 
-Check custom dimensions against `action.names`. Masking absent classes retains three output heads;
-with only two observed classes it effectively becomes binary classification. Zero class weight does not prohibit predicting that class.
-After recording a new direction, fine-tune with `--policy.path=<OLD_CHECKPOINT>` to recompute statistics and enable new classes.
+Check custom dimensions against `action.names`. Explicit class values override speed detection.
+Inference, resume and fine-tuning keep the checkpoint's class centers. Fine-tuning with
+`--policy.path=<OLD_CHECKPOINT>` updates counts and masks for those centers. Start a new run from scratch to learn additional speeds.
 Changed data cannot use `--resume=true`. With `action_loss_groups`, include every continuous dimension requiring regression.
 
 ## Conditional CVAE

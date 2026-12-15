@@ -229,7 +229,7 @@ Use the same `--teleop.id` as calibration. Defaults are 50 Hz control, 30 Hz ima
 | `w` / `s` | Base forward / backward |
 | `z` / `x` | Base left / right |
 | `a` / `d` | Base rotate left / right |
-| `t` / `g` | Increase / decrease speed level |
+| `t` / `g` | Increase / decrease base speed. Teleoperation and recording start at level 2 (0.20 m/s per axis, 60°/s yaw). |
 | `u` / `j` | Lift up / down |
 | `h` → type a height → Enter | Move to and hold an absolute height in mm. Backspace edits, Space cancels, and `u` / `j` take over |
 | `q`, Esc, Ctrl+C | Exit teleoperation |
