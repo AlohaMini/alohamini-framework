@@ -20,6 +20,7 @@ from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
 from alohamini.hardware.feetech import (
     _FIELDS,
     _INPUT_VOLTAGE_HINT,
+    _IO_BUDGET_S,
     _SERIAL_WRITE_TIMEOUT_HINT,
     _START,
     FeetechFeedbackReader,
@@ -30,7 +31,13 @@ from alohamini.hardware.motors_bus import MotorsBus
 from alohamini.model import ActuatorSpec
 
 _MODEL_NUMBERS = {"sts3215": 777, "sts3250": 2825, "sts3095": 2569}
-_IO_BUDGET_S = 0.008
+# Cyclic recovery is bounded per bus, regardless of the number of missing IDs.
+# Give delayed full replies 10 ms before switching to short register reads.
+_FEEDBACK_RECEIVE_GRACE_S = 0.010
+_CRITICAL_FALLBACK_S = 0.020
+# Leave time to check another ID if the first register does not respond.
+_CRITICAL_REGISTER_S = 0.015
+_FEEDBACK_FIELDS = {name: (offset + _START, width, sign) for name, offset, width, sign in _FIELDS}
 # LeRobot's Feetech PortHandler patch allows 50 ms plus packet wire time.
 # Acknowledged register transactions retain the source driver's 50 ms allowance.
 # Group writes use this bounded USB allowance too; cyclic feedback and its
@@ -223,6 +230,8 @@ class FeetechBusDevice(MotorsBus):
         if self._serial is None or not self._serial.is_open:
             raise ConnectionError("Serial device is not open")
         budget = _REGISTER_IO_BUDGET_S if register else _IO_BUDGET_S
+        if deadline is not None:
+            budget = min(budget, _CRITICAL_REGISTER_S)
         limit = time.monotonic() + budget
         return _PacketPort(
             self._serial,
@@ -319,6 +328,8 @@ class FeetechBusDevice(MotorsBus):
                         reason += f"; {_INPUT_VOLTAGE_HINT}"
                 retry = not error and result in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT, COMM_TX_FAIL)
             except OSError as exc:
+                if deadline is not None and not port.write_started:
+                    raise ConnectionError(f"{context}: request not sent: {exc}") from exc
                 # Disconnected/closed ports and other OS errors are not transient
                 # packet loss; do not spend retries on them.
                 if not isinstance(exc, (TimeoutError, SerialTimeoutException)):
@@ -433,7 +444,9 @@ class FeetechBusDevice(MotorsBus):
         due = [name for name in self._ids if name in retry and now >= retry[name][0]]
         if due:
             attempted.append(min(due, key=lambda name: retry[name][0]))
-        batch = self._reader.read(attempted)
+        batch = self._reader.read(attempted, receive_grace_s=_FEEDBACK_RECEIVE_GRACE_S)
+        if not batch.failures and not retry:
+            return batch
         samples, failures = dict(batch.samples), dict(batch.failures)
         for name in attempted:
             if name in samples:  # Includes faulted packets: never mask their errors.
@@ -442,9 +455,15 @@ class FeetechBusDevice(MotorsBus):
                 delay = 0.0 if name not in retry else min(max(retry[name][1], 0.5) * 2, 30.0)
                 retry[name] = (batch.received_s + delay, delay)
         missing = [name for name in self._ids if name not in samples]
-        # One shared fallback budget, not N independent retry timeouts.
-        deadline = time.monotonic() + _IO_BUDGET_S + len(missing) * 0.001
-        fields = {name: (offset + _START, width, sign) for name, offset, width, sign in _FIELDS}
+        # Do not delay fault handling to recover other motors after an alarm.
+        if any(sample.packet_error for sample in samples.values()):
+            return batch
+        # A process resumed after a long scheduling pause must not start a new
+        # recovery window. Early failures get at most the short-read budget.
+        receive_limit = (
+            batch.request_started_s + self._reader.read_budget_s + _FEEDBACK_RECEIVE_GRACE_S
+        )
+        deadline = min(batch.received_s, receive_limit) + _CRITICAL_FALLBACK_S
         for name in missing:
             required = ["current_raw"]
             if name in self._positions or name == "lift_axis":
@@ -456,7 +475,12 @@ class FeetechBusDevice(MotorsBus):
             values = {}
             try:
                 for field in required:
-                    address, width, sign = fields[field]
+                    address, width, sign = _FEEDBACK_FIELDS[field]
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"{self._path} {name} (ID {self._ids[name]}): Read {address}: "
+                            "request not sent: shared fallback deadline exhausted"
+                        )
                     value = self._read_register(name, address, width, deadline=deadline)
                     if sign is not None:
                         value = (value & ((1 << sign) - 1)) * (-1 if value & (1 << sign) else 1)
@@ -466,13 +490,14 @@ class FeetechBusDevice(MotorsBus):
                     current_a=decode_current_a(values["current_raw"]),
                     field_errors={
                         field: "Full feedback block unavailable"
-                        for field in fields
+                        for field in _FEEDBACK_FIELDS
                         if field not in values
                     },
                 )
                 failures.pop(name, None)
             except (OSError, ValueError) as exc:
-                failures[name] = f"Critical feedback unavailable: {exc}"
+                primary = batch.failures.get(name, "full block skipped during backoff")
+                failures[name] = f"Critical feedback unavailable: {exc}; primary: {primary}"
         return replace(batch, received_s=time.monotonic(), samples=samples, failures=failures)
 
     def _write_verified(self, name: str, address: int, width: int, value: int) -> None:
