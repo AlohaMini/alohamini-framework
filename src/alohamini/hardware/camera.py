@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import multiprocessing
 import threading
@@ -52,6 +53,107 @@ class JpegSnapshot:
     height: int
 
 
+def _configure_v4l2(capture, config, cv2):
+    if config.mjpeg:
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        if not capture.set(cv2.CAP_PROP_FOURCC, fourcc):
+            raise OSError(f"Camera rejected MJPG capture: {config.device}")
+    for prop, value in (
+        (cv2.CAP_PROP_FRAME_WIDTH, config.width),
+        (cv2.CAP_PROP_FRAME_HEIGHT, config.height),
+        (cv2.CAP_PROP_FPS, config.fps),
+    ):
+        if not capture.set(prop, value):
+            raise OSError(f"Camera rejected property {prop}={value}")
+    actual_fps = capture.get(cv2.CAP_PROP_FPS)
+    if not math.isclose(config.fps, actual_fps, rel_tol=1e-3):
+        raise OSError(f"Camera failed to set fps={config.fps} (actual_fps={actual_fps})")
+    if config.mjpeg:
+        if (
+            capture.get(cv2.CAP_PROP_FOURCC) != fourcc
+            or capture.get(cv2.CAP_PROP_FRAME_WIDTH) != config.width
+            or capture.get(cv2.CAP_PROP_FRAME_HEIGHT) != config.height
+        ):
+            raise OSError(f"Camera did not negotiate the MJPG profile: {config.device}")
+        if (
+            not capture.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+            or capture.get(cv2.CAP_PROP_CONVERT_RGB)
+        ):
+            raise OSError(f"Camera rejected compressed-frame reads: {config.device}")
+
+
+class _V4L2Capture:
+    """Reopen the configured path in the capture child after a transient USB loss."""
+
+    _backoff = (0.1, 0.2, 0.4, 0.8, 1.6)
+
+    def __init__(self, config, output, stop):
+        self.config, self.output, self.stop = config, output, stop
+        self.device = None
+        self.has_frames = False
+
+    def release(self):
+        if self.device is not None:
+            self.device.release()
+            self.device = None
+
+    def _invalidate(self):
+        # A disconnect marker must not be dropped behind a full queue of old frames.
+        while self.has_frames and not self.stop.is_set():
+            try:
+                self.output.put((None, None, None, None), timeout=0.05)
+                self.has_frames = False
+            except Full:
+                continue
+
+    def read(self):
+        import cv2
+
+        retries = failures = 0
+        while not self.stop.is_set():
+            if self.device is None:
+                try:
+                    self.device = cv2.VideoCapture(self.config.device, cv2.CAP_V4L2)
+                    opened = self.device.isOpened()
+                except (cv2.error, OSError):
+                    opened = False
+                if opened:
+                    # Profile mismatches are configuration errors, not disconnects.
+                    _configure_v4l2(self.device, self.config, cv2)
+                else:
+                    self.release()
+            if self.device is not None:
+                try:
+                    ok, frame = self.device.read()
+                except (cv2.error, OSError):
+                    self._invalidate()
+                else:
+                    if ok and frame is not None:
+                        if retries:
+                            logging.info("Camera %s reconnected", self.config.device)
+                        self.has_frames = True
+                        return True, frame
+                    self._invalidate()
+                    if failures < 10:
+                        failures += 1
+                        self.stop.wait(0.01)
+                        continue
+                self.release()
+                failures = 0
+            if retries == len(self._backoff):
+                raise OSError(
+                    f"Camera {self.config.device} unavailable after {retries} retries"
+                )
+            delay = self._backoff[retries]
+            retries += 1
+            logging.warning(
+                "Camera %s unavailable, retry %d in %.1fs", self.config.device, retries, delay
+            )
+            if self.stop.wait(delay):
+                break
+        return False, None
+
+
 def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=None) -> None:
     """Child owns V4L2 and OpenCV; a stuck driver can be terminated on shutdown."""
     capture = None
@@ -61,35 +163,7 @@ def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=No
         import cv2
 
         cv2.setNumThreads(1)
-        capture = cv2.VideoCapture(config.device, cv2.CAP_V4L2)
-        if not capture.isOpened():
-            raise OSError(f"Cannot open camera: {config.device}")
-        if config.mjpeg:
-            fourcc = cv2.VideoWriter_fourcc(*"MJPG")
-            if not capture.set(cv2.CAP_PROP_FOURCC, fourcc):
-                raise OSError(f"Camera rejected MJPG capture: {config.device}")
-        for prop, value in (
-            (cv2.CAP_PROP_FRAME_WIDTH, config.width),
-            (cv2.CAP_PROP_FRAME_HEIGHT, config.height),
-            (cv2.CAP_PROP_FPS, config.fps),
-        ):
-            if not capture.set(prop, value):
-                raise OSError(f"Camera rejected property {prop}={value}")
-        actual_fps = capture.get(cv2.CAP_PROP_FPS)
-        if not math.isclose(config.fps, actual_fps, rel_tol=1e-3):
-            raise OSError(f"Camera failed to set fps={config.fps} (actual_fps={actual_fps})")
-        if config.mjpeg:
-            if (
-                capture.get(cv2.CAP_PROP_FOURCC) != fourcc
-                or capture.get(cv2.CAP_PROP_FRAME_WIDTH) != config.width
-                or capture.get(cv2.CAP_PROP_FRAME_HEIGHT) != config.height
-            ):
-                raise OSError(f"Camera did not negotiate the MJPG profile: {config.device}")
-            if (
-                not capture.set(cv2.CAP_PROP_CONVERT_RGB, 0)
-                or capture.get(cv2.CAP_PROP_CONVERT_RGB)
-            ):
-                raise OSError(f"Camera rejected compressed-frame reads: {config.device}")
+        capture = _V4L2Capture(config, output, stop)
         preview_stride = math.ceil(config.fps / 15) if config.mjpeg else 1
         failures = 0
         timing = {
@@ -264,6 +338,10 @@ class OpenCVCamera:
                         self._stream_snapshot = None
                 return
             with self._lock:
+                if stamp is None and error is None:
+                    self._history.clear()
+                    self._stream_snapshot = None
+                    continue
                 if isinstance(error, dict):
                     self._timing = error
                     error = None
