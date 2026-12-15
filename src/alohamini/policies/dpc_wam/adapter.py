@@ -62,6 +62,7 @@ def field_layout(transform, features):
 
 
 class DPCAlgorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
     config_class = DPCConfig
     supports_field_transforms = True
     asset_fields = ("assets_path",)

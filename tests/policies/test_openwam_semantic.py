@@ -15,9 +15,6 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from scipy.spatial.transform import Rotation
-from tests.policies.test_hyvla_openwam import tiny_options, tokenizer_assets
-from tests.datasets.test_kinematic_fields import descriptor, joint_state
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.datasets.field_transforms import FieldTransforms
 from alohamini.datasets.lerobotv3 import export_lerobot
@@ -38,6 +35,9 @@ from alohamini.policies.openwam.semantic import (
     validate_layout,
 )
 from alohamini.policies.registry import algorithm
+from tests.datasets.test_kinematic_fields import descriptor, joint_state
+from tests.policies.test_hyvla_openwam import tiny_options, tokenizer_assets
+from tests.training.test_native_learning import recording as recording
 
 
 def geometry():
@@ -141,6 +141,26 @@ def test_endpoint_normalization_constant_base_and_fk_ik_roundtrip():
     np.testing.assert_array_equal(physical[:, 23], current[-1])
     restored = fields.decode(current, physical)
     np.testing.assert_allclose(restored, targets, atol=2e-3)
+
+    from alohamini.learning.action_fields import ActionFields, CompactActionProcessor
+    from alohamini.learning.data_fields import FieldProcessor
+
+    names = tuple(fields.geometry.names)
+    fixed = dict(zip(names[7:], current[7:].tolist(), strict=True))
+    selected = ActionFields(names, fixed, "slots")
+    assert selected.model_indices(fields) == tuple(range(10))
+    prediction[..., 10:] = 0  # Masked 6D rotations must be filled before conversion to joints.
+    context = torch.as_tensor(current[None]).float()
+    for mode in ("slots", "compact"):
+        selected = ActionFields(names, fixed, mode)
+        numeric, values = processor, prediction
+        if mode == "compact":
+            numeric = CompactActionProcessor(processor, selected, fields)
+            values = prediction[..., :10]
+        adapter = FieldProcessor(numeric, fields, "cpu", action_fields=selected)
+        decoded = adapter.action(values, context=context)
+        np.testing.assert_allclose(decoded[0, :, :7], targets[:, :7], atol=2e-3)
+        np.testing.assert_allclose(decoded[0, :, 7:], np.tile(current[7:], (2, 1)), atol=2e-3)
 
 
 def kinematic_v3(recording, tmp_path):

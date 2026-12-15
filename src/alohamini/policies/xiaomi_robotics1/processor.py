@@ -3,6 +3,7 @@
 import torch
 from PIL import Image
 
+from alohamini.learning.processor import normalize_mean_std
 from alohamini.policies.chunk import local_bpe_assets
 
 from ._vendor.io import resize_image
@@ -15,6 +16,7 @@ class XiaomiProcessor:
 
         self.config, self.device = config, torch.device(device)
         self.fields = XiaomiFields(config.kinematic_fields)
+        self.action_slots = self.fields.action_slots
         special = {
             "score": "<score>",
             "state": "<state>",
@@ -117,7 +119,7 @@ class XiaomiProcessor:
         mask = torch.zeros(
             len(raw), self.config.chunk_size, 60, dtype=torch.bool, device=self.device
         )
-        mask[..., self.fields.action_slots] = True
+        mask[..., self.action_slots] = True
         if "action" in batch:
             # Both training and validation loss use the supervised prompt below.
             # Offline chunk prediction can request the observation-only prompt.
@@ -125,7 +127,8 @@ class XiaomiProcessor:
             values = self.fields.action(raw, batch["action"].detach().cpu().numpy())
             action = torch.tensor(values, device=self.device)
             s = self.stats["action"]
-            action = (action - s["mean"]) / (s["std"] + 1e-6)
+            action = normalize_mean_std(action, s["mean"], s["std"], epsilon=1e-6)
+            action = action.masked_fill(~mask, 0)
             valid = ~batch["action_is_pad"].detach().cpu()
             lengths = valid.sum(-1)
             if (lengths < 1).any():

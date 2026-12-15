@@ -7,10 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from alohamini.datasets.tools import dataset_info
+from alohamini.learning.action_fields import configure_action_fields
 from alohamini.learning.checkpoint import resolve_pretrained, validate_pretrained
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.data_fields import active, prepare_fields
 from alohamini.learning.processor import DEFAULT_IMAGE_SIZE
+from alohamini.learning.state import resolve_state
 from alohamini.policies.registry import algorithm
 
 
@@ -18,21 +20,7 @@ def sample_arguments(cfg, components, options):
     """Shared field/window/episode selection for statistics and training."""
     root = Path(cfg["dataset"]).expanduser().resolve()
     info = dataset_info(root)
-    state = cfg.get("state", "none")
-    if state == "auto":
-        state = (
-            (
-                "recorded"
-                if info.get("training_only")
-                or (
-                    info.get("codebase_version") == "v3.0"
-                    and not (root / "meta/alohamini.json").is_file()
-                )
-                else "joint_position,base_velocity,lift_height"
-            )
-            if "observation.state" in info["features"]
-            else "none"
-        )
+    state = resolve_state(info, cfg.get("state", "auto"), root=root)
     cameras = cfg.get("cameras")
     if cameras is None:
         cameras = info.get(
@@ -50,6 +38,7 @@ def sample_arguments(cfg, components, options):
         root=str(root),
         **components.sample_spec(options, cameras=cameras),
         state=state,
+        fixed_dimensions=cfg.get("fixed_dimensions"),
         fps=cfg.get("fps"),
         downsample_rate=cfg.get("downsample_rate", 1),
         cameras=cfg.get("cameras"),
@@ -140,6 +129,8 @@ def _contract(components, samples, options, kind):
         contract["image_pad_value"] = samples.image_pad_value
     if getattr(samples, "field_transform", None) is not None:
         contract["data_fields"] = samples.field_transform.configuration
+    if getattr(samples, "action_fields", None) is not None:
+        contract["action_fields"] = samples.action_fields.manifest()
     return _canonical(contract)
 
 
@@ -190,6 +181,7 @@ def training_statistics(
         else samples.info["features"]["action"]["names"],
         manifest={
             "config": contract["model"],
+            "action_fields": contract.get("action_fields"),
             "source_info": samples.info,
             "state_feature": samples.selection.feature if samples.selection else None,
         },
@@ -252,16 +244,12 @@ def prepare_statistics(root, output, *, config=None):
         kind = cfg.get("policy", "act")
         components = algorithm(kind)
         cfg = components.apply_preset({**cfg, "dataset": str(root)})
-        # Same defaults as the public training CLI; no model is built or downloaded.
-        cfg.setdefault("state", "auto")
         options = components.options(cfg, "cpu")
         args, episodes, _ = sample_arguments(cfg, components, options)
         samples = AlohaMiniDataset(**args, episodes=episodes)
         samples = prepare_fields(samples, cfg, components, options=options)
-        options.update(
-            input_features=samples.input_features, output_features=samples.output_features
-        )
         manifest = validate_pretrained(cfg, samples)
+        configure_action_fields(samples, components, options, cfg, checkpoint=manifest)
         if hasattr(components, "prepare_options"):
             components.prepare_options(options, samples)
         artifact = training_statistics(

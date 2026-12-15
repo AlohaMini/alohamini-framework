@@ -27,6 +27,7 @@ from alohamini.learning.data_index import EpisodeLayout, ordered_indices, record
 from alohamini.learning.data_store import FileBackedIntSequence, IndexSet, RowStore
 from alohamini.learning.logging import log_stage
 from alohamini.learning.processor import DEFAULT_IMAGE_SIZE, image_tensor
+from alohamini.learning.state import resolve_state, select_state
 from alohamini.paths import WorkspacePaths
 from alohamini.policies.configuration import PolicyFeature
 
@@ -296,6 +297,7 @@ class AlohaMiniDataset(Dataset):
         delta_indices=None,
         state=StateSelection.DEFAULT,
         exclude_fixed_state=True,
+        fixed_dimensions=None,
         cameras=None,
         image_size=DEFAULT_IMAGE_SIZE,
         image_resize_mode="stretch",
@@ -446,19 +448,23 @@ class AlohaMiniDataset(Dataset):
             if "action" in self.delta_indices:
                 raise ValueError("Specify either chunk_size or action delta_indices, not both")
             self.delta_indices["action"] = list(range(chunk_size))
-        self.state = state
+        self.state = resolve_state(self.info, state)
         if (
             self._storage
-            and state != "none"
+            and self.state != "none"
             and (self.info["features"].get("observation.state") != self._storage.original_state)
         ):
             raise ValueError(
                 "Selected dataset has no original state coordinates; "
                 "use state='none' or export default state"
             )
-        from alohamini.learning.state import select_state
+        from alohamini.learning.action_fields import additional_fixed_fields
 
-        self.selection = select_state(self.info, state, exclude_fixed=self.fixed_state_excluded)
+        self.extra_fixed = additional_fixed_fields(self.info, fixed_dimensions)
+        self.selection = select_state(
+            self.info, self.state, exclude_fixed=self.fixed_state_excluded,
+            extra_fixed=self.extra_fixed,
+        )
         available_cameras = self.info.get("cameras")
         if available_cameras is None:
             available_cameras = self.info["robot_metadata"]["cameras"]

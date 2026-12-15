@@ -100,7 +100,7 @@ alohamini calibrate robot --robot_model <型号>
 
 首次按提示记录左右从臂 USB 控制板序列号并绑定设备名：拔下左右从臂 USB，按 Enter；先插左臂，识别后保持连接，再插右臂。按提示输入系统 `sudo` 密码，生成 `/dev/am_arm_follower_left`、`/dev/am_arm_follower_right`。
 
-绑定保存在树莓派工作区的 `calibration/devices/follower.json`，udev 规则安装到 `/etc/udev/rules.d/`。以后按序列号复用绑定，换 USB 插口或重启不需要重新确认左右；更换控制板时须重新登记。
+绑定保存在树莓派工作区的 `calibration/devices/follower.json`，udev 规则安装到 `/etc/udev/rules.d/`。以后按序列号复用绑定，换 USB 插口或重启不需要重新确认左右；两块控制板都换成同类型的新板时，再次运行标定命令会提示按左右顺序重新登记，备份原标定并进入 Home 标定。仅缺一块时，按提示接回原板。
 
 USB 绑定完成后才进入 Home 标定。首次或重做时，将双从臂一起摆到 Home，保持静止，按一次 Enter 完成。
 
@@ -356,6 +356,16 @@ alohamini dataset export ~/Alohamini_workspace/datasets/pickup_01 \
 
 当前数据的视频在导出时原样复制，不重新编码。恢复与导出须使用新目录；`.pending-*` 表示导出未完成。
 
+### 录制回放
+
+在 PC 上用 Rerun 查看已保存的回合。
+
+```bash
+alohamini dataset view ~/Alohamini_workspace/datasets/pickup_01 --episode 0
+```
+
+时间轴同步显示已记录的相机画面、动作目标、实测关节位置和舵机电流。回放在本地运行，源数据集只读。回合编号从 0 开始。可用 `--cameras forward wrist_right` 选择相机，或用 `--time-range 5 15` 查看第 5 到 15 秒。
+
 ### 动作回放
 
 回放会驱动整机，不是播放视频。先退出遥操或数采，将机器人置于示教起始姿态，并清空运动区域。
@@ -365,7 +375,7 @@ alohamini replay --dataset pickup_01 \
   --host <PI_IP> --robot_model <型号> --episode 0
 ```
 
-自定义目录用 `--root`。按 action 执行，型号、动作单位和标定须与 Host 一致。
+自定义目录用 `--root`。`--robot_model` 填目标 Host 型号。AlohaMini2Pro 与 AlohaMini2EDU 的标准 Home 标定数据可互相回放，关节坐标规格、执行器单位和升降标定须匹配。其他型号组合或缺少 Home 标定信息的数据不支持跨型号回放。
 
 默认按数据集帧率回放；`--fps` 覆盖帧率，`--speed` 调整倍率。低频或跳帧可能漏掉关键动作，无法保证底盘路径精确复现。
 

@@ -10,6 +10,7 @@ from .configuration_pi0_fast import PI0FastConfig
 
 
 class PI0FastAlgorithm(PI05Algorithm):
+    action_field_mode = "native"
     reference_features = None
 
     training_parameter_fields = {}

@@ -210,6 +210,18 @@ class ActionPrefix:
 
 def committed_prefix(plan, offset_s, fps, delay_s):
     """Sample the remaining accepted plan in execution space, never parameter rows."""
+    if isinstance(plan, BSplineActionPlan):
+        # Phase matching needs one point on the continuous curve. The final
+        # control tick can precede a valid handover by almost a full period.
+        handover_s = offset_s + delay_s
+        if not plan.start_s <= handover_s < plan.end_s:
+            raise ValueError(
+                "BSP handover outside the committed spline "
+                f"(delay_s={delay_s:.6f}, start_s={plan.start_s - offset_s:.6f}, "
+                f"remaining_s={plan.end_s - offset_s:.6f})"
+            )
+        return ActionPrefix(plan.names, (delay_s,), (plan.action_at(handover_s),), delay_s)
+
     start = max(0.0, plan.start_s - offset_s)
     count = min(16384, max(0, math.ceil((plan.end_s - offset_s - start) * fps - 1e-9)))
     if count == 0:

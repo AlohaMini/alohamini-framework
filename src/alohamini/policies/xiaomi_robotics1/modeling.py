@@ -52,7 +52,8 @@ class XiaomiPolicy(ChunkPolicy):
         # A target tail mask is training information and must not affect inference.
         from .semantic import XiaomiFields
 
-        mask[..., XiaomiFields(self.config.kinematic_fields).action_slots] = True
+        slots = getattr(self.config, "active_action_slots", None)
+        mask[..., slots or XiaomiFields(self.config.kinematic_fields).action_slots] = True
         payload.update(
             state=batch["state"], action=torch.zeros_like(batch["action"]), action_mask=mask
         )

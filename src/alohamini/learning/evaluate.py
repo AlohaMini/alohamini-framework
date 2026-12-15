@@ -22,6 +22,7 @@ def checkpoint_dataset(
     sampling = getattr(policy.algorithm, "evaluation_sample_spec", policy.algorithm.sample_spec)
     sample_spec = sampling(manifest["config"], cameras=manifest["cameras"])
     sample_spec["exclude_fixed_state"] = manifest.get("fixed_state_excluded", False)
+    sample_spec["fixed_dimensions"] = manifest.get("action_fields", {}).get("extra_fixed") or None
     if manifest.get("data_fields"):
         sample_spec["context_fields"] = ["observation.state"]
     samples = AlohaMiniDataset(
@@ -44,6 +45,7 @@ def checkpoint_dataset(
             else allow_unannotated
         ),
     )
+    samples.action_fields = getattr(policy, "action_fields", None)
     return prepare_fields(
         samples,
         {"data": manifest.get("data_fields", {})},

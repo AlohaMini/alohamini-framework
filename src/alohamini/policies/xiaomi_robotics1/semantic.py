@@ -40,6 +40,15 @@ class XiaomiFields:
         ):
             raise ValueError("Xiaomi has undeclared auxiliary coordinates")
 
+    def active_slots(self, active_indices):
+        slots = [
+            slot for i, slot in zip(self.action_indices, self.action_slots, strict=True)
+            if i in active_indices
+        ]
+        if not slots:
+            raise ValueError("Xiaomi requires an active TCP, gripper or base action")
+        return slots
+
     def state(self, raw):
         raw = np.asarray(raw)
         result = np.zeros((*raw.shape[:-1], 60), dtype=np.float32)

@@ -73,8 +73,8 @@ Datasets use the LeRobot v3 format:
 | `videos/` | MP4 files per camera; readers locate frames using episode metadata and time indices |
 | `meta/` | Field definitions, tasks, statistics, episode indices, and platform extensions such as calibration and actual sample times |
 
-For external v3 data lacking platform calibration and safety records, train with `--dataset.allow_unannotated=true`.
-Use `--state=recorded` to read the original state vector with field order and values preserved, or `--state=none` for vision-only tasks.
+Platform v3 recordings store calibration and fixed dimensions in `meta/alohamini.json`.
+For external v3 datasets without this file, train with `--dataset.allow_unannotated=true`.
 External data retains the recorded episode pairing of images, tasks, and numeric fields. Verify action fields, units, and calibration for the target robot before deployment. Each policy README lists its supported external checkpoint formats.
 
 ### Export and vision-only copies
@@ -94,15 +94,28 @@ Vision-only copies retain videos and actions while removing numeric observation 
 
 | Argument | Meaning |
 | --- | --- |
-| Omit `--state` | Follow the algorithm preset; automatic mode reads original state from external v3 data, or uses vision only if no state exists |
+| Omit `--state` | Follow the checkpoint or policy preset. Standard state inputs use `auto`. Vision-only presets use `none` |
+| `--state=auto` | Use joint positions, base velocity and lift height for platform data. Read the vector in recorded field order for external v3. Use `none` if the state is absent |
 | `--state=none` | Vision only, without creating a separate dataset copy |
-| `--state=recorded` | Original external v3 state vector without unit conversion |
-| `--state=joint_position,base_velocity,lift_height` | 18 dimensions of positions, base velocity, and height |
+| `--state=joint_position,base_velocity,lift_height` | Explicitly select joint positions, base velocity and lift height |
 | `--state=joint_velocity,joint_current` | 28 arm velocity/current dimensions, including grippers |
 | `--cameras='["forward","wrist_right"]'` | Select cameras in the specified order; when omitted, follow the algorithm preset or use all recorded cameras if none is defined |
+| `--fixed-dimensions arm_right base lift_axis` | Add fixed groups or individual field names to a platform recording for this training run |
 
-Platform fields are assembled in argument order. Joint positions use calibrated coordinates, joint velocities use the corresponding coordinate units per second, and current uses A;
-base velocities use m/s and deg/s, and lift height uses mm. Actions contain absolute arm-position targets, base velocities, and lift-height targets.
+State groups follow argument order. State inputs omit fixed fields by default. Policies requiring full state, such as π0.5, retain them.
+Actions keep recorded order. Mean/std normalization maps zero-variance fields to zero, including padded action history.
+Joint positions use calibrated coordinates, joint velocities use the corresponding coordinate units per second, and current uses A.
+Base velocities use m/s and deg/s, and lift height uses mm. Actions contain absolute arm-position targets, base velocities, and lift-height targets.
+
+### Fixed training dimensions
+
+Use `--fixed-dimensions` with `arm_left`, `arm_right`, `base`, `lift_axis` or named fields such as `arm_right_wrist_yaw.pos`. JSON configs use `"fixed_dimensions": ["arm_right", "base", "lift_axis"]`. The recording stays unchanged.
+
+- Recorded fixed targets take precedence. Additional positions use the mean of unique training action rows. Fixed base velocities are zero. Keep at least one action field active.
+- The platform selects the action layout automatically. ACT and B-Spline train smaller heads. SmolVLA and π0.5 mask fixed coordinates. G0.5 keeps the pretrained slot order and marks fixed slots inactive.
+- Joint token sequences such as π0-FAST retain their native loss. Fixed coordinates can contribute to this loss. The training log reports the selected layout.
+- The checkpoint stores field order and selection. Resume keeps the same layout and targets. Earlier checkpoints retain their saved heads. Evaluation restores full physical commands and reports errors on active fields for runs with saved selections.
+- A TCP pose stays active while any joint in its chain is active. Host TCP tracking requires all arm joints to be movable. Choose joint actions for deployment with fixed arm joints.
 
 ### Joint, TCP, and relative targets
 
@@ -110,7 +123,7 @@ base velocities use m/s and deg/s, and lift height uses mm. Actions contain abso
 
 | Argument | Options and purpose |
 | --- | --- |
-| `--data.state_representation` | `recorded`: original input; `tcp`: replace arm joint positions with end-effector poses |
+| `--data.state_representation` | `recorded` keeps the selected coordinates. `tcp` converts arm joint positions to end-effector poses. Policy normalization can apply to either representation |
 | `--data.action_representation` | `recorded`: original control targets; `joint_delta`: relative joint targets; `tcp_absolute`: absolute end-effector targets; `tcp_delta`: relative end-effector targets |
 | `--data.joint_delta_fields` | JSON mapping from action fields to observation fields for external data; platform joints match automatically; coordinates and units must agree |
 | `--data.rotation_representation` | `rotvec` (default, 3 dimensions) or `rotation_6d` (6 dimensions) |
@@ -590,7 +603,7 @@ python -m alohamini.learning.evaluate \
   --output ~/Alohamini_workspace/runs/act_01/offline-review.json
 ```
 
-Evaluation uses checkpoint cameras, fields, image sizes, and normalization statistics, reporting per-action-dimension MAE in original units and a data-validation report.
+Evaluation uses checkpoint cameras, fields, image sizes and normalization statistics. The report includes MAE, bias, RMSE and prediction/target standard deviations per active action field in original units. These statistics cover the same valid, unpadded steps.
 Data must retain matching calibration, action semantics, and FPS; validation episodes must not duplicate training demonstrations. Offline error is not hardware task success rate.
 
 ## 7. Hardware evaluation
@@ -621,6 +634,8 @@ For ACT/AM-ACT prediction and temporal ensembling at every step, use `--policy.n
 SmolVLA/π0.5/FastWAM/Spirit evaluation also requires `--task "pick up the object"`. Diffusion/FastWAM/Spirit does not use ACT temporal ensembling.
 `--dataset eval_01 --task "pick up the object"` saves evaluation episodes. Ctrl+C ends evaluation. Prolonged feedback interruption or joint protection pauses execution; recovery clears old policy caches before resuming. Host restart, calibration changes, or control takeover by another client ends evaluation.
 Inference latency limits the actual execution rate.
+
+For standard Home calibration, Pro and EDU checkpoints can run on either model. Set `--robot_model` to the target Host and enable the camera views required by the checkpoint.
 
 When moving between machines, copy the complete checkpoint directory, not only symbolic links.
 See [Client API](host-protocol.md#python-policy-evaluation) for custom policies and `examples/learning/custom_policy.py` for an example.

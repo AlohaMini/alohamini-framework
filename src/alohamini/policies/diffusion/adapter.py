@@ -17,6 +17,7 @@ from alohamini.learning.resources import ResourceAlgorithm, training_weights
 
 
 class DiffusionAlgorithm(ResourceAlgorithm):
+    action_field_mode = "compact"
     training_parameter_fields = {"chunk_size": "horizon"}
     chunk_history_offset = -1
     visual_backbone_modules = ("diffusion.rgb_encoder.backbone", "diffusion.rgb_encoder.*.backbone")

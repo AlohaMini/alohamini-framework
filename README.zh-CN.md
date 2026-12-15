@@ -13,7 +13,7 @@ AlohaMini 双臂移动机器人的控制、数据采集与算法开发平台。�
 - [训练与部署](docs/zh-CN/training.md)：数据选择与转换、策略训练、离线检查、云端推理与真机评估。
 - [ROS2](docs/zh-CN/ros2.md)：整机状态、相机、运动控制与 MoveIt。
 - [EDU 导航](docs/zh-CN/ros2-navigation.md)：雷达、IMU、建图与自主导航。
-- [仿真](docs/zh-CN/simulation.md)：MuJoCo、ManiSkill、RoboTwin 的查看、场景与回放命令。
+- [仿真指南](docs/zh-CN/simulation.md)介绍 EmbodiChain 任务、数据生成、真机轨迹对照，以及 MuJoCo、ManiSkill 和 RoboTwin 的使用方法。
 - [LeRobot](docs/zh-CN/lerobot.md)：AlohaMini 的 LeRobot 支持。
 
 ## Notebook

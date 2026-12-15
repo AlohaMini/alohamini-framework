@@ -140,6 +140,23 @@ The GPU environment running the model services also needs LightNav's `lightnav-s
 
 ## 4. Simulation
 
+### EmbodiChain (default task backend)
+
+On a Linux x86-64 PC with NVIDIA graphics, run the following from the repository root. The platform starts the simulator with its own Python 3.12 interpreter.
+
+```bash
+conda activate alohamini
+python -m venv ~/.venvs/embodichain
+~/.venvs/embodichain/bin/python -m pip install -e . -e ./simulation/embodichain \
+  --extra-index-url http://pyp.open3dv.site:2345/simple/ --trusted-host pyp.open3dv.site
+~/.venvs/embodichain/bin/python -c "import torch; assert torch.cuda.is_available(), 'RGB capture requires CUDA-enabled PyTorch'"
+alohamini sim demo reach
+```
+
+The DexForce index supplies the native engine. Allow its shared simulation resources to download on first launch. For driver requirements and optional image-to-scene services, see the [EmbodiChain installation guide](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html).
+
+If the simulation environment is elsewhere, set `ALOHAMINI_EMBODICHAIN_PYTHON` to its Python executable.
+
 ### MuJoCo
 
 Install in the PC environment:

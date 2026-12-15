@@ -53,6 +53,8 @@ from transformers.models.siglip2.modeling_siglip2 import (
 from transformers.utils import ModelOutput, auto_docstring, torch_compilable_check
 from transformers.utils.generic import is_flash_attention_requested
 
+from alohamini.learning.action_fields import active_action_values, zero_fixed_actions
+
 from .backbone_configuration import (
     RESOLUTION_TIER_LIMITS,
     Nemotron3DenseVLMoTConfig,
@@ -534,6 +536,10 @@ class OmniMoTModel(nn.Module):
             :, :, None
         ]  # [B,T_act,1]
         actions = noise.actions * action_sigmas + clean.actions * (1 - action_sigmas)
+        # Preserve the optional clean state row in the shared state/action layout.
+        if getattr(self.config, "fixed_action_indices", ()):
+            start = int(self.config.use_state)
+            actions[:, start:] = zero_fixed_actions(actions[:, start:], self.config)
         actions[..., self.config.original_action_dim :] = 0.0
         return FlowState(video_latents, actions)
 
@@ -556,6 +562,7 @@ class OmniMoTModel(nn.Module):
 
         noisy_actions = ~plan.action_condition_mask[:, :, None]  # [B,T_act,1]
         action_error = (velocity.actions - target.actions)[..., : self.config.original_action_dim]
+        action_error = active_action_values(action_error, self.config)
         action_losses = (action_error**2 * noisy_actions).mean(dim=(1, 2))  # [B]
 
         if loss_mask is None:
@@ -619,6 +626,7 @@ class OmniMoTModel(nn.Module):
             plan.video_condition_mask[:, None, :, None, None], 0.0
         )
         actions = velocity.actions.masked_fill(plan.action_condition_mask[:, :, None], 0.0)
+        actions = zero_fixed_actions(actions, self.config)
         actions[..., self.config.original_action_dim :] = 0.0
         return FlowState(video_latents, actions)
 

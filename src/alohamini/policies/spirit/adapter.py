@@ -105,6 +105,19 @@ class SpiritTrainModel(torch.nn.Module):
 
 
 class SpiritAlgorithm(ResourceAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        from alohamini.learning.action_fields import mask_flow_inputs
+
+        geometry = processor.fields.geometry
+        if geometry is not None:
+            active = fields.pose_indices(geometry)
+            width = model.config.encoded_action_dim
+            model.config.fixed_action_indices = tuple(i for i in range(width) if i not in active)
+        mask_flow_inputs(model.network.action_in_proj, model.config.fixed_action_indices)
+
     training_parameter_fields = {
         "chunk_size": "network.chunk_size",
         "dec_layers": "network.dit_num_layers",

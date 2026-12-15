@@ -7,11 +7,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
-from tests.datasets.test_dataset import jpeg
-from tests.datasets.test_kinematic_fields import planar_spec
-from tests.training.test_native_learning import model_options
-from tests.training.test_native_learning import recording as recording
-from tests.policies.test_spirit import tiny_spirit_options
 
 from alohamini.datasets.lerobotv3 import export_lerobot
 from alohamini.learning.data import AlohaMiniDataset
@@ -19,6 +14,11 @@ from alohamini.learning.data_fields import prepare_fields
 from alohamini.learning.policy import NativePolicy, make_processor, save_checkpoint
 from alohamini.learning.statistics import training_statistics
 from alohamini.policies.registry import algorithm
+from tests.datasets.test_dataset import jpeg
+from tests.datasets.test_kinematic_fields import planar_spec
+from tests.policies.test_spirit import tiny_spirit_options
+from tests.training.test_native_learning import model_options
+from tests.training.test_native_learning import recording as recording
 
 
 def source_dataset(recording, tmp_path, *, position_names=False):
@@ -334,22 +334,19 @@ def test_absolute_statistics_preserve_unique_rows_and_relative_windows_are_expli
     np.testing.assert_allclose(restored, samples[0]["_recorded_action"].numpy(), atol=2e-3)
 
 
-def test_field_cli_configuration_is_at_data_level(monkeypatch):
+def test_field_cli_configuration_is_at_data_level():
     from alohamini.learning.train_config import parse_training_args
 
-    with monkeypatch.context() as context:
-        context.setattr("alohamini.learning.train_config.resolve_pretrained", lambda x: x)
-        cfg, _ = parse_training_args(
-            [
-                "--policy.type=spirit",
-                "--dataset.root=/dataset",
-                "--output_dir=/output",
-                "--state=joint_position,base_velocity,lift_height",
-                "--data.kinematics.reference_pose=upright_forward",
-                "--data.rotation_representation=rotation_6d",
-                "--data.tcp_delta_frame=tool",
-            ]
-        )
+    args = [
+        "--policy.type=spirit",
+        "--dataset.root=/dataset",
+        "--output_dir=/output",
+        "--data.kinematics.reference_pose=upright_forward",
+        "--data.rotation_representation=rotation_6d",
+        "--data.tcp_delta_frame=tool",
+    ]
+    cfg, _ = parse_training_args(args)
+    assert cfg["state"] == "auto"
     assert cfg["data"] == dict(
         state_representation="tcp",
         action_representation="tcp_delta",
@@ -359,15 +356,17 @@ def test_field_cli_configuration_is_at_data_level(monkeypatch):
     )
     assert cfg["model"]["action_representation"] == "recorded"
     assert not cfg["model"].get("kinematics_path")
+    original, _ = parse_training_args([*args, "--data.state_representation=recorded"])
+    assert original["state"] == "auto"
+    assert original["data"] == {**cfg["data"], "state_representation": "recorded"}
 
 
 def test_training_auto_kinematics_uses_host_defaults_and_freezes_portably(tmp_path, monkeypatch):
-    from tests.datasets.test_dataset import frame
-    from tests.robots.test_kinematic_reference import recording_info
-
     from alohamini.datasets.record import _EpisodeWriter as LocalDataset
     from alohamini.learning.checkpoint import read_checkpoint
     from alohamini.learning.train import train
+    from tests.datasets.test_dataset import frame
+    from tests.robots.test_kinematic_reference import recording_info
 
     recording = tmp_path / "standard-middle"
     dataset = LocalDataset(

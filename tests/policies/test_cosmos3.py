@@ -7,18 +7,19 @@ from dataclasses import asdict
 
 import pytest
 import torch
-from tests.policies.test_lingbot_va import fresh_execution as fresh_execution
-from tests.policies.test_lingbot_va import streaming_recording as streaming_recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.loading import collate_samples
 from alohamini.policies.cosmos3.adapter import Cosmos3EdgeAlgorithm, Cosmos3NanoAlgorithm
+from tests.policies.test_lingbot_va import fresh_execution as fresh_execution
+from tests.policies.test_lingbot_va import streaming_recording as streaming_recording
 
 
 def tiny_options(path, variant="nano"):
-    from tests.policies.test_longwam import tiny_options as backbone_options
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
+
+    from tests.policies.test_longwam import tiny_options as backbone_options
 
     path.mkdir(parents=True, exist_ok=True)
     special = ["[PAD]", "[UNK]", "[EOS]", "<|vision_start|>"]
@@ -205,6 +206,8 @@ def test_real_mot_forward_backward_checkpoint(
 def test_inference_reads_current_views_and_state_uses_action_coordinates(
     streaming_recording, tmp_path, variant
 ):
+    from alohamini.learning.action_fields import ActionFields
+    from alohamini.learning.policy import make_processor
     from alohamini.policies.cosmos3.core import FlowState
 
     recipe, options, data, stats, model = assembled(
@@ -216,7 +219,10 @@ def test_inference_reads_current_views_and_state_uses_action_coordinates(
         normalization_mapping=dict(VISUAL="IDENTITY", STATE="QUANTILES", ACTION="QUANTILES"),
     )
     model = recipe.build(options).eval()
-    processor = recipe.processor(model, stats, "cpu")
+    names = tuple(options["action_feature_names"])
+    fields = ActionFields(names, {names[1]: 5.0}, "mask")
+    assert not recipe.sample_spec(options)["exclude_fixed_state"]
+    processor = make_processor(model, stats, "cpu", action_fields=fields)
     raw = collate_samples([data[0]])
     prepared = processor(raw)
     expected = processor.numeric({"action": raw["observation.state"]})["action"]
@@ -226,7 +232,9 @@ def test_inference_reads_current_views_and_state_uses_action_coordinates(
     changed = deepcopy(raw)
     changed["observation.images.forward"][:, 1:] = 1 - changed["observation.images.forward"][:, 1:]
     changed["action"] += 100
+    noise.actions[..., 1] += 50
     second = model.predict_action_chunk(processor(changed), noise=noise)
+    assert torch.count_nonzero(second[..., 1]) == 0
     torch.testing.assert_close(first, second, rtol=0, atol=0)
     bad = deepcopy(options)
     bad["state_action_names"] = list(reversed(bad["state_action_names"]))

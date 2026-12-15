@@ -12,6 +12,13 @@ from .configuration_cosmos3 import Cosmos3EdgeConfig, Cosmos3NanoConfig
 
 
 class Cosmos3Algorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        model.model.config.active_action_indices = model.config.active_action_indices
+        model.model.config.fixed_action_indices = model.config.fixed_action_indices
+
     tokenizer_fields = ("tokenizer_path",)
     asset_fields = ("tokenizer_path",)
     config_class = Cosmos3NanoConfig
@@ -142,12 +149,15 @@ class Cosmos3Algorithm(ChunkAlgorithm):
             },
             include_task=True,
             drop_n_last_frames=count,
+            exclude_fixed_state=not options.get("use_state", False),
         )
 
     @staticmethod
     def inference_spec(options, *, cameras=()):
         return dict(
-            delta_indices={"action": list(range(options.get("chunk_size", 16)))}, include_task=True
+            delta_indices={"action": list(range(options.get("chunk_size", 16)))},
+            include_task=True,
+            exclude_fixed_state=not options.get("use_state", False),
         )
 
     @staticmethod

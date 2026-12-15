@@ -17,6 +17,7 @@ CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 
 
 class MultiTaskDiTAlgorithm(ResourceAlgorithm):
+    action_field_mode = "compact"
     training_parameter_fields = {
         "chunk_size": "horizon",
         "backbone": "vision_encoder_name",

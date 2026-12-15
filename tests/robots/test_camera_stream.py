@@ -5,7 +5,7 @@ import time
 import unittest
 from queue import Full, Queue
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import cv2
 import numpy as np
@@ -109,6 +109,115 @@ def capture_mjpeg_frames(legacy_frames=(), fourcc="MJPG"):
     while not output.empty():
         packets.append(output.get_nowait())
     return packets, encoded.tobytes(), decode.call_count, encode.call_count, camera
+
+
+class CameraReconnectTests(unittest.TestCase):
+    def setUp(self):
+        self.config = CameraConfig("/dev/am_camera_wrist_left", width=16, height=8)
+        self.stop = threading.Event()
+        self.output = Queue(maxsize=8)
+        self.output.cancel_join_thread = lambda: None
+        self.image = np.zeros((8, 16, 3), dtype=np.uint8)
+
+    def device(self, *, opened=True):
+        device = Mock()
+        device.isOpened.return_value = opened
+        device.set.return_value = True
+        device.get.return_value = 30
+        return device
+
+    def final_frame(self):
+        self.stop.set()
+        return True, self.image
+
+    def run_capture(self, devices):
+        with patch("cv2.VideoCapture", side_effect=devices) as create:
+            _capture(self.config, self.output, self.stop, SimpleNamespace(value=True))
+        self.assertEqual(
+            create.call_args_list, [call(self.config.device, cv2.CAP_V4L2)] * len(devices)
+        )
+        for device in devices:
+            device.release.assert_called_once()
+
+    def test_reopens_same_device_after_startup_and_live_disconnect(self):
+        missing, first, last = self.device(opened=False), self.device(), self.device()
+        first.read.side_effect = [(True, self.image), OSError("USB disconnected")]
+        last.read.side_effect = self.final_frame
+        with patch.object(self.stop, "wait", return_value=False):
+            self.run_capture([missing, first, last])
+        self.assertEqual(first.set.call_args_list, last.set.call_args_list)
+        self.assertTrue(last.set.call_args_list)
+        old, lost, fresh = (self.output.get_nowait() for _ in range(3))
+        self.assertGreater(fresh[0], old[0])
+        self.assertEqual(fresh[2]["frames"], 2)
+
+        camera = OpenCVCamera(self.config)
+        self.addCleanup(camera.close)
+        camera.set_stream_enabled(True)
+
+        def receive(**kwargs):
+            packet = packets.pop(0)
+            if not packets:
+                camera._receiver_stop.set()
+            return packet
+
+        camera._queue = Mock()
+        camera._queue.get.side_effect = receive
+        packets = [old, lost]
+        camera._receive()
+        self.assertEqual(camera.read_frame_history(), ())
+        self.assertIsNone(camera.read_stream_snapshot())
+        camera._receiver_stop.clear()
+        packets = [fresh]
+        camera._receive()
+        self.assertEqual(camera.read_frame_history(), ((fresh[0], fresh[1]),))
+        self.assertEqual(camera.read_stream_snapshot(), fresh[3])
+
+    def test_failed_reads_reopen_and_shutdown_interrupts_backoff(self):
+        first, last = self.device(), self.device()
+        self.config = CameraConfig(self.config.device, width=16, height=8, mjpeg=True)
+        props = {
+            cv2.CAP_PROP_FOURCC: cv2.VideoWriter_fourcc(*"MJPG"),
+            cv2.CAP_PROP_FRAME_WIDTH: 16,
+            cv2.CAP_PROP_FRAME_HEIGHT: 8,
+            cv2.CAP_PROP_FPS: 30,
+            cv2.CAP_PROP_CONVERT_RGB: 0,
+        }
+        first.get.side_effect = last.get.side_effect = props.__getitem__
+        _, self.image = cv2.imencode(".jpg", self.image)
+        first.read.return_value = False, None
+        last.read.side_effect = self.final_frame
+        with patch.object(self.stop, "wait", return_value=False):
+            self.run_capture([first, last])
+        self.assertEqual(first.set.call_args_list, last.set.call_args_list)
+        self.assertEqual(self.output.get_nowait()[3].jpeg, self.image.tobytes())
+        self.stop.clear()
+
+        def shutdown(delay):
+            self.stop.set()
+            return True
+
+        with patch.object(self.stop, "wait", side_effect=shutdown):
+            self.run_capture([self.device(opened=False)])
+
+    def test_missing_device_reports_terminal_error_after_bounded_retries(self):
+        with patch.object(self.stop, "wait", return_value=False) as wait:
+            self.run_capture([self.device(opened=False) for _ in range(6)])
+        self.assertEqual(wait.call_count, 5)
+        self.assertIn(self.config.device, self.output.get_nowait()[2])
+
+    def test_worker_exit_without_a_final_packet_clears_both_caches(self):
+        camera = OpenCVCamera(self.config)
+        camera._process = Mock(pid=None)
+        camera._process.is_alive.return_value = False
+        camera._queue = Queue()
+        camera._history.append((1, b"old"))
+        camera._stream_snapshot = JpegSnapshot(1, b"old", 16, 8)
+        camera._receive()
+        with self.assertRaisesRegex(OSError, "worker stopped"):
+            camera.read_frame_history()
+        self.assertFalse(camera._history)
+        self.assertIsNone(camera._stream_snapshot)
 
 
 class StreamCaptureTests(unittest.TestCase):

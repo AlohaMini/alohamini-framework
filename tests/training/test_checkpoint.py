@@ -7,11 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tests.policies.test_diffusion_fastwam import diffusion_options, fake_frozen_assets, fastwam_options
-from tests.training.test_native_learning import model_options
-from tests.training.test_native_learning import recording as recording
-from tests.policies.test_smolvla import options as smol_options
-from tests.policies.test_smolvla import tiny_assets as tiny_assets
 
 from alohamini.learning.checkpoint import (
     checkpoint_sidecars,
@@ -26,6 +21,15 @@ from alohamini.learning.statistics import sample_arguments, training_statistics
 from alohamini.learning.train import launch_training
 from alohamini.learning.train_config import parse_training_args
 from alohamini.policies.registry import algorithm
+from tests.policies.test_diffusion_fastwam import (
+    diffusion_options,
+    fake_frozen_assets,
+    fastwam_options,
+)
+from tests.policies.test_smolvla import options as smol_options
+from tests.policies.test_smolvla import tiny_assets as tiny_assets
+from tests.training.test_native_learning import model_options
+from tests.training.test_native_learning import recording as recording
 
 
 @pytest.fixture(
@@ -253,10 +257,19 @@ def test_failed_resumed_export_preserves_resource_paths(native, tmp_path, monkey
 
 
 def test_new_metadata_is_consistent_and_corruption_is_explicit(native):
-    kind, path, _, _ = native
+    from alohamini.policies.configuration import model_dtype_options
+
+    kind, path, _, samples = native
     _, manifest = read_checkpoint(path)
+    assert manifest["state"] == samples.state
+    assert manifest["state_feature"] == samples.selection.feature
+    assert manifest["state_units"] == samples.selection.units
+    # read_checkpoint resolves public dtype to the adapter's native config field.
+    public_config = model_dtype_options(
+        algorithm(kind).config_class, manifest["config"], public=True
+    )
     assert json.loads((path / "config.json").read_text())["type"] == kind
-    for filename, data in checkpoint_sidecars(manifest).items():
+    for filename, data in checkpoint_sidecars({**manifest, "config": public_config}).items():
         assert json.loads((path / filename).read_text()) == data
     config = json.loads((path / "config.json").read_text())
     config["type"] = "different"

@@ -26,6 +26,16 @@ class BSplineDataset(torch.utils.data.Dataset):
             "max_error": options.get("fit_tolerance", 0.01),
             "stride": options.get("knot_stride", 1),
         }
+        self.cache_root = (
+            options.get("parameter_cache_dir") or Path(tempfile.gettempdir()) / "alohamini-bspline"
+        )
+        self._maps = OrderedDict()
+
+    def _prepare_cache(self):
+        # Fit after field selection so a fixed joint cannot change the knot times.
+        source = self.source
+        fields = getattr(self, "action_fields", None)
+        indices = fields.active if fields and fields.mode == "compact" else None
         identity = dict(
             source=source.table_sha256,
             episodes=source.episodes,
@@ -33,22 +43,22 @@ class BSplineDataset(torch.utils.data.Dataset):
             action=source.info["features"]["action"],
             version=1,
         )
+        if indices is not None:
+            identity["active"] = indices
         if getattr(source, "frame_ratio", 1) != 1:
             identity["fps"] = source.info["fps"]
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-        root = (
-            options.get("parameter_cache_dir") or Path(tempfile.gettempdir()) / "alohamini-bspline"
-        )
-        self.cache = Path(root) / digest
+        self.cache = Path(self.cache_root) / digest
         self.cache.mkdir(parents=True, exist_ok=True)
-        self._files = {}
-        self._maps = OrderedDict()
+        files = {}
         start = 0
         while start < len(source.rows):
             end = int(source.segment_ends[start])
             path = self.cache / f"episode_{start}_{end}.npy"
             if not path.exists():
                 actions = np.asarray([source.rows[i]["action"] for i in range(start, end)])
+                if indices is not None:
+                    actions = actions[:, indices]
                 chunks = fit_episode(actions, **self.options)
                 temporary = path.with_name(path.name + f".{uuid4().hex}.pending")
                 try:
@@ -57,8 +67,9 @@ class BSplineDataset(torch.utils.data.Dataset):
                     os.replace(temporary, path)
                 finally:
                     temporary.unlink(missing_ok=True)
-            self._files[start] = path
+            files[start] = path
             start = end
+        self._files = files
 
     def __getattr__(self, name):
         source = self.__dict__.get("source")
@@ -73,6 +84,8 @@ class BSplineDataset(torch.utils.data.Dataset):
         return len(self.source)
 
     def parameters(self, index):
+        if "_files" not in self.__dict__:
+            self._prepare_cache()
         row = self.sample_indices[index]
         start = int(self.segment_starts[row])
         chunks = self._maps.pop(start, None)

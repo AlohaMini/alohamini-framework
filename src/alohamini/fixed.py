@@ -71,8 +71,10 @@ def recording_config(root, selection, robot_model, *, resume, reference_info=Non
         return None, selected
     reference = None
     if reference_info is not None:
+        from alohamini.learning.calibration import can_bind_model
+
         metadata = reference_info.get("robot_metadata")
-        if not isinstance(metadata, dict) or metadata.get("robot_model") != robot_model:
+        if not isinstance(metadata, dict) or not can_bind_model(metadata, robot_model):
             raise ValueError("Fixed reference dataset does not match the requested robot model")
         reference = reference_info.get("fixed_dimensions")
         if not validate(reference, robot_model):

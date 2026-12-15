@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-On Linux, install FFmpeg and FFprobe. In a CUDA environment with BF16 support, run the following from the repository root.
+On Linux, install FFmpeg and FFprobe. Video reconstruction uses a CUDA environment with BF16 support. The command below installs Open3D 0.19.0 for depth fusion. If your simulator uses a different Open3D version, activate a separate reconstruction environment first. Run the command from the repository root.
 
 ```bash
 python -m pip install -e ./simulation/video2sim

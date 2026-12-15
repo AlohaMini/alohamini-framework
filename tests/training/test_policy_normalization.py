@@ -6,6 +6,17 @@ import torch
 from alohamini.learning.processor import Processor
 
 
+def test_mean_std_neutralizes_constant_fields_but_preserves_small_nonzero_scales():
+    stats = {"action": {"mean": [570.0, 0.0], "std": [0.0, 1e-9]}}
+    processor = Processor(stats)
+    raw = torch.tensor([[[0.0, 1.1e-8], [570.25, -1.1e-8]]], requires_grad=True)
+    encoded = processor({"action": raw})["action"]
+    torch.testing.assert_close(encoded, torch.tensor([[[0.0, 1.0], [0.0, -1.0]]]))
+    torch.testing.assert_close(processor.action(encoded)[..., 0], torch.full((1, 2), 570.0))
+    encoded.sum().backward()
+    assert torch.isfinite(raw.grad).all() and (raw.grad[..., 0] == 0).all()
+
+
 def test_quantiles_use_saved_bounds_without_implicit_clipping_and_preserve_gradients():
     stats = {"action": {"q01": [2.0, 10.0], "q99": [6.0, 18.0]}}
     processor = Processor(stats, modes={"action": "QUANTILES"})

@@ -12,6 +12,12 @@ from .configuration_openwam import OpenWAMConfig
 
 
 class OpenWAMAlgorithm(ChunkAlgorithm):
+    action_field_modes = ("compact", "slots")
+
+    @staticmethod
+    def select_action_field_mode(options):
+        return "slots" if options.get("action_representation") == "alpha80" else "compact"
+
     pin_policy_weights = True
     tokenizer_fields = ("assets_path",)
     asset_fields = ("assets_path",)

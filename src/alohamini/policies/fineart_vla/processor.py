@@ -8,6 +8,7 @@ from torch.nn import functional as F
 from transformers import AutoTokenizer
 
 from alohamini.datasets.recipe import TrainingRecipe
+from alohamini.learning.action_fields import zero_fixed_actions
 from alohamini.learning.processor import Processor
 from alohamini.policies.pi05.fast_tokenizer import FASTTokenizer, pad_targets
 from alohamini.policies.pi05.image_tools import resize_with_pad_torch
@@ -203,7 +204,7 @@ class FineARTProcessor:
                 self.codec.offset + 1,
             )
         if "action" in numeric:
-            action = numeric["action"]
+            action = zero_fixed_actions(numeric["action"], cfg)
             result["action"] = F.pad(action, (0, cfg.network["action_dim"] - action.shape[-1]))
             if self.codec is not None:
                 tokenizer = self.text.tokenizer

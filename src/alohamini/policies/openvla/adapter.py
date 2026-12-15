@@ -12,6 +12,13 @@ from .preset import apply_preset
 
 
 class OpenVLAAlgorithm(ChunkAlgorithm):
+    action_field_mode = "compact"
+
+    @staticmethod
+    def select_action_field_mode(options):
+        # The native token sequence has one token per field. OXE has a fixed seven-token order.
+        return "native" if options.get("openx_action_order") else "compact"
+
     config_class = OpenVLAConfig
     visual_backbone_modules = ("vision_backbone",)
     fsdp_classes = ("Block", "LlamaDecoderLayer", "Embedding")

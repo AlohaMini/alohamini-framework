@@ -56,7 +56,6 @@ class OpenWAMPolicy(ChunkPolicy):
         if self.semantic:
             self.action_slots = config.alpha80_layout["features"]["action"]["slots"]
             self.state_slots = config.alpha80_layout["features"]["observation.state"]["slots"]
-            self.inactive_slots = [slot for slot in range(WIDTH) if slot not in self.action_slots]
         self.network = AlphaArchitecture(
             dict(
                 native_config=config,
@@ -240,6 +239,16 @@ class OpenWAMPolicy(ChunkPolicy):
             fuse_vae_embedding_in_latents=True,
         )
 
+    @property
+    def active_slots(self):
+        indices = getattr(self.config, "active_slot_indices", range(len(self.action_slots)))
+        return [self.action_slots[i] for i in indices]
+
+    @property
+    def inactive_slots(self):
+        used = set(self.active_slots)
+        return [slot for slot in range(WIDTH) if slot not in used]
+
     def forward(self, batch):
         inputs = self._encode(batch)
         pad = torch.stack(
@@ -253,12 +262,16 @@ class OpenWAMPolicy(ChunkPolicy):
             use_gradient_checkpointing=self.config.gradient_checkpointing,
         )
         if self.semantic:
+            slots = self.active_slots
+            values, padding = batch["action"], batch["action_is_pad"]
+            if indices := getattr(self.config, "active_slot_indices", None):
+                values = values[..., indices]
+                if padding.ndim == values.ndim:
+                    padding = padding[..., indices]
             inputs.update(
-                actions=scatter(batch["action"], self.action_slots),
+                actions=scatter(values, slots),
                 proprio=scatter(batch["observation.state"], self.state_slots),
-                action_is_pad=action_padding(
-                    batch["action_is_pad"], batch["action"], self.action_slots
-                ),
+                action_is_pad=action_padding(padding, values, slots),
             )
         output = self.network.compute_loss(
             **inputs, lambda_video=self.config.lambda_video, lambda_action=self.config.lambda_action
@@ -291,7 +304,8 @@ class OpenWAMPolicy(ChunkPolicy):
         proprio = batch["observation.state"].to(first.dtype)
         if self.semantic:
             proprio = scatter(proprio, self.state_slots)
-            inactive_noise = action[..., self.inactive_slots].clone()
+            inactive_slots = self.inactive_slots
+            inactive_noise = action[..., inactive_slots].clone()
         sigma = torch.linspace(1, 0, self.config.num_steps + 1, device=first.device)
         sigma = self.config.shift * sigma / (1 + (self.config.shift - 1) * sigma)
         for now, after in zip(sigma[:-1], sigma[1:], strict=True):
@@ -309,7 +323,7 @@ class OpenWAMPolicy(ChunkPolicy):
             action = action + (after - now) * v_action
             if self.semantic:
                 # Upstream clamps unused clean targets to zero along their noise path.
-                action[..., self.inactive_slots] = after * inactive_noise
+                action[..., inactive_slots] = after * inactive_noise
         if self.semantic:
             action = action[..., self.action_slots]
         return action.float()

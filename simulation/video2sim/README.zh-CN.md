@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-在 Linux 上安装 FFmpeg 和 FFprobe。进入支持 BF16 的 CUDA 环境，在仓库根目录执行安装命令。
+在 Linux 上安装 FFmpeg 和 FFprobe，准备支持 BF16 的 CUDA 环境。下面的命令会安装深度融合所需的 Open3D 0.19.0。如果仿真器使用其他 Open3D 版本，请先激活独立的重建环境。在仓库根目录执行安装命令。
 
 ```bash
 python -m pip install -e ./simulation/video2sim

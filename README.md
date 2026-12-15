@@ -13,7 +13,7 @@ Control, data collection, and algorithm development for AlohaMini dual-arm mobil
 - [Training and deployment](docs/training.md): dataset selection and conversion, policy training, offline checks, remote inference, and hardware evaluation.
 - [ROS 2](docs/ros2.md): robot state, cameras, motion control, and MoveIt.
 - [EDU navigation](docs/ros2-navigation.md): Lidar, IMU, mapping, and autonomous navigation.
-- [Simulation](docs/simulation.md): viewing, scenes, and replay with MuJoCo, ManiSkill, and RoboTwin.
+- [Simulation](docs/simulation.md) covers EmbodiChain tasks, dataset generation, real-trace comparison, MuJoCo, ManiSkill and RoboTwin.
 - [LeRobot](docs/lerobot.md): LeRobot support for AlohaMini.
 
 ## Notebooks

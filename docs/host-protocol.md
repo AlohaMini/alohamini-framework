@@ -23,16 +23,18 @@ planning_xml = model.description_xml("planning")
 Replace the address and model with the actual configuration. See the [user guide](alohamini.md) for Raspberry Pi startup.
 
 ```python
-from alohamini.client import HostClient
+from alohamini.client import HostClient, wait_for_cameras
 
 with HostClient("robot-host", expected_model="alohamini2pro") as robot:
     snapshot = robot.read()
     print(snapshot.robot_model)
     print(snapshot.payload["_safety"])
 
-    snapshot = robot.read(include_images=True)
-    forward_jpeg = snapshot.images.get("forward")
+    snapshot = wait_for_cameras(robot, ["forward"], timeout_s=1.0)
+    forward_jpeg = snapshot.images["forward"]
 ```
+
+`wait_for_cameras()` waits for one reply with frames from all requested cameras. A single `read(include_images=True)` may return an empty image map.
 
 ## Requests and responses
 

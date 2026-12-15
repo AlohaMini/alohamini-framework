@@ -114,6 +114,7 @@ def checkpoint_sidecars(manifest):
     }
     for key in (
         "field_transforms", "statistics_features", "data_fields", "recorded_state_stats",
+        "action_fields",
         "image_resize_mode", "image_pad_value", "annotations", "temporal_sampling",
     ):
         if key in manifest:
@@ -257,6 +258,8 @@ def resolve_pretrained(settings, *, expected_kind=None, cli_keys=()):
     if manifest["kind"] == "gr00t_n17":
         # Legacy native policies without field transforms predicted recorded targets.
         cfg.setdefault("data", {}).setdefault("action_representation", "recorded")
+    if extra := manifest.get("action_fields", {}).get("extra_fixed"):
+        cfg.setdefault("fixed_dimensions", extra)
     if cfg.get("state", "auto") == "auto":
         cfg["state"] = manifest["state"]
     for key in ("cameras", "image_size"):

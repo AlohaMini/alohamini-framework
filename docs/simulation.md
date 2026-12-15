@@ -2,11 +2,69 @@
 
 **English** | [简体中文](zh-CN/simulation.md)
 
-Run these commands from the repository root. For MuJoCo, ManiSkill and RoboTwin, install the [corresponding simulation environment](install.md#4-simulation).
+Run these commands from the repository root. Follow the [simulation installation guide](install.md#4-simulation) to set up the default EmbodiChain backend or another simulator.
+
+## EmbodiChain tabletop tasks
+
+`alohamini sim` uses EmbodiChain and the platform's AlohaMini2Pro model. From the `alohamini` environment, run a task in the viewer or collect successful demonstrations headlessly.
+
+```bash
+conda activate alohamini
+alohamini sim demo reach
+alohamini sim demo push
+alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_push
+```
+
+In `reach` the right gripper holds its starting opening and moves its tool center to a target 7 cm above the blue block. The episode fails if the block moves over 6 mm from its start. In `push` the whole block must finish inside the orange square. Use `--headless` to run a demo without a window.
+
+**Printed tasks.** Prepare the meshes once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the left arm inserts the three pieces in order. Both tasks use the same black table and curtain. The default mesh directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another directory.
+
+Find the required 3MF files on [MakerWorld](https://makerworld.com.cn/zh) using the titles and designers below. Pass the paths to your downloads.
+
+| Option | Model and designer | Print profile |
+| --- | --- | --- |
+| `--tangram` | *蒙特梭利宝宝形状配对盒*, Invent Daily | `Shape_shorter_Coloured.3mf`, 235 mm three-slot board |
+| `--blocks` | *早教益智积木*, 缪佳波 | 12-block set (12 款积木) |
+| `--basket` | *可堆叠 收纳框*, 比个赞 | Large (大号), 230 × 150 × 85 mm |
+
+```bash
+alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
+  --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
+alohamini sim demo color-sort
+alohamini sim demo tangram
+alohamini sim collect tangram --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_tangram
+alohamini sim collect color-sort --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_color_sort
+```
+
+`alohamini sim generate tangram --seed 42 --episodes 2` prints the starting layouts for two physics episodes. Use the same `--seed` and `--ordinal` to reproduce a layout in a demo or collection. The demonstration controller reads simulated object poses to guide grasping and placement. Both printed tasks finish when the pieces have settled and the arms and grippers have returned to the model's folded calibration posture.
+
+In the demo window, drag with the left or middle mouse button to orbit, drag with the right button to pan, and scroll to zoom. The final scene stays open until you close the window. The dataset camera stays fixed.
+
+**Recorded replay.** `alohamini sim demo color-sort --replay` plays the joint and object tracks from the bundle in `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/`. Use `--recording DIR` for another bundle of the same task. Replay follows recorded poses and does not evaluate grasp success.
+
+Collection writes a new LeRobot v3 directory. Each 20 Hz frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Images are 640×480 for the printed tasks and 320×240 for `reach` and `push`. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=auto`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
+
+**Generated scenes.** With the upstream GenSim model services and Blender worker configured, generate a scene from a tabletop photo and inspect it beside AlohaMini. The scene viewer accepts USD, USDZ and GenSim scene packages. Use `--translate X Y Z` (metres) and `--yaw-deg` for alignment.
+
+```bash
+alohamini sim gensim services validate
+alohamini sim gensim scene generate --image table.png --output generated
+alohamini sim scene generated/scene_package.zip
+```
+
+To include an object from an aligned scene in physics demonstrations or collection, add `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup` to the physics demo or collection command. Replace the prim with the actual object path. The prop uses its authored pose and appearance. The built-in table and block supply task contacts.
+
+**Sim-to-real comparison.** Replay a measured joint-command trace offline and report simulation versus real feedback error in degrees.
+
+```bash
+alohamini sim compare-trace samples.csv --phase pulse_12 --output comparison.json
+```
+
+Select one contiguous phase with valid feedback. The CSV needs `phase`, `elapsed_s`, `frame_fault` and a `<URDF joint>.target_rad` / `<URDF joint>.actual_rad` pair per recorded joint. Replay starts at the measured pose and holds each target until the next sample. The fixed base and default simulated drives limit the comparison to the recorded joint motion.
 
 ## Video reconstruction
 
-The [video reconstruction guide](../simulation/video2sim/README.md) covers installing LingBot-Map 2.0, generating a collision mesh from video and opening an optional Gaussian scene in Isaac Sim.
+Use `alohamini-video2sim` to reconstruct a static scene from video with LingBot-Map 2.0. The [video reconstruction guide](../simulation/video2sim/README.md) covers installation, collision mesh generation and optional NuRec visualization in Isaac Sim.
 
 ## MuJoCo
 

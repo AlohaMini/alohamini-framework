@@ -189,7 +189,9 @@ class StateSelection:
     DEFAULT = "joint_position,base_velocity,lift_height"
     GROUPS = ("joint_position", "joint_velocity", "joint_current", "base_velocity", "lift_height")
 
-    def __init__(self, info: dict, selection: str = DEFAULT, *, exclude_fixed=False):
+    def __init__(
+        self, info: dict, selection: str = DEFAULT, *, exclude_fixed=False, extra_fixed=()
+    ):
         from alohamini.calibration.encoder import HostPositionUnits
 
         self.groups = tuple(part.strip() for part in selection.split(","))
@@ -210,7 +212,8 @@ class StateSelection:
         joints = [name.removesuffix(".pos") for name in self.source_names if name.endswith(".pos")]
         from alohamini.fixed import validate
 
-        fixed = validate(info.get("fixed_dimensions"), info["robot_metadata"]["robot_model"])
+        fixed = set(validate(info.get("fixed_dimensions"), info["robot_metadata"]["robot_model"]))
+        fixed.update(extra_fixed)
         self.columns = []
         names, units = [], []
         for group in self.groups:

@@ -9,7 +9,7 @@
 - [ROS2](ros2.md): Environments, state, cameras, motion control, MoveIt, and Gazebo.
 - [EDU Navigation](ros2-navigation.md): Lidar, IMU, mapping, localization, navigation, and ROS recording.
 - [Vision-language navigation](vln.md) for LightNav instructions, following, stopping and replay.
-- [Simulation](simulation.md): MuJoCo, ManiSkill, RoboTwin, scenes, replay, and collection.
+- [Simulation](simulation.md) covers EmbodiChain tasks, dataset generation, real-trace comparison, MuJoCo, ManiSkill and RoboTwin.
 - [LeRobot](lerobot.md): LeRobot support for AlohaMini.
 - [Policy Post-Training](post-training.md): Fine-tuning from human corrections, scored collection and offline RL.
 - [Notebook examples](../README.md#notebooks)

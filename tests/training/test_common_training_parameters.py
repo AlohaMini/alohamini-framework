@@ -17,6 +17,16 @@ def parse(*args):
     return parse_training_args(["--dataset.root=data", "--run_name=test", *args])[0]
 
 
+@pytest.mark.parametrize("kind", ["smolvla", "pi05", "spirit", "evo1", "lewm"])
+def test_policy_state_defaults_and_explicit_groups(kind):
+    flags = [f"--policy.type={kind}", "--image_size=[32,32]"]
+    cfg = parse(*flags)
+    assert cfg["state"] == ("none" if kind == "lewm" else "auto")
+    if kind != "lewm":
+        groups = "joint_position,base_velocity,lift_height"
+        assert parse(*flags, f"--state={groups}")["state"] == groups
+
+
 def test_all_sixteen_public_flags():
     cfg = parse(
         "--seed=19",

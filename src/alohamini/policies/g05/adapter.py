@@ -15,6 +15,7 @@ from .configuration_g05 import G05Config
 
 
 class G05Algorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
     visual_backbone_modules = ("backend.model.vision_tower",)
 
     asset_fields = ("assets_path",)
@@ -191,6 +192,12 @@ class G05Algorithm(ChunkAlgorithm):
     def processor(model, stats, device):
         from .processor import G05Processor
 
+        config = model.config
+        if hasattr(config, "active_slot_indices"):
+            model.backend.fixed_action_slots = tuple(
+                config.action_slots[name] for i, name in enumerate(config.action_names)
+                if i not in config.active_slot_indices
+            )
         return G05Processor(model, stats, device)
 
     @staticmethod

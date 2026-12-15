@@ -1,11 +1,12 @@
 """Single-worker execution of physical-time plans; policy adapters own continuity."""
 
+import logging
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
-from alohamini.trajectory import committed_prefix, plan_from_dict
+from alohamini.trajectory import BSplineActionPlan, committed_prefix, plan_from_dict
 from alohamini.trajectory_execution import prediction_timing
 
 
@@ -53,6 +54,8 @@ class TrajectoryExecutor:
         self.plan = self.plan_sampled_s = None
         self.plan_started_s = self.sync_wait_since = None
         self.staged = None
+        self.expired_start_sample_s = None
+        self.last_expiry = None
         self.last_tick = -1
         self.latency_s = 0.0
         self.execution_timing = None
@@ -80,6 +83,7 @@ class TrajectoryExecutor:
 
     def _activate(self, plan, sampled_s, now):
         self.plan, self.plan_sampled_s = plan, sampled_s
+        self.expired_start_sample_s = self.last_expiry = None
         self.plan_started_s = sampled_s if self.settings.enabled else now
         self.sync_wait_since = None
 
@@ -89,10 +93,13 @@ class TrajectoryExecutor:
         if getattr(self.policy, "task", None) != self.task_at_reset:
             self.reset()
         now = self.clock()
+        if self.plan is None and now - self.origin > self.settings.startup_timeout_s:
+            detail = f" (last expiry: {self.last_expiry})" if self.last_expiry else ""
+            raise RuntimeError(f"Trajectory prediction startup timed out{detail}")
         tick = max(0, math.floor((now - self.origin) * self.fps))
         if self.future is not None and self.future.done():
             future, self.future = self.future, None
-            generation, sampled_s = self.pending
+            generation, sampled_s, submitted_s = self.pending
             if generation == self.generation:
                 plan, finished_s = future.result()
                 # Serialization validation also ensures a worker-owned, immutable CPU plan.
@@ -113,7 +120,23 @@ class TrajectoryExecutor:
                     or (self.settings.enabled and age >= plan.end_s)
                 )
                 if expired and getattr(plan, "kind", None) != "tcp":
-                    raise RuntimeError("Trajectory prediction expired before execution")
+                    detail = (
+                        f"age_s={age:.4f}, worker_s={finished_s - submitted_s:.4f}, "
+                        f"plan_end_s={plan.end_s:.4f}, "
+                        f"max_age_s={self.settings.max_prediction_age_s:.4f}"
+                    )
+                    if self.plan is not None or age < 0 or not isinstance(plan, BSplineActionPlan):
+                        raise RuntimeError(
+                            f"Trajectory prediction expired before execution ({detail})"
+                        )
+                    # A cold first call can outlast the spline. Never rebase an expired plan.
+                    if self.expired_start_sample_s is None:
+                        logging.getLogger(__name__).warning(
+                            "Discarding expired startup spline (%s). Waiting for new input.",
+                            detail,
+                        )
+                    self.expired_start_sample_s = sampled_s
+                    self.last_expiry = detail
                 if expired:
                     if self.tcp_tracker is not None:
                         self.tcp_tracker.needs_replan = True
@@ -165,15 +188,22 @@ class TrajectoryExecutor:
                 ):
                     raise RuntimeError("Synchronous TCP prediction wait timed out")
         newer = self.plan_sampled_s is None or sampled_s > self.plan_sampled_s
+        if self.expired_start_sample_s is not None:
+            newer = sampled_s > self.expired_start_sample_s
         if self.future is None and self.staged is None and due and newer:
             prefix = None
-            if self.plan is not None and getattr(self.plan, "kind", None) != "tcp":
+            spline = isinstance(self.plan, BSplineActionPlan)
+            if (
+                self.plan is not None
+                and getattr(self.plan, "kind", None) != "tcp"
+                and (not spline or self.settings.continuity == "phase")
+            ):
                 prefix = committed_prefix(
                     self.plan, sampled_s - self.plan_sampled_s, self.fps, delay
                 )
             if self.executor is None:
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="trajectory")
-            self.pending = (self.generation, sampled_s)
+            self.pending = (self.generation, sampled_s, now)
             self.future = self.executor.submit(
                 self._predict, deepcopy(snapshot), prefix, self.generation
             )
@@ -181,8 +211,6 @@ class TrajectoryExecutor:
         if tick <= self.last_tick:
             return None
         if self.plan is None:
-            if now - self.origin > self.settings.startup_timeout_s:
-                raise RuntimeError("Trajectory prediction startup timed out")
             return None
         age = now - self.plan_sampled_s
         elapsed = now - self.plan_started_s
@@ -220,6 +248,8 @@ class TrajectoryExecutor:
             prediction_age_s=age,
             inference_delay_s=self.latency_s,
         )
+        if isinstance(self.plan, BSplineActionPlan):
+            self.execution_timing["plan_end_s"] = self.plan.end_s
         if tcp:
             governor = self.tcp_tracker.reference_governor
             self.execution_timing.update(

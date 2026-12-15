@@ -100,7 +100,7 @@ alohamini calibrate robot --robot_model <MODEL>
 
 On first use, follow the prompts to register both follower USB controller serial numbers and bind device names: unplug both follower USB connections and press Enter; connect the left arm first, leave it connected after identification, then connect the right arm. Enter the system `sudo` password when prompted to create `/dev/am_arm_follower_left` and `/dev/am_arm_follower_right`.
 
-Bindings are stored in `calibration/devices/follower.json` in the Raspberry Pi workspace; udev rules are installed in `/etc/udev/rules.d/`. Serial numbers identify the same arms after port changes or restarts, so left/right confirmation is not repeated. Register again when replacing a controller.
+Bindings are stored in `calibration/devices/follower.json` in the Raspberry Pi workspace; udev rules are installed in `/etc/udev/rules.d/`. Serial numbers identify the same arms after port changes or restarts, so left/right confirmation is not repeated. If both boards are replaced with new ones of the same USB type, run calibration again to register left and right. The previous calibration is backed up before Home calibration. If only one board is missing, reconnect the saved board.
 
 Home calibration starts only after USB binding completes. For first-time or repeated calibration, place both followers at Home together, hold them still, and press Enter once.
 
@@ -356,6 +356,16 @@ Default state includes both arm joint positions, base velocity, and lift height 
 
 Videos in current-format datasets are copied unchanged during export, without re-encoding. Recovery and export require new directories; `.pending-*` marks an incomplete export.
 
+### Recording playback
+
+On the PC, open a recorded episode in Rerun.
+
+```bash
+alohamini dataset view ~/Alohamini_workspace/datasets/pickup_01 --episode 0
+```
+
+The timeline synchronizes the saved camera views, action targets, measured joint positions, and motor current when recorded. Playback works offline and leaves the dataset intact. Episode numbers start at 0. Use `--cameras forward wrist_right` to select views or `--time-range 5 15` to play seconds 5 through 15.
+
 ### Action replay
 
 Replay moves the robot; it does not just play video. Exit teleoperation or recording, place the robot at the demonstration starting pose, and clear the motion area.
@@ -365,7 +375,7 @@ alohamini replay --dataset pickup_01 \
   --host <PI_IP> --robot_model <MODEL> --episode 0
 ```
 
-Use `--root` for a custom directory. Replay executes actions; model, action units, and calibration must match the Host.
+Use `--root` for a custom directory. Set `--robot_model` to the Host model. AlohaMini2Pro and AlohaMini2EDU can replay each other’s standard Home-calibrated datasets when their coordinate specifications, actuator units and lift calibration match. Other model pairs and cross-model recordings without Home metadata are rejected.
 
 Replay defaults to the dataset frame rate. Override it with `--fps`, or adjust speed with `--speed`. Low rates or skipped frames may miss critical actions, and exact base-path reproduction is not guaranteed.
 

@@ -1032,6 +1032,13 @@ class HostIntegrationTests(unittest.TestCase):
             lambda p: p["_safety"]["command"].get("sequence") == identity.sequence
         )
         self.assertEqual(actual.payload["_safety"]["control_owner"], self.client.client_id)
+        receipt = actual.payload["_safety"]["applied_actions"][-1]
+        self.assertEqual(receipt["status"], "applied")
+        self.assertEqual(
+            receipt["targets"]["arm_left_shoulder_pan.pos"],
+            actual.payload["_safety"]["accepted_targets"]["arm_left_shoulder_pan.pos"],
+        )
+        self.assertGreater(receipt["targets"]["x.vel"], 0)
         self.assertEqual(self.serials["/dev/test-left"].get(1, 42, 2), 2200)
         self.assertNotEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
 
@@ -1088,6 +1095,7 @@ class HostIntegrationTests(unittest.TestCase):
         )
         rejected = self.wait_for(lambda p: p["_safety"]["rejected_commands"] > 0)
         self.assertIsNone(rejected.payload["_safety"]["control_owner"])
+        self.assertEqual(rejected.payload["_safety"]["applied_actions"], [])
         self.assertEqual(rejected.payload["_safety"]["phase"], "ready")
         self.assertEqual(self.serials["/dev/test-left"].get(1, 42, 2), 3000)
 

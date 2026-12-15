@@ -3,13 +3,14 @@
 import numpy as np
 import pytest
 import torch
-from tests.training.test_native_learning import recording as recording
 
+from alohamini.learning.action_fields import ActionFields, bind_masked_actions
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.policy import NativePolicy, make_policy, save_checkpoint
 from alohamini.policies.acdit.adapter import ACDiTAlgorithm
 from alohamini.policies.acdit.preset import apply_preset
 from alohamini.policies.configuration import PolicyFeature
+from tests.training.test_native_learning import recording as recording
 
 torch.set_num_threads(2)
 
@@ -162,6 +163,32 @@ def test_stage_one_supervises_only_named_base_controls(siglip_assets):
     first = model(batch, noise=noise, timestep=timestep)[0]
     batch["action"][:, :, :14] += 123
     second = model(batch, noise=noise, timestep=timestep)[0]
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+
+
+def test_fixed_slots_ignore_targets_and_noise_in_full_stage(siglip_assets):
+    options = tiny_options(siglip_assets, stage="full", points=False)
+    names = tuple(options["action_names"])
+    options["action_slot_map"] = dict(zip(names, reversed(range(18)), strict=True))
+    model = make_policy("acdit", options).eval()
+    fields = ActionFields(names, {names[1]: 4.0}, "mask")
+    bind_masked_actions(ACDiTAlgorithm(), model, None, fields, None)
+    with torch.no_grad():
+        model.body.model.final_layer.ffn_final.fc2.weight.normal_(std=0.02)
+    batch = raw_batch(False)
+    batch["action"].requires_grad_()
+    noise = torch.randn(2, 2, 32)
+    kwargs = dict(
+        noise=noise, timestep=torch.tensor([2, 7]), mobility_noise=torch.zeros_like(noise)
+    )
+    first = model(batch, **kwargs)[0]
+    first.backward()
+    assert not batch["action"].grad[..., 1].any()
+    assert batch["action"].grad[..., 0].any()
+    batch["action"] = batch["action"].detach()
+    batch["action"][..., 1] += 100
+    noise[..., options["action_slot_map"][names[1]]] += 50
+    second = model(batch, **kwargs)[0]
     torch.testing.assert_close(first, second, rtol=0, atol=0)
 
 

@@ -27,6 +27,7 @@ class BSplineProcessor(Processor):
 
 
 class BSplineAlgorithm(DiffusionAlgorithm):
+    action_field_mode = "compact"
     training_parameter_fields = {"chunk_size": "horizon"}
     chunk_history_offset = None
     visual_backbone_modules = (
@@ -125,9 +126,11 @@ class BSplineAlgorithm(DiffusionAlgorithm):
         basic = {k: v for k, v in stats.items() if k != "trajectory"}
         DiffusionAlgorithm.validate_statistics(basic, expected, names, manifest=manifest)
         values = stats.get("trajectory", {})
+        fields = (manifest or {}).get("action_fields") or {}
+        width = len(fields["active"]) if fields.get("mode") == "compact" else len(names)
         for key in ("mean", "std", "min", "max"):
             x = np.asarray(values.get(key))
-            if x.shape != (len(names) + 1,) or not np.isfinite(x).all():
+            if x.shape != (width + 1,) or not np.isfinite(x).all():
                 raise ValueError("Missing or invalid BSP parameter statistics")
         if (np.asarray(values["max"]) < np.asarray(values["min"])).any():
             raise ValueError("Invalid BSP parameter limits")
@@ -175,7 +178,8 @@ class BSplineAlgorithm(DiffusionAlgorithm):
                 values, names, degree=model.config.degree, fps=fps, speed=model.config.time_scale
             )
             actions.append([plan.action_at(i / fps) for i in range(count)])
-        return torch.tensor(actions, dtype=torch.float32)
+        result = torch.tensor(actions, dtype=torch.float32)
+        return processor.expand(result) if hasattr(processor, "expand") else result
 
     def predict_plan(self, policy, batch, *, prefix=None, continuity="none"):
         from .codec import parameter_plan
@@ -183,6 +187,10 @@ class BSplineAlgorithm(DiffusionAlgorithm):
         if continuity not in ("none", "phase"):
             raise ValueError("BSP has not enabled a parameter-space continuity strategy")
         params = policy.processor.parameters(policy.model.predict_parameters(batch))[0]
+        if hasattr(policy.processor, "expand"):
+            import torch
+
+            params = torch.cat((params[:, :1], policy.processor.expand(params[:, 1:])), -1)
         params = params.detach().float().cpu().numpy()
         # Deployment scaling and constant Host targets act linearly on coefficients.
         scale = getattr(policy.config, "inference_action_scale", 1.0)

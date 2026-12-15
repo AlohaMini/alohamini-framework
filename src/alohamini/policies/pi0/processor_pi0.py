@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 
+from alohamini.learning.processor import normalize_mean_std
 from alohamini.policies.pi05.adapter import PI05BatchProcessor
 from alohamini.policies.pi05.processor_pi05 import PI05Processor, validate_camera_names
 
@@ -33,7 +34,9 @@ class PI0Processor(PI05Processor):
         values = np.asarray(value, np.float64)
         if values.shape[-1] != 18 or not np.isfinite(values).all():
             raise ValueError("Pi0 inputs require finite named 18D coordinates")
-        return ((values - stats["mean"]) / (stats["std"] + 1e-6)).astype(np.float32)
+        return normalize_mean_std(
+            values, stats["mean"], stats["std"], epsilon=1e-6
+        ).astype(np.float32)
 
     def restore_actions(self, actions, state):
         values = actions[..., :18].double()
@@ -43,16 +46,21 @@ class PI0Processor(PI05Processor):
         state = torch.as_tensor(state, device=values.device, dtype=torch.float64)
         offset = torch.zeros_like(state)
         offset[..., list(self.delta_dims)] = state[..., list(self.delta_dims)]
-        return (values * (std + 1e-6) + mean + offset.unsqueeze(-2)).float()
+        scale = torch.where(std == 0, 0.0, std + 1e-6)
+        return (values * scale + mean + offset.unsqueeze(-2)).float()
 
-    def encode_actions(self, actions, state):
+    def encode_actions(self, actions, state, *, fixed_indices=()):
         stats = self.stats["actions"]
         mean = torch.as_tensor(stats["mean"], device=actions.device)
         std = torch.as_tensor(stats["std"], device=actions.device)
         state = torch.as_tensor(state, device=actions.device, dtype=torch.float64)
         offset = torch.zeros_like(state)
         offset[..., list(self.delta_dims)] = state[..., list(self.delta_dims)]
-        return ((actions.double() - offset.unsqueeze(-2) - mean) / (std + 1e-6)).float()
+        targets = actions.double() - offset.unsqueeze(-2)
+        encoded = normalize_mean_std(targets, mean, std, epsilon=1e-6)
+        if fixed_indices:
+            encoded[..., fixed_indices] = 0
+        return encoded.float()
 
 
 class ContinuousTokenizer:

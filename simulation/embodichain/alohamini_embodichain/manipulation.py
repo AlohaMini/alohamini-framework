@@ -1,0 +1,249 @@
+"""Joint targets for contact-based pick and place with the AlohaMini grippers."""
+
+import time
+
+import numpy as np
+import torch
+
+from .runtime import FPS, PHYSICS_HZ
+
+_DEFAULT_GRIP_TILT = np.deg2rad(42.0)
+
+
+def _yaw_matrix(yaw):
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array(((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0)))
+
+
+def grip_rotation(yaw, tilt=_DEFAULT_GRIP_TILT):
+    # The URDF TCP points along +X towards the fingertips. +Y crosses the jaw gap.
+    width = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+    horizontal = np.array([width[1], -width[0], 0.0])
+    if horizontal[0] < 0:
+        horizontal = -horizontal
+    approach = np.sin(tilt) * horizontal + np.array([0.0, 0.0, -np.cos(tilt)])
+    return np.column_stack([approach, width, np.cross(approach, width)])
+
+
+def grip_offset(width):
+    # The fixed pad starts 7 mm off centre, measured 10 mm behind the URDF TCP.
+    return np.array([-0.010, -0.007 + width / 2 + 0.001, -0.001])
+
+
+def closing_angle(width, *, overtravel_m=0.004):
+    # At the working depth, one radian changes the gap by about 73 mm.
+    return float(np.clip((0.0275 - width + overtravel_m) / 0.073, -0.60, 0.30))
+
+
+class Manipulation:
+    def __init__(self, world, capture=None, viewer=False, after_step=None):
+        self.world = world
+        self.capture = capture
+        self.viewer = viewer
+        self.after_step = after_step
+        self.frames = 0
+        self.target = world.drive[0, world.indices].cpu().numpy().copy()
+        self.start = self.target.copy()
+        self.deadline = time.monotonic()
+
+    def _tick(self):
+        if self.capture is not None:
+            self.capture(self.world.joints(), self.target.copy(), self.world.rgb())
+        self.world.command(self.target)
+        self.world.sim.update(step=PHYSICS_HZ // FPS, render_final_step=self.viewer)
+        self.frames += 1
+        if self.after_step is not None:
+            self.after_step()
+        if self.viewer:
+            if not self.world.sim.is_viewer_open:
+                raise RuntimeError("Viewer closed before the task finished")
+            now = time.monotonic()
+            self.deadline = max(self.deadline + 1 / FPS, now)
+            self.world.sim.sleep(self.deadline - now)
+
+    def hold(self, seconds):
+        for _ in range(round(seconds * FPS)):
+            self._tick()
+
+    def _ramp(self, indices, goal, seconds):
+        start = self.target[indices].copy()
+        if np.any(np.abs(goal - start) > np.pi):
+            raise ValueError(
+                "Motion would change IK branch and rotate a joint more than half a turn"
+            )
+        # Smooth joint targets and cap the maximum slope of the cubic interpolant.
+        steps = max(1, round(FPS * seconds), int(np.ceil(FPS * np.max(abs(goal - start)) / 2)))
+        for i in range(1, steps + 1):
+            t = i / steps
+            self.target[indices] = start + (goal - start) * (t * t * (3.0 - 2.0 * t))
+            self._tick()
+
+    def _solve(self, side, tip, rotation):
+        part = side + "_arm"
+        robot = self.world.robot
+        indices = [self.world.names.index(name) for name in robot.cfg.control_parts[part]]
+        pose = torch.eye(4, dtype=torch.float32, device=robot.device)
+        pose[:3, :3] = torch.as_tensor(rotation, dtype=pose.dtype, device=robot.device)
+        pose[:3, 3] = torch.as_tensor(tip, dtype=pose.dtype, device=robot.device)
+        seed = torch.as_tensor(self.target[indices][None], device=robot.device)
+        ok, goal = robot.compute_ik(pose[None], joint_seed=seed, name=part)
+        if not ok.item():
+            raise ValueError(f"No {side}-arm IK solution at TCP {np.round(tip, 4).tolist()} m")
+        goal = goal[0].detach().cpu().numpy()
+        for i, q in zip(indices, goal, strict=True):
+            joint = self.world.space.joints[self.world.names[i]]
+            lo, hi = joint.position_limits
+            if not lo - 1e-6 <= q <= hi + 1e-6:
+                raise ValueError(f"IK target for {joint.name} exceeds the model limits")
+        return indices, goal
+
+    def _move(self, side, tip, rotation, seconds):
+        indices, goal = self._solve(side, tip, rotation)
+        self._ramp(indices, goal, seconds)
+
+    def move_arms(self, poses, seconds):
+        """Solve both poses from the current targets, then advance one shared trajectory."""
+        indices, goals = [], []
+        for side, (tip, rotation) in poses.items():
+            arm_indices, arm_goal = self._solve(side, tip, rotation)
+            indices.extend(arm_indices)
+            goals.extend(arm_goal)
+        self._ramp(indices, np.asarray(goals), seconds)
+
+    def set_grippers(self, angles, seconds):
+        indices = [self.world.names.index(side + "_gripper") for side in angles]
+        self._ramp(indices, np.array(list(angles.values())), seconds)
+
+    def return_to_start(self):
+        """Drive the arms and empty grippers home together and verify the measured posture."""
+        names = [
+            name
+            for side in ("left", "right")
+            for part in ("arm", "eef")
+            for name in self.world.robot.cfg.control_parts[f"{side}_{part}"]
+        ]
+        indices = [self.world.names.index(name) for name in names]
+        goal = self.start[indices]
+        self._ramp(indices, goal, 1.6)
+        self.hold(0.25)
+        window = []
+        for _ in range(5):
+            self.hold(1 / FPS)
+            window.append(self.world.joints()[indices])
+        error = np.max(np.abs(np.stack(window) - goal), axis=0)
+        worst = int(np.argmax(error))
+        tolerance = float(np.deg2rad(2.0))
+        return {
+            "reached": bool(error[worst] <= tolerance),
+            "worst_joint": names[worst],
+            "max_joint_error_rad": float(error[worst]),
+            "tolerance_rad": tolerance,
+        }
+
+    def _gripper(self, side, angle, seconds):
+        index = self.world.names.index(side + "_gripper")
+        self._ramp([index], np.array([angle]), seconds)
+
+    def pick_place(
+        self,
+        side,
+        uid,
+        grasp_xyz,
+        release_xyz,
+        *,
+        width_m,
+        clearance_z,
+        yaw=0.0,
+        tilt=_DEFAULT_GRIP_TILT,
+        placement_yaw=0.0,
+    ):
+        """Transport an object by jaw contact, with pose feedback during placement.
+
+        Positions denote the midpoint of the contacts. Angles are in radians, distances
+        in metres. The reported lift is measured after settling at the carry height.
+        """
+        grasp = np.asarray(grasp_xyz, dtype=float)
+        release = np.asarray(release_xyz, dtype=float)
+        if not 0.012 <= width_m <= 0.060 or clearance_z <= max(grasp[2], release[2]):
+            raise ValueError("Object width or clearance outside the supported grasp range")
+        body = self.world.objects[uid]
+
+        def measured():
+            return body.get_local_pose(to_matrix=True)[0].detach().cpu().numpy().copy()
+
+        initial = measured()
+        turn = _yaw_matrix(placement_yaw)
+        goal = release + turn @ (initial[:3, 3] - grasp)
+        rotation = grip_rotation(yaw, tilt)
+        offset = grip_offset(width_m)
+
+        def move(center, seconds):
+            self._move(side, center - rotation @ offset, rotation, seconds)
+
+        carry = grasp.copy()
+        carry[2] = clearance_z
+        self._gripper(side, -0.75, 0.30)
+        move(carry, 1.0)
+        move(grasp, 0.80)
+        angle = closing_angle(width_m)
+        self._gripper(side, angle, 0.55)
+        self.hold(0.15)
+        move(carry, 0.78)
+        self.hold(0.20)
+        lift_z = measured()[2, 3]
+        lifted_m = float(lift_z - initial[2, 3])
+
+        def release_failed_grasp():
+            self._gripper(side, -0.75, 0.30)
+            self.hold(0.30)
+            return {
+                "lifted_m": lifted_m,
+                "carried": False,
+                "release_error_xy_m": None,
+                "end_xyz_m": measured()[:3, 3].tolist(),
+            }
+
+        if lifted_m < 0.018:
+            return release_failed_grasp()
+        rotation = turn @ rotation
+        carry = release.copy()
+        carry[2] = clearance_z
+        move(carry, 1.0)
+        self.hold(0.15)
+        carried = measured()
+        # Correct residual grip offsets only while the object follows the arm.
+        if lift_z - carried[2, 3] > 0.025 or np.linalg.norm(goal[:2] - carried[:2, 3]) > 0.04:
+            return release_failed_grasp()
+
+        # Correct hand/object offsets while free of the fixture.
+        for _ in range(2):
+            obj = measured()
+            delta = goal[:2] - obj[:2, 3]
+            yaw_error = turn @ initial[:3, :3] @ obj[:3, :3].T
+            twist = np.arctan2(yaw_error[1, 0], yaw_error[0, 0])
+            if np.linalg.norm(delta) < 0.0005 and abs(twist) < 0.008:
+                break
+            rotation = _yaw_matrix(np.clip(twist, -0.12, 0.12)) @ rotation
+            carry[:2] += np.clip(delta, -0.012, 0.012)
+            move(carry, 0.22)
+            self.hold(0.1)
+        # Use two short vertical segments near the surface to limit lateral joint-space arcs.
+        place = carry.copy()
+        place[2] += goal[2] - measured()[2, 3]
+        preplace = place.copy()
+        preplace[2] += 0.018
+        move(preplace, 0.60)
+        self.hold(0.10)
+        place[:2] += np.clip(goal[:2] - measured()[:2, 3], -0.006, 0.006)
+        move(place, 0.45)
+        self.hold(0.15)
+        error = float(np.linalg.norm(goal[:2] - measured()[:2, 3]))
+        self._gripper(side, -0.75, 0.42)
+        move(carry, 0.55)
+        self.hold(0.30)
+        return {
+            "lifted_m": lifted_m,
+            "carried": True,
+            "release_error_xy_m": error,
+            "end_xyz_m": measured()[:3, 3].tolist(),
+        }

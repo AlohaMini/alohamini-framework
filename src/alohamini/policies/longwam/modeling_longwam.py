@@ -37,6 +37,7 @@ from torch import Tensor, nn
 from transformers import UMT5Config, UMT5EncoderModel
 from typing_extensions import Self
 
+from alohamini.learning.action_fields import active_action_values
 from alohamini.policies.chunk import ChunkPolicy
 
 from .configuration_longwam import LongWAMConfig
@@ -231,7 +232,10 @@ class LongWAMPolicy(ChunkPolicy):
             video_time,
         )
         loss_action = self._flow_loss(
-            action_prediction, action_noise - action, action_pad, action_time
+            active_action_values(action_prediction, cfg),
+            active_action_values(action_noise - action, cfg),
+            action_pad,
+            action_time,
         )
         loss = cfg.loss_lambda_video * loss_video + cfg.loss_lambda_action * loss_action
         if reduction == "mean":

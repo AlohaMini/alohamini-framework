@@ -29,6 +29,7 @@ from transformers import Qwen2_5_VLForConditionalGeneration
 from transformers.activations import ACT2FN
 from transformers.utils import torch_compilable_check
 
+from alohamini.learning.action_fields import active_action_values
 from alohamini.policies.flow_matching import (
     FlowConvention,
     euler_integrate,
@@ -430,7 +431,7 @@ class EO1VisionFlowMatchingModel(nn.Module):
                         "`active_action_is_pad` is missing although action rows are present."
                     )
                 losses = losses[~active_action_is_pad]
-            flow_loss = losses.mean()
+            flow_loss = active_action_values(losses, self.config).mean()
 
         losses = [value for value in (flow_loss, text_loss) if value is not None]
         return EO1Output(

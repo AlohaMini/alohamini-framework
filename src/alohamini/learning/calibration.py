@@ -10,12 +10,62 @@ from alohamini.datasets.record import state_names
 from alohamini.model import get_robot_model
 
 
+def can_bind_model(metadata, target):
+    """Screen the declared model before the live reference and geometry checks."""
+    source = metadata.get("robot_model")
+    if source == target:
+        return True
+    if not source or not metadata.get("reference_calibration"):
+        return False
+    first, second = get_robot_model(source), get_robot_model(target)
+    return (
+        first.actuators == second.actuators
+        and {"left", "right"} <= first.kinematic_chains.keys() & second.kinematic_chains.keys()
+    )
+
+
+def _matching_execution_variants(source, target, source_signature, target_signature):
+    from alohamini.kinematics.arm import SerialArmKinematics
+    from alohamini.model.joint_spec import ModelJointSpecification
+
+    def contract(model, signature):
+        spec = ModelJointSpecification.from_signature(model, signature)
+        descriptor = spec.descriptor
+        # Each registered model signs its own identity and asset provenance.
+        # All other fields, including Home, direction, limits and margins, must agree.
+        del descriptor["robot_model"], descriptor["sources"]
+        robot = spec.model
+        chains = [SerialArmKinematics.from_model(robot, side) for side in ("left", "right")]
+        return (
+            descriptor,
+            [(c.frame, c.joint_names, c.parameters()) for c in chains],
+            robot.actuators,
+            robot.wheel_radius_m,
+            robot.base_radius_m,
+            robot.lift_lead_m_per_rev,
+            state_names(model),
+        )
+
+    return contract(source, source_signature) == contract(target, target_signature)
+
+
 def reference_binding(trained, snapshot):
     """Bind equivalent model coordinates; no observation, action or statistic is changed."""
     live = snapshot.payload["_robot_metadata"]
     source_signature, source = reference_coordinates(trained)
     target_signature, target = reference_coordinates(live)
-    if source_signature != target_signature or source.keys() != target.keys():
+    if live.get("robot_model") != snapshot.robot_model:
+        raise ValueError("Host model and calibration metadata differ")
+    cross_variant = (
+        trained["robot_model"] != snapshot.robot_model
+        and can_bind_model(trained, snapshot.robot_model)
+        and _matching_execution_variants(
+            trained["robot_model"], snapshot.robot_model, source_signature, target_signature
+        )
+    )
+    if (
+        source_signature != target_signature and not cross_variant
+    ) or source.keys() != target.keys():
         raise ValueError("Training and Host use different model coordinate specifications")
     for name, old in source.items():
         new = target[name]
@@ -34,6 +84,8 @@ def reference_binding(trained, snapshot):
         if changes:
             differences[name] = changes
         old.update({key: new[key] for key in fields})
+    if cross_variant:
+        candidate["robot_model"] = snapshot.robot_model
     check_calibration(candidate, snapshot)
     return deepcopy(live), dict(
         mode="model_coordinates",

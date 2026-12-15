@@ -14,6 +14,11 @@ from alohamini.apps.replay import check_calibration
 from alohamini.datasets.field_transforms import FieldTransforms
 from alohamini.datasets.images import decode_host_image
 from alohamini.datasets.record import StateSelection, motor_feedback_frame, state_names
+from alohamini.learning.action_fields import (
+    ActionFields,
+    CompactActionProcessor,
+    bind_masked_actions,
+)
 from alohamini.learning.auxiliary import auxiliary_features, snapshot_auxiliary
 from alohamini.learning.checkpoint import read_checkpoint, write_checkpoint_metadata
 from alohamini.learning.data_fields import FieldProcessor, active
@@ -36,10 +41,19 @@ def make_policy(kind, options, stats=None, *, trainable_dtype="preserve"):
     return apply_trainable_dtype(component.build(options, stats), trainable_dtype)
 
 
-def make_processor(model, stats, device, *, data_fields=None):
-    processor = algorithm(model.name).processor(model, stats, device)
-    if data_fields and active(data_fields):
-        return FieldProcessor(processor, FieldTransforms(data_fields), device)
+def make_processor(model, stats, device, *, data_fields=None, action_fields=None):
+    component = algorithm(model.name)
+    transform = FieldTransforms(data_fields) if data_fields and active(data_fields) else None
+    if action_fields and action_fields.mode == "slots":
+        model.config.active_slot_indices = action_fields.model_indices(transform)
+    processor = component.processor(model, stats, device)
+    if action_fields is not None:
+        if action_fields.mode == "compact":
+            processor = CompactActionProcessor(processor, action_fields, transform)
+        elif action_fields.mode == "mask":
+            bind_masked_actions(component, model, processor, action_fields, transform)
+    if transform is not None:
+        return FieldProcessor(processor, transform, device, action_fields=action_fields)
     return processor
 
 
@@ -84,6 +98,8 @@ def save_checkpoint(path, model, stats, samples, *, training, model_state=None):
         manifest["source_info"] = {**samples.info, "fps": samples.source_fps}
     from alohamini.learning.fixed import action_summary
 
+    if getattr(samples, "action_fields", None) is not None:
+        manifest["action_fields"] = samples.action_fields.manifest()
     manifest["fixed_state_excluded"] = getattr(samples, "fixed_state_excluded", True)
     if getattr(samples, "annotation_context", False) or getattr(samples, "annotation_fields", ()):
         manifest["annotations"] = {
@@ -175,11 +191,22 @@ class NativePolicy:
             if legacy_binding
             else deepcopy(self.source.get("robot_metadata"))
         )
+        from alohamini.learning.calibration import can_bind_model
+
+        self.target_robot_model = robot_model
         if robot_model is not None and (
             self.robot_metadata is None or robot_model != self.robot_metadata["robot_model"]
         ):
-            raise ValueError("Declared robot model differs from checkpoint")
+            if not (
+                not offline
+                and calibration_mode == "strict"
+                and self.robot_metadata
+                and can_bind_model(self.robot_metadata, robot_model)
+            ):
+                raise ValueError("Declared robot model differs from checkpoint")
         self.fps = manifest.get("temporal_sampling", {}).get("fps", self.source["fps"])
+        self.algorithm = algorithm(manifest["kind"])
+        self.action_fields = ActionFields.restore(manifest, self.algorithm)
         self.names = self.source["features"]["action"]["names"]
         if not offline and self.names != state_names(self.robot_metadata["robot_model"]):
             raise ValueError("Checkpoint action coordinates must retain all Host targets")
@@ -189,13 +216,13 @@ class NativePolicy:
             self.source,
             manifest["state"],
             exclude_fixed=manifest.get("fixed_state_excluded", False),
+            extra_fixed=self.action_fields.extra_fixed if self.action_fields else (),
         )
         if self.selection and (
             self.selection.feature != manifest["state_feature"]
             or self.selection.units != manifest["state_units"]
         ):
             raise ValueError("Checkpoint state names/units mismatch")
-        self.algorithm = algorithm(manifest["kind"])
         self._language_controller = None
         if language_replan_interval_s is not None:
             from alohamini.learning.language_control import LanguageController
@@ -251,6 +278,8 @@ class NativePolicy:
                 )
             action_names = features["action"]["names"]
             action_width = len(action_names)
+        if self.action_fields and self.action_fields.mode == "compact":
+            action_width = len(self.action_fields.model_indices(self.field_transform))
         actual = {k: (v.type, v.shape) for k, v in self.config.input_features.items()}
         if actual != expected or self.config.action_feature.shape != (action_width,):
             raise ValueError("Checkpoint feature dimensions/order do not match its data contract")
@@ -261,7 +290,8 @@ class NativePolicy:
             self.algorithm.load(path, self.model)
             self.model.to(device)
             self.processor = make_processor(
-                self.model, manifest["stats"], device, data_fields=manifest.get("data_fields")
+                self.model, manifest["stats"], device, data_fields=manifest.get("data_fields"),
+                action_fields=self.action_fields,
             )
         self.model.eval()
         from alohamini.learning.fixed import configure
@@ -303,6 +333,13 @@ class NativePolicy:
         """Bind once before execution; later changes always require strict matching."""
         if getattr(self, "offline", False):
             raise ValueError("Offline policy cannot bind to a robot")
+        target = getattr(self, "target_robot_model", None)
+        if target is not None and target != snapshot.robot_model:
+            raise ValueError("Declared deployment robot model differs from Host")
+        cameras = snapshot.payload["_robot_metadata"].get("cameras", ())
+        missing = [name for name in self.manifest.get("cameras", ()) if name not in cameras]
+        if missing:
+            raise ValueError(f"Host is missing required policy cameras: {', '.join(missing)}")
         if self._robot_bound:
             self._check_calibration(snapshot)
             return None
@@ -344,6 +381,7 @@ class NativePolicy:
                 live_source,
                 self.manifest["state"],
                 exclude_fixed=self.manifest.get("fixed_state_excluded", False),
+                extra_fixed=self.manifest.get("action_fields", {}).get("extra_fixed", ()),
             )
         self.robot_metadata = metadata
         self._robot_bound = True
@@ -581,8 +619,10 @@ class NativePolicy:
             from alohamini.learning.observation_history import AppliedActionHistory
 
             if self._applied_action_history is None:
+                fields = getattr(self, "action_fields", None)
                 self._applied_action_history = AppliedActionHistory(
-                    applied_steps(self.config), self.names
+                    applied_steps(self.config), self.names,
+                    active=fields.active if fields and fields.mode == "compact" else None,
                 )
             batch["past_action"] = self._applied_action_history.read(snapshot.payload["_safety"])
         history_spec = getattr(self.algorithm, "live_history_spec", None) if history else None
@@ -803,7 +843,7 @@ def evaluate_robot(
     )
     return evaluate(
         host,
-        policy.robot_metadata["robot_model"],
+        robot_model or policy.robot_metadata["robot_model"],
         policy_factory=lambda: policy,
         fps=policy.fps,
         **kwargs,

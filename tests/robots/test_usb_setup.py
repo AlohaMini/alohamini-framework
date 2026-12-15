@@ -166,6 +166,48 @@ def test_follower_adopts_aliases_then_repairs_swaps_from_saved_serials(tmp_path,
     assert saved.read_bytes() == document and len(installed) == 2
 
 
+def test_new_follower_pair_requires_ordered_registration_and_retires_old_home(
+    tmp_path, monkeypatch
+):
+    workspace = WorkspacePaths(tmp_path)
+    saved = workspace.calibration / "devices/follower.json"
+    saved.parent.mkdir(parents=True)
+    previous, new = pair("old"), pair("new")
+    document = {
+        "schema_version": 1,
+        "role": "follower",
+        "sides": {s: asdict(b) for s, b in previous.items()},
+    }
+    saved.write_text(json.dumps(document))
+    motor = workspace.calibration_file("robots", "AlohaMiniRobot")
+    profile = motor.with_suffix(".reference.json")
+    motor.parent.mkdir()
+    motor.write_text("old offsets")
+    profile.write_text("old profile")
+    ports = {
+        "/dev/b": port("new-right"),
+        "/dev/a": port("new-left"),
+        "/dev/imu": SimpleNamespace(vid=1, pid=2, serial_number=None),
+    }
+    monkeypatch.setattr(usb_setup, "usb_ports", lambda: ports)
+    capture = Mock(side_effect=[InterruptedError("cancelled"), new])
+    monkeypatch.setattr(usb_setup, "capture_bindings", capture)
+    monkeypatch.setattr(usb_setup, "_install_rules", Mock())
+    kwargs = dict(workspace=workspace, device_dir=tmp_path / "dev")
+    with pytest.raises(InterruptedError):
+        usb_setup.ensure_arm_ports("follower", **kwargs)
+    assert json.loads(saved.read_text()) == document and motor.exists() and profile.exists()
+    usb_setup.ensure_arm_ports("follower", **kwargs)
+    assert json.loads(saved.read_text())["sides"] == {s: asdict(b) for s, b in new.items()}
+    assert not motor.exists() and not profile.exists()
+    assert sorted(p.read_text() for p in motor.parent.glob("*.backup.json")) == [
+        "old offsets",
+        "old profile",
+    ]
+    usb_setup.ensure_arm_ports("follower", **kwargs)
+    assert capture.call_count == 2
+
+
 def test_privilege_failure_leaves_prepared_files_and_does_not_open_motors(tmp_path, monkeypatch):
     workspace = WorkspacePaths(tmp_path)
     bindings = dict(left=USBController("L", 1, 2), right=USBController("R", 1, 2))

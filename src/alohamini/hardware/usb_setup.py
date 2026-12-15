@@ -357,7 +357,19 @@ def _install_rules(role, prepared, matched, aliases, backup_dir):
             raise RuntimeError(f"USB alias was not created correctly: {alias}; rules: {prepared}")
 
 
-def ensure_arm_ports(role, *, workspace=None, device_dir=Path("/dev")):
+def _replacement_candidates(saved, available):
+    """Recognize a whole new pair, never a missing arm or unrelated USB serial device."""
+    models = sorted((board.vid, board.pid) for board in saved.values())
+    candidates = [port for port in available.values() if (port.vid, port.pid) in models]
+    if sorted((port.vid, port.pid) for port in candidates) != models:
+        return set()
+    if not all(port.serial_number for port in candidates):
+        return set()
+    boards = {USBController(port.serial_number, port.vid, port.pid) for port in candidates}
+    return boards if len(boards) == 2 and boards.isdisjoint(saved.values()) else set()
+
+
+def ensure_arm_ports(role, *, workspace=None, device_dir=Path("/dev"), calibration_file=None):
     """Reuse installed aliases, or capture, persist and install missing USB identities."""
     if role not in ("leader", "follower"):
         raise ValueError("USB role must be leader or follower")
@@ -366,11 +378,26 @@ def ensure_arm_ports(role, *, workspace=None, device_dir=Path("/dev")):
     aliases = {side: device_dir / f"am_arm_{role}_{side}" for side in ("left", "right")}
     if role == "leader":
         return _ensure_leader_ports(workspace or WorkspacePaths(), aliases)
-    directory = (workspace or WorkspacePaths()).calibration / "devices"
+    workspace = workspace or WorkspacePaths()
+    directory = workspace.calibration / "devices"
     path = directory / f"{role}.json"
     available = usb_ports()
+    replacing = False
     if path.exists():
         bindings = _load_bindings(path, role)
+        candidates = _replacement_candidates(bindings, available)
+        if candidates:
+            print(
+                "New follower USB pair detected. Register left and right to replace the saved "
+                "binding. Old calibration will be backed up; a new Home calibration is required."
+            )
+            bindings = capture_bindings(role)
+            if set(bindings.values()) != candidates:
+                raise ValueError(
+                    "Inserted controllers differ from the detected pair; binding unchanged"
+                )
+            available = usb_ports()
+            replacing = True
     elif all(alias.exists() for alias in aliases.values()):
         if aliases["left"].resolve() == aliases["right"].resolve():
             raise ValueError("Left and right USB aliases point to the same controller")
@@ -386,6 +413,15 @@ def ensure_arm_ports(role, *, workspace=None, device_dir=Path("/dev")):
         available = usb_ports()
     rules = render_rules(role, bindings)
     matched = _matched_ports(bindings, available)
+    if replacing:
+        # Retire the old files before publishing the new binding. A cancelled Home
+        # prompt or failed sudo must not offer the old machine's offsets on retry.
+        default = workspace.calibration_file("robots", "AlohaMiniRobot")
+        stamp = time.time_ns()
+        for motor_file in dict.fromkeys((default, calibration_file or default)):
+            for old in (motor_file, motor_file.with_suffix(".reference.json")):
+                if old.exists():
+                    old.rename(old.with_name(f"{old.stem}.{stamp}.backup.json"))
     prepared = directory / f"{role}.rules"
     payloads = {
         path: json_bytes(

@@ -6,15 +6,19 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tests.support import state_frames, state_payload
-
-from alohamini.client import HostClient, control_feedback_valid, control_session_compatible
+from alohamini.client import (
+    HostClient,
+    control_feedback_valid,
+    control_session_compatible,
+    wait_for_cameras,
+)
 from alohamini.errors import (
     ConnectionError,
     ModelMismatchError,
     ProtocolError,
     ResponseTimeoutError,
 )
+from tests.support import state_frames, state_payload
 
 try:
     import zmq
@@ -57,9 +61,37 @@ class ClientConfigurationTests(unittest.TestCase):
             context = client._command_context = object()
             with patch.object(client, "read", return_value="new snapshot") as read:
                 self.assertEqual(client.refresh(include_images=True), "new snapshot")
-            read.assert_called_once_with(include_images=True)
+            read.assert_called_once_with(include_images=True, timeout_s=None)
             self.assertFalse(client._pending)
             self.assertIs(client._command_context, context)
+
+    def test_camera_wait_bounds_each_receive_and_preserves_recording_cursor(self):
+        from alohamini.protocol import HostSnapshot
+
+        payload = {"_robot_metadata": {"cameras": ["front"]}}
+        replies = [
+            HostSnapshot(payload, {}, 0.0, 0.01),
+            HostSnapshot(payload, {"front": b"jpeg"}, 0.1, 0.11),
+        ]
+        now = [0.0]
+
+        def sleep(delay):
+            now[0] += delay
+
+        with HostClient("127.0.0.1", timeout_s=0.12) as client:
+            with patch.object(client, "read", side_effect=replies) as read:
+                frame = wait_for_cameras(
+                    client, ["front"], timeout_s=0.15, fps=10, clock=lambda: now[0], sleep=sleep
+                )
+                self.assertIs(frame, replies[1])
+                self.assertAlmostEqual(read.call_args_list[0].kwargs["timeout_s"], 0.12)
+                self.assertAlmostEqual(read.call_args_list[1].kwargs["timeout_s"], 0.05)
+                client.set_recording_cameras(True)
+                client._pending[b"ordered"] = 0.0
+                with self.assertRaisesRegex(ValueError, "read_recording"):
+                    wait_for_cameras(client, ["front"])
+                self.assertIn(b"ordered", client._pending)
+                self.assertEqual(read.call_count, 2)
 
     def test_refresh_timeout_allows_bounded_send_without_renewing_feedback(self):
         from alohamini.protocol import HostSnapshot

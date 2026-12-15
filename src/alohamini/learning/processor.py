@@ -12,6 +12,16 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
+def normalize_mean_std(value, mean, std, *, epsilon=1e-8):
+    """Encode constant coordinates at the origin, including raw padding and live drift.
+
+    Use the fitted scale in the policy's coordinates. A fixed physical target
+    can still vary after conversion to relative actions.
+    """
+    centered = (value - mean) * (std != 0)
+    return centered / (std + epsilon)
+
+
 def source_image_size(settings):
     """Preserve recorded pixels until an algorithm's own image processor runs.
 
@@ -277,7 +287,7 @@ class Processor:
                         zero = (stats["q01"] == 0) & (stats["q99"] == 0)
                         value = value.masked_fill(zero, 0)
                 else:
-                    value = (value - stats["mean"]) / (stats["std"] + 1e-8)
+                    value = normalize_mean_std(value, stats["mean"], stats["std"])
             if not key.endswith("_is_pad") and key in self.clip:
                 value = value.clamp(*self.clip[key])
             result[key] = value

@@ -68,7 +68,7 @@ class MemoryHost:
     def connect_control(self):
         self.connected = True
 
-    def refresh(self, *, include_images=False):
+    def refresh(self, *, include_images=False, timeout_s=None):
         now = time.monotonic()
         payload = copy.deepcopy(self.payload)
         if self.sent:

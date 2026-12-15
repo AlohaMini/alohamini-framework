@@ -103,6 +103,7 @@ class TokenData:
                 include_action=False,
                 state=manifest["state"],
                 exclude_fixed_state=manifest.get("fixed_state_excluded", False),
+                fixed_dimensions=manifest.get("action_fields", {}).get("extra_fixed") or None,
                 cameras=manifest["cameras"],
                 image_size=manifest["image_size"],
                 image_resize_mode=manifest.get("image_resize_mode", "stretch"),

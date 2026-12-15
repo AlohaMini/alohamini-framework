@@ -5,19 +5,19 @@ from copy import deepcopy
 
 import pytest
 import torch
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.policies.slots import NamedSlots
 from alohamini.policies.wall_oss_05.adapter import WallOSS05Algorithm
+from tests.training.test_native_learning import recording as recording
 
 
 def tiny_options(path):
-    from tests.policies.test_eo1 import tiny_options as qwen_options
     from transformers import Qwen2_5_VLProcessor
 
     from alohamini.policies.wall_oss_05.processor import ACTION_TOKEN, PROPRIO_TOKEN
+    from tests.policies.test_eo1 import tiny_options as qwen_options
 
     options = qwen_options(path)
     processor = Qwen2_5_VLProcessor.from_pretrained(path, local_files_only=True)
@@ -79,6 +79,14 @@ def test_named_slots_roundtrip_mask_and_validation():
     torch.testing.assert_close(slots.unpack(packed), values)
     slots.unpack(packed).sum().backward()
     torch.testing.assert_close(values.grad, torch.ones_like(values))
+    subset = NamedSlots(["x", "y"], {"x": 3, "y": 0}, 5, active=[1])
+    assert subset.mask(1, device="cpu").tolist() == [[True, False, False, False, False]]
+    reduced = subset.unpack(subset.pack(values))
+    assert reduced[..., 0].count_nonzero() == 0
+    torch.testing.assert_close(reduced[..., 1], values[..., 1])
+    for invalid in ([], [1, 1], [-1], [2]):
+        with pytest.raises(ValueError, match="Active fields"):
+            NamedSlots(["x", "y"], {"x": 3, "y": 0}, 5, active=invalid)
     for mapping in ({"x": 1}, {"x": 1, "y": 1}, {"x": 5, "y": 0}):
         with pytest.raises(ValueError):
             NamedSlots(["x", "y"], mapping, 5)
