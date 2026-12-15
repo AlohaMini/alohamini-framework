@@ -22,6 +22,10 @@ class CDPProcessor(Processor):
 
 
 class CDPAlgorithm(DiffusionAlgorithm):
+    # The online denoising buffer advances with issued commands. Independent
+    # chunks are only defined for labelled histories in the offline reader.
+    requires_sequential_rollout = True
+
     training_parameter_fields = {
         "chunk_size": "horizon",
         "nheads": "num_heads",

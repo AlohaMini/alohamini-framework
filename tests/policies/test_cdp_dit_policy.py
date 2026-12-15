@@ -56,6 +56,9 @@ def data_and_model(root, kind):
 
 @pytest.mark.parametrize("kind", ["cdp", "dit_policy"])
 def test_backward_checkpoint_and_named_actions(recording, tmp_path, kind):
+    from alohamini.learning.trajectory_execution import prepare_execution
+    from alohamini.trajectory_execution import ExecutionConfig
+
     recipe, data, model, stats, batch = data_and_model(recording, kind)
     loss, _ = model(batch)
     loss.backward()
@@ -80,6 +83,14 @@ def test_backward_checkpoint_and_named_actions(recording, tmp_path, kind):
     torch.testing.assert_close(restored, expected, rtol=0, atol=0)
     assert loaded.predict(data[0]).shape == expected.shape[1:]
     check_named_action(loaded, data)
+    execution = ExecutionConfig(continuity="blend")
+    if kind == "cdp":
+        with pytest.raises(ValueError, match="independent live"):
+            prepare_execution(loaded, execution, blend_steps=1)
+    else:
+        # DiT-Block's four actions all follow the two-frame visual history.
+        prepare_execution(loaded, execution, blend_steps=3)
+        check_named_action(loaded, data, ticks=4)
     # Exercise more than one chunk: this enters CDP's persistent KV-cache path.
     single = {k: v[:1, -1] for k, v in batch.items() if k in model.config.input_features}
     model.reset()

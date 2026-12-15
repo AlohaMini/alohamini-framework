@@ -20,6 +20,15 @@ class DiTPolicyAlgorithm(DiffusionAlgorithm):
 
     fsdp_classes = ("_SelfAttnEncoder", "_DiTDecoder", "BasicBlock", "Bottleneck")
 
+    @staticmethod
+    def action_offset(config):
+        # The history is visual only. Action row zero is the current target.
+        return 0
+
+    @staticmethod
+    def action_horizon(config):
+        return config.horizon
+
     @property
     def config_class(self):
         from .configuration_dit_policy import DiTPolicyConfig

@@ -698,6 +698,19 @@ Evaluation records execution parameters and source-observation times. Cloud serv
 it uses the same `--inference.*` arguments, with the Pi reading configuration from the server handshake.
 Both machines must use the same platform version.
 
+#### Blending overlapping action chunks
+
+For policies that independently predict multiple joint targets, append one of the following options. Blending is off by default.
+
+| Mode | Options | Handover |
+|---|---|---|
+| Local synchronous | `--inference.continuity blend --policy.n_action_steps 3` | Predict again after 3 steps. The interval must be shorter than the prediction horizon. |
+| Local or cloud asynchronous | `--inference.type async --inference.continuity blend` | Align at arrival and blend only the unexpired overlap. Omit `--policy.n_action_steps`. For cloud inference set these options on `inference serve`. |
+
+With 7 predicted steps and 3 executed synchronously, the new chunk contributes 20%, 40%, 60% and 80% across the 4 overlapping steps. The previous chunk supplies the remaining weight. Blending operates on decoded targets and passes fixed targets and discrete speeds through unchanged.
+
+For ACT/AM-ACT, add `--policy.temporal_ensemble_coeff none`. TCP tracking, BSP, RTC and policies that require stepwise execution caches are incompatible with blending.
+
 ### Hold joints during robot evaluation
 
 `alohamini evaluate` restores held positions from the checkpoint. For any actions omitted during training without a saved target, specify how to hold them before inference can start.

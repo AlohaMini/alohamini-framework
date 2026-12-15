@@ -174,6 +174,28 @@ class LoopbackServer:
         assert self.error is None, self.error
 
 
+def test_blended_cloud_chunks_use_the_pi_clock_without_model_prefixes():
+    class BlendedPolicy(FakePolicy):
+        execution = ExecutionConfig(enabled=True, continuity="blend").to_dict()
+        chunk_size = 10
+        blend_metadata = {"generation": 0, "direct": []}
+
+        def predict_plan(self, snapshot, prefix=None):
+            assert prefix is None
+            self.calls += 1
+            return DenseActionPlan(
+                self.names, [[0 if self.calls == 1 else 10] * len(self.names)] * 10, 1 / 30
+            )
+
+    host, backend = MemoryHost(), BlendedPolicy()
+    with LoopbackServer(backend) as server:
+        link = LatestLink(server.endpoint, timeout_s=0.8)
+        with patch("alohamini.remote.agent.stop_owned_robot"):
+            run_session(host, link, MODEL, duration_s=0.55, rpc_timeout_s=0.8)
+    values = [targets["arm_left_shoulder_pan.pos"] for _, targets, _ in host.sent]
+    assert values[0] == 0 and any(0 < v < 10 for v in values) and 10 in values
+
+
 def test_jpeg_passes_unchanged_and_local_actions_continue_while_cloud_is_busy():
     host = MemoryHost()
     backend = FakePolicy(slow_s=0.25)

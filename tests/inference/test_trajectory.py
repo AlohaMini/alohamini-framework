@@ -332,3 +332,65 @@ def test_spline_handover_cannot_use_an_expired_endpoint():
     plan = BSplineActionPlan(("q",), [0] * 4 + [0.25] * 4, [[0], [1], [2], [3]])
     with pytest.raises(ValueError, match=r"delay_s=0\.125000.*remaining_s=0\.125000"):
         committed_prefix(plan, offset_s=0.125, fps=30, delay_s=0.125)
+
+
+def test_dense_blend_only_changes_shared_unexpired_rows_and_keeps_discrete_values():
+    names = ("joint", "speed", "fixed")
+    old = DenseActionPlan(names, [[i, -1, 0.3] for i in range(7)], 0.1)
+    new = DenseActionPlan(names, [[i + 13, 1, 0.3] for i in range(7)], 0.1)
+    result = new.blend_from(old, previous_age_s=0.3, age_s=0, direct=("speed",))
+    assert [r[0] for r in result.actions] == pytest.approx([5, 8, 11, 14, 17, 18, 19])
+    assert all(r[1:] == (1, 0.3) for r in result.actions)
+    assert old.actions[3] == (3, -1, 0.3) and new.actions[0][0] == 13
+    # At receipt row 0 is past. Only row 1 fits before the old age limit.
+    late = new.blend_from(old, previous_age_s=0.41, age_s=0.11, max_age_s=0.5)
+    assert late.actions[1][0] == pytest.approx(9)
+    assert late.actions[2:] == new.actions[2:]
+    assert new.blend_from(old, previous_age_s=0.71, age_s=0) is new
+    with pytest.raises(ValueError, match="layout"):
+        new.blend_from(DenseActionPlan(("other",), [[1]], 0.1), previous_age_s=0, age_s=0)
+
+
+def test_async_blend_retries_cold_start_and_uses_actual_delivery_time():
+    clock = SimpleNamespace(now=10.0)
+    worker = Worker()
+    policy = SimpleNamespace(
+        names=["q"], fps=10, reset=Mock(), validate_blend=Mock(), blend_generation=1,
+        blend_direct=(), plan_capabilities=PlanCapabilities(),
+        predict_plan=Mock(side_effect=[
+            DenseActionPlan(("q",), [[v]] * 7, 0.1) for v in [99, 0, 10, 20]
+        ]),
+    )
+    executor = TrajectoryExecutor(
+        policy, ExecutionConfig(enabled=True, continuity="blend", replan_interval_s=0.5),
+        clock=lambda: clock.now, executor=worker,
+    )
+
+    def step(now, sampled=None):
+        clock.now = now
+        return executor.select_action(SimpleNamespace(request_started_s=sampled or now))
+
+    assert step(10) is None
+    clock.now = 10.81
+    worker.complete()
+    assert step(10.81, 10) is None and len(worker.jobs) == 1
+    assert step(10.82) is None
+    worker.complete()
+    assert step(10.93) == {"q": 0}
+    step(11.13)
+    assert len(worker.jobs) == 3
+    worker.complete()
+    # Two rows have elapsed on the incoming plan. One complete overlap row remains.
+    assert step(11.34)["q"] == pytest.approx(5)
+    assert policy.predict_plan.call_args.kwargs == {"prefix": None, "continuity": "none"}
+    policy.blend_generation += 1
+    step(11.45)
+    worker.complete()
+    assert step(11.56) == {"q": 20}
+    executor.close()
+
+
+@pytest.mark.parametrize("kind", ["tcp", "bspline"])
+def test_blend_rejects_non_dense_plans(kind):
+    with pytest.raises(ValueError, match="dense"):
+        PlanCapabilities(kinds=(kind,)).resolve(ExecutionConfig(enabled=True, continuity="blend"))

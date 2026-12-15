@@ -1,4 +1,4 @@
-"""Single-worker execution of physical-time plans; policy adapters own continuity."""
+"""Local chunk scheduling and single-worker execution of physical-time plans."""
 
 import logging
 import math
@@ -6,11 +6,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
-from alohamini.trajectory import BSplineActionPlan, committed_prefix, plan_from_dict
+from alohamini.trajectory import (
+    BSplineActionPlan,
+    DenseActionPlan,
+    committed_prefix,
+    plan_from_dict,
+)
 from alohamini.trajectory_execution import prediction_timing
 
 
-def prepare_execution(policy, config=None, *, control_fps=None):
+def prepare_execution(policy, config=None, *, control_fps=None, blend_steps=None):
     """Select protection from checkpoint action semantics, scheduling separately."""
     from alohamini.trajectory_execution import ExecutionConfig
 
@@ -18,6 +23,23 @@ def prepare_execution(policy, config=None, *, control_fps=None):
         return policy
     config = ExecutionConfig() if config is None else config
     tcp = getattr(policy, "tcp_reference_actions", False) is True
+    if config.continuity == "blend" and not config.enabled:
+        policy.plan_capabilities.validate(config)
+        horizon = policy.validate_blend()
+        if control_fps is not None and policy.fps != control_fps:
+            raise ValueError("Evaluation FPS must match the checkpoint")
+        if blend_steps is None:
+            blend_steps = getattr(policy.config, "n_action_steps", None)
+        if type(blend_steps) is not int or blend_steps < 1 or (
+            horizon is not None and blend_steps >= horizon
+        ):
+            raise ValueError(
+                "Blending needs positive --policy.n_action_steps shorter than the predicted chunk"
+            )
+        policy.blend_steps = blend_steps
+        policy.execution = dict(config.to_dict(), n_action_steps=blend_steps)
+        policy.reset()
+        return policy
     if config.enabled or tcp:
         return TrajectoryExecutor(policy, config, control_fps=control_fps)
     if config != ExecutionConfig():
@@ -35,6 +57,8 @@ class TrajectoryExecutor:
         if not config.enabled and policy.plan_capabilities.kinds != ("tcp",):
             raise ValueError("Synchronous trajectory tracking requires a TCP action checkpoint")
         config = policy.plan_capabilities.resolve(config)
+        if config.continuity == "blend":
+            policy.validate_blend()
         self.policy, self.settings, self.clock = policy, config, clock
         self.fps = policy.fps if control_fps is None else control_fps
         if not math.isfinite(self.fps) or self.fps <= 0:
@@ -52,6 +76,7 @@ class TrajectoryExecutor:
         self.generation += 1
         self.origin = self.clock()
         self.plan = self.plan_sampled_s = None
+        self.plan_generation = None
         self.plan_started_s = self.sync_wait_since = None
         self.staged = None
         self.expired_start_sample_s = None
@@ -77,11 +102,19 @@ class TrajectoryExecutor:
             self.policy.reset()
             self.worker_generation = generation
         plan = self.policy.predict_plan(
-            snapshot, prefix=prefix, continuity=self.settings.continuity
+            snapshot, prefix=prefix, continuity=self.settings.model_continuity
         )
         return plan, self.clock()
 
     def _activate(self, plan, sampled_s, now):
+        if self.settings.continuity == "blend":
+            generation = self.policy.blend_generation
+            if self.plan is not None and generation == self.plan_generation:
+                plan = plan.blend_from(
+                    self.plan, previous_age_s=now - self.plan_sampled_s, age_s=now - sampled_s,
+                    direct=self.policy.blend_direct, max_age_s=self.settings.max_prediction_age_s,
+                )
+            self.plan_generation = generation
         self.plan, self.plan_sampled_s = plan, sampled_s
         self.expired_start_sample_s = self.last_expiry = None
         self.plan_started_s = sampled_s if self.settings.enabled else now
@@ -106,6 +139,10 @@ class TrajectoryExecutor:
                 plan = plan_from_dict(plan.to_dict(), names=self.names)
                 if plan.to_dict()["kind"] not in self.policy.plan_capabilities.kinds:
                     raise ValueError("Policy returned an undeclared trajectory type")
+                if self.settings.continuity == "blend" and (
+                    plan.start_s != 0 or len(plan.actions) < 2
+                ):
+                    raise ValueError("Blending requires a multi-step action chunk starting at zero")
                 if not self.settings.enabled:
                     from dataclasses import replace
 
@@ -125,14 +162,18 @@ class TrajectoryExecutor:
                         f"plan_end_s={plan.end_s:.4f}, "
                         f"max_age_s={self.settings.max_prediction_age_s:.4f}"
                     )
-                    if self.plan is not None or age < 0 or not isinstance(plan, BSplineActionPlan):
+                    retry = isinstance(plan, BSplineActionPlan) or (
+                        self.settings.continuity == "blend" and isinstance(plan, DenseActionPlan)
+                    )
+                    if self.plan is not None or age < 0 or not retry:
                         raise RuntimeError(
                             f"Trajectory prediction expired before execution ({detail})"
                         )
-                    # A cold first call can outlast the spline. Never rebase an expired plan.
+                    # A cold first call can outlast the plan. Never rebase an expired plan.
                     if self.expired_start_sample_s is None:
                         logging.getLogger(__name__).warning(
-                            "Discarding expired startup spline (%s). Waiting for new input.",
+                            "Discarding expired startup %s (%s). Waiting for new input.",
+                            "spline" if isinstance(plan, BSplineActionPlan) else "chunk",
                             detail,
                         )
                     self.expired_start_sample_s = sampled_s
@@ -195,6 +236,7 @@ class TrajectoryExecutor:
             spline = isinstance(self.plan, BSplineActionPlan)
             if (
                 self.plan is not None
+                and self.settings.continuity != "blend"
                 and getattr(self.plan, "kind", None) != "tcp"
                 and (not spline or self.settings.continuity == "phase")
             ):

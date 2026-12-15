@@ -695,6 +695,19 @@ TCP 暂不支持 `rtc`、ACT 时间融合、单个手臂关节固定覆盖及 Ho
 使用相同 `--inference.*` 参数，Pi 从服务端握手读取配置。
 两端必须使用相同平台版本。
 
+#### 动作块重叠融合
+
+对于能独立预测多步关节目标的策略，可在评估命令中追加以下参数。默认关闭。
+
+| 模式 | 参数 | 衔接方式 |
+|---|---|---|
+| 本地同步 | `--inference.continuity blend --policy.n_action_steps 3` | 每执行 3 步重新预测。执行步数须小于预测长度 |
+| 本地或云端异步 | `--inference.type async --inference.continuity blend` | 按到达时间对齐，只融合仍有效的重叠动作。云端在 `inference serve` 设置，省略 `--policy.n_action_steps` |
+
+以 7 步预测、同步执行 3 步为例，重叠的 4 步依次采用新预测的 20%、40%、60%、80%，其余权重来自上一块。融合在动作解码后进行，固定目标和离散速度直接使用新块的值。
+
+ACT／AM-ACT 使用此模式时加 `--policy.temporal_ensemble_coeff none`。TCP 跟踪、BSP、RTC 和依赖逐步执行缓存的策略不支持此模式。
+
 ### 真机推理时固定关节
 
 `alohamini evaluate` 自动沿用检查点保存的固定位置。对模型不预测、检查点也未保存固定值的轴，启动前须指定保持方式。

@@ -46,6 +46,23 @@ class PlanBufferTests(unittest.TestCase):
         self.assertIsNone(self.buffer.pop(3, 100.3))
         self.assertIsNone(self.buffer.pop(5, 100.5))
 
+    def test_blend_uses_pi_arrival_time_and_never_crosses_a_subtask(self):
+        buffer = PlanBuffer("session", {"epoch": 1}, ["joint.pos"], 10, 1.0, ["dense"], blend=True)
+
+        def deliver(number, tick, now, target, generation):
+            body = self.actions(number, tick, [[target]] * 6)
+            buffer.remember(number, tick, 100 + tick / 10)
+            body["blend"] = dict(generation=generation, direct=[])
+            buffer.accept(body, now=now, tick=tick + 1)
+            return buffer.pop(tick + 1, now)
+
+        self.assertEqual(deliver(1, 0, 100.1, 0, 1), {"joint.pos": 0})
+        self.assertEqual(deliver(2, 2, 100.3, 12, 1), {"joint.pos": 3})
+        self.assertEqual(deliver(3, 4, 100.5, 20, 2), {"joint.pos": 20})
+        buffer.remember(4, 6, 100.6)
+        with self.assertRaisesRegex(ProtocolError, "blending contract"):
+            buffer.accept(dict(self.actions(4, 6), blend={}), now=100.7, tick=7)
+
     def test_age_boundary_and_missed_horizon_cannot_supply_actions(self):
         for now, tick in ((101.0, 0), (100.2, 6), (99.9, 0)):
             with self.subTest(now=now, tick=tick):

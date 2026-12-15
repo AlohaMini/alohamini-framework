@@ -439,3 +439,91 @@ def test_runtime_failure_is_reported_without_traceback(capsys):
             == 1
         )
     assert capsys.readouterr().err == "alohamini: expired action\n"
+
+
+def test_sync_blend_cli_decodes_chunks_before_fusion_and_resets(monkeypatch, tmp_path):
+    import torch
+
+    from tests.inference.test_remote_server import native_policy_stub
+
+    (tmp_path / "policy.json").write_text("{}")
+    policy, batch = native_policy_stub()
+    policy.processor = Mock(side_effect=lambda raw: raw, action=policy.processor.action)
+    policy.task = "pick"
+    policy.model.reset = Mock()
+    policy.config.n_action_steps = 7
+    policy.algorithm.action_horizon = lambda cfg: 7
+    policy.model.predict_action_chunk.side_effect = [
+        torch.full((1, 7, 2), v) for v in (0.0, 5.0, 10.0, 15.0)
+    ]
+    runner = Mock(return_value=policy)
+    monkeypatch.setattr("alohamini.learning.policy.NativePolicy", runner)
+
+    def evaluate(**options):
+        live = options["policy_factory"]()
+        assert live.execution["continuity"] == "blend"
+        assert live.execution["n_action_steps"] == 3
+        for _ in range(3):
+            assert live.select_action(None) == {"joint.pos": 20, "fixed.pos": 7}
+        batch["_action_context"] = torch.tensor([[15.0, 20.0]])
+        # New target 40, previous 20. Use 20%, 40%, 60% of the new physical prediction.
+        for expected in (24, 28, 32):
+            assert live.select_action(None) == {"joint.pos": expected, "fixed.pos": 7}
+        assert live.model.predict_action_chunk.call_count == 2
+        assert live.processor.call_count == 2
+        assert live._observation_batch.call_count == 6
+        # Next overlap starts at the previously blended tail, not the raw second chunk.
+        assert live.select_action(None)["joint.pos"] == pytest.approx(38.8)
+        live.reset()
+        assert live.select_action(None)["joint.pos"] == 60
+
+    monkeypatch.setattr("alohamini.apps.evaluation.evaluate", evaluate)
+    assert main([
+        "evaluate", "--host=127.0.0.1", "--robot_model=alohamini2pro",
+        f"--policy.path={tmp_path}", "--device=cpu", "--policy.n_action_steps=3",
+        "--inference.continuity=blend",
+    ]) == 0
+    assert "n_action_steps" not in runner.call_args.kwargs
+    assert policy.model.predict_action_chunk.call_count == 4
+    assert main([
+        "evaluate", "--host=127.0.0.1", "--robot_model=alohamini2pro",
+        f"--policy.path={tmp_path}", "--policy.n_action_steps=3",
+        "--inference.type=async", "--inference.continuity=blend",
+    ]) != 0
+    assert runner.call_count == 1
+
+
+def test_blend_rejects_nonoverlapping_intervals_and_act_ensemble():
+    from alohamini.learning.trajectory_execution import prepare_execution
+    from alohamini.policies.act.adapter import ACTAlgorithm
+    from tests.inference.test_remote_server import native_policy_stub
+
+    policy, _ = native_policy_stub()
+    policy.algorithm = ACTAlgorithm()
+    policy.config.chunk_size = policy.config.n_action_steps = 7
+    policy.config.temporal_ensemble_coeff = 0.01
+    config = parse(["--inference.continuity=blend"])
+    with pytest.raises(ValueError, match="temporal ensembling"):
+        prepare_execution(policy, config, blend_steps=1)
+    policy.config.temporal_ensemble_coeff = None
+    for steps in (None, 0, 7, 8):
+        with pytest.raises(ValueError, match="shorter"):
+            prepare_execution(policy, config, blend_steps=steps)
+    with pytest.raises(ValueError, match="RTC"):
+        parse(["--inference.type=rtc", "--inference.continuity=blend"])
+    with pytest.raises(ValueError, match="time budgets"):
+        parse(["--inference.continuity=blend", "--inference.replan_interval_s=0.1"])
+    policy.config.chunk_size = 1
+    with pytest.raises(ValueError, match="multi-step"):
+        prepare_execution(policy, ExecutionConfig(enabled=True, continuity="blend"))
+
+
+def test_blend_maps_discrete_outputs_through_compact_action_fields():
+    from alohamini.learning.action_fields import ActionFields
+    from tests.inference.test_remote_server import native_policy_stub
+
+    policy, _ = native_policy_stub()
+    policy.names = ["joint.pos", "fixed.pos", "x.vel"]
+    policy.action_fields = ActionFields(tuple(policy.names), {"fixed.pos": 7}, "compact")
+    policy.config.discrete_action_dims = [1]
+    assert policy.blend_direct == ("fixed.pos", "x.vel")

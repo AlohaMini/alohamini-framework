@@ -458,6 +458,8 @@ class NativePolicy:
         self._applied_action_history = None
         self._execution_actions = deque()
         self._synchronous_plan = None
+        self._blend_plan = None
+        self._blend_task = getattr(self, "task", None)
         if getattr(self, "_language_controller", None) is not None:
             self._language_controller.reset()
 
@@ -466,6 +468,7 @@ class NativePolicy:
         if not hasattr(self.model, "refresh_latent"):
             raise ValueError("This policy does not expose latent phase control")
         self.model.refresh_latent()
+        self._blend_plan = None
 
     def command_from_prediction(self, values):
         """Bind the predicted channels and explicit holds at the Host command boundary."""
@@ -647,6 +650,7 @@ class NativePolicy:
                 self.model.reset()
                 self._execution_actions.clear()
                 self._synchronous_plan = None
+                self._blend_plan = None
             batch["task"] = [subtask]
         return self.processor(batch) if preprocess else batch
 
@@ -668,11 +672,48 @@ class NativePolicy:
             validate(self.config)
         return getattr(self.algorithm, "plan_capabilities", PlanCapabilities())
 
+    def validate_blend(self):
+        """Return the available horizon for independent live predictions, when declared."""
+        component = self.algorithm
+        private_history = (
+            getattr(component, "queues_online_observations", False)
+            and not callable(getattr(component, "live_history_spec", None))
+        )
+        if (
+            private_history
+            or getattr(component, "requires_sequential_rollout", False)
+            or not callable(getattr(self.model, "predict_action_chunk", None))
+        ):
+            raise ValueError("Overlap blending requires independent live action chunks")
+        validate = getattr(component, "validate_remote_config", None)
+        if validate is not None:
+            validate(self.manifest["config"])
+        horizon = getattr(component, "action_horizon", None)
+        if horizon is not None:
+            steps = horizon(self.config)
+            if steps < 2:
+                raise ValueError("Overlap blending requires a multi-step action chunk")
+            return steps
+
+    @property
+    def blend_direct(self):
+        """Physical fields whose decoded values must come from the new prediction."""
+        fields = getattr(self, "action_fields", None)
+        names = fields.active_names if fields and fields.mode == "compact" else self.names
+        discrete = [names[i] for i in getattr(self.config, "discrete_action_dims", ())]
+        return tuple(dict.fromkeys([*(self.fixed_dimensions or {}).get("targets", {}), *discrete]))
+
+    @property
+    def blend_generation(self):
+        return getattr(getattr(self, "_language_controller", None), "generation", 0)
+
     def predict_plan(self, snapshot, *, prefix=None, continuity="none"):
         """Return a named physical-time plan; model adapters own prefix guidance."""
         from alohamini.trajectory_execution import ExecutionConfig
 
-        self.plan_capabilities.validate(ExecutionConfig(continuity=continuity))
+        settings = ExecutionConfig(continuity=continuity)
+        self.plan_capabilities.validate(settings)
+        continuity = settings.model_continuity
         guided = continuity in self.plan_capabilities.gradient_methods
         with torch.inference_mode(not guided), torch.no_grad():
             controller = getattr(self, "_language_controller", None)
@@ -760,7 +801,34 @@ class NativePolicy:
         start = max(0, plan.start_s)
         return torch.tensor([plan.action_at(start+i/self.fps) for i in range(count)])
 
+    def _select_blended(self, snapshot):
+        if self._blend_task != self.task:
+            self.reset()
+        # Keep causal history current, but run the model processor only at replans.
+        with torch.inference_mode():
+            batch = self._observation_batch(snapshot, preprocess=False)
+            if self._blend_plan is None or self._blend_index == self.blend_steps:
+                plan = self._plan_from_batch(self.processor(batch))
+                if self.blend_steps >= len(plan.actions):
+                    raise ValueError(
+                        "Blending needs --policy.n_action_steps shorter than the predicted chunk"
+                    )
+                if self._blend_plan is not None:
+                    plan = plan.blend_from(
+                        self._blend_plan,
+                        previous_age_s=self._blend_index * self._blend_plan.period_s,
+                        age_s=0.0,
+                        direct=self.blend_direct,
+                    )
+                self._blend_plan = plan
+                self._blend_index = 0
+            row = self._blend_plan.actions[self._blend_index]
+            self._blend_index += 1
+            return dict(zip(self.names, row, strict=True))
+
     def select_action(self, snapshot):
+        if getattr(self, "blend_steps", None) is not None:
+            return self._select_blended(snapshot)
         if getattr(self.algorithm, "predict_plan", None) is not None:
             import time
 

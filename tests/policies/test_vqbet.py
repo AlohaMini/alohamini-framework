@@ -88,7 +88,7 @@ def test_stage_counter_changes_only_after_success_and_survives_reload(recording,
         torch.testing.assert_close(value, buffers[key], rtol=0, atol=0)
     checkpoint = tmp_path / "checkpoint"
     save_checkpoint(checkpoint, model, stats, data, training={})
-    restored = NativePolicy(checkpoint, offline=True)
+    restored = NativePolicy(checkpoint)
     clone = restored.model
     counter = clone.vqbet.action_head.vqvae_model
     assert counter.optimized_steps.item() == 1 and not counter.discretized.item()
@@ -125,6 +125,14 @@ def test_stage_counter_changes_only_after_success_and_survives_reload(recording,
     report = offline_evaluate(restored, data, batch_size=2)
     assert [step["offset"] for step in report["by_horizon"]] == [0, 1]
     assert report["valid_action_steps"] == len(data) * clone.config.action_chunk_size
+
+    from alohamini.learning.trajectory_execution import prepare_execution
+    from alohamini.trajectory_execution import ExecutionConfig
+    from tests.policies.test_diffusion_fastwam import check_named_action
+
+    prepare_execution(restored, ExecutionConfig(continuity="blend"), blend_steps=1)
+    check_named_action(restored, data, ticks=2)
+    assert restored.config.n_action_steps == 2
 
 
 def test_quantizer_stage_honors_unequal_microbatch_sample_weights(recording):

@@ -43,6 +43,11 @@ class ExecutionConfig:
             values.pop("tcp_tracking")
         return values
 
+    @property
+    def model_continuity(self):
+        # Blending runs on decoded actions at delivery, after the actual delay is known.
+        return "none" if self.continuity == "blend" else self.continuity
+
 
 @dataclass(frozen=True)
 class PlanCapabilities:
@@ -72,6 +77,10 @@ class PlanCapabilities:
     def validate(self, settings):
         if settings.tcp_tracking is not None and "tcp" not in self.kinds:
             raise ValueError("TCP tracking settings require a TCP action checkpoint")
+        if settings.continuity == "blend":
+            if self.kinds != ("dense",):
+                raise ValueError("Overlap blending requires dense joint action chunks")
+            return
         if settings.continuity not in self.continuity_methods:
             raise ValueError(
                 f"Policy does not support {settings.continuity!r} trajectory continuity; "
@@ -88,8 +97,10 @@ def prediction_timing(settings, plan, *, fps, latency_s, observation_age_s):
     """
     delay = max(latency_s, observation_age_s) + 1 / fps
     margin = 0.0
-    if settings.continuity != "none":
+    if settings.model_continuity != "none":
         margin = 2 / fps + getattr(plan, "period_s", 0.0)
+    elif settings.continuity == "blend":
+        margin = getattr(plan, "period_s", 0.0)
     return delay, max(settings.prediction_lead_s, delay + margin)
 
 
@@ -140,9 +151,9 @@ def add_inference_arguments(parser, *, default="sync"):
     parser.add_argument(
         "--inference.continuity",
         dest="inference_continuity",
-        choices=("none", "phase"),
+        choices=("none", "phase", "blend"),
         default=SUPPRESS,
-        help="仅 async：覆盖策略默认衔接方式",
+        help="blend 融合重叠动作块（sync 或 async），none 和 phase 仅用于 async",
     )
 
 
@@ -156,11 +167,15 @@ def pop_inference_options(options, *, remote=False):
         if "inference_" + n in options
     }
     if mode == "sync":
+        if fields.get("continuity") == "blend":
+            if set(fields) != {"continuity"}:
+                raise ValueError("Sync blend uses --policy.n_action_steps without time budgets")
+            return ExecutionConfig(**fields)
         if {"replan_interval_s", "prediction_lead_s", "continuity"} & fields.keys():
             raise ValueError("Early replanning and continuity tuning require async or rtc")
         return ExecutionConfig(**fields)
     if mode == "rtc" and "continuity" in fields:
-        raise ValueError("--inference.continuity only applies to --inference.type=async")
+        raise ValueError("--inference.continuity cannot be combined with RTC")
     if mode == "rtc" and "tcp_tracking" in fields:
         raise ValueError("TCP reference tracking requires --inference.type=async")
     fields.setdefault("continuity", "rtc" if mode == "rtc" else "auto")

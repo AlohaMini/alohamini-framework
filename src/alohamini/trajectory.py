@@ -76,6 +76,32 @@ class DenseActionPlan:
         index = min(int((elapsed_s - self.start_s) / self.period_s + 1e-9), len(self.actions) - 1)
         return self.actions[index]
 
+    def blend_from(self, previous, *, previous_age_s, age_s, direct=(), max_age_s=math.inf):
+        """Crossfade only the still-executable overlap, on the incoming sample grid."""
+        if not isinstance(previous, DenseActionPlan) or previous.names != self.names:
+            raise ValueError("Blending requires matching dense action layouts")
+        if not self.start_s <= age_s < self.end_s:
+            raise ValueError("Incoming action chunk is outside its execution window")
+        old_end = min(previous.end_s, max_age_s)
+        if not previous.start_s <= previous_age_s < old_end:
+            return self
+        first = int((age_s - self.start_s) / self.period_s + 1e-9)
+        # Only mix a row if its whole hold interval is covered by the old plan.
+        end = min(self.end_s, max_age_s, age_s + (old_end - previous_age_s))
+        stop = min(len(self.actions), math.floor((end - self.start_s) / self.period_s + 1e-9))
+        if first >= stop:
+            return self
+        rows = list(self.actions)
+        for i in range(first, stop):
+            elapsed = max(0.0, self.start_s + i * self.period_s - age_s)
+            old = previous.action_at(previous_age_s + elapsed)
+            weight = (i - first + 1) / (stop - first + 1)
+            rows[i] = tuple(
+                new if name in direct or prior == new else (1 - weight) * prior + weight * new
+                for name, prior, new in zip(self.names, old, rows[i], strict=True)
+            )
+        return DenseActionPlan(self.names, rows, self.period_s, self.start_s)
+
     def to_dict(self):
         return dict(
             version=1,

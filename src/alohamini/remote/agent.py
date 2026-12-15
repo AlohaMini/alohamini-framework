@@ -39,6 +39,7 @@ class PlanBuffer:
         *,
         synchronous=False,
         wait_timeout_s=15.0,
+        blend=False,
     ):
         self.session, self.context = session, context
         self.names, self.fps = tuple(names), fps
@@ -47,6 +48,9 @@ class PlanBuffer:
         self.plan = self.sampled_s = None
         self.started_s = self.sync_wait_since = None
         self.synchronous, self.wait_timeout_s = synchronous, wait_timeout_s
+        self.blend, self.blend_generation = blend, None
+        if blend and (synchronous or self.plan_kinds != ("dense",)):
+            raise ProtocolError("Remote blending requires asynchronous dense action chunks")
         self.staged = None
         self.last_response_id = 0
         self.last_pop_tick = -1
@@ -69,7 +73,10 @@ class PlanBuffer:
     def accept(self, body, *, now, tick):
         from alohamini.trajectory import plan_from_dict
 
-        if set(body) != {"id", "session", "context", "tick", "fps", "names", "plan", "inference_s"}:
+        fields = {"id", "session", "context", "tick", "fps", "names", "plan", "inference_s"}
+        if self.blend:
+            fields.add("blend")
+        if set(body) != fields:
             raise ProtocolError("Invalid remote trajectory response fields")
         request_id = body.get("id")
         if type(request_id) is not int or request_id <= self.last_response_id:
@@ -93,6 +100,18 @@ class PlanBuffer:
             raise ProtocolError(f"Invalid remote trajectory: {exc}") from exc
         if plan.to_dict()["kind"] not in self.plan_kinds:
             raise ProtocolError("Remote trajectory kind was not negotiated")
+        if self.blend:
+            meta = body["blend"]
+            if (
+                not isinstance(meta, dict)
+                or set(meta) != {"generation", "direct"}
+                or type(meta["generation"]) is not int
+                or meta["generation"] < 0
+                or not isinstance(meta["direct"], list)
+                or any(name not in self.names for name in meta["direct"])
+                or plan.start_s != 0 or len(plan.actions) < 2
+            ):
+                raise ProtocolError("Invalid dense blending contract")
         inference_s = body.get("inference_s")
         finite_number(inference_s, "remote inference time")
         if inference_s < 0:
@@ -115,6 +134,13 @@ class PlanBuffer:
             return 0
         if not self.synchronous:
             self.skipped += max(0, tick - record.tick)
+        if self.blend:
+            if self.plan is not None and meta["generation"] == self.blend_generation:
+                plan = plan.blend_from(
+                    self.plan, previous_age_s=now - self.sampled_s, age_s=age,
+                    direct=meta["direct"], max_age_s=self.max_age_s,
+                )
+            self.blend_generation = meta["generation"]
         if not self.synchronous and age < plan.start_s:
             self.staged = (plan, record.sampled_s, request_id)
         else:
@@ -352,6 +378,7 @@ def run_session(
             tcp_settings=execution.tcp_tracking,
             synchronous=not execution.enabled,
             wait_timeout_s=execution.startup_timeout_s,
+            blend=execution.continuity == "blend",
         )
 
         def validate(snapshot):
@@ -430,7 +457,9 @@ def run_session(
                     client_id=client.client_id,
                     context=context,
                     snapshot=snapshot_body(snapshot),
-                    plan_id=buffer.accepted_plan_id if execution.continuity != "none" else None,
+                    plan_id=(
+                        buffer.accepted_plan_id if execution.model_continuity != "none" else None
+                    ),
                     inference_delay_s=delay_s,
                 )
                 pending = True
