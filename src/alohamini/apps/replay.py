@@ -123,10 +123,23 @@ def load_episode(root, episode=0):
         elif info.get("codebase_version") == "v3.0":
             origin = _json(root, "meta/alohamini.json")
             source = origin.get("source_info", {})
-            if origin.get("version") != 1 or source.get("format") != "alohamini-episodes":
+            imported = source.get("format") == "alohamini-coordinate-import"
+            if origin.get("version") != 1 or not (
+                imported or source.get("format") == "alohamini-episodes"
+            ):
                 raise ValueError(
                     "Replay requires the recorded AlohaMini action/calibration metadata"
                 )
+            if imported:
+                from alohamini.datasets.coordinate_import import validate_coordinate_import
+
+                validate_coordinate_import(
+                    _local_file(root, "meta/coordinate_conversion.json"), origin
+                )
+                if info.get("robot_type") != source["robot_metadata"]["robot_model"]:
+                    raise ValueError(
+                        "Imported action coordinates differ from the declared robot model"
+                    )
             meta_files = sorted((root / "meta/episodes").rglob("*.parquet"))
             data_files = sorted((root / "data").rglob("*.parquet"))
             for path in (*meta_files, *data_files):
@@ -145,7 +158,12 @@ def load_episode(root, episode=0):
             table = ds.dataset(data_files, format="parquet").to_table(
                 columns=columns, filter=selected
             )
-            requests = _request_rows(root, f"meta/safety/episode_{episode:06d}.jsonl", episode)
+            # Imports lack historical command acknowledgements. Always use strict target bounds.
+            requests = (
+                {}
+                if imported
+                else _request_rows(root, f"meta/safety/episode_{episode:06d}.jsonl", episode)
+            )
         else:
             raise ValueError("Replay supports AlohaMini datasets and their LeRobot v3 exports")
     metadata = source.get("robot_metadata", {})

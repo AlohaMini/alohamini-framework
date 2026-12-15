@@ -1,6 +1,5 @@
 """Read local LeRobot v3 datasets without LeRobot or a Hub connection."""
 
-import hashlib
 import io
 import json
 import pickle
@@ -74,33 +73,13 @@ class LeRobotSource:
         self.has_safety_metadata = not self.unannotated
         conversion_path = None
         capture = annotation.get("capture_metadata")
-        if capture is not None and capture.get("available") is False:
-            # Imported coordinates can be verified without inventing historical
-            # feedback validity, command identities or Host-clock measurements.
-            from alohamini.calibration.reference import reference_coordinates
+        if source_info.get("format") == "alohamini-coordinate-import" or (
+            isinstance(capture, dict) and capture.get("available") is False
+        ):
+            from alohamini.datasets.coordinate_import import validate_coordinate_import
 
             conversion_path = root / "meta/coordinate_conversion.json"
-            if not conversion_path.is_file():
-                raise ValueError("Imported coordinates require their conversion provenance")
-            payload = conversion_path.read_bytes()
-            conversion = json.loads(payload)
-            contract = hashlib.sha256(
-                json.dumps(
-                    source_info, sort_keys=True, separators=(",", ":"), allow_nan=False
-                ).encode()
-            ).hexdigest()
-            if (
-                capture.get("reason") != "not_recorded_in_source"
-                or annotation.get("coordinate_conversion_sha256")
-                != hashlib.sha256(payload).hexdigest()
-                or conversion.get("format") != "alohamini-coordinate-conversion"
-                or conversion.get("version") != 1
-                or conversion.get("status") != "complete"
-                or conversion.get("source_capture_metadata") != "unavailable"
-                or conversion.get("source_info_sha256") != contract
-            ):
-                raise ValueError("Imported coordinate conversion provenance does not match")
-            reference_coordinates(source_info["robot_metadata"])
+            validate_coordinate_import(conversion_path, annotation)
             self.has_safety_metadata = False
         if self.unannotated:
             source_info["training_only"] = {
