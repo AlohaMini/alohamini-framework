@@ -186,6 +186,10 @@ MJPG 预览（`5557`）最高 15 fps。图像请求（`5556`）使用全帧率�
 | 查看实际 Hz 与耗时 | `--profile_timing` |
 | 指定串口 | `--left_port /dev/ttyACM0 --right_port /dev/ttyACM1` |
 | 指定整机标定文件 | `--calibration /绝对路径/AlohaMiniRobot.json` |
+| 使用右肩和右肘的实测 PID | `--right-arm-pid tuned` |
+| 启用右臂重力补偿 | `--right-arm-gravity` |
+
+两个选项可单独或同时启用，适用于 AlohaMini2Pro 在平地上的空载低速测试。实测 PID 要求 STS3095 固件 3.10。重力补偿要求机器人 Home 标定配套的 `.reference.json` 文件。
 
 ## 5. PC 查询状态
 

@@ -1,6 +1,7 @@
 """One model contract across a leader, independent followers and recorded coordinates."""
 
 import hashlib
+import time
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -22,11 +23,14 @@ from alohamini.calibration.servo import MotorCalibration
 from alohamini.calibration.upgrade import prepare_reference_upgrade
 from alohamini.datasets.kinematic_fields import KinematicFields, descriptor_from_reference_pose
 from alohamini.datasets.record import dataset_features
+from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
 from alohamini.hardware.leader import BimanualLeader
 from alohamini.model import ActuatorSpec
 from alohamini.model.joint_spec import ModelJointSpecification
 from alohamini.runtime.host import NativeHost
 from alohamini.runtime.startup import open_host
+from alohamini.simulation.description import Description
+from alohamini.simulation.gravity import GravityModel
 
 
 def device_calibration(raw, *, leader=False, model="alohamini2pro", version=None):
@@ -373,6 +377,67 @@ def test_generated_profile_reaches_host_and_records_the_execution_buffer(
         )
     profile["reference_ticks"].clear()
     assert host._metadata["reference_calibration"]["reference_ticks"]
+
+
+@pytest.mark.parametrize("pid,p", [("default", 16), ("tuned", 20)])
+def test_host_right_arm_gravity_uses_bound_model_coordinates(tmp_path, monkeypatch, pid, p):
+    spec, path, values, reference = save_robot(tmp_path)
+    assembled = []
+
+    def inspect(host):
+        assembled.append(host)
+        raise RuntimeError("inspect before I/O")
+
+    monkeypatch.setattr(NativeHost, "start", inspect)
+    with pytest.raises(RuntimeError, match="inspect before I/O"):
+        open_host(
+            spec.model.model_id, calibration_file=path, cameras={},
+            right_arm_pid=pid, right_arm_gravity=True,
+        )
+    host = assembled[0]
+    arms = host.control.arms
+    writes = {}
+    for device in host._motor_buses.values():
+        monkeypatch.setattr(
+            device, "write_targets", lambda *, positions_rad, **_: writes.update(positions_rad)
+        )
+    pose = {"vertical_move": 0.17}
+    angles, bindings = {}, {}
+    ticks = {"left": {}, "right": {}}
+    desired = {"shoulder_lift": -1.74, "elbow_flex": 1.63, "wrist_flex": 0.0}
+    for side in ticks:
+        for suffix, entry in reference["arms"][side]["joints"].items():
+            motor = f"arm_{side}_{suffix}"
+            model_encoder = encoder(entry)
+            tick = (
+                model_encoder.position_to_tick(desired[suffix])
+                if suffix in desired else entry["capture_tick"]
+            )
+            ticks[side][motor] = MotorFeedback({"position_raw": tick}, current_a=0.0)
+            angles[motor] = values[motor].encoder_calibration().position_from_tick(tick)
+            name = f"{side}_{'wrist_yaw_joint' if suffix == 'wrist_yaw' else suffix}"
+            pose[name] = model_encoder.position_from_tick(tick)
+            bindings[motor] = name, entry["sign"]
+    now = time.monotonic()
+    arms.bind_session("gravity-test")
+    arms.observe(tuple(FeedbackBatch(side, "gravity-test", 0, now, now, samples, {})
+                       for side, samples in ticks.items()))
+    targets = {name: angles[name] for name in (
+        "arm_left_shoulder_lift", "arm_right_shoulder_lift", "arm_right_elbow_flex",
+    )}
+    arms.set_targets(targets)
+    arms.supervise()
+    assert arms.requested_targets == targets
+    assert writes.keys() == targets.keys()
+    assert writes["arm_left_shoulder_lift"] == targets["arm_left_shoulder_lift"]
+    gains = {"right_shoulder_lift": 0.014048077986747438, "right_elbow_flex": 0.01604697688727017}
+    loads = GravityModel(Description(spec.model), joint_names=gains).loads(pose)
+    for motor in ("arm_right_shoulder_lift", "arm_right_elbow_flex"):
+        name, sign = bindings[motor]
+        assert 0 < loads[name] < 2.21
+        expected = targets[motor] + sign * loads[name] * gains[name] * (16 / p)
+        assert writes[motor] == pytest.approx(expected)
+    assert host._metadata["arm_profile"]["right_arm_gravity"] is True
 
 
 def test_recorded_reference_uses_exact_device_ticks_and_same_physical_pose(tmp_path):

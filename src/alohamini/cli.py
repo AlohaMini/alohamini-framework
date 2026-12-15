@@ -389,6 +389,14 @@ def _main(argv: list[str] | None = None) -> int:
         "--use_degrees", action="store_true", help="关节使用旧角度模式，夹爪仍为 0–100"
     )
     host.add_argument(
+        "--right-arm-pid", choices=("default", "tuned"), default="default",
+        help="AlohaMini2Pro 右肩和右肘 PID，可选空载台架实测配置",
+    )
+    host.add_argument(
+        "--right-arm-gravity", action="store_true",
+        help="AlohaMini2Pro 右臂空载重力补偿，要求 Home 参考标定",
+    )
+    host.add_argument(
         "--camera-mjpeg", action=argparse.BooleanOptionalAction, default=True,
         help="默认使用 MJPG 全速采集，5557 预览直传最高 15 fps；关闭 MJPG 可兼容旧相机",
     )
@@ -630,6 +638,8 @@ def _main(argv: list[str] | None = None) -> int:
                 bind_host=args.bind_host,
                 use_degrees=args.use_degrees,
                 camera_mjpeg=args.camera_mjpeg,
+                right_arm_pid=args.right_arm_pid,
+                right_arm_gravity=args.right_arm_gravity,
                 cameras=(
                     None if args.cameras is None else
                     {

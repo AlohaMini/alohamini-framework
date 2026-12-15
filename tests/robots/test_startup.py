@@ -325,6 +325,58 @@ class StartupTests(unittest.TestCase):
         self.assertFalse(any(bus == "right" and p[5] == 42 for bus, p in self.writes()))
         self.assert_closed()
 
+    def test_tuned_pid_is_written_only_to_two_right_joints_before_enable(self):
+        right = self.serials["/dev/am_arm_follower_right"]
+        for motor_id in right.registers:
+            right.set(motor_id, 0, 1, 3)
+            right.set(motor_id, 1, 1, 10)
+        for motor_id in (2, 3):
+            right.set(motor_id, 23, 1, 1)
+            right.set(motor_id, 25, 1, 4)
+        host = self.open(right_arm_pid="tuned")
+        try:
+            writes = self.writes()
+            first_enable = next(i for i, (_, p) in enumerate(writes) if p[5:7] == b"\x28\x01")
+            self.assertFalse(any(p[5] in (21, 22, 23, 25) for _, p in writes[first_enable:]))
+            for motor_id, damping in ((2, 32), (3, 40)):
+                pid = tuple(right.get(motor_id, register, 1) for register in (21, 23, 22, 25))
+                self.assertEqual(pid, (20, 1, damping, 8))
+                updates = [
+                    tuple(p[5:7]) for side, p in writes[:first_enable]
+                    if side == "right" and p[2] == motor_id and p[5] in (23, 25)
+                ]
+                self.assertEqual(updates, [(23, 0), (25, 8), (23, 1)])
+                self.assertEqual(right.get(motor_id, 55, 1), 1)
+            for motor in self.model.actuators:
+                if motor.name.startswith("arm_") and (motor.bus, motor.motor_id) not in (
+                    ("right", 2), ("right", 3),
+                ):
+                    device = self.serials[f"/dev/am_arm_follower_{motor.bus}"]
+                    self.assertEqual(tuple(device.get(motor.motor_id, r, 1)
+                                           for r in (21, 23, 22, 25)), (16, 0, 32, 0))
+            profile = host._metadata["arm_profile"]
+            self.assertEqual(
+                (profile["right_arm_pid"], profile["right_arm_gravity"]), ("tuned", False)
+            )
+        finally:
+            host.close()
+        self.assert_closed()
+
+    def test_tuned_pid_rejects_unknown_firmware_before_any_pid_or_torque_enable(self):
+        for motor in self.model.actuators:
+            if not motor.name.startswith("arm_"):
+                self.serials[f"/dev/am_arm_follower_{motor.bus}"].set(motor.motor_id, 33, 1, 1)
+        with self.assertRaisesRegex(ConnectionError, "requires STS3095 firmware 3.10"):
+            self.open(right_arm_pid="tuned")
+        self.assertFalse(any(p[5] in (21, 22, 23, 25) or p[5:7] == b"\x28\x01"
+                             for _, p in self.writes()))
+        self.assert_closed()
+
+    def test_gravity_requires_home_reference_before_opening_either_bus(self):
+        with self.assertRaisesRegex(ValueError, "Home reference profile"):
+            self.open(right_arm_gravity=True)
+        self.factory.assert_not_called()
+
     def test_out_of_tolerance_startup_unloads_without_retrying_position_hold(self):
         name = "arm_right_wrist_flex"
         self.calibrations[name] = MotorCalibration(4, 0, -1658, 967, 3036)

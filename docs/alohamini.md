@@ -186,6 +186,10 @@ MJPG preview on `5557` runs at up to 15 fps. Image requests on `5556` use the fu
 | Actual rates and timings | `--profile_timing` |
 | Serial ports | `--left_port /dev/ttyACM0 --right_port /dev/ttyACM1` |
 | Robot calibration file | `--calibration /absolute/path/AlohaMiniRobot.json` |
+| Tuned right shoulder and elbow PID | `--right-arm-pid tuned` |
+| Right-arm gravity compensation | `--right-arm-gravity` |
+
+The two right-arm options can be used independently or together on AlohaMini2Pro for slow, unloaded tests on a level floor. Tuned PID requires STS3095 firmware 3.10. Gravity compensation requires the `.reference.json` file paired with the robot's Home calibration.
 
 ## 5. Inspect state from the PC
 

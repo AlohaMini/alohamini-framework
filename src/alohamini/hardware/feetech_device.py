@@ -65,6 +65,35 @@ class PositionMotionProfile:
             raise ValueError("Position acceleration must be an integer in [0, 254]")
 
 
+@dataclass(frozen=True)
+class PositionPID:
+    """Raw STS position loop gains and optional firmware-specific integral cap."""
+
+    p: int = 16
+    i: int = 0
+    d: int = 32
+    integral_limit: int | None = None
+
+    def __post_init__(self) -> None:
+        if any(type(gain) is not int or not 0 <= gain <= 254 for gain in (self.p, self.i, self.d)):
+            raise ValueError("Position PID gains must be integers in [0, 254]")
+        if self.integral_limit is not None and (
+            type(self.integral_limit) is not int or not 0 <= self.integral_limit <= 254
+        ):
+            raise ValueError("Integral cap must be an integer in [0, 254]")
+        if self.i and not self.integral_limit:
+            raise ValueError("Position integral gain requires a nonzero integral cap")
+
+    @property
+    def registers(self) -> tuple[tuple[int, int, int], ...]:
+        if self.integral_limit is None:
+            return ((21, 1, self.p), (23, 1, self.i), (22, 1, self.d))
+        return ((25, 1, self.integral_limit), (21, 1, self.p), (22, 1, self.d), (23, 1, self.i))
+
+
+_DEFAULT_POSITION_PID = PositionPID()
+
+
 class CalibrationMismatchError(ValueError):
     """Installed motor calibration differs from the explicitly selected file."""
 
@@ -114,6 +143,7 @@ class FeetechBusDevice(MotorsBus):
         velocity_limits: Mapping[str, int],
         position_units: Mapping[str, HostPositionUnits] | None = None,
         position_profiles: Mapping[str, PositionMotionProfile] | None = None,
+        position_pid: Mapping[str, PositionPID] | None = None,
         hold_tolerance_rad: float = 0.0,
     ) -> None:
         if not isinstance(port, str) or not port or "\x00" in port:
@@ -176,6 +206,19 @@ class FeetechBusDevice(MotorsBus):
             ):
                 raise TypeError("Expected PositionMotionProfile values")
             self._position_profiles = dict(position_profiles)
+        self._position_pid = dict(position_pid or {})
+        if not self._position_pid.keys() <= self._positions.keys():
+            raise ValueError("PID overrides must match calibrated position motors")
+        if not all(isinstance(pid, PositionPID) for pid in self._position_pid.values()):
+            raise TypeError("Expected PositionPID values")
+        for motor in self._actuators:
+            pid = self._position_pid.get(motor.name)
+            if (
+                pid is not None
+                and pid.integral_limit is not None
+                and motor.motor_model != "sts3095"
+            ):
+                raise ValueError("Position integral cap is supported on STS3095 firmware 3.10")
         self._velocities = dict(velocity_limits)
         self._position_io_budget_s = (
             _IO_BUDGET_S if self._positions or self._velocities else _REGISTER_IO_BUDGET_S
@@ -404,12 +447,11 @@ class FeetechBusDevice(MotorsBus):
                     continue
                 if mode == 0:
                     profile = self._position_profiles[name]
+                    pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
                     for address, width, expected in (
                         (46, 2, profile.goal_velocity),
                         (41, 1, profile.acceleration),
-                        (21, 1, 16),
-                        (23, 1, 0),
-                        (22, 1, 32),
+                        *pid.registers,
                     ):
                         if self._read_register(name, address, width) != expected:
                             profile_valid = False
@@ -420,6 +462,9 @@ class FeetechBusDevice(MotorsBus):
             }
             if len(set(versions.values())) != 1:
                 raise ConnectionError(f"{self._path}: Motor firmware versions differ: {versions}")
+            for name, pid in self._position_pid.items():
+                if pid.integral_limit is not None and versions[name] != (3, 10):
+                    raise ConnectionError(f"{name}: tuned PID requires STS3095 firmware 3.10")
             self._ready = not passive and profile_valid and self._modes == self._ids.keys()
         except BaseException:
             # HostSupervisor owns stop/disable/close sequencing, including partial open.
@@ -922,9 +967,17 @@ class FeetechBusDevice(MotorsBus):
             settings = [(7, 0), (33, 0 if position else 1)]
             if motor.motor_model == "sts3215":
                 settings.append((18, self._read_register(name, 18, 1) & ~0x10))
+            registers = [(address, 1, value) for address, value in settings]
             if position:
-                settings.extend(((21, 16), (23, 0), (22, 32)))
-            self._calibration_write(name, [(address, 1, value) for address, value in settings])
+                pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
+                if (
+                    pid.integral_limit is not None
+                    and self._read_register(name, 25, 1) != pid.integral_limit
+                    and self._read_register(name, 23, 1) != 0
+                ):
+                    self._calibration_write(name, [(23, 1, 0)])
+                registers.extend(pid.registers)
+            self._calibration_write(name, registers)
             self._modes.add(name)
             self._write_verified(name, 85, 1, 254)
             self._write_verified(

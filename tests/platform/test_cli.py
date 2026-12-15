@@ -242,6 +242,18 @@ class CliTests(unittest.TestCase):
             self.assertTrue(open_host.call_args.kwargs["cameras"]["forward_d435i"].realsense_imu)
             self.assertEqual(open_host.call_args.kwargs["cameras"]["forward_d435i"].rgbd_fps, 10)
 
+    def test_host_right_arm_pid_and_gravity_are_independent(self):
+        for options, expected in (
+            ([], ("default", False)),
+            (["--right-arm-pid", "tuned"], ("tuned", False)),
+            (["--right-arm-gravity"], ("default", True)),
+            (["--right-arm-pid", "tuned", "--right-arm-gravity"], ("tuned", True)),
+        ):
+            with patch("alohamini.runtime.startup.open_host") as open_host:
+                self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *options]), 0)
+                kwargs = open_host.call_args.kwargs
+                self.assertEqual((kwargs["right_arm_pid"], kwargs["right_arm_gravity"]), expected)
+
     def test_teleoperation_accepts_existing_cli_names_with_optional_profile(self):
         for profile in ([], ["--teleop.arm_profile", "am-leader-6dof"]):
             with patch("alohamini.apps.teleoperation.teleoperate") as teleoperate:

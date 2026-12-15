@@ -20,7 +20,7 @@ from alohamini.model import RobotModel
 from alohamini.perception.rgbd import MAX_LIFT_AGE_S, LiftSample
 from alohamini.protocol import IDLE_LEASE, command_target_keys, decode_command, encode_reply
 from alohamini.runtime.arm_contact import ArmJointSpec
-from alohamini.runtime.arm_control import ArmController
+from alohamini.runtime.arm_control import ArmController, PositionFeedforward
 from alohamini.runtime.base_lift_control import BaseLiftController
 from alohamini.runtime.camera_stream import CameraStreamPublisher
 from alohamini.runtime.lifecycle import (
@@ -130,6 +130,8 @@ class NativeHost:
         camera_port: int = 5557,
         motor_calibrations: Mapping[str, MotorCalibration] | None = None,
         reference_calibration: Mapping | None = None,
+        right_arm_pid: str = "default",
+        right_arm_feedforward: PositionFeedforward | None = None,
     ) -> None:
         if not isinstance(model, RobotModel):
             raise TypeError("Expected RobotModel")
@@ -180,7 +182,12 @@ class NativeHost:
                 for row in spec.joints.values() if row.unit == "rad"
             }
         self.control = RobotController(
-            ArmController(devices, joints, command_insets_rad=insets),
+            ArmController(
+                devices,
+                joints,
+                command_insets_rad=insets,
+                position_feedforward=right_arm_feedforward,
+            ),
             BaseLiftController(
                 devices,
                 wheels=tuple(by_name[f"base_{side}_wheel"] for side in ("left", "back", "right")),
@@ -249,6 +256,10 @@ class NativeHost:
             profile = next(iter(arm_profiles))
             arm_profile.update(
                 arm_goal_velocity=profile.goal_velocity, arm_acceleration=profile.acceleration
+            )
+        if right_arm_pid != "default" or right_arm_feedforward is not None:
+            arm_profile.update(
+                right_arm_pid=right_arm_pid, right_arm_gravity=right_arm_feedforward is not None
             )
         self._metadata = {
             "schema_version": 1,
