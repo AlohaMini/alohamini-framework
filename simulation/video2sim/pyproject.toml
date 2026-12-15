@@ -11,8 +11,8 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.8", "numpy>=1.26", "Pillow", "PyYAML>=6", "filelock>=3",
-    "open3d-cpu==0.19.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
-    "open3d==0.19.0; platform_system != 'Linux' or platform_machine != 'x86_64'",
+    # Metric depth produces empty TSDF surfaces in 0.20.0 (isl-org/Open3D#7592).
+    "open3d==0.19.0",
 ]
 
 [project.optional-dependencies]

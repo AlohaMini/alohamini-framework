@@ -30,6 +30,16 @@ jobs:
         run: |
           wheel=(video2sim-dist/*.whl)
           unzip -t "${wheel[0]}" '*/licenses/LICENSE' '*/licenses/NOTICE' 'video2sim/configs/default.yaml'
+          python -m pip install "${wheel[0]}"
+          # Install again with the simulator's Open3D already present and no package index.
+          python -m pip uninstall -y alohamini-video2sim
+          python -m pip install --no-index open3d "${wheel[0]}"
           python -m pip install "${wheel[0]}[test]"
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import packages_distributions
+          providers = packages_distributions().get("open3d", [])
+          assert providers == ["open3d"], f"Expected one Open3D distribution, found {providers}"
+          PY
           alohamini-video2sim --help
           python -m pytest -q --import-mode=importlib "$GITHUB_WORKSPACE/simulation/video2sim/tests"

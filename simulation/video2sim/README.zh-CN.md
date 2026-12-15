@@ -2,11 +2,15 @@
 
 [English](README.md) | **简体中文**
 
-在 Linux 上安装 FFmpeg 和 FFprobe，准备支持 BF16 的 CUDA 环境。下面的命令会安装深度融合所需的 Open3D 0.19.0。如果仿真器使用其他 Open3D 版本，请先激活独立的重建环境。在仓库根目录执行安装命令。
+在 Linux 上安装 FFmpeg 和 FFprobe。LingBot-Map 2.0 需要支持 BF16 的 CUDA 显卡。单独安装重建工具时，在仓库根目录执行以下命令，选择一个未使用的环境目录。
 
 ```bash
+python3.12 -m venv ~/.venvs/alohamini-video2sim
+source ~/.venvs/alohamini-video2sim/bin/activate
 python -m pip install -e ./simulation/video2sim
 ```
+
+若要新建与 EmbodiChain 共用的环境，在 [EmbodiChain 安装步骤](../../docs/zh-CN/install.md#4-仿真)的同一条 `pip install` 命令中加上 `-e ./simulation/video2sim`，两者可共用标准包 `open3d==0.19.0`。若已有环境只装了这一种 Open3D 包，激活后只需执行上面的最后一行。若装有 `open3d-cpu` 或其他 Open3D 版本，请按上例独立安装。
 
 在同一环境安装 [LingBot-Map 2.0](https://github.com/Robbyant/lingbot-map-v2) 及其 FlashInfer 依赖。将 [Base Streaming 权重](https://huggingface.co/robbyant/lingbot-map-v2-base-streaming)中的 `model_weights.pt` 和 `config.json` 下载到同一目录。公开权重采用 CC BY-NC 4.0 许可。
 

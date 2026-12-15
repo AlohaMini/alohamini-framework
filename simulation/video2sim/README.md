@@ -2,11 +2,15 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-On Linux, install FFmpeg and FFprobe. Video reconstruction uses a CUDA environment with BF16 support. The command below installs Open3D 0.19.0 for depth fusion. If your simulator uses a different Open3D version, activate a separate reconstruction environment first. Run the command from the repository root.
+On Linux, install FFmpeg and FFprobe. LingBot-Map 2.0 requires a CUDA GPU with BF16 support. For a standalone installation, run these commands from the repository root using an unused environment directory.
 
 ```bash
+python3.12 -m venv ~/.venvs/alohamini-video2sim
+source ~/.venvs/alohamini-video2sim/bin/activate
 python -m pip install -e ./simulation/video2sim
 ```
+
+For a new environment shared with EmbodiChain, add `-e ./simulation/video2sim` to the same `pip install` command in the [EmbodiChain setup](../../docs/install.md#4-simulation). Both tools can use the standard `open3d==0.19.0` package. If this is the only Open3D distribution in your existing environment, activate it and run just the last command above. If it contains `open3d-cpu` or another Open3D version, use the standalone installation.
 
 Install [LingBot-Map 2.0](https://github.com/Robbyant/lingbot-map-v2) and its FlashInfer dependencies in that environment. Download `model_weights.pt` and `config.json` from the [Base Streaming checkpoint](https://huggingface.co/robbyant/lingbot-map-v2-base-streaming) into the same directory. The published weights are licensed CC BY-NC 4.0.
 
