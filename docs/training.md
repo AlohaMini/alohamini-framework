@@ -670,14 +670,16 @@ Disable temporal ensembling for asynchronous ACT: `--policy.temporal_ensemble_co
 Policies supporting language planning accept the following in local `evaluate` or cloud `inference serve`:
 `--language-replan-interval-s=2 --task='task instruction'`. Disabled by default; subtasks update by observation time, clearing the old action queue on changes and resetting each episode.
 
-Asynchronous mode replans automatically using remaining trajectory time and prediction latency. Adjust if needed:
+After fixed targets settle, local evaluation asks a Host supporting `control.idle` to stop motion and waits for confirmation before predicting. The first valid prediction runs directly. Expired observations clear the action queue and trigger a new prediction from fresh input. Startup counts toward the episode duration.
+
+Both synchronous and asynchronous evaluation accept these limits in seconds. Increasing the startup timeout leaves the Host feedback deadline and motion watchdog unchanged.
 
 | Argument | Default | Purpose |
 |---|---|---|
-| `--inference.replan_interval_s` | Automatic (`0.25` for TCP) | Replanning time budget in seconds |
-| `--inference.prediction_lead_s` | `0.1` | Minimum advance-prediction budget in seconds |
-| `--inference.max_prediction_age_s` | `5` | Maximum source-observation age in seconds |
-| `--inference.startup_timeout_s` | `15` | Maximum wait for first prediction and between synchronous TCP chunks, in seconds |
+| `--inference.startup_timeout_s` | `15` | Maximum wait for the first action, including retries. Also applies between synchronous TCP chunks. |
+| `--inference.max_prediction_age_s` | `5` | Maximum source-observation age. Synchronous actions must also meet the Host feedback deadline. |
+
+Asynchronous mode replans using remaining trajectory time and prediction latency. Set `--inference.replan_interval_s` for a replanning budget (TCP defaults to 0.25 s) and `--inference.prediction_lead_s` for a minimum lead time (default 0.1 s).
 
 For TCP and asynchronous execution, `--fps` is the command-query rate and may differ from checkpoint data FPS.
 

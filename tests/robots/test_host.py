@@ -747,6 +747,38 @@ class CameraPairingTests(unittest.TestCase):
     "Host dependencies unavailable",
 )
 class HostIntegrationTests(unittest.TestCase):
+    def test_fixed_evaluation_cold_start_does_not_leave_a_motion_command_active(self):
+        from alohamini.apps.evaluation import run_evaluation
+        from alohamini.datasets.record import state_names
+        from tests.inference.test_replay import replay_snapshot
+
+        def prepare():
+            self.host._metadata["motors"] = replay_snapshot().payload["_robot_metadata"]["motors"]
+            self.host.begin_lift_homing()
+
+        self.serials["/dev/test-left"].set(11, 69, 2, 50)
+        self.hooks.put(prepare)
+        state = self.wait_for(lambda p: p["_safety"]["lift_homing_phase"] == "complete")
+        policy = Mock(robot_metadata=state.payload["_robot_metadata"])
+        policy.fixed_dimensions = {"version": 1, "targets": {"x.vel": 0.0}}
+        names = state_names("alohamini2pro")
+        seen = []
+
+        def select(snapshot):
+            status = snapshot.payload["_safety"]
+            seen.append((status["phase"], status["control_epoch"]))
+            if len(seen) == 1:
+                self.assertEqual(status["target_source"], "idle")
+                time.sleep(status["command_watchdog_timeout_s"] + 0.1)
+            return {key: snapshot.payload[key] for key in names}
+
+        policy.select_action.side_effect = select
+        count = run_evaluation(self.client, policy, "alohamini2pro", duration_s=3.0)
+        self.assertGreater(count, 1)
+        self.assertEqual(len(seen), count + 1)
+        self.assertEqual(seen[:2], [("ready", seen[0][1]), ("ready", seen[0][1] + 1)])
+        self.assertEqual(self.client.read().payload["_safety"]["watchdog_events"], 0)
+
     def test_native_evaluation_uses_real_transport_records_and_stops_owned_base(self):
         from tests.datasets.test_dataset import jpeg
         from tests.inference.test_replay import replay_snapshot

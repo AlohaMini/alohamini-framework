@@ -42,10 +42,15 @@ def prepare_execution(policy, config=None, *, control_fps=None, blend_steps=None
         return policy
     if config.enabled or tcp:
         return TrajectoryExecutor(policy, config, control_fps=control_fps)
-    if config != ExecutionConfig():
+    if config != ExecutionConfig(
+        max_prediction_age_s=config.max_prediction_age_s,
+        startup_timeout_s=config.startup_timeout_s,
+    ):
         raise ValueError("Synchronous tracking options require a TCP action checkpoint")
     if control_fps is not None and policy.fps != control_fps:
         raise ValueError("Evaluation FPS must match the checkpoint")
+    if config != ExecutionConfig():
+        policy.execution = config.to_dict()
     return policy
 
 
@@ -162,9 +167,7 @@ class TrajectoryExecutor:
                         f"plan_end_s={plan.end_s:.4f}, "
                         f"max_age_s={self.settings.max_prediction_age_s:.4f}"
                     )
-                    retry = isinstance(plan, BSplineActionPlan) or (
-                        self.settings.continuity == "blend" and isinstance(plan, DenseActionPlan)
-                    )
+                    retry = isinstance(plan, (BSplineActionPlan, DenseActionPlan))
                     if self.plan is not None or age < 0 or not retry:
                         raise RuntimeError(
                             f"Trajectory prediction expired before execution ({detail})"

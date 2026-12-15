@@ -207,6 +207,21 @@ def test_sync_accepts_tcp_limits_but_rejects_them_for_a_joint_checkpoint():
         prepare_execution(SimpleNamespace(tcp_reference_actions=False, fps=30), config)
 
 
+@pytest.mark.parametrize("blend", [False, True])
+def test_sync_first_prediction_and_age_limits_reach_evaluation(blend):
+    from alohamini.learning.trajectory_execution import prepare_execution
+
+    args = ["--inference.startup_timeout_s=8", "--inference.max_prediction_age_s=0.75"]
+    if blend:
+        args.append("--inference.continuity=blend")
+    policy = SimpleNamespace(
+        fps=30, plan_capabilities=PlanCapabilities(), validate_blend=lambda: 7, reset=Mock()
+    )
+    live = prepare_execution(policy, parse(args), blend_steps=3 if blend else None)
+    assert live.execution["startup_timeout_s"] == 8
+    assert live.execution["max_prediction_age_s"] == 0.75
+
+
 def test_tcp_input_alone_does_not_enable_tcp_execution():
     from tests.datasets.test_kinematic_fields import descriptor
 

@@ -233,8 +233,18 @@ def test_expired_plan_and_unsupported_continuity_are_rejected():
     executor.select_action(SimpleNamespace(request_started_s=100.0))
     clock.now = 101.1
     worker.complete()
+    # Cold-start expiry retries a new input, keeping the original startup timeout.
+    assert executor.select_action(SimpleNamespace(request_started_s=101.1)) is None
+    assert len(worker.jobs) == 2
+    clock.now = 101.2
+    worker.complete()
+    assert executor.select_action(SimpleNamespace(request_started_s=101.2)) == {"q": 1}
+    clock.now = 101.6
+    executor.select_action(SimpleNamespace(request_started_s=101.6))
+    clock.now = 102.7
+    worker.complete()
     with pytest.raises(RuntimeError, match="expired"):
-        executor.select_action(SimpleNamespace(request_started_s=101.1))
+        executor.select_action(SimpleNamespace(request_started_s=102.7))
     with pytest.raises(ValueError, match="does not support"):
         TrajectoryExecutor(policy, ExecutionConfig(enabled=True, continuity="rtc"))
     executor.close()

@@ -667,14 +667,16 @@ ACT 异步执行时须关闭时间融合：`--policy.temporal_ensemble_coeff non
 支持语言规划的策略可在本地 `evaluate` 或云端 `inference serve` 中追加
 `--language-replan-interval-s=2 --task='任务指令'`。默认关闭；按观测时间更新子任务，切换时清空旧动作队列，每个回合重置。
 
-异步模式默认根据剩余轨迹时间与预测耗时自动重规划。必要时可调整：
+本地评估在固定目标就位后请求支持 `control.idle` 的 Host 进入静止状态，确认后开始预测。首条有效预测直接执行。若观测过期，清空动作队列并用新观测重算。等待首条动作的时间计入回合时长。
+
+同步和异步模式均可设置以下两项时限。增大等待时限不会延长 Host 的反馈有效期或运动看门狗时限。
 
 | 参数 | 默认值 | 用途 |
 |---|---|---|
-| `--inference.replan_interval_s` | 自动（TCP 为 `0.25`） | 重规划时间预算，单位秒 |
-| `--inference.prediction_lead_s` | `0.1` | 提前预测预算下限，单位秒 |
-| `--inference.max_prediction_age_s` | `5` | 源观测最大年龄，单位秒 |
-| `--inference.startup_timeout_s` | `15` | 首次及 TCP 同步块间预测等待上限，单位秒 |
+| `--inference.startup_timeout_s` | `15` | 首条动作等待上限，含重试。同步 TCP 块间等待也用此值 |
+| `--inference.max_prediction_age_s` | `5` | 预测所用观测的最大年龄。同步动作还需满足 Host 反馈有效期 |
+
+异步模式按剩余轨迹时间与预测耗时自动重规划。`--inference.replan_interval_s` 设置重规划时间预算（TCP 默认 0.25 秒），`--inference.prediction_lead_s` 设置提前预测时间下限（默认 0.1 秒）。
 
 TCP 执行及异步执行的 `--fps` 是命令查询频率，可与 checkpoint 数据 FPS 不同。
 

@@ -696,6 +696,88 @@ def test_evaluator_prepares_before_policy_and_enforces_fixed_targets(hardware, m
     assert all(action[JOINT] == 0 for _, action, _ in client.sent)
 
 
+@pytest.mark.parametrize(
+    "mode", ["ready", "cold", "unconfirmed", "takeover", "moved", "wake", "retry", "missing"]
+)
+def test_fixed_evaluation_waits_in_idle_until_a_fresh_first_action(hardware, monkeypatch, mode):
+    from alohamini.protocol import IDLE_LEASE
+    from tests.inference.test_evaluation import EvaluationClient
+
+    clock, _, _ = hardware
+    client = EvaluationClient(clock)
+    monkeypatch.setattr("alohamini.apps.evaluation.stop_owned_robot", Mock())
+    status = client.state.payload["_safety"]
+    status.update(supports_idle_lease=True, command_watchdog_timeout_s=2.0)
+    if mode in ("wake", "missing"):
+        client.state.payload["_robot_metadata"]["cameras"] = ["forward"]
+        client.state.images["forward"] = b"frame"
+    policy = Mock()
+    policy.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+    policy.fixed_dimensions = config(**{JOINT: 0})
+    idle = {IDLE_LEASE: 1}
+    selected = []
+    confirmations = []
+    read = client.read
+
+    def feedback(**kwargs):
+        result = read(**kwargs)
+        if client.sent and client.sent[-1][1] == idle:
+            status = result.payload["_safety"]
+            if mode != "unconfirmed":
+                status.update(phase="ready", target_source="idle")
+            if selected and mode == "takeover":
+                status["control_owner"] = "another-client"
+            if selected and mode == "moved":
+                result.payload[JOINT] = 25
+            if selected:
+                confirmations.append(clock.now)
+                if mode == "missing" or (len(confirmations) == 1 and mode == "wake"):
+                    result.images.clear()
+                if len(confirmations) == 1 and mode == "retry":
+                    from alohamini.errors import ResponseTimeoutError
+
+                    raise ResponseTimeoutError("missing fresh confirmation")
+            if mode == "cold" and clock.now - client.sent[-1][0] >= 2:
+                status.update(control_owner=None, control_epoch=1, command={})
+        return result
+
+    def select(snapshot):
+        if not selected:
+            assert client.sent[-1][1] == idle
+            assert snapshot.payload["_safety"]["phase"] == "ready"
+        selected.append(clock.now)
+        if len(selected) == 1:
+            clock.sleep(2.55 if mode == "cold" else 0.05)
+        return {
+            **{n: snapshot.payload[n] for n in state_names(MODEL)},
+            "arm_left_shoulder_pan.pos": len(selected),
+        }
+
+    client.read = feedback
+    policy.select_action.side_effect = select
+    if mode == "missing":
+        with pytest.raises(ValueError, match="Missing policy camera: forward"):
+            run_evaluation(client, policy, MODEL, duration_s=2.0)
+        assert len(selected) == 1
+        assert client.sent[-1][1] == idle
+    elif mode in ("unconfirmed", "takeover", "moved"):
+        with pytest.raises((RuntimeError, TimeoutError), match="idle|控制权|Fixed target"):
+            run_evaluation(client, policy, MODEL, duration_s=0.25)
+        assert len(selected) == (0 if mode == "unconfirmed" else 1)
+        assert client.sent[-1][1] == idle
+    else:
+        count = run_evaluation(client, policy, MODEL, duration_s=2.9 if mode == "cold" else 0.25)
+        assert count > 1
+        commands = [action for _, action, _ in client.sent]
+        first = commands.index(idle) + 1
+        expected = 2 if mode in ("cold", "retry") else 1
+        assert commands[first]["arm_left_shoulder_pan.pos"] == expected
+        if mode == "wake":
+            assert client.sent[first][0] == confirmations[1]
+        assert len(commands[first:]) == count
+        assert client.sent[first][2].control_epoch == (1 if mode == "cold" else 0)
+
+
 def test_no_leader_connection_when_both_arms_fixed():
     from alohamini.hardware.leader import BimanualLeader
 

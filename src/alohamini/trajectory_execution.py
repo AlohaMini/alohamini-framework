@@ -168,8 +168,10 @@ def pop_inference_options(options, *, remote=False):
     }
     if mode == "sync":
         if fields.get("continuity") == "blend":
-            if set(fields) != {"continuity"}:
-                raise ValueError("Sync blend uses --policy.n_action_steps without time budgets")
+            if set(fields) - {"continuity", "startup_timeout_s", "max_prediction_age_s"}:
+                raise ValueError(
+                    "Sync blend uses --policy.n_action_steps without replanning time budgets"
+                )
             return ExecutionConfig(**fields)
         if {"replan_interval_s", "prediction_lead_s", "continuity"} & fields.keys():
             raise ValueError("Early replanning and continuity tuning require async or rtc")
