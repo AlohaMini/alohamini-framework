@@ -290,6 +290,8 @@ def test_upgrade_preserves_zeros_and_requires_both_leader_profiles(tmp_path, lea
         assert current["reference_ticks"] == old_profile["reference_ticks"]
         assert current["capture_ticks"] == old_profile["capture_ticks"]
         assert current["robot_model"] == old_profile["robot_model"]
+        spec = ModelJointSpecification.from_model(current["robot_model"])
+        assert current["specification_sha256"] == spec.arm_signature
     assert prepare_reference_upgrade(paths, target, leader=leader) is None
     assert list(tmp_path.glob("*.backup.json"))
 
@@ -328,7 +330,7 @@ def test_old_recorded_coordinates_retain_original_scale_after_model_update(tmp_p
     )
     before = deepcopy(metadata)
     signature, coordinates = reference_coordinates(metadata)
-    assert signature == spec.signature
+    assert signature == spec.arm_signature
     assert (
         coordinates["arm_right_wrist_flex"][3]
         == profile["arms"]["right"]["joints"]["wrist_flex"]["safe_q_max_rad"]
@@ -336,8 +338,18 @@ def test_old_recorded_coordinates_retain_original_scale_after_model_update(tmp_p
     assert metadata == before
 
 
-def test_generated_profile_reaches_host_and_records_the_execution_buffer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_generated_profile_reaches_host_and_records_the_execution_buffer(
+    tmp_path, monkeypatch, legacy
+):
     spec, path, values, profile = save_robot(tmp_path)
+    profile["specification_sha256"] = (
+        "b8f12793ca0831ce539f7dde3235a7bb3af2e53fd8477bb84f010f12d4993224"
+        if legacy else spec.arm_signature
+    )
+    path.with_suffix(".reference.json").write_bytes(json_bytes(profile))
+    paths = dict(left=path, right=path)
+    assert prepare_reference_upgrade(paths, spec.model.model_id, leader=False) is None
     assembled = []
 
     def inspect(host):
@@ -428,8 +440,11 @@ def test_recorded_reference_uses_exact_device_ticks_and_same_physical_pose(tmp_p
         descriptor_from_reference_pose(info, "upright_forward")
 
 
-def test_generated_ros_maps_decode_the_reference_and_reject_another_calibration(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ros2/src/alohamini_bridge"))
+def test_generated_ros_maps_decode_the_reference_and_reject_another_calibration(
+    tmp_path, monkeypatch
+):
+    bridge = Path(__file__).resolve().parents[2] / "ros2/src/alohamini_bridge"
+    monkeypatch.syspath_prepend(str(bridge))
     from alohamini_bridge.mapping import JointMapper
 
     spec, _, values, profile = save_robot(tmp_path)
@@ -452,7 +467,7 @@ def test_generated_ros_maps_decode_the_reference_and_reject_another_calibration(
         profile["arms"],
         dict(
             mechanism=dict(physical_min_mm=0, physical_max_mm=600),
-            urdf=dict(q_at_physical_min_m=-0.3, q_at_physical_max_m=0.3),
+            urdf=dict(q_at_physical_min_m=0.0, q_at_physical_max_m=0.6),
         ),
     )
     observation = {"lift_axis.height_mm": 0}

@@ -151,11 +151,12 @@ class LiftHistory:
 
     def push(self, stamp, value):
         # The Pro lift can settle one encoder count past its homed lower stop.
-        lower = -.30
-        tick_m = .131 / 4096
-        if not math.isfinite(value) or not lower - tick_m <= value <= .30 or (self.samples and stamp<=self.samples[-1][0]):
+        tick_m = 0.131 / 4096
+        if not math.isfinite(value) or not -tick_m <= value <= 0.6:
             return
-        value = max(lower, value)
+        if self.samples and stamp <= self.samples[-1][0]:
+            return
+        value = max(0.0, value)
         self.samples.append((stamp,value))
         if self.baseline is None:
             window = [(t,v) for t,v in self.samples if 0 <= stamp-t <= .6]

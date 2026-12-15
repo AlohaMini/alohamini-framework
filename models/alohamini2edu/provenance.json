@@ -35,15 +35,15 @@
     },
     {
       "path": "config/kinematics/joint_limits.yaml",
-      "sha256": "b23e59eebad3f18afc8a152402a30f1ece100c7b031e6bc7944bb54bef4457c3"
+      "sha256": "e5424bbdf20dbfb21f8ea8fd9995bc46eb79d870cd8fa0441ae21e0dacb79cbf"
     },
     {
       "path": "config/kinematics/joint_spec.json",
-      "sha256": "91287c88236edc7fea7c96c3ed52ddf719489b1d19aa0169df3e91ee682c67d3"
+      "sha256": "e9e724c9ddbcc49559891a84b909747da68f01e177079ff54b21f77deacf2da1"
     },
     {
       "path": "config/kinematics/joint_spec_v1.json",
-      "sha256": "9e050618131280fdc79bacfc98ccd76e20d98ba5e4cdc39d51c327c8db32fe9f"
+      "sha256": "589ebabd90c353a1576fe0580482e224e24ebc15b4579b941ee1b26f481fb8f3"
     },
     {
       "path": "config/kinematics/kinematics.yaml",
@@ -87,7 +87,7 @@
     },
     {
       "path": "config/physical_model.json",
-      "sha256": "278f2b91b06ed4edebbe56505d512968f37b771ee96c19e12c1404a6bd2da63d"
+      "sha256": "a129b820ed8242f5ca4210317cd54fb08436b803d2483dda4ad1d2619f8cb654"
     },
     {
       "path": "config/planar_base.urdf",
@@ -99,7 +99,7 @@
     },
     {
       "path": "config/structural_collision.json",
-      "sha256": "063ee5b69f0849c9c87d6dd750b7b37f82806f2b9480b7dc172361a30d1654e7"
+      "sha256": "f7703df1895edfeb3762cda006d7aa8c9e44d936ebc021aa7f3a5cfeec323add"
     },
     {
       "path": "meshes/collision/arm_base_vhacd.stl",
@@ -611,15 +611,15 @@
     },
     {
       "path": "model.json",
-      "sha256": "4898226411ba5d368e7e4dcfe883ee1171f54fc53814c43fd92087f78da3d01d"
+      "sha256": "e678fded41c232c95e3786e938bb41b1aa9b1c0aec4b2653094d33586cd1c972"
     },
     {
       "path": "srdf/alohamini2edu.srdf",
-      "sha256": "2707701283ab550eb4638f456e7657e07d7add84ac2c9c9fcd398d20ff5903b7"
+      "sha256": "5df337bf7fc6c116656c1fed0d431376ea124d341013fc3fbf3523301dac216a"
     },
     {
       "path": "urdf/alohamini2edu.urdf",
-      "sha256": "2b9c638214b45918628925836c5dd4a97aa0ebae266fcd91336a4bc8d660867a"
+      "sha256": "a2c2027daf93754fb4596e5b5c2fdc8e4a484fd044d71625825f12a1395e4ffd"
     },
     {
       "path": "urdf/source/alohamini2edu_cad.urdf",

@@ -6,14 +6,18 @@ from copy import deepcopy
 from unittest.mock import patch
 
 import pytest
-from tests.datasets.test_dataset import frame, jpeg
-from tests.datasets.test_dataset_tools import hashes
-from tests.recording.test_recording_stats_resume import assert_exact_numeric_stats, no_history_content
-from tests.recording.test_recording_storage import metadata
 
 from alohamini.datasets.lerobotv3 import recover_recording
 from alohamini.datasets.record import LocalDataset, _EpisodeWriter
 from alohamini.datasets.tools import check_dataset
+from alohamini.model.joint_spec import ModelJointSpecification
+from tests.datasets.test_dataset import frame, jpeg
+from tests.datasets.test_dataset_tools import hashes
+from tests.recording.test_recording_stats_resume import (
+    assert_exact_numeric_stats,
+    no_history_content,
+)
+from tests.recording.test_recording_storage import metadata
 
 
 def profiled_metadata(*, accelerated=False):
@@ -97,6 +101,36 @@ def test_v3_profile_resume_save_preserves_history_and_exact_statistics_cache(tmp
     for path, digest in committed.items():
         if path.startswith(("data/", "videos/", "meta/episodes/", "meta/safety/")):
             assert current_files[path] == digest
+
+
+def test_resume_across_reference_digests_preserves_both_snapshots(tmp_path):
+    root = tmp_path / "record"
+    spec = ModelJointSpecification.from_model()
+    original = profiled_metadata()
+    original["reference_calibration"] = {
+        "specification_sha256": "b8f12793ca0831ce539f7dde3235a7bb3af2e53fd8477bb84f010f12d4993224",
+    }
+    with contextlib.closing(
+        LocalDataset(root, fps=30, task="pick", robot_metadata=original)
+    ) as dataset:
+        add_episode(dataset)
+        dataset.save_episode()
+
+    live = deepcopy(original)
+    for digest in ("0" * 64, ModelJointSpecification.from_model(version=1).signature):
+        live["reference_calibration"]["specification_sha256"] = digest
+        with pytest.raises(ValueError, match="calibration changed"):
+            LocalDataset(root, fps=30, task="pick", robot_metadata=live, resume=True)
+    live["reference_calibration"]["specification_sha256"] = spec.arm_signature
+    with contextlib.closing(
+        LocalDataset(root, fps=30, task="pick", robot_metadata=live, resume=True)
+    ) as dataset:
+        add_episode(dataset)
+        dataset.save_episode()
+    assert frame_metadata(root / "meta/safety/episode_000000.jsonl") == [original, original]
+    assert frame_metadata(root / "meta/safety/episode_000001.jsonl") == [live, live]
+    report = check_dataset(root, decode_videos=True)
+    assert report["valid"], report
 
 
 def test_native_profile_resume_keeps_manifest_and_records_current_metadata(tmp_path):

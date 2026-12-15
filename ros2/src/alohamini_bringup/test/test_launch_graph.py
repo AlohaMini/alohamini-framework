@@ -213,6 +213,7 @@ def test_plan_only_modes_keep_execution_and_topics_isolated(preview, rviz):
                 "/alohamini_plan_only/joint_states"
             )
         if package == "joint_state_publisher":
+            assert params["zeros.vertical_move"] == 0.3
             assert params["zeros.left_wrist_flex"] == 1.435806017460960
             assert params["zeros.right_wrist_flex"] == 1.5
             assert params["zeros.left_gripper"] == params["zeros.right_gripper"] == 0.32

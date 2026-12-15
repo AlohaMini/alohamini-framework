@@ -91,12 +91,12 @@ class M3OutputTest(unittest.TestCase):
         for name in ("vertical_move", "lift_axis"):
             lift = LiftHistory()
             for stamp in (1.,1.15,1.31):
-                lift.push_joint_state(stamp, ["arm",name], [.1,-.3])
+                lift.push_joint_state(stamp, ["arm",name], [.1,0.])
                 lift.push_joint_state(stamp, ["wheel1_joint"], [.2])
-            self.assertEqual(lift.baseline,-.30)
-            lift.push_joint_state(1.4, ["vertical_move","lift_axis"], [-.2,-.1])
+            self.assertEqual(lift.baseline,0.)
+            lift.push_joint_state(1.4, ["vertical_move","lift_axis"], [.1,.2])
             self.assertEqual(len(lift.samples),3)
-            lift.push_joint_state(1.45,[name],[-.28])
+            lift.push_joint_state(1.45,[name],[.02])
             self.assertAlmostEqual(lift.delta(1.45),.02)
 
     def test_dry_output_never_writes(self):

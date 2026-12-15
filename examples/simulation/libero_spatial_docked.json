@@ -15,7 +15,7 @@
     [0, 0, 0, 1]
   ],
   "initial_positions": {
-    "vertical_move": 0.3,
+    "vertical_move": 0.6,
     "left_shoulder_pan": -1.5707963267948966,
     "right_shoulder_pan": 1.5707963267948966,
     "left_wrist_flex": 0.0,

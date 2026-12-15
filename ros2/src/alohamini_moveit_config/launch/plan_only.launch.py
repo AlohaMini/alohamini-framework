@@ -50,7 +50,7 @@ def _nodes(context):
     home = {
         f"zeros.{joint.attrib['name']}": float(joint.attrib["value"])
         for group in semantic.findall("group_state")
-        if group.attrib["name"] in ("home", "closed")
+        if group.attrib["name"] in ("home", "closed", "middle")
         for joint in group.findall("joint")
     }
     move_group_parameters = [

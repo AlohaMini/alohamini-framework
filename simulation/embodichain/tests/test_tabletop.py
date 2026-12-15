@@ -90,7 +90,7 @@ def test_collection_reads_back_the_task_actions(tmp_path, task):
         assert episode["block_travel_xy_m"] >= 0.07
     lift = names.index("vertical_move")
     assert info["features"]["action"]["units"][lift] == "m"
-    assert rows[0]["action"][lift] == pytest.approx(0.24)
+    assert rows[0]["action"][lift] == pytest.approx(0.54)
     np.testing.assert_allclose([r["timestamp"] for r in rows], np.arange(len(rows)) / meta["fps"])
     camera = "observation.images.workspace"
     first = source.image(rows[0][camera], "workspace")

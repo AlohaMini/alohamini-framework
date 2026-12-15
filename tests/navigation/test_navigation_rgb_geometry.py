@@ -42,24 +42,25 @@ class RGBNavigationTest(unittest.TestCase):
 
     def test_static_lift_baseline_and_gap(self):
         h=LiftHistory();self.assertIsNone(h.delta(1.))
-        for t in (1.,1.1,1.2,1.31):h.push(t,-.27)
-        self.assertAlmostEqual(h.baseline,-.27)
-        h.push(1.41,-.25)
+        for t in (1.0, 1.1, 1.2, 1.31):
+            h.push(t, 0.03)
+        self.assertAlmostEqual(h.baseline,.03)
+        h.push(1.41,.05)
         self.assertAlmostEqual(h.delta(1.36),.01)
         self.assertIsNone(h.delta(1.46))
-        h.push(2.,-.25)
+        h.push(2.,.05)
         self.assertIsNone(h.delta(1.7))
         self.assertIsNone(h.delta(2.5))
 
     def test_lift_at_homed_stop_one_tick(self):
         history = LiftHistory()
         for t in (1., 1.1, 1.2, 1.31):
-            history.push_joint_state(t, ["vertical_move"], [-.300031982421875])
-        self.assertEqual(history.baseline, -.30)
+            history.push_joint_state(t, ["vertical_move"], [-.000031982421875])
+        self.assertEqual(history.baseline, 0.)
         self.assertEqual(history.delta(1.31), 0.)
-        history.push(1.41, -.30 - 2 * .131 / 4096)
+        history.push(1.41, -2 * .131 / 4096)
         self.assertIsNone(history.delta(1.41))
-        history.push(1.51, -.298)
+        history.push(1.51, .002)
         self.assertAlmostEqual(history.delta(1.51), .002)
 
     def test_bumper_clearance_memory_and_blind_zone(self):

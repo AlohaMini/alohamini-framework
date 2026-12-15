@@ -63,7 +63,7 @@ def test_validator_uses_served_model_joints_and_keeps_the_lift_reference(
         )
     )
     assert positions.keys() == active
-    assert positions["vertical_move"] == 0.2
+    assert positions["vertical_move"] == 0.5
     assert positions["left_shoulder_pan"] == 0.1
     assert ("root_x_axis_joint" in positions) is virtual_base
     with pytest.raises(ValueError, match="absent from the served MoveIt model"):
@@ -79,7 +79,8 @@ def test_offline_rviz_targets_only_offline_move_group():
         if display["Class"] == "moveit_rviz_plugin/MotionPlanning"
     )
     assert planning["Move Group Namespace"] == "/alohamini_plan_only"
-    assert planning["Robot Description"].startswith("/alohamini_plan_only/")
+    # This is a node-local parameter, also used to construct a node name.
+    assert planning["Robot Description"] == "robot_description"
     assert planning["Planning Scene Topic"].startswith("/alohamini_plan_only/")
 
 
@@ -110,7 +111,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
                 seed = [0.0, -1.571, 1.571, 0.0, 0.0, 0.0]
                 for side in ("left", "right"):
                     base, tcp = validator.fk_in_model(side, seed)
-                    validator.default_state["vertical_move"] = 0.1
+                    validator.default_state["vertical_move"] = 0.4
                     lower_base, lower_tcp = validator.fk_in_model(side, seed)
                     np.testing.assert_allclose(
                         lower_base[:3, 3] - base[:3, 3], [0, 0, -0.1], atol=1e-12
@@ -118,7 +119,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
                     np.testing.assert_allclose(
                         lower_tcp[:3, 3] - tcp[:3, 3], [0, 0, -0.1], atol=1e-12
                     )
-                    validator.default_state["vertical_move"] = 0.2
+                    validator.default_state["vertical_move"] = 0.5
                     target = validator.fk(side, seed)
                     recovered = validator.ik(side, target, seed)
                     np.testing.assert_allclose(validator.fk(side, recovered), target, atol=1e-4)
@@ -134,7 +135,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
             for resource, target in (
                 ("left_arm", 0.1),
                 ("right_arm", 0.1),
-                ("lift", 0.01),
+                ("lift", 0.31),
                 ("left_gripper", -0.1),
                 ("right_gripper", -0.1),
             ):
@@ -146,7 +147,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
                 deadline = time.monotonic() + 5
                 while True:
                     observed = node.observation_count
-                    until(lambda: node.observation_count > observed)
+                    until(lambda observed=observed: node.observation_count > observed)
                     query = GetPlanningScene.Request()
                     query.components.components = PlanningSceneComponents.ROBOT_STATE
                     current = state_client.call_async(query)

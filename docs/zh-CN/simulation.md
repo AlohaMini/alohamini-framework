@@ -77,10 +77,10 @@ alohamini-mujoco view --window-egl-device 0
 
 ```bash
 alohamini-mujoco view --window-egl-device 0 \
-  --initial-positions '{"vertical_move":0.2}' --paused
+  --initial-positions '{"vertical_move":0.5}' --paused
 ```
 
-`--initial-positions` 使用 URDF 关节名；旋转关节单位 rad，升降单位 m，范围为 `[-0.3, 0.3]`。
+`--initial-positions` 使用 URDF 关节名。旋转关节用 rad，升降范围为 0～0.6 m。
 
 打开黑色桌面与方块场景；修改 JSON 可调整物体和机器人初态：
 

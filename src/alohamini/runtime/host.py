@@ -172,7 +172,7 @@ class NativeHost:
             from alohamini.model.joint_spec import ModelJointSpecification
 
             spec = ModelJointSpecification.from_model(model)
-            if reference_calibration.get("specification_sha256") != spec.signature:
+            if not spec.matches_arm_signature(reference_calibration.get("specification_sha256")):
                 raise ValueError("Reference calibration differs from the model joint specification")
             insets = {
                 row.host_field.removesuffix(".pos"): row.command_inset

@@ -12,7 +12,6 @@ from alohamini.calibration.reference import (
     UnrecognizedCalibration,
     calibration_bytes,
     json_bytes,
-    load_reference_profile,
     save_bundle,
     side_calibration,
 )
@@ -129,7 +128,7 @@ def _save_reference(spec, target, paths, actuators, values, reference_ticks, map
             for side, mapping in mappings.items()
             for suffix, entry in mapping["joints"].items()
         },
-        specification_sha256=spec.signature,
+        specification_sha256=spec.arm_signature,
         boundary_policy=spec.descriptor["boundary_policy"],
         reference_ticks=reference_ticks,
         arms=mappings,
@@ -268,9 +267,6 @@ def calibrate(
                     "Updating both wrist upper limits to 91 degrees; "
                     "Home and encoder zeros unchanged."
                 )
-            else:
-                for path in set(paths.values()):
-                    load_reference_profile(path, robot_model)
     with ExitStack() as cleanup:
         buses = {}
         for side, port in zip(("left", "right"), ports, strict=True):

@@ -91,7 +91,7 @@ Once the shared command channel is enabled, both arms, grippers, lift, and base 
 | Interface | Message type | Position units |
 | --- | --- | --- |
 | `/left_arm_controller/follow_joint_trajectory`, `/right_arm_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | rad |
-| `/lift_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | m (URDF `vertical_move`, not height above the ground) |
+| `/lift_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | `vertical_move`, 0–0.6 m above home |
 | `/left_gripper_controller/gripper_cmd`, `/right_gripper_controller/gripper_cmd` | `control_msgs/action/GripperCommand` | rad |
 
 Trajectories use timed position points with linear interpolation and a zero start timestamp. Position-error tolerances and cancellation are supported; a new goal for the same control group preempts the old one. Velocity/acceleration fields are not feedforward inputs; nonzero velocity/acceleration tolerances and effort feedforward are rejected. Gripper `max_effort` must be zero. The Host enforces current protection; returned `effort=NaN` means no force estimate is available. Contact preventing target completion returns `stalled=true`, without claiming a successful grasp.
@@ -99,6 +99,8 @@ Trajectories use timed position points with linear interpolation and a zero star
 `/left_arm_controller/joint_jog` and `/right_arm_controller/joint_jog` accept `control_msgs/msg/JointJog`, using the standard six-joint order and rad increments. `/lift_controller/joint_jog` uses the velocity field of `vertical_move` (m/s); a nonzero value selects direction for a default 50 mm lookahead target, without guaranteeing constant motion at that speed. Supply a current ROS timestamp and send continuously. Expired inputs are discarded; arms hold the latest feedback position when input stops. For lift stopping, the Host first zeros velocity, then locks subsequent local height feedback. The lift needs a valid height reference.
 
 ## MoveIt
+
+To plan a lift move in RViz, select `lift`, set `vertical_move` under **Joints**, and click **Plan**.
 
 Connect to the Host, publish real state, and start MoveIt:
 

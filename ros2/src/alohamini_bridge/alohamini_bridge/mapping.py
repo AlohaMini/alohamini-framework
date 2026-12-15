@@ -37,9 +37,16 @@ class JointMapper:
         self.decoder = None
         if self._automatic:
             return
-        self._configure(calibration, lift_calibration)
+        mechanism, urdf = lift_calibration["mechanism"], lift_calibration["urdf"]
+        lift = LiftCalibration(
+            mechanism["physical_min_mm"] / 1000,
+            mechanism["physical_max_mm"] / 1000,
+            urdf["q_at_physical_min_m"],
+            urdf["q_at_physical_max_m"],
+        )
+        self._configure(calibration, lift)
 
-    def _configure(self, calibration, lift_calibration):
+    def _configure(self, calibration, lift: LiftCalibration):
         if set(calibration) != {"left", "right"}:
             raise ValueError("Provide independent left and right arm mappings")
         self.period = 4096
@@ -64,13 +71,7 @@ class JointMapper:
                 )
         self.decoder = JointPositionDecoder(encoders)
         self.encoders = encoders
-        mechanism, urdf = lift_calibration["mechanism"], lift_calibration["urdf"]
-        self.lift = LiftCalibration(
-            mechanism["physical_min_mm"] / 1000,
-            mechanism["physical_max_mm"] / 1000,
-            urdf["q_at_physical_min_m"],
-            urdf["q_at_physical_max_m"],
-        )
+        self.lift = lift
 
     def reset(self) -> None:
         if self.decoder is not None:
@@ -121,17 +122,11 @@ class JointMapper:
                 reference_coordinates(metadata)
                 spec = ModelJointSpecification.from_model(metadata["robot_model"])
                 lift = spec.joints["vertical_move"]
-                # Host height is measured from lift Home in millimetres. It
-                # shares the model's SI scale; soft limits never rescale it.
-                travel_mm = (lift.upper - lift.lower) * 1000
                 limits = metadata["lift_axis"]
-                if not 0 <= limits["soft_min_mm"] < limits["soft_max_mm"] <= travel_mm + 1e-6:
-                    raise ValueError("Host lift limits exceed the model's lift travel")
                 self._configure(
                     metadata["reference_calibration"]["arms"],
-                    dict(
-                        mechanism=dict(physical_min_mm=0.0, physical_max_mm=travel_mm),
-                        urdf=dict(q_at_physical_min_m=lift.lower, q_at_physical_max_m=lift.upper),
+                    LiftCalibration.from_joint(
+                        lift, limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000
                     ),
                 )
                 self._host_binding = deepcopy(binding)

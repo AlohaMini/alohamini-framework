@@ -54,5 +54,5 @@
     "direction": -1,
     "joint_per_encoder_ratio": 1.0
   },
-  "lift": {"limits_m": [-0.3, 0.3]}
+  "lift": {"limits_m": [0.0, 0.6]}
 }

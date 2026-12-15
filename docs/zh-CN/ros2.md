@@ -91,7 +91,7 @@ ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: 
 | 接口 | 消息类型 | 位置单位 |
 | --- | --- | --- |
 | `/left_arm_controller/follow_joint_trajectory`、`/right_arm_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | rad |
-| `/lift_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | m（URDF `vertical_move`，不是离地高度） |
+| `/lift_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | `vertical_move`，相对回零位置 0～0.6 m |
 | `/left_gripper_controller/gripper_cmd`、`/right_gripper_controller/gripper_cmd` | `control_msgs/action/GripperCommand` | rad |
 
 轨迹使用带时间的位置点，点间线性插值；起始时间戳为零。支持位置误差容限与取消，同一控制组的新目标抢占旧目标。速度／加速度字段不作为前馈，非零速度／加速度容限和力前馈会被拒绝。夹爪 `max_effort` 须为零；电流保护由 Host 执行，返回的 `effort=NaN` 表示没有力估计。接触导致未达到目标时返回 `stalled=true`，不声称抓取成功。
@@ -99,6 +99,8 @@ ros2 service call /alohamini_bridge/command_enable std_srvs/srv/SetBool '{data: 
 `/left_arm_controller/joint_jog`、`/right_arm_controller/joint_jog` 接收 `control_msgs/msg/JointJog`，使用对应六关节的标准顺序和 rad 增量；`/lift_controller/joint_jog` 使用 `vertical_move` 的速度字段（m/s），非零值按方向生成默认 50 mm 前视目标，不保证按该数值匀速运动。须填写当前 ROS 时间戳并持续发送。过期输入被丢弃；手臂停止输入后保持最新反馈位置。升降停止由 Host 先归零速度，再锁定后续本机高度反馈；升降须已有有效高度参考。
 
 ## MoveIt
+
+在 RViz 选择 `lift`，在 **Joints** 设置 `vertical_move`，点击 **Plan**。
 
 连接 Host、发布真实状态并启动 MoveIt：
 

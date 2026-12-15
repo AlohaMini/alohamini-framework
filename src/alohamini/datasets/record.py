@@ -29,6 +29,7 @@ from alohamini.datasets.images import (
 )
 from alohamini.datasets.lift_labels import RELEASE_ENDPOINT, keyboard_lift_sample
 from alohamini.model import get_robot_model
+from alohamini.model.reference_signature import canonical_arm_signature
 
 # Per-frame action is a submitted request, including values saturated by Host.
 # It does not claim acceptance or execution of issued_command.
@@ -171,6 +172,12 @@ def _recording_contract(info):
     if isinstance(metadata, dict):
         metadata = dict(metadata)
         metadata.pop("arm_profile", None)
+        reference = metadata.get("reference_calibration")
+        if isinstance(reference, dict) and "specification_sha256" in reference:
+            metadata["reference_calibration"] = {
+                **reference,
+                "specification_sha256": canonical_arm_signature(reference["specification_sha256"]),
+            }
         motors = metadata.get("motors")
         if isinstance(motors, dict):
             metadata["motors"] = {

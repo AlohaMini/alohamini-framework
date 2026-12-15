@@ -64,6 +64,9 @@ def test_old_checkpoint_remains_readable_but_is_not_bound_to_expanded_wrist_rang
 def test_default_binding_accepts_device_offsets_and_the_shifted_encoder_branch():
     trained = standard_robot(1300).payload["_robot_metadata"]
     snapshot = standard_robot(4095)
+    # A saved checkpoint and a freshly calibrated Host can sign the same arms differently.
+    live = snapshot.payload["_robot_metadata"]["reference_calibration"]
+    live["specification_sha256"] = ModelJointSpecification.from_model().arm_signature
     policy = policy_for(trained, "strict")
     before = deepcopy(trained)
     columns = deepcopy(policy.selection.columns)

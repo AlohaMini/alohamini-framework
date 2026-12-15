@@ -79,7 +79,7 @@ INITIAL_POSITION = {
     "root_y_axis_joint": 0.0,
     "root_z_rotation_joint": 0.0,
     # DART in Fortress can lock a prismatic joint reset exactly onto its stop.
-    "vertical_move": -0.29,
+    "vertical_move": 0.01,
     "left_wrist_flex": 1.435806017460960,
     "right_wrist_flex": 1.5,
     "left_gripper": 0.32,

@@ -54,7 +54,7 @@ def test_partial_goals_latch_other_joints_and_compose_once(control):
     for name, joint, target in (
         ("left_arm", "left_shoulder_pan", 0.1),
         ("right_arm", "right_elbow_flex", 0.1),
-        ("lift", "vertical_move", 0.01),
+        ("lift", "vertical_move", 0.31),
     ):
         samples = (TrajectorySample(0.0, {joint: target}),)
         epoch = commands.validate_goal(name, [joint], samples)
@@ -76,7 +76,8 @@ def test_disable_stops_touched_arm_and_lift_without_zeroing_other_joints(control
     commands, client = control
     for name, joint in (("left_arm", "left_shoulder_pan"), ("lift", "vertical_move")):
         commands.start_goal(
-            name, [joint], (TrajectorySample(0.2, {joint: 0.01}),), commands.input_epoch
+            name, [joint], (TrajectorySample(0.2, {joint: commands.positions[joint] + 0.01}),),
+            commands.input_epoch,
         )
     commands.step(client, command_reply(commands))
     commands.disable()
@@ -108,7 +109,7 @@ def test_canceled_arms_then_idle_watchdog_accepts_new_lift_and_arm_goals(control
     arms = {"left_arm": "left_shoulder_pan", "right_arm": "right_shoulder_pan"}
 
     def start(resource, joint):
-        samples = (TrajectorySample(1.0, {joint: 0.01}),)
+        samples = (TrajectorySample(1.0, {joint: commands.positions[joint] + 0.01}),)
         return commands.start_goal(resource, [joint], samples, commands.input_epoch)
 
     goals = {name: start(name, joint) for name, joint in arms.items()}
@@ -171,7 +172,7 @@ def test_rviz_cancel_enters_idle_only_after_all_motion_finishes(control):
     assert client.send_command.call_args.args[0] == {"control.idle": 1}
 
     commands.start_goal(
-        "lift", ["vertical_move"], (TrajectorySample(1, {"vertical_move": 0.01}),), epoch
+        "lift", ["vertical_move"], (TrajectorySample(1, {"vertical_move": 0.31}),), epoch
     )
     step(15.14, "ready")
     assert "lift_axis.height_mm" in client.send_command.call_args.args[0]
@@ -282,7 +283,8 @@ def test_base_timeout_preserves_arm_lift_and_accepts_new_base_input(control):
     goals = {}
     for name, joint in (("left_arm", "left_shoulder_pan"), ("lift", "vertical_move")):
         goals[name] = commands.start_goal(
-            name, [joint], (TrajectorySample(5, {joint: 0.01}),), commands.input_epoch
+            name, [joint], (TrajectorySample(5, {joint: commands.positions[joint] + 0.01}),),
+            commands.input_epoch,
         )
     epoch = commands.input_epoch
     commands.accept(BodyVelocity(0.1), epoch)
@@ -303,7 +305,8 @@ def test_base_timeout_preserves_arm_lift_and_accepts_new_base_input(control):
 def test_cancel_supersedes_unacknowledged_motion_with_fresh_stop(control, resource, joint):
     commands, client = control
     goal = commands.start_goal(
-        resource, [joint], (TrajectorySample(1.0, {joint: 0.01}),), commands.input_epoch
+        resource, [joint], (TrajectorySample(1.0, {joint: commands.positions[joint] + 0.01}),),
+        commands.input_epoch,
     )
     commands.step(client, command_reply(commands))
     motion = commands._identity
@@ -490,7 +493,7 @@ def test_new_lift_goal_supersedes_queued_jog_stop(control):
     commands.start_goal(
         "lift",
         ["vertical_move"],
-        (TrajectorySample(1, {"vertical_move": 0.01}),),
+        (TrajectorySample(1, {"vertical_move": 0.31}),),
         commands.input_epoch,
     )
     commands.step(client, command_reply(commands, sample=10.04))
@@ -503,7 +506,7 @@ def test_cancel_lift_trajectory_uses_native_stop(control):
     goal = commands.start_goal(
         "lift",
         ["vertical_move"],
-        (TrajectorySample(1, {"vertical_move": 0.01}),),
+        (TrajectorySample(1, {"vertical_move": 0.31}),),
         commands.input_epoch,
     )
     commands.step(client, command_reply(commands))
@@ -589,7 +592,7 @@ def test_two_arms_and_lift_run_concurrently_on_one_host_client(robot):
     for resource, joint, target in (
         ("left_arm", "left_shoulder_pan", 0.1),
         ("right_arm", "right_elbow_flex", 0.1),
-        ("lift", "vertical_move", 0.01),
+        ("lift", "vertical_move", 0.31),
     ):
         _, result = send(clients[resource], trajectory(joint, target, 0.3), until)
         results.append(result)
@@ -597,7 +600,7 @@ def test_two_arms_and_lift_run_concurrently_on_one_host_client(robot):
     assert all(result.result().status == GoalStatus.STATUS_SUCCEEDED for result in results)
     assert len({command["_command"]["client_id"] for command in state["commands"]}) == 1
     assert node.observation_count > 5
-    assert node.commands.positions["vertical_move"] == pytest.approx(0.01, abs=0.003)
+    assert node.commands.positions["vertical_move"] == pytest.approx(0.31, abs=0.003)
 
 
 def test_cancel_and_preemption_do_not_block_state_or_other_goals(robot):

@@ -1,8 +1,8 @@
 schema_version: 2
 model: alohamini2pro_moveit
 source_description_sha256:
-  urdf/alohamini2pro.urdf: cc7958dad549429632810a90b4c3aab3c1ad7f6e3404fac56c47b53daac071cc
-  srdf/alohamini2pro.srdf: eb2ca182c095d3ce7ab47dbd8272888c5ae310c88793946d2b1aadfc6a42c945
+  urdf/alohamini2pro.urdf: 8a40b7b9c0c6d37a9586765b8c7f0d8ea29dc221f75409743db902918e81f754
+  srdf/alohamini2pro.srdf: 75c5346e8aee26e42117a5bede0ab860d3a956db28da12e5b9e6f8288b479848
 geometry_counts:
   links: 29
   joints: 28
@@ -41,7 +41,7 @@ state_validity:
 notes:
 - Both physical and generated planar-base descriptions use the same CAD collision
   geometry and SRDF exclusions.
-- Reference state uses the validator reference arm pose, open grippers and vertical_move=0.2
+- Reference state uses the validator reference arm pose, open grippers and vertical_move=0.5
   m.
 - These named self-collision samples were checked with MoveIt/FCL; they do not certify
   clearance on a physical robot.

@@ -75,7 +75,7 @@ def test_fk_and_ik_requests_use_only_the_selected_model_joints(teleop_factory, h
     }
     with teleop_factory(hardware_mode) as node:
         assert node.positions.keys() == expected
-        assert node.positions["vertical_move"] == node.lift_target == 0.0
+        assert node.positions["vertical_move"] == node.lift_target == 0.3
         node.positions["vertical_move"] = 0.17
         if hardware_mode:
             assert not hasattr(node, "preview_tf_pub")

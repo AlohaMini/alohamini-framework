@@ -26,8 +26,8 @@ from .timing import HostTimeline
 def lift_conversion(snapshot):
     joint = ModelJointSpecification.from_model(snapshot.robot_model).joints["vertical_move"]
     limits = snapshot.payload["_robot_metadata"]["lift_axis"]
-    return LiftCalibration(
-        limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000, joint.lower, joint.upper
+    return LiftCalibration.from_joint(
+        joint, limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000
     )
 
 

@@ -91,7 +91,11 @@ class FreeDriveSmoke(unittest.TestCase):
                         stamp=fixture.get_clock().now().to_msg()
                         ns_time=stamp.sec*10**9+stamp.nanosec
                         w=TwistStamped();w.header.stamp=stamp;w.header.frame_id="base_link";wheels.publish(w)
-                        j=JointState();j.header.stamp=stamp;j.name=["vertical_move"];j.position=[-.30];joints.publish(j)
+                        j = JointState()
+                        j.header.stamp = stamp
+                        j.name = ["vertical_move"]
+                        j.position = [0.0]
+                        joints.publish(j)
                         cam=CompressedImage();cam.header.stamp=stamp;cam.data=[1]
                         lost = {"camera_lost": "chest", "waypoint_lost": "forward_left"}.get(case)
                         for name,pub in cameras.items():

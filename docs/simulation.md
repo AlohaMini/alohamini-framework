@@ -77,10 +77,10 @@ Set the initial lift position and start paused:
 
 ```bash
 alohamini-mujoco view --window-egl-device 0 \
-  --initial-positions '{"vertical_move":0.2}' --paused
+  --initial-positions '{"vertical_move":0.5}' --paused
 ```
 
-`--initial-positions` takes URDF joint names. Revolute joints use rad; the lift uses m in `[-0.3, 0.3]`.
+`--initial-positions` takes URDF joint names. Use radians for revolute joints and 0–0.6 m for the lift.
 
 Open the black-table-and-cube scene; edit the JSON to adjust object and robot initial states:
 
