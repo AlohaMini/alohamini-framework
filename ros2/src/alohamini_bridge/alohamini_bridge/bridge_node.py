@@ -138,8 +138,12 @@ class StateReceiver:
 
 
 class AlohaMiniBridge(Node):
-    def __init__(self, *, instance_socket=None, **kwargs):
+    def __init__(self, *, instance_socket=None, local_controller=False, **kwargs):
         super().__init__("alohamini_bridge", **kwargs)
+        # An embedded controller owns this instance. Never open public ROS
+        # motion inputs while it authorizes a single local trajectory.
+        self.local_controller = local_controller
+        self.measurement = None
         defaults = {
             "host": "127.0.0.1",
             "observation_port": 5556,
@@ -300,6 +304,9 @@ class AlohaMiniBridge(Node):
             self.model.model_id, self.base_only,
         )
         if instance_socket is not None:
+            if local_controller:
+                # A calibration session never hands off its measurements or plan.
+                target = (*target, "local_controller", os.getpid())
             claim_joint_state_topic(self, parameter("joint_states_topic"), instance_socket, target)
             self.create_timer(0.1, lambda: poll_replacement(self, instance_socket, target))
         self.joint_pub = self.create_publisher(JointState, parameter("joint_states_topic"), 10)
@@ -315,8 +322,9 @@ class AlohaMiniBridge(Node):
         self.diagnostics_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
         self.cmd_vel_topic = parameter("cmd_vel_topic")
         self.cmd_subscription = None
-        self.create_service(SetBool, "~/command_enable", self.on_command_enable)
-        self.actions = None if self.base_only else ControllerActions(self)
+        if not local_controller:
+            self.create_service(SetBool, "~/command_enable", self.on_command_enable)
+        self.actions = None if self.base_only or local_controller else ControllerActions(self)
         self.create_timer(1 / rate, self.on_timer)
         self.create_timer(1.0, self.publish_diagnostics)
         self.receiver = StateReceiver(
@@ -574,6 +582,8 @@ class AlohaMiniBridge(Node):
         ) in ("ready", "active")
         self.last_observation_error = ""
         self.observation_count += 1
+        if self.local_controller:
+            self.measurement = snapshot, positions
         measured = TwistStamped()
         measured.header.stamp, measured.header.frame_id = stamp, self.base_frame
         measured.twist.linear.x, measured.twist.linear.y = velocity.x_m_s, velocity.y_m_s

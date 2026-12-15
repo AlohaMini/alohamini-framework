@@ -69,6 +69,23 @@ def hardware_graph(**arguments):
     return launch_graph("alohamini_bringup", "hardware.launch.py", **arguments)
 
 
+def test_joint_calibration_owns_execution_and_only_previews_validated_paths():
+    details = []
+    nodes, processes = launch_graph(
+        "alohamini_calibration", "joint_hand_eye.launch.py", details=details, host="127.0.0.1"
+    )
+    assert not processes
+    assert [name for _, name, _ in nodes] == [
+        "robot_state_publisher", "move_group", "rviz2", "joint_hand_eye"
+    ]
+    assert nodes[1][2]["allow_trajectory_execution"] is False
+    config = yaml.safe_load(Path(details[2]["arguments"][-1]).read_text())
+    displays = config["Visualization Manager"]["Displays"]
+    preview = next(d for d in displays if d["Class"] == "moveit_rviz_plugin/Trajectory")
+    assert preview["Trajectory Topic"] == "/alohamini_calibration/validated_path"
+    assert details[3]["arguments"] == ["collect", "--host", "127.0.0.1"]
+
+
 @pytest.mark.parametrize("cameras", ["false", "true"])
 @pytest.mark.parametrize("moveit", ["false", "true"])
 @pytest.mark.parametrize("joycon", ["false", "true"])
@@ -270,6 +287,7 @@ def test_moveit_pipeline_uses_the_installed_distributions_adapters(filename):
 def test_hardware_planner_uses_served_geometry_and_host_command_limits(model):
     nodes, _ = hardware_graph(robot_model=model, enable_moveit="true")
     params = next(p for package, _, p in nodes if package == "moveit_ros_move_group")
+    assert params["allow_trajectory_execution"] is True
     publisher = next(p for package, _, p in nodes if package == "robot_state_publisher")
     assert params["robot_description"] == publisher["robot_description"]
     for name, joint in ModelJointSpecification.from_model(model).joints.items():

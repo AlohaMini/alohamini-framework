@@ -1,0 +1,163 @@
+"""Offline checks for the separate joint calibration workflow."""
+
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from moveit_msgs.msg import MotionPlanResponse, MoveItErrorCodes
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+from alohamini.model import get_robot_model
+from alohamini.runtime.joint_trajectory import TerminalState, TrajectorySample
+from alohamini.simulation.description import Description
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE / "scripts"))
+
+from camera_board import load_board  # noqa: E402
+from joint_calibration.capture import MOTORS, Feedback  # noqa: E402
+from joint_calibration.motion import Plan, checked_plan, execute_confirmed  # noqa: E402
+from joint_calibration.simulation import simulate, synthetic  # noqa: E402
+from joint_calibration.solver import ARM, solve  # noqa: E402
+from joint_calibration.vision import board_center  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def rig():
+    board = load_board(PACKAGE / "config/cameras/boards/charuco_9x7_26mm_18p7_ids300_330.yaml")
+    return Description(get_robot_model("alohamini2pro")), board
+
+
+def test_recovers_known_offsets_from_noisy_projected_corners(rig):
+    result = simulate(*rig, 0.1)
+    assert (result["fit_count"], result["validation_count"]) == (36, 12)
+    assert result["max_bias_error_deg"] < 0.2
+    assert result["camera_position_error_mm"] < 0.5
+    assert result["camera_angle_error_deg"] < 0.1
+    assert result["joint_fit"]["center_rms_mm"] < result["baseline"]["center_rms_mm"]
+    assert "coupled_candidate" not in result
+
+
+def test_rejects_unseen_mount_change_and_insufficient_excitation(rig):
+    model, board = rig
+    samples, _, _ = synthetic(*rig, 0.0)
+    center = board_center(board)
+    samples[-1].camera_board[0, 3] += 0.045
+    result = solve(model, samples, center)
+    assert result["status"] == "rejected"
+    assert result["joint_fit"]["center_max_mm"] == pytest.approx(45, abs=1e-4)
+    assert "coupled_candidate" not in result
+    with pytest.raises(ValueError, match="Insufficient travel"):
+        solve(model, [replace(s, joints=samples[0].joints) for s in samples], center)
+    with pytest.raises(ValueError, match="independent"):
+        solve(model, [s for s in samples if not s.validation], center)
+    with pytest.raises(ValueError, match="Repeated measured pose"):
+        solve(model, [*samples[:-1], replace(samples[0], validation=True)], center)
+
+
+def test_capture_needs_stationary_feedback_bracketing_same_session_image():
+    feedback = Feedback()
+    frame = SimpleNamespace(
+        host_session_id="a", capture_monotonic_s=1.49, sequence=5, capture_unix_ns=1
+    )
+    positions = dict.fromkeys((*ARM, "vertical_move"), 0.0)
+
+    def add(t, delta=0.0):
+        payload = {
+            "_host_timing": {"clock_id": "a"},
+            "_safety": dict(
+                host_session_id="a",
+                sampled_at_monotonic_s=t,
+                feedback_valid=True,
+                lift_reference_valid=True,
+                fault=None,
+                joint_holds={},
+                phase="ready",
+            ),
+            "_robot_metadata": {},
+            "_motor_feedback": {
+                "motors": {
+                    n: dict(position_raw=1259, sample_started_s=t, sample_finished_s=t)
+                    for n in MOTORS
+                }
+            },
+            "x.vel": 0,
+            "y.vel": 0,
+            "theta.vel": 0,
+            "lift_axis.height_mm": 0,
+        }
+        feedback.add(payload, {**positions, ARM[1]: delta})
+
+    for k in range(25):
+        add(1 + k / 50)
+    assert feedback.aligned(frame, 1) is None
+    add(1.5)
+    assert feedback.aligned(frame, 1)["ticks"][MOTORS[0]] == 1259
+    assert feedback.aligned(frame, 1.3) is None
+    add(1.52, 0.02)
+    assert feedback.aligned(frame, 1) is None
+    frame.host_session_id = "b"
+    with pytest.raises(ValueError, match="sessions"):
+        feedback.aligned(frame, 1)
+
+
+def test_review_only_accepts_slow_right_arm_paths_to_the_requested_pose(rig):
+    model, _ = rig
+    start = dict(zip(ARM, [0.0, -1.5, 1.5, 0.0, 0.0, 0.0], strict=True))
+    target = [0.07, -1.5, 1.5, 0.0, 0.0, 0.0]
+    response = MotionPlanResponse(group_name="right_arm")
+    response.error_code.val = MoveItErrorCodes.SUCCESS
+    path = response.trajectory.joint_trajectory
+    path.joint_names = list(ARM)
+    path.points = [
+        JointTrajectoryPoint(positions=list(start.values())),
+        JointTrajectoryPoint(positions=target),
+    ]
+    path.points[1].time_from_start.sec = 1
+    assert checked_plan(response, start, target, model).points[-1].positions[ARM[0]] == 0.07
+    with pytest.raises(ValueError, match="target"):
+        checked_plan(response, start, list(start.values()), model)
+    path.points[1].time_from_start.sec = 0
+    path.points[1].time_from_start.nanosec = 100_000_000
+    with pytest.raises(ValueError, match="fast"):
+        checked_plan(response, start, target, model)
+    path.joint_names[0] = "left_shoulder_pan"
+    with pytest.raises(ValueError, match="right-arm"):
+        checked_plan(response, start, target, model)
+
+
+@pytest.mark.parametrize("outcome", ["success", "cancel", "fault", "drift", "expired"])
+def test_authorization_lifetime(outcome):
+    commands = Mock()
+    commands.enable.return_value = True, ""
+    commands.diagnostics.return_value = {"command_fault": ""}
+    commands.status.return_value = False, False, ""
+    commands.goal_status.return_value = (SimpleNamespace(state=TerminalState.SUCCEEDED), {}, {})
+    start = dict.fromkeys(ARM, 0.0)
+    plan = Plan(
+        start,
+        (TrajectorySample(0.2, start),),
+        time.monotonic() + (-1 if outcome == "expired" else 10),
+    )
+    poll = Mock(
+        side_effect=[
+            start,
+            {**start, ARM[0]: 0.1} if outcome == "drift" else start,
+            {"cancel": KeyboardInterrupt(), "fault": RuntimeError("Lost feedback")}.get(
+                outcome, start
+            ),
+        ]
+    )
+    if outcome == "success":
+        execute_confirmed(commands, plan, poll)
+    else:
+        with pytest.raises(
+            {"cancel": KeyboardInterrupt, "fault": RuntimeError}.get(outcome, ValueError)
+        ):
+            execute_confirmed(commands, plan, poll)
+    assert commands.enable.call_count == commands.disable.call_count == int(outcome != "expired")
+    assert commands.start_goal.call_count == int(outcome not in ("expired", "drift"))

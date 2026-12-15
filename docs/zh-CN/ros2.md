@@ -313,6 +313,34 @@ ros2 run alohamini_calibration calibrate_hand_eye \
 
 候选结果保存在 `intrinsics/`、`extrinsics/`。检查重投影误差、独立姿态下的对齐和实际尺寸后，再将状态标记为 `accepted_` 开头并按上一节安装；内参命名为 `<相机名>.yaml`。不要仅凭求解成功就启用外参。
 
+## 固定 D435i 与右臂联合标定（AlohaMini2Pro）
+
+离线仿真运行 `ros2 run alohamini_calibration joint_hand_eye simulate`。
+
+**Host 启动时升降轴会回零，标定时右臂会移动。** 将 ChArUco 板固定在右腕，保持所有电机在线。采样时固定相机、底盘和升降轴。默认碰撞模型不含标定板和桌面，每步执行前检查间隙。
+
+```bash
+# 树莓派
+alohamini host --robot_model alohamini2pro --cameras forward_d435i \
+  --realsense-serial <序列号> --realsense-depth
+```
+
+将整块板移至画面中央。关闭其他控制程序和 ROS 桥接，保持 Host 运行。
+
+```bash
+# PC
+ros2 launch alohamini_calibration joint_hand_eye.launch.py host:=<PI_IP>
+```
+
+在相机窗口按 `A` 设中心，按 `P` 规划。核对 RViz 轨迹后按空格执行一步，静止后自动采样。按 `N` 跳过，按 `Q` 停止退出并保留样本。
+
+至少采集 24 个拟合姿态和 8 个验证姿态。报告存于 `calibration/cameras/joint_hand_eye/`。用独立实测点联合核对关节 2～5 的零偏和外参，勿单独安装外参。
+
+```bash
+# 离线重算
+ros2 run alohamini_calibration joint_hand_eye solve --capture-dir <采集目录>
+```
+
 ## EDU 导航
 
 雷达、IMU、建图、定位及自主导航的安装和使用见 [EDU 导航](ros2-navigation.md)。

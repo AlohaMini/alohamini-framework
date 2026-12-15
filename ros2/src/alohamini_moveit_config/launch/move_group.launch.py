@@ -57,7 +57,9 @@ def _nodes(context):
     move_group_parameters = [
         moveit_config.to_dict(),
         {
-            "allow_trajectory_execution": True,
+            "allow_trajectory_execution": IfCondition(
+                LaunchConfiguration("allow_trajectory_execution")
+            ).evaluate(context),
             "publish_robot_description_semantic": True,
             "monitor_dynamics": False,
         },
@@ -80,7 +82,11 @@ def _nodes(context):
                     executable="rviz2",
                     name="moveit_rviz",
                     output="log",
-                    arguments=["-d", str(package / "config" / "moveit.rviz")],
+                    arguments=[
+                        "-d",
+                        LaunchConfiguration("moveit_rviz_config").perform(context)
+                        or str(package / "config/moveit.rviz"),
+                    ],
                     parameters=[
                         moveit_config.robot_description,
                         moveit_config.robot_description_semantic,
@@ -99,6 +105,8 @@ def generate_launch_description() -> LaunchDescription:
         [
             DeclareLaunchArgument("robot_model", default_value="alohamini2pro"),
             DeclareLaunchArgument("use_rviz", default_value="true"),
+            DeclareLaunchArgument("allow_trajectory_execution", default_value="true"),
+            DeclareLaunchArgument("moveit_rviz_config", default_value=""),
             OpaqueFunction(function=_nodes),
         ]
     )

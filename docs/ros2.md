@@ -313,6 +313,34 @@ Change arm poses using existing controls; sampling occurs automatically after ea
 
 Candidates are saved under `intrinsics/` and `extrinsics/`. Check reprojection error, alignment at independent poses, and physical dimensions before changing status to an `accepted_` prefix and installing as described above. Name intrinsics `<CAMERA_NAME>.yaml`. Do not enable extrinsics solely because the solver succeeded.
 
+## Fixed D435i and right-arm joint calibration (AlohaMini2Pro)
+
+For simulation only, run `ros2 run alohamini_calibration joint_hand_eye simulate`.
+
+**The lift homes at Host startup. Calibration moves the right arm.** Secure the ChArUco board to the right wrist. Keep all motors connected and the camera, base and lift fixed. Check clearance before each move. The default collision model omits the board and table.
+
+```bash
+# Raspberry Pi
+alohamini host --robot_model alohamini2pro --cameras forward_d435i \
+  --realsense-serial <SERIAL> --realsense-depth
+```
+
+Center the entire board in the image. Close other controllers and the ROS bridge. Keep the Host running.
+
+```bash
+# PC
+ros2 launch alohamini_calibration joint_hand_eye.launch.py host:=<PI_IP>
+```
+
+In the camera window, press `A` to set the center and `P` to plan. Review the path in RViz and press Space for one move. Sampling starts when the arm settles. Press `N` to skip or `Q` to stop and exit. Saved samples are retained.
+
+Collect at least 24 fitting poses and 8 validation poses. Reports go to `calibration/cameras/joint_hand_eye/`. Check joint offsets 2–5 and the camera transform together against independently measured points. Do not install the transform alone.
+
+```bash
+# Recompute offline
+ros2 run alohamini_calibration joint_hand_eye solve --capture-dir <CAPTURE_DIR>
+```
+
 ## EDU navigation
 
 See [EDU navigation](ros2-navigation.md) for lidar, IMU, mapping, localization, and autonomous navigation setup and usage.

@@ -668,6 +668,28 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
     assert receiver.take()[1] == 0
 
 
+def test_embedded_bridge_measures_without_public_command_inputs(ros, host):
+    port, state = host
+    node = AlohaMiniBridge(
+        local_controller=True,
+        parameter_overrides=[
+            Parameter("observation_port", value=port),
+            Parameter("command_port", value=state["command_port"]),
+        ],
+    )
+    try:
+        deadline = time.monotonic() + 3.0
+        while not node.measurement and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.02)
+        snapshot, positions = node.measurement
+        assert positions["vertical_move"] == snapshot.payload["lift_axis.height_mm"] / 1000
+        assert not any(s.srv_name.endswith("/command_enable") for s in node.services)
+        assert node.actions is None and node.cmd_subscription is None
+        assert not state["commands"]
+    finally:
+        node.destroy_node()
+
+
 @pytest.mark.parametrize("existing", ["local_reservation", "legacy_publisher"])
 def test_conflicting_bringup_exits_before_reading_host(ros, host, existing):
     port, state = host
