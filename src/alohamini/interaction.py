@@ -5,6 +5,9 @@ import threading
 from queue import Empty, Queue
 
 
+DESKTOP_DRIVE_KEYS = frozenset("wszxadtguj")
+
+
 class DesktopInteraction:
     def __init__(self, source, output, *, actions=("confirm", "cancel")):
         self.actions = actions
@@ -12,7 +15,17 @@ class DesktopInteraction:
         self.responses = Queue()
         self.cancelled = threading.Event()
         self.sequence = 0
+        self._keys_lock = threading.Lock()
+        self._held_keys = set()
         threading.Thread(target=self._read, args=(source,), daemon=True).start()
+
+    def held_keys(self):
+        with self._keys_lock:
+            return set(self._held_keys)
+
+    def _clear_keys(self):
+        with self._keys_lock:
+            self._held_keys.clear()
 
     def _read(self, source):
         for line in source:
@@ -21,13 +34,22 @@ class DesktopInteraction:
                 if not isinstance(response, dict) or response.get("action") not in self.actions:
                     raise ValueError("工作流回复包含无效操作")
                 if response["action"] in ("cancel", "finish"):
+                    self._clear_keys()
                     self.cancelled.set()
                     return
+                if response["action"] == "keys":
+                    keys = response.get("keys")
+                    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+                        raise ValueError("工作流按键列表无效")
+                    with self._keys_lock:
+                        self._held_keys = {k.lower() for k in keys if k.lower() in DESKTOP_DRIVE_KEYS}
+                    continue
                 if type(response.get("prompt_id")) is not int:
                     raise ValueError("工作流回复缺少步骤编号")
                 self.responses.put(response)
             except ValueError as error:
                 self.responses.put(error)
+        self._clear_keys()
         self.cancelled.set()
 
     def check_cancelled(self):
@@ -59,7 +81,8 @@ def run_desktop_operation(step, operation, *args, **options):
     import sys
     from contextlib import redirect_stdout
 
-    interaction = DesktopInteraction(sys.stdin, sys.stdout, actions=("finish",))
+    actions = ("finish", "keys") if step == "teleoperating" else ("finish",)
+    interaction = DesktopInteraction(sys.stdin, sys.stdout, actions=actions)
     with redirect_stdout(sys.stderr):
         try:
             interaction.notify(step)

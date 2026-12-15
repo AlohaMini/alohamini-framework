@@ -24,8 +24,6 @@ class RecordingControls(RecordingKeyboard):
         self.preview_at = 0
 
     def __enter__(self):
-        if self.keyboard_enabled:
-            return super().__enter__()
         return self
 
     def begin(self, episode, total, saved):
@@ -76,7 +74,7 @@ class RecordingControls(RecordingKeyboard):
             self.events.update(stop_recording=True, exit_early=True)
             return None
         if self.keyboard_enabled:
-            return super().read()
+            return self.interaction.held_keys()
         return set()
 
 
@@ -98,7 +96,9 @@ def check_recorded_dataset(path, *, dataset_name, task):
 
 
 def run_gui_recording(**options):
-    interaction = DesktopInteraction(sys.stdin, sys.stdout, actions=("end_episode", "rerecord", "finish"))
+    interaction = DesktopInteraction(
+        sys.stdin, sys.stdout, actions=("end_episode", "rerecord", "finish", "keys")
+    )
     with redirect_stdout(sys.stderr):
         try:
             interaction.notify("starting")

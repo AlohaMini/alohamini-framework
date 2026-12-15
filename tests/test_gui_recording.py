@@ -190,3 +190,67 @@ sys.exit(code)
     if corrupt:
         assert child.returncode != 0, error
         assert result["step"] == "failed"
+
+
+def test_desktop_keys_forward_without_pynput_and_clear_on_finish(tmp_path):
+    import time
+    from alohamini.apps import teleoperation
+
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, encoding="utf-8") as source, os.fdopen(write_fd, "w", encoding="utf-8") as sink:
+        interaction = DesktopInteraction(
+            source, io.StringIO(), actions=("end_episode", "rerecord", "finish", "keys")
+        )
+        sink.write('{"action":"keys","keys":["W","u","q","bad"]}\n')
+        sink.flush()
+        deadline = time.monotonic() + 2
+        while interaction.held_keys() != {"w", "u"} and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert interaction.held_keys() == {"w", "u"}
+
+        sink.write('{"action":"keys","keys":[]}\n')
+        sink.flush()
+        deadline = time.monotonic() + 2
+        while interaction.held_keys() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert interaction.held_keys() == set()
+
+        sink.write('{"action":"keys","keys":["a"]}\n{"action":"finish"}\n')
+        sink.flush()
+        assert interaction.cancelled.wait(timeout=2)
+        assert interaction.held_keys() == set()
+
+    with gui_channel(lambda *_: None) as (rec_interaction, _), patch.object(
+        recording.RecordingKeyboard, "__enter__", side_effect=AssertionError("桌面录制不应请求系统键盘权限")
+    ):
+        controls = RecordingControls(rec_interaction, keyboard_enabled=True)
+        with controls:
+            with rec_interaction._keys_lock:
+                rec_interaction._held_keys = {"w", "u"}
+            assert controls.read() == {"w", "u"}
+
+    r2, w2 = os.pipe()
+    with os.fdopen(r2, encoding="utf-8") as source2, os.fdopen(w2, "w", encoding="utf-8") as sink2:
+        teleop_interaction = DesktopInteraction(source2, io.StringIO(), actions=("finish", "keys"))
+        sink2.write('{"action":"keys","keys":["W","A"]}\n')
+        sink2.flush()
+        deadline = time.monotonic() + 2
+        while teleop_interaction.held_keys() != {"w", "a"} and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        def fake_run_loop(_client, _model, _leader, keyboard, **_opts):
+            assert keyboard is not None
+            assert keyboard.read() == {"w", "a"}
+            sink2.write('{"action":"finish"}\n')
+            sink2.flush()
+            assert teleop_interaction.cancelled.wait(timeout=2)
+            assert keyboard.read() is None
+
+        client = MagicMock(client_id="client")
+        client.__enter__.return_value = client
+        with patch.object(
+            teleoperation.KeyboardInput, "__enter__", side_effect=AssertionError("桌面遥操不应请求系统键盘权限")
+        ), patch.object(teleoperation, "BimanualLeader", return_value=MagicMock()), patch.object(
+            teleoperation, "HostClient", return_value=client
+        ), patch.object(teleoperation, "run_loop", side_effect=fake_run_loop):
+            teleoperation.teleoperate("fake", "alohamini2pro", no_preview=True, interaction=teleop_interaction)

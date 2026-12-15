@@ -88,6 +88,24 @@ class KeyboardInput:
             self._pressed.clear()
 
 
+class DesktopKeyboard:
+    """Read held drive keys forwarded by DesktopInteraction without OS input hooks."""
+
+    def __init__(self, interaction):
+        self._interaction = interaction
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return None
+
+    def read(self) -> set[str] | None:
+        if self._interaction.cancelled.is_set():
+            return None
+        return self._interaction.held_keys()
+
+
 class KeyboardTargets:
     """Original key map, speed levels and feedback-latched absolute lift target."""
 
@@ -457,7 +475,12 @@ def teleoperate(
                 right_port=right_port,
             )
         )
-        keyboard = None if no_keyboard else cleanup.enter_context(KeyboardInput())
+        if no_keyboard:
+            keyboard = None
+        elif interaction is not None:
+            keyboard = cleanup.enter_context(DesktopKeyboard(interaction))
+        else:
+            keyboard = cleanup.enter_context(KeyboardInput())
         client = None
         if no_robot:
             print("🧪 NO_ROBOT mode enabled: robot will not connect, only print actions.")
