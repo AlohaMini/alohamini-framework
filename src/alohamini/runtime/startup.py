@@ -175,7 +175,12 @@ def _open_host(
         }
     if not all(isinstance(config, CameraConfig) for config in cameras.values()):
         raise TypeError("Expected named CameraConfig values")
-    cameras = {name: replace(config, mjpeg=camera_mjpeg) for name, config in cameras.items()}
+    if "forward_d435i" in cameras and cameras["forward_d435i"].realsense_serial is None:
+        raise ValueError("forward_d435i requires a RealSense serial number")
+    cameras = {
+        name: replace(config, mjpeg=camera_mjpeg and config.realsense_serial is None)
+        for name, config in cameras.items()
+    }
     lift = next(m for m in model.actuators if m.name == "lift_axis")
     host = NativeHost(
         model,

@@ -204,6 +204,12 @@ def main() -> int:
     intrinsics = load_camera_info_document(args.intrinsics)
     if intrinsics["camera_name"] != manifest["camera_name"]:
         raise ValueError("intrinsic and capture camera names do not match")
+    serial = manifest.get("realsense_serial")
+    if manifest["camera_name"] == "forward_d435i":
+        if not isinstance(serial, str) or not serial.isascii() or not serial.isalnum():
+            raise ValueError("Missing RealSense serial in the capture manifest")
+        if intrinsics.get("realsense_serial", serial) != serial:
+            raise ValueError("RealSense serial differs between capture and intrinsics")
     if (
         intrinsics["frame_id"] != args.optical_frame
         or manifest.get("optical_frame", args.optical_frame) != args.optical_frame
@@ -307,6 +313,7 @@ def main() -> int:
         "status": "candidate_hand_eye_requires_review",
         "calibration_type": calibration_type,
         "camera_name": manifest["camera_name"],
+        **({"realsense_serial": serial} if serial is not None else {}),
         "method": selected_name,
         "calibrated_at": datetime.now(timezone.utc).isoformat(),
         "opencv_version": cv2.__version__,

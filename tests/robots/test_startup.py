@@ -9,10 +9,9 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import patch
 
-from tests.robots.test_feetech_device import DelayedRegisterSerial, RegisterSerial, SimulatedClock
-
 from alohamini.calibration.servo import MotorCalibration, load_motor_calibration
 from alohamini.errors import CommandRejectedError
+from alohamini.hardware.camera import CameraConfig
 from alohamini.hardware.feetech_device import FeetechBusDevice
 from alohamini.hardware.motors_bus import MotorsBus
 from alohamini.model import get_robot_model
@@ -20,6 +19,7 @@ from alohamini.model.joint_spec import ModelJointSpecification
 from alohamini.runtime.lifecycle import CommandSubmission, HostPhase, HostSupervisor
 from alohamini.runtime.startup import open_host
 from alohamini.schema import CommandIdentity, RobotCommand
+from tests.robots.test_feetech_device import DelayedRegisterSerial, RegisterSerial, SimulatedClock
 
 
 def installed_calibration(model):
@@ -145,6 +145,22 @@ class CalibrationFileTests(unittest.TestCase):
             cameras = constructor.call_args.kwargs["cameras"]
             self.assertEqual(list(cameras), ["forward_left", "forward_right", "wrist_right"])
             self.assertTrue(all(camera.config.mjpeg is mjpeg for camera in cameras.values()))
+
+    def test_realsense_preserves_the_mjpeg_mode_of_other_cameras(self):
+        self.write({name: asdict(value) for name, value in self.values.items()})
+        cameras = {
+            "forward_d435i": CameraConfig(None, realsense_serial="123456"),
+            "wrist_right": CameraConfig("/dev/am_camera_wrist_right"),
+        }
+        with (
+            patch("alohamini.runtime.startup.NativeHost", side_effect=RuntimeError("inspected"))
+            as constructor,
+            self.assertRaisesRegex(RuntimeError, "inspected"),
+        ):
+            open_host("alohamini2pro", calibration_file=self.path, cameras=cameras)
+        configured = constructor.call_args.kwargs["cameras"]
+        self.assertFalse(configured["forward_d435i"].config.mjpeg)
+        self.assertTrue(configured["wrist_right"].config.mjpeg)
 
 
 @unittest.skipUnless(

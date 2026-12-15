@@ -397,7 +397,29 @@ def _main(argv: list[str] | None = None) -> int:
         nargs="*",
         default=None,
         choices=CAMERA_NAMES,
-        help="默认使用机型配置；指定 /dev/am_camera_<名称>；仅传 --cameras 则不启用相机",
+        help="默认使用机型配置；仅传 --cameras 则不启用相机",
+    )
+    host.add_argument("--realsense-serial", help="forward_d435i 的 RealSense 设备序列号")
+    host.add_argument(
+        "--realsense-depth", action="store_true", help="启用 D435i 深度采集，供 detect-3d 按需订阅",
+    )
+    host.add_argument(
+        "--rgbd-fps", type=int, choices=(5, 10), help="RGB-D 发布频率，默认 5 Hz",
+    )
+    host.add_argument(
+        "--realsense-imu", action="store_true", help="随 D435i RGB-D 流附带原始加速度和角速度",
+    )
+    detect = commands.add_parser("detect-3d", help="从 Host 的 D435i 彩色和深度流定位目标")
+    detect.add_argument("--host", required=True, help=_HOST_ADDRESS_HELP)
+    detect.add_argument("--port", type=int, default=5557, help="Host 相机端口")
+    detect.add_argument("--weights", required=True, help="本地 YOLO 检测权重文件")
+    detect.add_argument("--device", help="YOLO 推理设备，例如 cpu 或 0")
+    detect.add_argument("--confidence", type=float, default=0.5, help="最低检测置信度")
+    detect.add_argument("--class-id", type=int, help="仅输出指定类别编号")
+    detect.add_argument("--extrinsic", help="已验收的 forward_d435i 外参 YAML")
+    detect.add_argument("--target-frame", help="外参的目标坐标系，固定前视相机使用 base_link")
+    detect.add_argument(
+        "--publish", action="store_true", help="将标定后的目标发布到本机 127.0.0.1:5558",
     )
     teleop = commands.add_parser("teleoperate", help="双主臂与键盘遥操；使用已有标定")
     teleop.add_argument(
@@ -454,6 +476,11 @@ def _main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--timeout", type=float, default=1.0, help="请求超时秒数，默认 1")
     args = parser.parse_args(argv)
     try:
+        if args.command == "detect-3d":
+            from alohamini.apps.detect_3d import detect_3d
+
+            detect_3d(args)
+            return 0
         if args.command == "network":
             configure_wired(
                 role=args.role, interface=args.interface, subnet=args.subnet, dry_run=args.dry_run,
@@ -587,6 +614,14 @@ def _main(argv: list[str] | None = None) -> int:
             logging.basicConfig(level=logging.INFO, format="%(message)s")
             if args.cameras is not None and len(set(args.cameras)) != len(args.cameras):
                 raise ValueError("Camera names must be unique")
+            if ("forward_d435i" in (args.cameras or ())) != (args.realsense_serial is not None):
+                raise ValueError("Select forward_d435i and --realsense-serial together")
+            if args.realsense_depth and not args.realsense_serial:
+                raise ValueError("--realsense-depth requires forward_d435i and --realsense-serial")
+            if args.rgbd_fps is not None and not args.realsense_depth:
+                raise ValueError("--rgbd-fps requires --realsense-depth")
+            if args.realsense_imu and not args.realsense_depth:
+                raise ValueError("--realsense-imu requires --realsense-depth")
             robot = open_host(
                 args.robot_model,
                 calibration_file=args.calibration,
@@ -597,7 +632,19 @@ def _main(argv: list[str] | None = None) -> int:
                 camera_mjpeg=args.camera_mjpeg,
                 cameras=(
                     None if args.cameras is None else
-                    {name: CameraConfig(f"/dev/am_camera_{name}") for name in args.cameras}
+                    {
+                        name: (
+                            CameraConfig(
+                                None, realsense_serial=args.realsense_serial,
+                                realsense_depth=args.realsense_depth,
+                                realsense_imu=args.realsense_imu,
+                                rgbd_fps=args.rgbd_fps or 5,
+                            )
+                            if name == "forward_d435i"
+                            else CameraConfig(f"/dev/am_camera_{name}")
+                        )
+                        for name in args.cameras
+                    }
                 ),
             )
             robot.run(profile_timing=args.profile_timing)

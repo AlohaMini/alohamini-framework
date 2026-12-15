@@ -146,6 +146,8 @@ def command_packages(argv):
         return command_packages(["evaluate"])
     if command == "host":
         return {"numpy", "opencv-python-headless", "pyzmq", "pyserial", "feetech-servo-sdk"}
+    if command == "detect-3d":
+        return {"numpy", "opencv-python-headless", "pyzmq", "torch", "torchvision", "pyyaml"}
     if command in {"train", "evaluate"} or argv[:2] == ["inference", "serve"]:
         return {
             "numpy",

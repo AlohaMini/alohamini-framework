@@ -15,7 +15,9 @@ sys.path.insert(0, str(PACKAGE / "scripts"))
 from calibration_io import parse_hand_eye_args  # noqa: E402
 
 
-@pytest.mark.parametrize("camera", ["forward", "backward", "chest", "wrist_left", "wrist_right"])
+@pytest.mark.parametrize(
+    "camera", ["forward", "forward_d435i", "backward", "chest", "wrist_left", "wrist_right"]
+)
 def test_packaged_presets_resolve_board_and_explicit_overrides(camera, monkeypatch):
     parser = argparse.ArgumentParser()
     parser.add_argument("--camera", required=True)
@@ -32,6 +34,10 @@ def test_packaged_presets_resolve_board_and_explicit_overrides(camera, monkeypat
     )
     assert args.camera == camera
     assert args.count == 32
+    if camera == "forward_d435i":
+        assert args.preset_document["base_frame"] == "base_link"
+        assert args.preset_document["mount_link"] == "front_camera"
+        assert args.preset_document["optical_frame"] == "forward_d435i_camera_optical"
     assert Path(args.preset_document["board"]).is_file()
     assert args.preset_document["calibration_type"] == (
         "eye_in_hand" if camera.startswith("wrist") else "eye_to_hand"

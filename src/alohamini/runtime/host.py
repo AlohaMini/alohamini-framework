@@ -17,6 +17,7 @@ from alohamini.calibration.servo import MotorCalibration
 from alohamini.errors import ProtocolError
 from alohamini.kinematics import OmniBaseKinematics
 from alohamini.model import RobotModel
+from alohamini.perception.rgbd import MAX_LIFT_AGE_S, LiftSample
 from alohamini.protocol import IDLE_LEASE, command_target_keys, decode_command, encode_reply
 from alohamini.runtime.arm_contact import ArmJointSpec
 from alohamini.runtime.arm_control import ArmController
@@ -195,12 +196,21 @@ class NativeHost:
         ):
             raise ValueError("Provide at most 16 named cameras")
         self._camera_buffer = RecordingCameraBuffer()
+        self._rgbd_heights = (
+            deque(maxlen=8)
+            if any(
+                getattr(getattr(camera, "config", None), "realsense_depth", False) is True
+                for camera in self._cameras.values()
+            )
+            else None
+        )
         self._camera_stream = (
             CameraStreamPublisher(
                 self._cameras,
                 port=camera_port,
                 bind_host=bind_host,
                 host_session_id=self.supervisor.status.host_session_id,
+                lift_at_capture=self._lift_at_capture if self._rgbd_heights is not None else None,
             )
             if self._cameras
             else None
@@ -494,6 +504,17 @@ class NativeHost:
         number = self._applied_actions[-1]["result_id"] + 1 if self._applied_actions else 1
         self._applied_actions.append({"result_id": number, "status": "applied", "targets": targets})
 
+    def _lift_at_capture(self, stamp: float) -> LiftSample | None:
+        """Camera thread. Only use feedback received on or before this camera read."""
+        limits = self._metadata["lift_axis"]
+        lo, hi = limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000
+        for received, height in reversed(tuple(self._rgbd_heights)):
+            if received <= stamp:
+                if stamp - received <= MAX_LIFT_AGE_S and lo <= height <= hi:
+                    return LiftSample(self.model.model_id, height, lo, hi, stamp - received)
+                break
+        return None
+
     def _payload(self, result: CycleResult) -> dict:
         status = result.status
         feedback_valid = status.phase in (HostPhase.READY, HostPhase.ACTIVE)
@@ -702,6 +723,15 @@ class NativeHost:
             before = self.control.arms.sent_targets
             watchdog_events = self.supervisor.status.watchdog_events
             result = self.supervisor.cycle(poll_command=poll_command)
+            if self._rgbd_heights is not None:
+                height = self.control.base_lift.lift_height_m
+                if height is None or result.status.phase not in (HostPhase.READY, HostPhase.ACTIVE):
+                    self._rgbd_heights.clear()
+                else:
+                    for batch in result.feedback:
+                        if "lift_axis" in batch.samples:
+                            self._rgbd_heights.append((batch.received_s, height))
+                            break
             self.timing_ms.update(self.supervisor.timing_ms)
             if self.control.arms.sent_targets and (
                 result.command_applied or before != self.control.arms.sent_targets

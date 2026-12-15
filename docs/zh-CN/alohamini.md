@@ -108,7 +108,9 @@ USB 绑定完成后才进入 Home 标定。首次或重做时，将双从臂一�
 
 ## 3. 相机
 
-在树莓派查找相机，先停止占用相机的 Host：
+D435i 按 [安装指南](install.md#2-树莓派) 查询 SDK 序列号，无需绑定 `/dev/am_camera_*`。
+
+查找 V4L2 相机前，先停止树莓派上的 Host。
 
 ```bash
 conda activate alohamini_host
@@ -165,18 +167,20 @@ alohamini find-cameras opencv
 conda activate alohamini_host
 alohamini host --robot_model <型号>
 ```
-Host 控制频率为 50 Hz，相机请求配置为 640×480、30 Hz。
+Host 控制频率为 50 Hz。相机默认以 640×480、30 fps 采集。
 
-相机名称可选 `forward`、`forward_left`、`forward_right`、`backward`、`chest`、`wrist_left`、`wrist_right`，对应 `/dev/am_camera_<名称>`。EDU 默认开启双前视与右腕（`forward_left forward_right wrist_right`），其他机型默认开启单前视与右腕。用 `--cameras` 覆盖机型默认配置，多个名称用空格分隔。
+V4L2 相机名称可选 `forward`、`forward_left`、`forward_right`、`backward`、`chest`、`wrist_left`、`wrist_right`，对应 `/dev/am_camera_<名称>`。EDU 默认开启双前视与右腕（`forward_left forward_right wrist_right`），其他机型默认开启单前视与右腕。用 `--cameras` 覆盖机型默认配置，多个名称用空格分隔。
 
 ROS2 等客户端可订阅已开启的相机，见 [ROS2](ros2.md)。
 
-Host 默认以 640×480、30 fps 采集 MJPG。`5557` 预览每两帧转发一帧原始 JPEG，最高 15 fps。`5556` 图像请求使用全帧率采集，空闲后首次请求可能需要等待新帧。
+MJPG 预览（`5557`）最高 15 fps。图像请求（`5556`）使用全帧率，空闲后首次请求可能需要等待新帧。
 
 | 需要调整的内容 | 启动命令后追加 |
 | --- | --- |
 | 仅开启前视相机 | `--cameras forward` |
 | 仅开启 EDU 双前视相机 | `--cameras forward_left forward_right` |
+| 前视 D435i 与右腕相机 | `--cameras forward_d435i wrist_right --realsense-serial <SDK序列号>` |
+| D435i 三维定位 | `--realsense-depth`（默认 5 Hz）。可加 `--rgbd-fps 10` 或 `--realsense-imu` |
 | 不开启相机 | `--cameras`，后面不填名称 |
 | 旧相机兼容模式 | `--no-camera-mjpeg` |
 | 查看实际 Hz 与耗时 | `--profile_timing` |
@@ -193,6 +197,14 @@ alohamini inspect --host <树莓派_IP> --model <型号>
 ```
 
 只读取一次状态，不发送运动命令。连接失败时先确认 Host、IP、两端型号；字段单位与 Python 调用见[客户端接口](host-protocol.md)。
+
+使用 D435i 三维定位时，在 Host 启用深度，同步两端时钟，并在装有 `ultralytics` 的 PC 上运行以下命令。
+
+```bash
+alohamini detect-3d --host <树莓派_IP> --weights <模型.pt> --class-id <类别编号>
+```
+
+默认输出相机光学系坐标。加载已验收的外参后输出 `base_link` 坐标（米），可用于 [MoveIt 离线验证](ros2.md#moveit)。
 
 ## 6. PC 遥操
 

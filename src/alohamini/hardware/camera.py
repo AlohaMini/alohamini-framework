@@ -1,7 +1,7 @@
 # Copyright 2024 The HuggingFace Inc. team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Capture and image handling adapted from LeRobot OpenCVCamera and AlohaMini Host.
-"""V4L2 capture and JPEG production outside the motor-control process/thread."""
+"""Camera capture and JPEG production outside the motor-control process/thread."""
 
 from __future__ import annotations
 
@@ -14,21 +14,49 @@ from collections import deque
 from dataclasses import dataclass
 from queue import Empty, Full
 
+from alohamini.hardware.realsense import RealSenseCapture
+from alohamini.perception.rgbd import DepthFrame
+
 _MAX_JPEG_BYTES = 8 * 1024 * 1024
 _LEGACY_IMAGE_IDLE_S = 1.0
+_PREVIEW = 1
+_RGBD = 2
 
 
 @dataclass(frozen=True)
 class CameraConfig:
-    device: str
+    device: str | None
     width: int = 640
     height: int = 480
     fps: int = 30
     rotation: int = 0
     mjpeg: bool = False
+    realsense_serial: str | None = None
+    realsense_depth: bool = False
+    realsense_imu: bool = False
+    rgbd_fps: int = 5
 
     def __post_init__(self) -> None:
-        if (
+        if type(self.rgbd_fps) is not int or self.rgbd_fps not in (5, 10):
+            raise ValueError("Expected RGB-D publication at 5 or 10 Hz")
+        if type(self.realsense_imu) is not bool or (
+            self.realsense_imu and not self.realsense_depth
+        ):
+            raise ValueError("RealSense IMU samples require RGB-D capture")
+        if type(self.realsense_depth) is not bool or (
+            self.realsense_depth and (not self.realsense_serial or self.rotation)
+        ):
+            raise ValueError("RGB-D requires an unrotated RealSense camera")
+        if self.realsense_serial is not None:
+            if self.device is not None or not (
+                isinstance(self.realsense_serial, str)
+                and self.realsense_serial.isascii()
+                and self.realsense_serial.isalnum()
+            ):
+                raise ValueError("RealSense capture requires a serial number and no V4L2 device")
+            if self.mjpeg:
+                raise ValueError("RealSense RGB capture does not support MJPEG passthrough")
+        elif (
             not isinstance(self.device, str)
             or not self.device.startswith("/dev/")
             or "\x00" in self.device
@@ -51,6 +79,8 @@ class JpegSnapshot:
     jpeg: bytes
     width: int
     height: int
+    depth: DepthFrame | None = None
+    preview: bool = True
 
 
 def _configure_v4l2(capture, config, cv2):
@@ -155,7 +185,7 @@ class _V4L2Capture:
 
 
 def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=None) -> None:
-    """Child owns V4L2 and OpenCV; a stuck driver can be terminated on shutdown."""
+    """Child owns the capture backend; a stuck driver can be terminated on shutdown."""
     capture = None
     # Do not let an unread IPC queue keep the child alive during shutdown.
     output.cancel_join_thread()
@@ -163,8 +193,14 @@ def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=No
         import cv2
 
         cv2.setNumThreads(1)
-        capture = _V4L2Capture(config, output, stop)
-        preview_stride = math.ceil(config.fps / 15) if config.mjpeg else 1
+        if config.realsense_serial is not None:
+            capture = RealSenseCapture(config)
+        else:
+            capture = _V4L2Capture(config, output, stop)
+        preview_stride = (
+            math.ceil(config.fps / 15) if config.mjpeg or config.realsense_serial else 1
+        )
+        depth_stride = math.ceil(config.fps / config.rgbd_fps)
         failures = 0
         timing = {
             "frames": 0,
@@ -198,21 +234,23 @@ def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=No
             timing["frames"] += 1
             timing["capture_ms"] += (capture_done - read_started) * 1e3
             jpeg = None
-            if not config.mjpeg or (legacy_until is not None and stamp < legacy_until.value):
+            legacy_due = legacy_until is None or stamp < legacy_until.value
+            if not config.mjpeg or legacy_due:
                 bgr = cv2.imdecode(captured, cv2.IMREAD_COLOR) if config.mjpeg else captured
                 if bgr is None or bgr.shape[:2] != (config.height, config.width):
                     raise OSError("Camera resolution does not match configuration")
-                frame = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 if config.rotation:
-                    frame = cv2.rotate(
-                        frame,
+                    bgr = cv2.rotate(
+                        bgr,
                         {
                             90: cv2.ROTATE_90_CLOCKWISE,
                             180: cv2.ROTATE_180,
                             270: cv2.ROTATE_90_COUNTERCLOCKWISE,
                         }[config.rotation],
                     )
+            if legacy_due:
                 # Keep the deployed 5556 color convention for legacy consumers.
+                frame = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                 if not ok:
                     raise OSError("Camera JPEG encoding failed")
@@ -222,7 +260,11 @@ def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=No
                 timing["legacy_frames"] += 1
                 timing["encode_ms"] += (time.perf_counter() - capture_done) * 1e3
             stream = None
-            if stream_enabled.value and (timing["frames"] - 1) % preview_stride == 0:
+            demand = stream_enabled.value
+            index = timing["frames"] - 1
+            preview_due = bool(demand & _PREVIEW) and index % preview_stride == 0
+            depth_due = demand & _RGBD and index % depth_stride == 0
+            if preview_due or depth_due:
                 if source_jpeg is not None:
                     stream = JpegSnapshot(stamp, source_jpeg, config.width, config.height)
                     timing["stream_frames"] += 1
@@ -232,13 +274,22 @@ def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=No
                     try:
                         ok, encoded = cv2.imencode(
                             ".jpg",
-                            cv2.cvtColor(frame, cv2.COLOR_RGB2BGR),
+                            bgr,
                             [int(cv2.IMWRITE_JPEG_QUALITY), 70],
                         )
                         if not ok or len(encoded) > _MAX_JPEG_BYTES:
                             raise OSError("Camera stream JPEG encoding failed or exceeded 8 MiB")
+                        depth = None
+                        if depth_due:
+                            try:
+                                depth = capture.raw_depth()
+                            except (RuntimeError, ValueError) as error:
+                                timing["stream_errors"] += 1
+                                if timing["stream_errors"] == 1:
+                                    logging.warning("RealSense depth capture failed: %s", error)
                         stream = JpegSnapshot(
-                            stamp, encoded.tobytes(), frame.shape[1], frame.shape[0]
+                            stamp, encoded.tobytes(), bgr.shape[1], bgr.shape[0],
+                            depth, preview_due,
                         )
                         timing["stream_frames"] += 1
                     except Exception:
@@ -298,7 +349,7 @@ class OpenCVCamera:
             # may be acquired while holding the Host's camera-cache lock.
             self._stream_enabled = context.Value("b", self._stream_requested, lock=False)
         args = (self.config, self._queue, self._stop, self._stream_enabled)
-        if self.config.mjpeg:
+        if self.config.mjpeg or self.config.realsense_serial:
             self._legacy_until = context.Value("d", 0.0, lock=False)
             args += (self._legacy_until,)
         self._process = context.Process(
@@ -359,7 +410,7 @@ class OpenCVCamera:
                     self._stream_snapshot = stream
 
     def read_frame_history(self) -> tuple:
-        """Return cached 5556 JPEGs and request future legacy frames in MJPEG mode."""
+        """Return cached 5556 JPEGs and renew demand for on-request encoders."""
         with self._lock:
             error, history = self._error, tuple(self._history)
             if self._legacy_until is not None and not self._closed:
@@ -373,12 +424,15 @@ class OpenCVCamera:
         with self._lock:
             return dict(self._timing)
 
-    def set_stream_enabled(self, enabled: bool) -> None:
+    def set_stream_enabled(self, enabled: bool, *, depth: bool = False) -> None:
         """Subscription demand only; never opens, reads or encodes a camera here."""
-        if type(enabled) is not bool:
+        if type(enabled) is not bool or type(depth) is not bool:
             raise ValueError("Camera stream demand must be a bool")
+        if depth and not self.config.realsense_depth:
+            raise ValueError("Depth capture is not configured")
         with self._lock:
-            self._stream_requested = enabled and not self._closed
+            flags = (_PREVIEW if enabled else 0) | (_RGBD if depth else 0)
+            self._stream_requested = 0 if self._closed else flags
             if self._stream_enabled is not None:
                 self._stream_enabled.value = self._stream_requested
             if not self._stream_requested:

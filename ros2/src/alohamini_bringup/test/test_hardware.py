@@ -392,6 +392,19 @@ def test_invalid_observations_clear_freshness_and_never_publish(bridge, change):
     assert not bridge.mapper.decoder._previous
 
 
+def test_missing_host_feedback_validity_is_reported_as_incompatible(bridge):
+    bridge.handle_observation(observation())
+    bridge.commands = Mock()
+    snapshot = observation(sample=10.02)
+    snapshot.payload["_safety"].pop("feedback_valid")
+    bridge.receiver.take.return_value = snapshot, 0, ""
+    bridge.on_timer()
+    assert bridge.last_observation_monotonic is None
+    assert bridge.measured_joint_pub.publish.call_count == 1
+    assert "Incompatible Host response" in bridge.last_observation_error
+    bridge.commands.fail.assert_called_once_with(bridge.last_observation_error)
+
+
 def test_delayed_response_and_calibration_changes_are_rejected(bridge):
     old = observation()
     old.request_started_s -= 1

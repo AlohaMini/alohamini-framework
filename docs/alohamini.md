@@ -108,7 +108,9 @@ Use `alohamini find-port` to inspect serial ports. Custom ports require both `--
 
 ## 3. Cameras
 
-On the Raspberry Pi, stop the Host using the cameras before discovery:
+For the D435i, [look up the SDK serial](install.md#2-raspberry-pi). No `/dev/am_camera_*` alias is needed.
+
+Stop the Host before listing V4L2 cameras on the Raspberry Pi.
 
 ```bash
 conda activate alohamini_host
@@ -165,18 +167,20 @@ Confirm that each preview matches its persistent name and physical mounting posi
 conda activate alohamini_host
 alohamini host --robot_model <MODEL>
 ```
-The Host control rate is 50 Hz. Cameras are requested at 640×480 and 30 Hz.
+The Host runs at 50 Hz. Cameras default to 640×480 at 30 fps.
 
-Supported camera names are `forward`, `forward_left`, `forward_right`, `backward`, `chest`, `wrist_left`, and `wrist_right`, mapped to `/dev/am_camera_<NAME>`. EDU defaults to dual forward cameras and the right wrist (`forward_left forward_right wrist_right`); other models default to one forward camera and the right wrist. Override model defaults with `--cameras`, separating names with spaces.
+V4L2 camera names are `forward`, `forward_left`, `forward_right`, `backward`, `chest`, `wrist_left`, and `wrist_right`, mapped to `/dev/am_camera_<NAME>`. EDU defaults to dual forward cameras and the right wrist (`forward_left forward_right wrist_right`); other models default to one forward camera and the right wrist. Override model defaults with `--cameras`, separating names with spaces.
 
 ROS 2 and other clients can subscribe to enabled cameras; see [ROS 2](ros2.md).
 
-By default, the Host captures MJPG at 640×480 and 30 fps. The `5557` preview forwards one out of every two original JPEG frames, up to 15 fps. Image requests on `5556` use full-rate capture and may need to wait for the first frame after an idle period.
+MJPG preview on `5557` runs at up to 15 fps. Image requests on `5556` use the full capture rate and may wait for a fresh frame after an idle period.
 
 | Setting | Append to the startup command |
 | --- | --- |
 | Forward camera only | `--cameras forward` |
 | EDU dual forward cameras only | `--cameras forward_left forward_right` |
+| Front D435i and right wrist camera | `--cameras forward_d435i wrist_right --realsense-serial <SDK_SERIAL>` |
+| D435i 3D localization | `--realsense-depth` (5 Hz by default). Optionally add `--rgbd-fps 10` or `--realsense-imu`. |
 | No cameras | `--cameras` without names |
 | Legacy capture for cameras without MJPG | `--no-camera-mjpeg` |
 | Actual rates and timings | `--profile_timing` |
@@ -193,6 +197,14 @@ alohamini inspect --host <PI_IP> --model <MODEL>
 ```
 
 Reads one state snapshot without sending motion commands. On connection failure, check the Host, IP address, and model on both sides. See the [client API](host-protocol.md) for fields, units, and Python usage.
+
+For D435i localization, enable depth on the Host and synchronize both clocks. Run the following command on a PC with `ultralytics` installed.
+
+```bash
+alohamini detect-3d --host <PI_IP> --weights <MODEL.pt> --class-id <ID>
+```
+
+Coordinates default to the camera optical frame. With accepted extrinsics, the detector reports `base_link` coordinates in meters for [offline MoveIt validation](ros2.md#moveit).
 
 ## 6. PC teleoperation
 

@@ -221,6 +221,44 @@ class CameraReconnectTests(unittest.TestCase):
 
 
 class StreamCaptureTests(unittest.TestCase):
+    def test_realsense_uses_one_bounded_sdk_call_and_preserves_jpeg_colors(self):
+        stop = threading.Event()
+        output = Queue(maxsize=8)
+        output.cancel_join_thread = lambda: None
+        bgr = np.zeros((8, 16, 3), np.uint8)
+        bgr[:, :, 2] = 255
+        frames = Mock()
+        frames.get_color_frame.return_value.get_data.return_value = bgr
+        pipeline = Mock()
+        config = Mock()
+        sdk = SimpleNamespace(
+            pipeline=lambda: pipeline,
+            config=lambda: config,
+            stream=SimpleNamespace(color=1),
+            format=SimpleNamespace(bgr8=2),
+        )
+
+        def capture_ready(_timeout):
+            stop.set()
+            return True, frames
+
+        replies = iter((lambda _: (False, None), capture_ready))
+        pipeline.try_wait_for_frames.side_effect = lambda timeout: next(replies)(timeout)
+        with patch.dict("sys.modules", {"pyrealsense2": sdk}), patch("cv2.VideoCapture") as v4l2:
+            _capture(
+                CameraConfig(None, width=16, height=8, realsense_serial="123456"),
+                output, stop, SimpleNamespace(value=True),
+            )
+        v4l2.assert_not_called()
+        config.enable_device.assert_called_once_with("123456")
+        config.enable_stream.assert_called_once_with(1, 16, 8, 2, 30)
+        self.assertEqual(pipeline.try_wait_for_frames.call_args_list, [call(200), call(200)])
+        pipeline.wait_for_frames.assert_not_called()
+        pipeline.stop.assert_called_once()
+        _, legacy, _, preview = output.get_nowait()
+        self.assertGreater(cv2.imdecode(np.frombuffer(legacy, np.uint8), 1)[0, 0, 0], 240)
+        self.assertGreater(cv2.imdecode(np.frombuffer(preview.jpeg, np.uint8), 1)[0, 0, 2], 240)
+
     def test_mjpeg_preview_forwards_every_other_capture_without_transcoding(self):
         packets, source, decodes, encodes, camera = capture_mjpeg_frames()
         self.assertEqual(camera.read.call_count, 6)
@@ -364,11 +402,13 @@ class StreamCaptureTests(unittest.TestCase):
 class CachedStream:
     def __init__(self):
         self.enabled = threading.Event()
+        self.depth = threading.Event()
         self.snapshot = None
         self.reads = 0
 
-    def set_stream_enabled(self, enabled):
+    def set_stream_enabled(self, enabled, *, depth=False):
         self.enabled.set() if enabled else self.enabled.clear()
+        self.depth.set() if depth else self.depth.clear()
 
     def read_stream_snapshot(self):
         self.reads += 1
@@ -388,6 +428,7 @@ class CameraStreamTests(unittest.TestCase):
         self.context = zmq.Context()
         self.addCleanup(self.context.term)
         self.front, self.wrist = CachedStream(), CachedStream()
+        self.front.config = SimpleNamespace(realsense_depth=True)
         self.publisher = CameraStreamPublisher(
             {"forward": self.front, "wrist_right": self.wrist},
             port=self.port,
@@ -440,6 +481,19 @@ class CameraStreamTests(unittest.TestCase):
         self.assertEqual(self.receive(reader)[1]["sequence"], 2)
         reader.setsockopt(zmq.UNSUBSCRIBE, b"camera/forward")
         self.wait_for(lambda: not self.front.enabled.is_set())
+
+    def test_preview_and_depth_subscriptions_are_independent(self):
+        preview = self.subscriber(b"camera/")
+        self.wait_for(self.front.enabled.is_set)
+        self.assertFalse(self.front.depth.is_set())
+        depth = self.subscriber(b"rgbd/")
+        self.wait_for(self.front.depth.is_set)
+        self.assertFalse(self.wrist.depth.is_set())
+        preview.close()
+        self.wait_for(lambda: not self.front.enabled.is_set())
+        self.assertTrue(self.front.depth.is_set())
+        depth.close()
+        self.wait_for(lambda: not self.front.depth.is_set())
 
     def test_two_subscribers_keep_encoding_until_the_last_disconnects(self):
         first = self.subscriber()

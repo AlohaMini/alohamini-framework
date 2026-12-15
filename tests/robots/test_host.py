@@ -499,7 +499,21 @@ class HostLifecycleTests(unittest.TestCase):
     def test_camera_free_host_has_no_camera_publisher(self):
         host, _ = host_fixture()
         self.assertIsNone(host._camera_stream)
+        self.assertIsNone(host._rgbd_heights)
         host.close()
+
+    def test_rgbd_uses_only_recent_prior_lift_feedback(self):
+        camera = OpenCVCamera(CameraConfig(None, realsense_serial="123", realsense_depth=True))
+        host, _ = host_fixture(cameras={"forward_d435i": camera})
+        self.addCleanup(host.close)
+        host._rgbd_heights.extend([(10.0, 0.17), (10.02, 0.18)])
+        sample = host._lift_at_capture(10.016)
+        self.assertAlmostEqual(sample.height_m, 0.17)
+        self.assertAlmostEqual(sample.age_s, 0.016)
+        self.assertIsNone(host._lift_at_capture(9.99))
+        self.assertIsNone(host._lift_at_capture(10.08))
+        host._rgbd_heights.append((10.035, -0.01))
+        self.assertIsNone(host._lift_at_capture(10.036))
 
     def test_cleanup_failure_is_reported_after_all_resources_are_closed(self):
         host, _ = host_fixture()

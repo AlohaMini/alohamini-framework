@@ -487,6 +487,12 @@ class AlohaMiniBridge(Node):
             or safety["version"] != 1
         ):
             raise ValueError("Host model mismatch or invalid feedback")
+        if "feedback_valid" not in safety:
+            self.reject(
+                "Incompatible Host response: missing feedback_valid. "
+                "Connect the ROS bridge to an AlohaMini Framework Host."
+            )
+            return
         if safety.get("feedback_valid") is not True:
             self.reject(
                 "Host feedback is unavailable",

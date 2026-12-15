@@ -137,4 +137,6 @@ When cameras are enabled, the Host provides a separate publication channel on TC
 - `capture_monotonic_s` marks completion of the camera read, not exposure time; `capture_unix_ns` is converted using the same machine's `host_clock_reference`. Synchronize system clocks before using wall-clock timestamps across machines.
 - JPEG data can be used directly in ROS `CompressedImage`.
 
+With depth enabled, `rgbd/forward_d435i` publishes `[topic, metadata_json, jpeg, z16le_zlib]` on demand. The PC aligns depth. `detect-3d` drops frames with clock differences over 0.5 s. Publishing fixed-camera targets to `127.0.0.1:5558` with `--publish` requires accepted extrinsics and valid lift feedback within 40 ms before capture.
+
 Subscriptions use cameras that are already enabled, acquire no motion control, and consume no recording cursor. Slow subscribers may drop frames without blocking Host control. With `--profile_timing`, `[HOST CAMERA STREAM avg ms/frame]` reports subscription-stream encoding time separately.

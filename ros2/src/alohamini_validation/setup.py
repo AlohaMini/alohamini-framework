@@ -24,6 +24,7 @@ setup(
         "console_scripts": [
             "validate_assets = alohamini_validation.validate_assets:main",
             "validate_moveit = alohamini_validation.validate_moveit:main",
+            "validate_target = alohamini_validation.validate_target:main",
             "validate_tf = alohamini_validation.validate_tf:main",
         ]
     },

@@ -121,6 +121,17 @@ ros2 launch alohamini_moveit_config plan_only.launch.py
 
 Offline state, TF, and planning services use `/alohamini_plan_only` and cannot execute on hardware. Add `use_rviz:=false` without a graphical interface.
 
+Keep the offline planner running. Add `--publish` to [`detect-3d`](alohamini.md#5-inspect-state-from-the-pc) and validate the target in a ROS terminal.
+
+```bash
+ros2 run alohamini_validation validate_target --arm right --serial <D435I_SERIAL> \
+  --class-id <ID> --orientation-xyzw <X> <Y> <Z> <W>
+```
+
+Save accepted extrinsics under `calibration/cameras/extrinsics/forward_d435i/<SERIAL>.yaml` in the workspace or pass `--extrinsic <PATH>` to `detect-3d`. Use meters for translation from the optical frame to `base_link` and quote `realsense_serial`.
+
+Offline planning uses the lift height at capture. Specify TCP orientation and optional `--offset-m X Y Z` in the selected arm base frame.
+
 Model and offline validation:
 
 ```bash
@@ -227,6 +238,8 @@ ros2 launch alohamini_camera camera.launch.py host:=<PI_IP> \
 
 Extrinsics need a status starting with `accepted_`, `T_mount_link_from_camera_optical.xyz_m`, and explicit `quaternion_xyzw` or `quaternion_wxyz`. Candidates are rejected by default; frames in calibration files are not overridden.
 
+The color optical frame for `forward_d435i` is `forward_d435i_camera_optical`. Its intrinsics file is `intrinsics/forward_d435i.yaml`. 3D detection uses the calibration sent with each frame.
+
 ## Lift measurement and asset import
 
 Arms use Host Home calibration. The lift uses the Host height reference in millimeters, automatically converted to metric model joint coordinates. Restart the Host and ROS bringup after recalibration.
@@ -292,7 +305,9 @@ ros2 run alohamini_calibration calibrate_hand_eye \
   --capture-dir <HAND_EYE_CAPTURE_DIR> --intrinsics <RIGHT_WRIST_INTRINSICS_FILE>
 ```
 
-`--preset` accepts `forward`, `backward`, `chest`, `wrist_left`, `wrist_right`, or a YAML path. Explicit arguments override presets; solving defaults to configuration and board files saved in the capture directory. If board metadata is missing, provide `--board` and `--optical-frame`.
+For a fixed D435i, secure the board to the right wrist. Capture with `--preset forward_d435i --realsense-serial <SERIAL>` and solve with matching color intrinsics.
+
+`--preset` accepts `forward`, `forward_d435i`, `backward`, `chest`, `wrist_left`, `wrist_right`, or a YAML path. CLI arguments override the preset. If the capture lacks board metadata, pass `--board` and `--optical-frame`.
 
 Change arm poses using existing controls; sampling occurs automatically after each pose settles. Include multiple rotation axes. For fixed cameras, use `eye_to_hand`: fix the board to the arm, keep the camera, base, and lift stationary during capture, and specify the corresponding topics and frames. The tool looks up TF at image timestamps; it does not automatically verify clock synchronization or timestamp configuration.
 

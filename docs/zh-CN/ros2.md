@@ -121,6 +121,17 @@ ros2 launch alohamini_moveit_config plan_only.launch.py
 
 离线状态、TF 和规划服务位于 `/alohamini_plan_only`，不允许硬件执行。无图形界面时追加 `use_rviz:=false`。
 
+保持离线服务运行。给 PC 端的 [`detect-3d`](alohamini.md#5-pc-查询状态) 加上 `--publish`，在 ROS 终端验证目标。
+
+```bash
+ros2 run alohamini_validation validate_target --arm right --serial <D435i序列号> \
+  --class-id <类别编号> --orientation-xyzw <X> <Y> <Z> <W>
+```
+
+将已验收的外参保存到工作区 `calibration/cameras/extrinsics/forward_d435i/<序列号>.yaml`，或给 `detect-3d` 指定 `--extrinsic <路径>`。光学系到 `base_link` 的平移单位为米，`realsense_serial` 用引号括起。
+
+离线规划使用拍摄时的升降高度。TCP 朝向和 `--offset-m X Y Z` 均相对所选手臂基座。
+
 模型与离线验收：
 
 ```bash
@@ -227,6 +238,8 @@ ros2 launch alohamini_camera camera.launch.py host:=<PI_IP> \
 
 外参须有 `accepted_` 开头的状态、`T_mount_link_from_camera_optical.xyz_m`，以及明确的 `quaternion_xyzw` 或 `quaternion_wxyz`。默认拒绝候选结果，不覆盖标定文件中的坐标系。
 
+`forward_d435i` 的彩色光学系为 `forward_d435i_camera_optical`，内参文件为 `intrinsics/forward_d435i.yaml`。三维检测使用 Host 随帧发送的相机参数。
+
 ## 升降测量与资产导入
 
 双臂使用 Host 的 Home 标定；升降使用 Host 的高度参考和毫米单位，自动转换为模型的米制关节坐标。重新标定后重启 Host 与 ROS Bringup。
@@ -292,7 +305,9 @@ ros2 run alohamini_calibration calibrate_hand_eye \
   --capture-dir <手眼采集目录> --intrinsics <右腕内参文件>
 ```
 
-`--preset` 支持 `forward`、`backward`、`chest`、`wrist_left`、`wrist_right` 或 YAML 路径。显式参数覆盖预设；求解默认读取采集目录保存的配置与板文件。目录缺少板信息时须提供 `--board` 和 `--optical-frame`。
+使用固定前视 D435i 时，将标定板固定在右腕。采集用 `--preset forward_d435i --realsense-serial <序列号>`，求解用对应的彩色内参。
+
+`--preset` 支持 `forward`、`forward_d435i`、`backward`、`chest`、`wrist_left`、`wrist_right` 或 YAML 路径。命令行参数优先。采集目录缺少标定板信息时，指定 `--board` 和 `--optical-frame`。
 
 通过已有控制方式改变手臂姿态，每个姿态稳定后自动采样；须包含多个旋转轴。固定相机使用 `eye_to_hand`：标定板固定在手臂上，采集期间保持相机、底盘与升降不动，并填写对应话题及坐标系。工具按图像时间查询 TF，不自动确认时钟同步或时间戳配置。
 

@@ -74,7 +74,14 @@ python -m pip install --require-hashes --no-build-isolation -r env/host-linux-aa
 python -m pip install --no-deps --no-build-isolation -e '.[host]'
 ```
 
-The Host environment includes servo, camera, and communication dependencies.
+**D435i (optional)** — Install the SDK in `alohamini_host` and read the camera serial. Skip the first command if `pyrealsense2` already works.
+
+```bash
+python -m pip install --only-binary=:all: pyrealsense2-extended==2.58.3.10794.post1
+python -c "import pyrealsense2 as rs; print([d.get_info(rs.camera_info.serial_number) for d in rs.context().query_devices()])"
+```
+
+If the list is empty, check the USB connection and [RealSense device permissions](https://github.com/realsenseai/librealsense/blob/v2.58.3/doc/installation.md), then reconnect the camera.
 
 ## 3. Optional extensions
 

@@ -79,6 +79,7 @@ def test_runtime_scope_keeps_optional_models_out_of_recording():
     assert "transformers" in env.command_packages(["train"])
     assert "torch" in env.command_packages(["inference", "serve"])
     assert "torch" not in env.command_packages(["inference", "run"])
+    assert {"pyzmq", "torch", "opencv-python-headless"} <= env.command_packages(["detect-3d"])
     assert not env.command_packages(["evaluate", "--help"])
 
 
