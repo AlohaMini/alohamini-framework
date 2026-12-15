@@ -9,7 +9,12 @@ import pytest
 from scipy.interpolate import BSpline
 
 from alohamini.learning.trajectory_execution import TrajectoryExecutor
-from alohamini.trajectory import BSplineActionPlan, DenseActionPlan, plan_from_dict
+from alohamini.trajectory import (
+    BSplineActionPlan,
+    DenseActionPlan,
+    committed_prefix,
+    plan_from_dict,
+)
 from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
 
 
@@ -284,3 +289,46 @@ def test_phase_alignment_matches_decoded_command_at_the_handover_time():
     prefix = ActionPrefix(("q",), (0.0, 0.1, 0.2, 0.3), [[0.6]] * 4, 0.2)
     aligned = align_phase(plan, prefix)
     assert aligned.action_at(0.2)[0] == pytest.approx(0.6, abs=1e-5)
+
+
+def test_spline_handover_between_last_control_tick_and_end():
+    clock = SimpleNamespace(now=100.0)
+    worker = Worker()
+    policy = continuity_policy("phase", fps=30)
+    old = BSplineActionPlan(("q",), [0] * 4 + [0.28] * 4, [[0], [0.1], [0.2], [0.3]])
+    predict = policy.predict_plan
+
+    def first_short_plan(snapshot, *, prefix, continuity):
+        if prefix is None:
+            return old
+        return predict(snapshot, prefix=prefix, continuity=continuity)
+
+    policy.predict_plan = first_short_plan
+    executor = TrajectoryExecutor(
+        policy,
+        ExecutionConfig(enabled=True, continuity="phase"),
+        clock=lambda: clock.now,
+        executor=worker,
+    )
+    try:
+        executor.select_action(SimpleNamespace(request_started_s=clock.now))
+        clock.now = 100.1092
+        worker.complete()
+        # 150 ms remain. A 30 Hz grid ends at 133 ms, before the 142.5 ms handover.
+        clock.now = 100.1347
+        executor.select_action(SimpleNamespace(request_started_s=100.13))
+        assert executor.execution_timing["plan_end_s"] == old.end_s
+        delay = 0.1092 + 1 / 30
+        clock.now = 100.13 + delay
+        worker.complete()
+        action = executor.select_action(SimpleNamespace(request_started_s=clock.now))
+        assert executor.plan_sampled_s == 100.13
+        assert action["q"] == pytest.approx(old.action_at(0.13 + delay)[0], abs=1e-5)
+    finally:
+        executor.close()
+
+
+def test_spline_handover_cannot_use_an_expired_endpoint():
+    plan = BSplineActionPlan(("q",), [0] * 4 + [0.25] * 4, [[0], [1], [2], [3]])
+    with pytest.raises(ValueError, match=r"delay_s=0\.125000.*remaining_s=0\.125000"):
+        committed_prefix(plan, offset_s=0.125, fps=30, delay_s=0.125)

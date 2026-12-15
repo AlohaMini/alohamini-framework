@@ -15,6 +15,7 @@ from alohamini.learning.data_fields import prepare_fields
 from alohamini.learning.policy import NativePolicy, make_policy, make_processor, save_checkpoint
 from alohamini.learning.statistics import training_statistics
 from alohamini.policies.registry import algorithm
+from alohamini.trajectory import committed_prefix
 from tests.policies.test_diffusion_fastwam import diffusion_options
 from tests.training.test_native_learning import recording as recording
 
@@ -61,6 +62,10 @@ def test_two_arm_bsp_minibatch_and_checkpoint(recording, tmp_path, fixed, width)
     native.model.predict_parameters = lambda prepared: batch["trajectory"][:1]
     plan = native._plan_from_batch({})
     assert len(plan.names) == 18 and plan.end_s > 0
+    delay = plan.end_s / 4
+    prefix = committed_prefix(plan, 0, native.fps, delay)
+    aligned = native._plan_from_batch({}, prefix=prefix, continuity="phase")
+    np.testing.assert_allclose(aligned.action_at(delay), plan.action_at(delay), atol=1e-5)
     actual = np.asarray(plan.action_at(0.0))
     assert np.isfinite(actual).all()
     assert native.config.action_feature.shape == (width,)

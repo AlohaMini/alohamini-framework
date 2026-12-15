@@ -192,7 +192,12 @@ class TrajectoryExecutor:
             newer = sampled_s > self.expired_start_sample_s
         if self.future is None and self.staged is None and due and newer:
             prefix = None
-            if self.plan is not None and getattr(self.plan, "kind", None) != "tcp":
+            spline = isinstance(self.plan, BSplineActionPlan)
+            if (
+                self.plan is not None
+                and getattr(self.plan, "kind", None) != "tcp"
+                and (not spline or self.settings.continuity == "phase")
+            ):
                 prefix = committed_prefix(
                     self.plan, sampled_s - self.plan_sampled_s, self.fps, delay
                 )
@@ -243,6 +248,8 @@ class TrajectoryExecutor:
             prediction_age_s=age,
             inference_delay_s=self.latency_s,
         )
+        if isinstance(self.plan, BSplineActionPlan):
+            self.execution_timing["plan_end_s"] = self.plan.end_s
         if tcp:
             governor = self.tcp_tracker.reference_governor
             self.execution_timing.update(
