@@ -288,20 +288,19 @@ NVENC 与 CPU 编码的图像像素和文件大小可能不同。
 
 完整内容检查使用 `dataset check --decode-videos`。
 
-任务需要固定部分关节时，先遥操摆好位置，退出遥操，再在上述采集命令后追加：
+### 选择录制动作
 
-```bash
---fixed-dimensions arm_right lift_axis
-```
+| 给 `alohamini record` 追加的参数 | 可控制的部分 |
+| --- | --- |
+| 新建时省略，或用 `--action all` | 双臂、夹爪、升降轴和底盘 |
+| `--action arm_left` | 左臂和左夹爪 |
+| `--action arm_left,lift_axis` | 左臂、左夹爪和升降轴 |
 
-支持 `arm_left`、`arm_right`（含夹爪）、`lift_axis`、`base`，也可逐个指定
-`arm_right_elbow_flex.pos`、`lift_axis.height_mm` 等动作字段。固定整个手臂时无需连接该侧主臂。固定臂上的相机继续正常记录。
-底盘固定表示零速度，不是世界坐标位置保持。
-若要保持腕相机的空间位置，还需按任务选择会带动它的升降等父轴；固定手臂不会自动锁住升降。
+只控制左臂时，先遥操摆好右臂和升降轴，再退出遥操。录制时右臂和升降轴保持起始位置，底盘速度为零。只需连接左侧主臂。所有已启用的相机、整机动作和实测反馈都会保存。
 
-新建数据集时，用 `--dataset pickup_02 --fixed-dataset pickup_01` 沿用上一份数据集的全部固定目标。参考数据集可填写工作区数据集名称或绝对路径。实测反馈确认各固定维度到达目标容差内后开始采帧。
+`--action` 用逗号分隔动作组或字段名，如 `arm_left_gripper.pos`。只控制左臂也可写成 `--fixed-dimensions arm_right lift_axis base`。两种写法选一种。
 
-追加采集用 `--resume`，程序自动恢复目标数据集自身保存的固定值。
+`--resume` 沿用原数据集的选择和固定位置。新建数据集时，用 `--dataset pickup_02 --fixed-dataset pickup_01` 复用已有的固定位置。参考数据集可填工作区名称或绝对路径。机器人到位后开始采帧。
 
 录制结果为 LeRobot v3 数据集。
 
@@ -368,7 +367,9 @@ alohamini dataset view ~/Alohamini_workspace/datasets/pickup_01 --episode 0
 
 ### 动作回放
 
-回放会驱动整机，不是播放视频。先退出遥操或数采，将机器人置于示教起始姿态，并清空运动区域。
+`alohamini replay` 按回合中保存的整机动作驱动机器人。若示范中双臂都动，即使训练时只选左臂，回放仍会驱动双臂。
+
+先退出遥操或数采，将机器人置于示教起始姿态，并清空运动区域。
 
 ```bash
 alohamini replay --dataset pickup_01 \

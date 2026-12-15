@@ -288,20 +288,19 @@ During recording, press `h` to enter a height. The confirmed height is recorded 
 
 Use `dataset check --decode-videos` for a full content check.
 
-To fix selected joints for a task, first place the robot by teleoperation, exit teleoperation, and append the following to the collection command:
+### Select recording actions
 
-```bash
---fixed-dimensions arm_right lift_axis
-```
+| Options for `alohamini record` | Controls |
+| --- | --- |
+| Omit for a new dataset or use `--action all` | Both arms, grippers, lift and base |
+| `--action arm_left` | Left arm and gripper |
+| `--action arm_left,lift_axis` | Left arm, left gripper and lift |
 
-Supported groups are `arm_left`, `arm_right` (including the gripper), `lift_axis`, and `base`. Individual action fields such as
-`arm_right_elbow_flex.pos` and `lift_axis.height_mm` are also supported. Fixing an entire arm removes the need to connect its leader. Cameras on a fixed arm are still recorded normally.
-Fixing the base commands zero velocity; it does not hold a world-frame position.
-To keep a wrist camera fixed in space, also select any parent axes that move it, such as the lift, as required by the task. Fixing an arm does not automatically lock the lift.
+Use teleoperation to position any arms or lift you want to hold. Exit teleoperation before recording. Unselected joints and lift hold their starting positions. Unselected base velocities are zero. Connect leaders only for the selected arms. The dataset retains all enabled cameras, full commands and measured feedback.
 
-To start a new dataset with the same fixed targets, use `--dataset pickup_02 --fixed-dataset pickup_01`. The reference can be a workspace dataset name or an absolute path. Recording starts after feedback confirms that all saved targets have been reached within tolerance.
+Separate groups or field names such as `arm_left_gripper.pos` with commas. To control only the left arm, use either `--action arm_left` or `--fixed-dimensions arm_right lift_axis base`.
 
-When appending with `--resume`, the destination dataset supplies its own fixed targets.
+`--resume` reuses the original selection and held positions. To reuse held positions in a new dataset, use `--dataset pickup_02 --fixed-dataset pickup_01`. The reference can be a workspace dataset name or an absolute path. Recording starts when the robot reaches the saved positions.
 
 Recordings use the LeRobot v3 dataset format.
 
@@ -368,7 +367,9 @@ The timeline synchronizes the saved camera views, action targets, measured joint
 
 ### Action replay
 
-Replay moves the robot; it does not just play video. Exit teleoperation or recording, place the robot at the demonstration starting pose, and clear the motion area.
+`alohamini replay` drives the robot using the full commands saved in the episode. Training selections have no effect on replay. If both arms moved in the demonstration, both will move during replay.
+
+Exit teleoperation or recording, place the robot at the demonstration starting pose, and clear the motion area.
 
 ```bash
 alohamini replay --dataset pickup_01 \

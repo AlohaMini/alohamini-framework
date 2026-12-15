@@ -131,6 +131,10 @@ def parse_training_args(argv=None):
     parser.add_argument("--output_dir")
     parser.add_argument("--run_name")
     parser.add_argument(
+        "--action",
+        help="Actions in recorded order. Use auto, all or comma-separated groups/names.",
+    )
+    parser.add_argument(
         "--state",
         help="Select input fields with auto (dataset metadata), none, or comma-separated groups. "
         "Omit to follow the policy preset.",

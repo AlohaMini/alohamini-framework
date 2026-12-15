@@ -234,6 +234,13 @@ def merge_v3(roots, output):
             _write_json(meta / "stats.json", stats)
             if annotations[0] is not None:
                 annotation = deepcopy(annotations[0])
+                # Matching recorded coordinates and fixed targets imply the same selection.
+                for item in annotations:
+                    if "action_fields" in item["source_info"]:
+                        annotation["source_info"]["action_fields"] = item["source_info"][
+                            "action_fields"
+                        ]
+                        break
                 lift_methods = [
                     item["source_info"].get("keyboard_lift_labels", "requested")
                     for item in annotations

@@ -43,7 +43,7 @@ def test_two_arm_bsp_minibatch_and_checkpoint(recording, tmp_path, fixed, width)
     data = prepare_fields(source, {}, component, options=options)
     configure_action_fields(data, component, options, {})
     stats = training_statistics(component, data, options, "bspline")["stats"]
-    assert len(stats["action"]["mean"]) == 18
+    assert len(stats["action"]["mean"]) == width
     assert len(stats["trajectory"]["mean"]) == width + 1
     model = make_policy("bspline", options, stats)
     processor = make_processor(model, stats, "cpu", action_fields=data.action_fields)

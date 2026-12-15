@@ -104,6 +104,54 @@ def test_record_capture_resume_and_v3_preserve_raw_feedback(tmp_path):
     assert learning.output_features["action"].shape == (18,)
 
 
+def test_recorded_action_selection_roundtrip_and_resume(tmp_path):
+    from alohamini.apps.replay import load_episode
+
+    root = tmp_path / "left"
+    names = state_names(MODEL)
+    active = {"version": 1, "active": names[:7]}
+    _, omitted = recording_config(root, None, MODEL, resume=False, action="arm_left")
+    assert omitted == names[7:]
+    fixed = capture(Client(Clock()).state, omitted)
+    assert all(fixed["targets"][n] == 0 for n in names[14:17])
+    dataset = LocalDataset(
+        root, fps=30, task="pick", robot_metadata=metadata(),
+        fixed_dimensions=fixed, action_fields=active,
+    )
+    add_episode(dataset)
+    dataset.save_episode()
+    dataset.close()
+    info = dataset_info(root)
+    assert info["action_fields"] == active
+    assert load_episode(root).actions.shape == (3, 18)
+    assert recording_config(root, None, MODEL, resume=True, action="arm_left")[0] == fixed
+    with pytest.raises(ValueError, match="retain"):
+        recording_config(root, None, MODEL, resume=True, action="all")
+    with pytest.raises(ValueError, match="either"):
+        recording_config(root, ["base"], MODEL, resume=False, action="arm_left")
+    with pytest.raises(ValueError, match="Overlapping"):
+        recording_config(root, None, MODEL, resume=False, action="arm_right," + JOINT)
+    resumed = LocalDataset(
+        root, fps=30, task="pick", robot_metadata=metadata(), resume=True, fixed_dimensions=fixed,
+    )
+    resumed.close()
+    data = AlohaMiniDataset(root, episodes=[0], chunk_size=1, image_size=(32, 32),
+                            state="arm_left,lift_axis")
+    configure_action_fields(data, algorithm("act"), {}, {"action": "auto"})
+    assert data.selection.feature["names"] == names[:7] + [names[-1]]
+    assert data.action_fields.active == tuple(range(7))
+    assert data.action_fields.targets == fixed["targets"]
+    with pytest.raises(ValueError, match="active recorded"):
+        configure_action_fields(data, algorithm("act"), {}, {"action": "arm_right"})
+    with pytest.raises(ValueError, match="native"):
+        configure_action_fields(data, algorithm("pi0_fast"), {}, {})
+    with pytest.raises(ValueError, match="Overlapping"):
+        StateSelection(info, "arm_left,joint_position")
+    with pytest.raises(ValueError, match="conflict"):
+        recording_config(root, None, MODEL, resume=False,
+                         reference_info={**info, "action_fields": {"version": 1, "active": names}})
+
+
 def test_record_cli_restores_reference_targets_instead_of_recapturing(tmp_path, monkeypatch):
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     state = Client(Clock()).state
@@ -141,6 +189,7 @@ def test_record_cli_restores_reference_targets_instead_of_recapturing(tmp_path, 
         "pick",
         "--dataset",
         "new",
+        "--action", "base,arm_left",
         "--fixed-dataset",
         "previous",
         "--reset_time",
@@ -150,6 +199,9 @@ def test_record_cli_restores_reference_targets_instead_of_recapturing(tmp_path, 
     assert leader.call_args.kwargs["active_sides"] == ("left",)
     assert create.call_args.args == (tmp_path / "datasets" / "new",)
     assert create.call_args.kwargs["fixed_dimensions"] == fixed
+    assert create.call_args.kwargs["action_fields"] == {
+        "version": 1, "active": dimensions(["arm_left", "base"], MODEL),
+    }
     assert loop.call_args.kwargs["fixed_dimensions"] == fixed
     assert loop.call_args.kwargs["lift_entry"] is None
     keys.assert_called_once_with(None)
@@ -236,11 +288,15 @@ def test_guard_uses_actual_feedback_without_rewriting_it(hardware):
     assert client.state.payload[JOINT] == 0
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_new_checkpoint_inherits_fixed_and_contains_physical_summary(recording, tmp_path, legacy):
+@pytest.mark.parametrize("version", [0, 1, 2])
+def test_new_checkpoint_inherits_fixed_and_contains_physical_summary(recording, tmp_path, version):
     info_path = recording / "meta/info.json"
     info = json.loads(info_path.read_text())
     info["fixed_dimensions"] = config(**{JOINT: 5})
+    if version == 2:
+        info["action_fields"] = {
+            "version": 1, "active": [n for n in state_names(MODEL) if n != JOINT],
+        }
     info_path.write_text(json.dumps(info))
     samples = AlohaMiniDataset(
         recording, episodes=[0], chunk_size=3, image_size=(32, 32), state=StateSelection.DEFAULT
@@ -248,11 +304,19 @@ def test_new_checkpoint_inherits_fixed_and_contains_physical_summary(recording, 
     assert JOINT not in samples.selection.feature["names"]
     opts = model_options()
     component = algorithm("act")
-    configure_action_fields(samples, component, opts, {}, checkpoint={} if legacy else None)
-    width = 18 if legacy else 17
+    previous = {} if version == 0 else None
+    if version == 1:
+        previous = {"source_info": info, "action_fields": {
+            "version": 1, "mode": "compact", "recorded": state_names(MODEL), "extra_fixed": [],
+            "active": [n for n in state_names(MODEL) if n != JOINT],
+        }}
+    configure_action_fields(samples, component, opts, {}, checkpoint=previous)
+    width = 18 if version == 0 else 17
     assert opts["output_features"]["action"].shape == (width,)
     assert samples.output_features["action"].shape == (18,)
-    stats = component.statistics(samples, opts)
+    from alohamini.learning.statistics import training_statistics
+
+    stats = training_statistics(component, samples, opts, "act")["stats"]
     model = component.build(opts, stats)
     path = tmp_path / "checkpoint"
     save_checkpoint(path, model, stats, samples, training={"train_episodes": [0]})
@@ -267,8 +331,10 @@ def test_new_checkpoint_inherits_fixed_and_contains_physical_summary(recording, 
     raw = torch.as_tensor(summary["mean"])[None, None].expand(1, 3, -1)
     prepared = policy.processor({"action": raw})["action"]
     assert prepared.shape == (1, 3, width)
-    if not legacy:
+    assert len(stats["action"]["mean"]) == (17 if version == 2 else 18)
+    if version:
         fields = policy.manifest["action_fields"]
+        assert fields["version"] == version
         assert fields["active"] == [n for n in policy.names if n != JOINT]
         assert json.loads((path / "preprocessing.json").read_text())["action_fields"] == fields
         assert policy.action_fields == samples.action_fields
@@ -350,6 +416,90 @@ def test_extra_fixed_fields_training_to_deployment(recording, tmp_path):
         configure_action_fields(changed, recipe, {}, cfg, checkpoint=policy.manifest)
 
 
+def test_selected_actions_train_and_deploy_with_independent_state(tmp_path):
+    from alohamini.learning.statistics import sample_arguments, training_statistics
+    from alohamini.learning.train_config import parse_training_args
+
+    snapshot = Client(Clock()).state
+    recording = tmp_path / "both"
+    dataset = LocalDataset(
+        recording, fps=30, task="pick", robot_metadata=snapshot.payload["_robot_metadata"]
+    )
+    for _ in range(2):
+        add_episode(dataset, count=4)
+        dataset.save_episode()
+    dataset.close()
+    cfg, _ = parse_training_args([
+        "--policy.type=act", f"--dataset.root={recording}", "--run_name=left",
+        "--action=arm_left", "--state=arm_left,lift_axis",
+        "--dataset.episodes=[0]", "--dataset.eval_episodes=[1]",
+    ])
+    cfg["image_size"] = [32, 32]
+    recipe, options = algorithm("act"), model_options()
+    args, episodes, _ = sample_arguments(cfg, recipe, options)
+    samples = AlohaMiniDataset(**args, episodes=episodes)
+    configure_action_fields(samples, recipe, options, cfg)
+    names = state_names(MODEL)
+    assert samples.action_fields.active == tuple(range(7))
+    assert samples.selection.feature["names"] == names[:7] + [names[-1]]
+    assert samples.action_fields.targets == {}
+    assert options["output_features"]["action"].shape == (7,)
+    stats = training_statistics(recipe, samples, options, "act")["stats"]
+    path = tmp_path / "selected-checkpoint"
+    save_checkpoint(path, recipe.build(options), stats, samples, training={"train_episodes": [0]})
+    policy = NativePolicy(path, device="cpu", offline=True)
+    assert policy.action_fields == samples.action_fields
+    assert len(stats["action"]["mean"]) == 7
+    assert policy.processor.action(torch.zeros(2, 3, 7)).shape == (2, 3, 7)
+    assert policy.predict(samples[0]).shape == (3, 7)
+    with pytest.raises(ValueError, match="Unbound"):
+        policy.execution_action(torch.zeros(2, 3, 7))
+    configure_action_fields(samples, recipe, options, {}, checkpoint=policy.manifest)
+    assert samples.action_fields == policy.action_fields
+    with pytest.raises(ValueError, match="differ"):
+        configure_action_fields(
+            samples, recipe, options, {"action": "all"}, checkpoint=policy.manifest
+        )
+    with pytest.raises(ValueError, match="lift_axis.height_mm"):
+        NativePolicy(path, device="cpu", fixed_current=["arm_right", "base"])
+    live = NativePolicy(path, device="cpu", fixed_current=["arm_right", "lift_axis"],
+                        fixed_dimensions=["base"])
+    assert live.fixed_state_references == {}
+    with pytest.raises(RuntimeError, match="preparation"):
+        live.execution_action(torch.zeros(2, 3, 7))
+    snapshot = Client(Clock()).state
+    live.bind_fixed_current(snapshot, "client")
+    full = live.execution_action(torch.zeros(2, 3, 7))
+    assert (full[..., 14:17] == 0).all()
+    assert (full[..., -1] == snapshot.payload[names[-1]]).all()
+
+    from tests.datasets.test_dataset import jpeg
+
+    snapshot.images["forward"] = jpeg()
+    command = live.select_action(snapshot)
+    chunk = live.predict_action_chunk(snapshot)
+    assert list(command) == names and chunk.shape == (3, 18)
+    for name in names[7:]:
+        assert command[name] == pytest.approx(live.fixed_dimensions["targets"][name])
+        assert (chunk[:, names.index(name)] == command[name]).all()
+
+
+def test_external_actions_require_exact_names_and_follow_recorded_order():
+    names = ["bend", "twist", "press"]
+    source = dict(training_only=True, features={"action": {"names": names, "shape": [3]}})
+    data = SimpleNamespace(input_features={}, output_features={}, info=source)
+    configure_action_fields(data, algorithm("act"), {}, {"action": "press,bend"})
+    assert data.action_fields.active == (0, 2)
+    assert data.action_fields.unbound == ("twist",)
+    with pytest.raises(ValueError, match="Unknown"):
+        configure_action_fields(data, algorithm("act"), {}, {"action": "arm_left"})
+    del source["features"]["action"]["names"]
+    configure_action_fields(data, algorithm("act"), {}, {})
+    assert data.action_fields is None
+    with pytest.raises(ValueError, match="unique recorded"):
+        configure_action_fields(data, algorithm("act"), {}, {"action": "bend"})
+
+
 def test_action_fields_follow_declared_names_across_policy_layouts():
     names = state_names(MODEL)
     targets = dict.fromkeys(dimensions(["arm_right", "base", "lift_axis"], MODEL), 0)
@@ -391,6 +541,14 @@ def test_action_fields_follow_declared_names_across_policy_layouts():
     assert samples.action_fields.mode == "slots"
     configure_action_fields(samples, algorithm("vla_jepa"), {"base_weights_mode": "policy"}, {})
     assert samples.action_fields.mode == "native"
+    source.pop("fixed_dimensions")
+    for kind, mode in (("act", "compact"), ("smolvla", "mask"), ("g05", "slots")):
+        configure_action_fields(samples, algorithm(kind), {}, {"action": "lift_axis,arm_left"})
+        assert samples.action_fields.mode == mode
+        assert samples.action_fields.active == (*range(7), 17)
+        assert samples.action_fields.fixed == tuple(range(7, 17))
+    with pytest.raises(ValueError, match="native"):
+        configure_action_fields(samples, algorithm("pi0_fast"), {}, {"action": "arm_left"})
     source["fixed_dimensions"] = config(**dict.fromkeys(names, 0))
     with pytest.raises(ValueError, match="non-fixed"):
         configure_action_fields(samples, algorithm("act"), {}, {})
@@ -421,7 +579,7 @@ def test_fixed_selection_is_named_and_physical_metrics_ignore_only_declared_fiel
         "action": torch.zeros(1, 2, 5),
         "action_is_pad": torch.tensor([[False, True]]),
     }
-    pred = torch.tensor([[[200., -2., 21., 3., 120.], [1., 1., 1., 1., 1.]]])
+    pred = torch.tensor([[[-2., 3.], [1., 1.]]])
     result = _offline_evaluate_chunks(
         SimpleNamespace(delta_indices={"action": [0, 1]}), lambda _: pred, names,
         action_fields=fields, batch_size=1,

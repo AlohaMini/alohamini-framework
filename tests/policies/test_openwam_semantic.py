@@ -142,7 +142,7 @@ def test_endpoint_normalization_constant_base_and_fk_ik_roundtrip():
     restored = fields.decode(current, physical)
     np.testing.assert_allclose(restored, targets, atol=2e-3)
 
-    from alohamini.learning.action_fields import ActionFields, CompactActionProcessor
+    from alohamini.learning.action_fields import ActionFields
     from alohamini.learning.data_fields import FieldProcessor
 
     names = tuple(fields.geometry.names)
@@ -155,12 +155,16 @@ def test_endpoint_normalization_constant_base_and_fk_ik_roundtrip():
         selected = ActionFields(names, fixed, mode)
         numeric, values = processor, prediction
         if mode == "compact":
-            numeric = CompactActionProcessor(processor, selected, fields)
-            values = prediction[..., :10]
+            # Compact processors return only the supervised, unnormalized pose.
+            numeric = SimpleNamespace(action=lambda x, **kwargs: x)
+            values = processor.action(prediction)[..., :10]
         adapter = FieldProcessor(numeric, fields, "cpu", action_fields=selected)
         decoded = adapter.action(values, context=context)
         np.testing.assert_allclose(decoded[0, :, :7], targets[:, :7], atol=2e-3)
-        np.testing.assert_allclose(decoded[0, :, 7:], np.tile(current[7:], (2, 1)), atol=2e-3)
+        if mode == "compact":
+            assert decoded.shape[-1] == 7
+        else:
+            np.testing.assert_allclose(decoded[0, :, 7:], np.tile(current[7:], (2, 1)), atol=2e-3)
 
 
 def kinematic_v3(recording, tmp_path):

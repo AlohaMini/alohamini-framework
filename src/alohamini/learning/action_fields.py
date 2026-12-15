@@ -11,7 +11,13 @@ Reserve native for objectives that cannot separate coordinates, such as joint to
 import logging
 from dataclasses import dataclass
 
-from alohamini.fixed import VELOCITIES, dimensions, validate
+from alohamini.fixed import (
+    VELOCITIES,
+    dimensions,
+    recorded_action_names,
+    select_action_names,
+    validate,
+)
 from alohamini.learning.fixed import action_summary
 from alohamini.policies.configuration import PolicyFeature
 
@@ -51,14 +57,67 @@ class ActionFields:
     targets: dict[str, float]
     mode: str
     extra_fixed: tuple[str, ...] = ()
+    selected: tuple[str, ...] | None = None
 
     @property
     def active(self):
+        if self.selected is not None:
+            return tuple(self.names.index(name) for name in self.selected)
         return tuple(i for i, name in enumerate(self.names) if name not in self.targets)
 
     @property
     def fixed(self):
-        return tuple(i for i, name in enumerate(self.names) if name in self.targets)
+        """Inactive model channels, including axes awaiting a deployment target."""
+        active = set(self.active)
+        return tuple(i for i in range(len(self.names)) if i not in active)
+
+    @property
+    def unbound(self):
+        return tuple(self.names[i] for i in self.fixed if self.names[i] not in self.targets)
+
+    @property
+    def active_names(self):
+        return tuple(self.names[i] for i in self.active)
+
+    def project(self, recorded):
+        """Select physical labels or fixed-width outputs in the supervised order."""
+        if recorded.shape[-1] != len(self.names):
+            raise ValueError("Physical action width differs from the recorded fields")
+        return recorded[..., self.active]
+
+    def assemble(self, predicted, targets):
+        """Build a complete Host command only from predictions and bound targets."""
+        if predicted.shape[-1] != len(self.active):
+            raise ValueError("Physical prediction width differs from the selected actions")
+        missing = [self.names[i] for i in self.fixed if self.names[i] not in targets]
+        if missing:
+            raise ValueError("Unbound action fields: " + ", ".join(missing))
+        command = predicted.new_empty((*predicted.shape[:-1], len(self.names)))
+        command[..., self.active] = predicted
+        for name, value in targets.items():
+            command[..., self.names.index(name)] = value
+        return command
+
+    @property
+    def compact_stats(self):
+        # Version 1 checkpoints keep full-width statistics even for compact heads.
+        return self.mode == "compact" and self.selected is not None
+
+    def compact_statistics(self, stats, transform):
+        """Project coordinate-wise statistics; counts and time offsets have no action axis."""
+        import numpy as np
+
+        indices = self.model_indices(transform)
+        action = {
+            key: value if key in ("count", "offsets") else np.take(value, indices, axis=-1).tolist()
+            for key, value in stats["action"].items()
+        }
+        return {**stats, "action": action}
+
+    def statistics_names(self, names, transform):
+        if self.compact_stats:
+            return [names[i] for i in self.model_indices(transform)]
+        return names
 
     def model_indices(self, transform):
         """Select whole pose blocks using the calibrated chain, with separate grippers."""
@@ -70,28 +129,32 @@ class ActionFields:
         if tuple(geometry.names) != self.names:
             raise ValueError("Kinematic fields differ from the recorded action order")
         indices = []
+        active = set(self.active)
         for start, (_, chain, grip, _) in zip(geometry.arm_offsets, geometry.arms, strict=True):
-            if any(i in self.active for i in chain):
+            if active.intersection(chain):
+                if self.selected is not None and not active.issuperset(chain):
+                    raise ValueError("TCP action selection requires a complete arm joint chain")
                 indices.extend(range(start, start + geometry.arm_pose_width))
-            if grip in self.active:
+            if grip in active:
                 indices.append(start + geometry.arm_pose_width)
         tail = geometry.pose_width
-        indices.extend(tail + j for j, i in enumerate(geometry.passthrough) if i in self.active)
+        indices.extend(tail + j for j, i in enumerate(geometry.passthrough) if i in active)
         return tuple(indices)
 
     def manifest(self):
         return {
-            "version": 1,
+            "version": 2 if self.selected is not None else 1,
             "mode": self.mode,
             "recorded": list(self.names),
             "extra_fixed": list(self.extra_fixed),
-            "active": [self.names[i] for i in self.active],
+            "active": list(self.active_names),
         }
 
     @classmethod
-    def from_source(cls, source, mode, extra_fixed=(), summary=None):
+    def from_source(cls, source, mode, extra_fixed=(), summary=None, *, selected=None):
+        available = recorded_action_names(source)
         names = tuple(source["features"]["action"]["names"])
-        model = source["robot_metadata"]["robot_model"]
+        model = (source.get("robot_metadata") or {}).get("robot_model")
         targets = validate(source.get("fixed_dimensions"), model)
         if extra_fixed:
             if (
@@ -104,11 +167,17 @@ class ActionFields:
             for name in additional_fixed_fields(source, extra_fixed):
                 targets[name] = 0.0 if name in VELOCITIES else summary["mean"][names.index(name)]
             targets = validate({"version": 1, "targets": targets}, model)
-        if len(set(names)) != len(names) or not targets or not targets.keys() <= set(names):
+        if selected is not None:
+            ordered = tuple(n for n in available if n in selected and n not in targets)
+            if not selected or ordered != selected:
+                raise ValueError("Select active recorded actions in recorded order")
+            if mode == "native" and selected != names:
+                raise ValueError("This native policy objective requires all action fields")
+        elif not targets:
             raise ValueError("Fixed action fields require unique, matching recorded names")
         if len(targets) == len(names):
             raise ValueError("Training requires at least one non-fixed action field")
-        return cls(names, targets, mode, tuple(extra_fixed))
+        return cls(names, targets, mode, tuple(extra_fixed), selected)
 
     @classmethod
     def restore(cls, manifest, component):
@@ -123,8 +192,17 @@ class ActionFields:
             extra and list(additional_fixed_fields(manifest["source_info"], extra)) != extra
         ):
             raise ValueError("Invalid extra fixed action fields in checkpoint")
+        selected = None
+        if saved.get("version") == 2:
+            if not isinstance(saved.get("active"), list):
+                raise ValueError("Invalid selected action fields in checkpoint")
+            selected = tuple(saved["active"])
         fields = cls.from_source(
-            manifest["source_info"], saved["mode"], extra, manifest.get("physical_action_summary")
+            manifest["source_info"],
+            saved["mode"],
+            extra,
+            manifest.get("physical_action_summary"),
+            selected=selected,
         )
         if fields.manifest() != saved:
             raise ValueError("Checkpoint action fields differ from the recorded names or order")
@@ -135,19 +213,36 @@ def configure_action_fields(samples, component, options, settings, *, checkpoint
     """Resolve once for both training and statistics. Never infer fixed axes from variance."""
     options.update(input_features=samples.input_features, output_features=samples.output_features)
     extra = getattr(samples, "extra_fixed", ())
+    source = samples.info
+    previous = ActionFields.restore(checkpoint, component) if checkpoint is not None else None
+    selected = select_action_names(
+        settings.get("action"),
+        source.get("features", {}).get("action", {}).get("names"),
+        robot_model=(source.get("robot_metadata") or {}).get("robot_model"),
+    )
+    if selected is not None and settings.get("fixed_dimensions") is not None:
+        raise ValueError("Choose either --action or --fixed-dimensions")
+    declared = "action_fields" in source
     summary = action_summary(getattr(samples, "source", samples)) if extra else None
     fields = None
     if checkpoint is not None:
-        previous = ActionFields.restore(checkpoint, component)
         if previous:
-            fields = ActionFields.from_source(samples.info, previous.mode, extra, summary)
+            if selected is not None and selected != previous.active_names:
+                raise ValueError("Training action fields differ from checkpoint")
+            fields = ActionFields.from_source(
+                source, previous.mode, extra, summary, selected=previous.selected
+            )
             if fields.manifest() != previous.manifest() or (
                 settings.get("resume") and fields.targets != previous.targets
             ):
                 raise ValueError("Training action fields differ from checkpoint")
-        elif extra:
+        elif extra or selected is not None:
             raise ValueError("Legacy checkpoints cannot change their training action fields")
-    elif (extra or samples.info.get("fixed_dimensions")) and not samples.info.get("training_only"):
+    elif (
+        selected is not None
+        or declared
+        or ((extra or source.get("fixed_dimensions")) and not source.get("training_only"))
+    ):
         modes = action_field_modes(component)
         mode = modes[0]
         if selector := getattr(component, "select_action_field_mode", None):
@@ -157,17 +252,20 @@ def configure_action_fields(samples, component, options, settings, *, checkpoint
         elif mode == "compact" and settings.get("pretrained_path"):
             # External heads must retain the order used to initialize their weights.
             mode = "native"
-        fields = ActionFields.from_source(samples.info, mode, extra, summary)
+        if selected is None and (declared or mode != "native"):
+            selected = tuple(n for n in recorded_action_names(source) if n not in extra)
+        fields = ActionFields.from_source(source, mode, extra, summary, selected=selected)
     samples.action_fields = fields
     if fields is None:
         return
-    if fields.mode == "native":
+    if fields.mode == "native" and fields.fixed:
         logging.getLogger(__name__).warning(
             "Fixed fields may contribute to the native action loss. Physical evaluation excludes "
             "them and deployment restores their targets."
         )
     transform = getattr(samples, "field_transform", None)
     if transform is not None and transform.action in ("tcp_absolute", "tcp_delta"):
+        fields.model_indices(transform)
         joint_indices = {i for _, chain, _, _ in transform.geometry.arms for i in chain}
         if joint_indices.intersection(fields.fixed):
             logging.getLogger(__name__).warning(
@@ -218,16 +316,11 @@ def zero_fixed_actions(values, config):
 
 
 class CompactActionProcessor:
-    """Keep recorded statistics and external commands full-width around a compact policy."""
+    """Present only the selected coordinates to the policy, including action history."""
 
     def __init__(self, processor, fields, transform=None):
         self.processor = processor
         self.indices = fields.model_indices(transform)
-        self.recorded = transform is None or transform.action == "recorded"
-        self.width = len(fields.names)
-        if transform is not None and transform.action in ("tcp_absolute", "tcp_delta"):
-            self.width = transform.geometry.width
-        self.fields = fields
 
     def __getattr__(self, key):
         processor = self.__dict__.get("processor")
@@ -236,25 +329,28 @@ class CompactActionProcessor:
         return getattr(processor, key)
 
     def __call__(self, batch):
-        prepared = self.processor(batch)
-        for key in ("action", "past_action", "_action_low", "_action_high"):
-            if key in prepared:
-                prepared[key] = prepared[key][..., self.indices]
-        return prepared
+        selected = dict(batch)
+        for key in ("action", "past_action"):
+            if key in selected:
+                selected[key] = selected[key][..., self.indices]
+        return self.processor(selected)
 
-    def expand(self, tensor):
-        if tensor.shape[-1] != len(self.indices):
-            raise ValueError("Compact policy returned an unexpected action width")
-        full = tensor.new_zeros((*tensor.shape[:-1], self.width))
-        full[..., self.indices] = tensor
-        return full
 
-    def action(self, tensor, *, context=None):
-        values = self.processor.action(self.expand(tensor), context=context)
-        if self.recorded:
-            for i in self.fields.fixed:
-                values[..., i] = self.fields.targets[self.fields.names[i]]
-        return values
+def physical_prediction(values, config, fields):
+    """Return the supervised physical channels, independent of the policy's internal width."""
+    from alohamini.learning.processor import scale_action
+
+    values = scale_action(
+        values,
+        getattr(config, "inference_action_scale_dims", ()),
+        getattr(config, "inference_action_scale", 1.0),
+    )
+    if fields is not None:
+        if fields.mode != "compact":
+            values = fields.project(values)
+        if values.shape[-1] != len(fields.active):
+            raise ValueError("Decoded action width differs from the selected actions")
+    return values
 
 
 def _mask_projected_input(layer, inputs):

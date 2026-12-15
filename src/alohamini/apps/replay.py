@@ -166,6 +166,10 @@ def load_episode(root, episode=0):
             )
         else:
             raise ValueError("Replay supports AlohaMini datasets and their LeRobot v3 exports")
+    if "action_fields" in source:
+        from alohamini.fixed import recorded_action_names
+
+        recorded_action_names(source)
     metadata = source.get("robot_metadata", {})
     model = metadata.get("robot_model")
     expected = state_names(model)

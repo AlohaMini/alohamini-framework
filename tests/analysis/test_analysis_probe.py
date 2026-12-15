@@ -48,7 +48,12 @@ def invoke(context, reference, tmp_path, *, samples=2, seed=31):
     return result, arrays
 
 
-def tiny_checkpoint(recording, tmp_path, kind, *, state="joint_position,base_velocity,lift_height"):
+def tiny_checkpoint(
+    recording, tmp_path, kind, *, state="joint_position,base_velocity,lift_height", action="auto"
+):
+    from alohamini.learning.action_fields import configure_action_fields
+    from alohamini.learning.statistics import training_statistics
+
     adapter = algorithm(kind)
     options = diffusion_options() if kind == "diffusion" else model_options()
     data = AlohaMiniDataset(
@@ -58,9 +63,8 @@ def tiny_checkpoint(recording, tmp_path, kind, *, state="joint_position,base_vel
         image_size=(32, 32),
         **adapter.sample_spec(options, cameras=["forward"]),
     )
-    options["input_features"] = data.input_features
-    options["output_features"] = data.output_features
-    stats = adapter.statistics(data, options)
+    configure_action_fields(data, adapter, options, {"action": action})
+    stats = training_statistics(adapter, data, options, kind)["stats"]
     model = make_policy(kind, options, stats)
     checkpoint = tmp_path / "checkpoint"
     save_checkpoint(
@@ -121,6 +125,15 @@ def test_real_tiny_checkpoint_probe_matches_deployment_predict_and_declared_offs
         assert metric["chunk_mae"] == pytest.approx(float(error[valid].mean()))
         assert metric["first_action_mae"] == pytest.approx(float(error[:, first].mean()))
         assert metric["valid_action_steps"] == int(valid.sum())
+
+
+def test_probe_compares_the_selected_arm_in_recorded_order(recording, tmp_path):
+    context, reference, data = tiny_checkpoint(recording, tmp_path, "act", action="arm_right")
+    result, arrays = invoke(context, reference, tmp_path)
+    names = data.info["features"]["action"]["names"][7:14]
+    assert arrays["action_names"].tolist() == names
+    assert arrays["prediction"].shape[-1] == arrays["target"].shape[-1] == 7
+    assert set(result["metrics"]) == set(names)
 
 
 def test_real_velocity_state_requires_all_numeric_source_columns(recording, tmp_path, monkeypatch):

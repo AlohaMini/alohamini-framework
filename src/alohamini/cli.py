@@ -313,6 +313,10 @@ def _main(argv: list[str] | None = None) -> int:
         help="从参考数据集恢复全部固定目标，填写工作区数据集名称或绝对路径",
     )
     recorder.add_argument(
+        "--action",
+        help="控制的动作组或字段，逗号分隔，如 arm_left,lift_axis。新录制默认 all",
+    )
+    recorder.add_argument(
         "--fixed-dimensions",
         nargs="+",
         help="固定具名维度或 arm_left/arm_right/lift_axis/base；首次保存当前位置，续录继承",

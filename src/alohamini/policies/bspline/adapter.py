@@ -171,15 +171,14 @@ class BSplineAlgorithm(DiffusionAlgorithm):
 
         parameters = processor.parameters(model.predict_parameters(batch)).detach().float().cpu()
         names = tuple(str(i) for i in range(model.config.action_feature.shape[0]))
-        count = batch["action"].shape[1]
+        count = batch["action"].shape[1] if "action" in batch else 1
         actions = []
         for values in parameters.numpy():
             plan = parameter_plan(
                 values, names, degree=model.config.degree, fps=fps, speed=model.config.time_scale
             )
             actions.append([plan.action_at(i / fps) for i in range(count)])
-        result = torch.tensor(actions, dtype=torch.float32)
-        return processor.expand(result) if hasattr(processor, "expand") else result
+        return torch.tensor(actions, dtype=torch.float32)
 
     def predict_plan(self, policy, batch, *, prefix=None, continuity="none"):
         from .codec import parameter_plan
@@ -187,18 +186,11 @@ class BSplineAlgorithm(DiffusionAlgorithm):
         if continuity not in ("none", "phase"):
             raise ValueError("BSP has not enabled a parameter-space continuity strategy")
         params = policy.processor.parameters(policy.model.predict_parameters(batch))[0]
-        if hasattr(policy.processor, "expand"):
-            import torch
+        import torch
 
-            params = torch.cat((params[:, :1], policy.processor.expand(params[:, 1:])), -1)
-        params = params.detach().float().cpu().numpy()
-        # Deployment scaling and constant Host targets act linearly on coefficients.
-        scale = getattr(policy.config, "inference_action_scale", 1.0)
-        dims = getattr(policy.config, "inference_action_scale_dims", ())
-        if dims:
-            params[:, np.asarray(dims) + 1] *= scale
-        for name, value in (policy.fixed_dimensions or {}).get("targets", {}).items():
-            params[:, 1 + policy.names.index(name)] = value
+        # The first coefficient is time. Only the spatial coefficients are Host commands.
+        commands = policy.command_from_prediction(params[:, 1:])
+        params = torch.cat((params[:, :1], commands), -1).detach().float().cpu().numpy()
         plan = parameter_plan(
             params,
             policy.names,

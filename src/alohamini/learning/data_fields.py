@@ -237,13 +237,10 @@ class FieldProcessor:
     def __init__(self, processor, transform, device, *, action_fields=None):
         self.processor, self.field_transform, self.device = processor, transform, device
         self.action_fields = action_fields
-        self.held_tcp = ()
-        if (
-            action_fields and action_fields.mode != "native"
-            and transform.action in ("tcp_absolute", "tcp_delta")
-        ):
-            active = set(action_fields.model_indices(transform))
-            self.held_tcp = tuple(i for i in range(transform.geometry.width) if i not in active)
+        self.compact = action_fields is not None and action_fields.mode == "compact"
+        self.model_indices = None
+        if action_fields and action_fields.mode != "native" and transform.action != "recorded":
+            self.model_indices = action_fields.model_indices(transform)
         self.decode_before_queue = (
             transform.action != "recorded" or getattr(processor, "decode_before_queue", False)
         )
@@ -288,20 +285,21 @@ class FieldProcessor:
 
     def _physical_fields(self, tensor, context):
         values = self.processor.action(tensor, context=context)
-        if not self.held_tcp:
+        if self.model_indices is None or not self.action_fields.fixed:
             return values
         if context is None:
-            raise ValueError("Fixed TCP coordinates require the original joint observation")
-        # A masked rotation (e.g. six zeros) is not a pose. Fill it before decoding or IK.
+            raise ValueError("Kinematic decoding requires the original joint observation")
+        # Kinematics needs a complete, valid pose. Anchor omitted coordinates at observation.
         anchor = context.detach().float().cpu().numpy()
-        held = anchor.copy()
-        for i in self.action_fields.fixed:
-            held[..., i] = self.action_fields.targets[self.action_fields.names[i]]
-        reference = self.field_transform.encode_actions(anchor, held[:, None])
-        fill = values.new_tensor(reference[..., self.held_tcp])
-        values = values.clone()
-        values[..., self.held_tcp] = fill[:, 0] if values.ndim == 2 else fill
-        return values
+        reference = self.field_transform.encode_actions(anchor, anchor[:, None])
+        full = values.new_tensor(reference)
+        if values.ndim == 2:
+            full = full[:, 0]
+        else:
+            full = full.expand(-1, values.shape[1], -1).clone()
+        indices = self.model_indices
+        full[..., indices] = values if self.compact else values[..., indices]
+        return full
 
     def action(self, tensor, *, context=None):
         values = self._physical_fields(tensor, context)
@@ -315,6 +313,8 @@ class FieldProcessor:
             context.detach().float().cpu().numpy(), actions.detach().float().cpu().numpy()
         )
         result = torch.as_tensor(restored, dtype=torch.float32, device=values.device)
+        if self.compact:
+            result = self.action_fields.project(result)
         return result[:, 0] if single else result
 
     def tcp_action(self, tensor, *, context):

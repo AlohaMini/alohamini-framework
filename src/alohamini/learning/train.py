@@ -62,7 +62,12 @@ from alohamini.learning.logging import (
 )
 from alohamini.learning.metrics import MetricAccumulator, accumulation_dtype, format_metrics
 from alohamini.learning.optim import make_optimizer_and_scheduler, resolve_optimization
-from alohamini.learning.policy import NativePolicy, make_policy, make_processor
+from alohamini.learning.policy import (
+    NativePolicy,
+    make_policy,
+    make_processor,
+    predict_physical_batch,
+)
 from alohamini.learning.precision import resolve_tf32, tf32_context, validate_trainable_dtype
 from alohamini.learning.resources import prepare_training
 from alohamini.learning.statistics import sample_arguments, training_statistics, write_statistics
@@ -250,7 +255,9 @@ def _offline_evaluate_chunks(
     """Aggregate physical-unit residuals over valid action targets and horizons."""
     total = None
     if action_fields is not None:
-        names = [names[i] for i in action_fields.active]
+        if tuple(names) != action_fields.names:
+            raise ValueError("Evaluation action order differs from checkpoint")
+        names = action_fields.active_names
     offsets = samples.delta_indices.get("action")
     if offsets is not None:
         offsets = offsets[action_window]
@@ -270,6 +277,8 @@ def _offline_evaluate_chunks(
             mask = mask & (torch.tensor(offsets) >= 0)[None]
         predicted = predict(batch)
         targets = batch.get("_recorded_action", batch["action"])[:, action_window]
+        if action_fields is not None:
+            targets = action_fields.project(targets)
         if predicted.shape != targets.shape:
             raise ValueError("Evaluation chunk_size must match checkpoint")
         if total is None:
@@ -277,9 +286,6 @@ def _offline_evaluate_chunks(
             total = torch.zeros((mask.shape[1], 7 * len(names) + 1), dtype=torch.float64)
         if is_padding_batch(loader, number):
             continue
-        if action_fields is not None:
-            predicted = predicted[..., action_fields.active]
-            targets = targets[..., action_fields.active]
         prediction = predicted.double().masked_fill(~mask[..., None], 0)
         target = targets.double().masked_fill(~mask[..., None], 0)
         residual = prediction - target
@@ -604,6 +610,7 @@ def _train(settings, execution, *, prepared=None):
                 policy = NativePolicy(
                     checkpoint_path / "pretrained_model",
                     device=construction_device,
+                    offline=True,
                 )
                 model, processor, stats = policy.model, policy.processor, manifest["stats"]
                 del policy
@@ -1297,31 +1304,20 @@ def _train(settings, execution, *, prepared=None):
             if samples.info.get("training_only"):
                 # Unannotated datasets can have policy-specific features without
                 # a deployment contract. Evaluate these through the tensor API.
-                from alohamini.learning.processor import scale_action
 
                 def predict(batch):
                     model.reset()
                     with torch.no_grad(), execution.autocast():
-                        prepared = processor(batch)
-                        decode = getattr(components, "predict_action_samples", None)
-                        actions = (
-                            decode(model, processor, prepared, fps=validation.info["fps"])
-                            if decode is not None
-                            else processor.action(
-                                model.predict_action_chunk(prepared),
-                                context=prepared.get("_action_context"),
-                            )
-                        )
-                        return scale_action(
-                            actions,
-                            getattr(model.config, "inference_action_scale_dims", ()),
-                            getattr(model.config, "inference_action_scale", 1.0),
+                        return predict_physical_batch(
+                            components, model, processor, processor(batch),
+                            validation.info["fps"], validation.action_fields,
                         ).cpu()
 
                 metrics = _offline_evaluate_chunks(
                     validation,
                     predict,
                     validation.info["features"]["action"]["names"],
+                    action_fields=samples.action_fields,
                     action_window=_evaluation_window(components, model),
                     batch_size=eval_batch_size,
                     loader=eval_loader,

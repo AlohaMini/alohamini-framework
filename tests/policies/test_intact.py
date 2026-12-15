@@ -83,8 +83,9 @@ def test_padded_and_live_history_use_the_same_constant_action_encoding():
 
     from alohamini.learning.action_fields import ActionFields, CompactActionProcessor
 
+    fields = ActionFields(("joint", "lift"), {"lift": 570.0}, "compact")
     compact = CompactActionProcessor(
-        processor, ActionFields(("joint", "lift"), {"lift": 570.0}, "compact")
+        IntactProcessor(config, fields.compact_statistics(stats, None), "cpu"), fields
     )
     prepared = compact(dict(past_action=start, action=start))
     torch.testing.assert_close(prepared["past_action"], live[..., :1])
@@ -97,7 +98,9 @@ def test_padded_and_live_history_use_the_same_constant_action_encoding():
     row = history.read(dict(command_result_schema=1, command_results=[applied]))
     assert compact(dict(past_action=row))["past_action"][0, -1].tolist() == [1.0]
     decoded = compact.action(prepared["action"])
-    torch.testing.assert_close(decoded, torch.tensor([0.0, 570.0]).expand_as(decoded))
+    assert decoded.shape[-1] == 1
+    full = fields.assemble(decoded, fields.targets)
+    torch.testing.assert_close(full, torch.tensor([0.0, 570.0]).expand_as(full))
 
 
 def test_applied_history_ignores_old_and_rejected_commands():

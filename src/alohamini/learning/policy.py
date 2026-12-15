@@ -18,6 +18,7 @@ from alohamini.learning.action_fields import (
     ActionFields,
     CompactActionProcessor,
     bind_masked_actions,
+    physical_prediction,
 )
 from alohamini.learning.auxiliary import auxiliary_features, snapshot_auxiliary
 from alohamini.learning.checkpoint import read_checkpoint, write_checkpoint_metadata
@@ -28,7 +29,7 @@ from alohamini.learning.precision import (
     tf32_context,
     validate_trainable_dtype,
 )
-from alohamini.learning.processor import image_tensor, scale_action
+from alohamini.learning.processor import image_tensor
 from alohamini.policies.configuration import model_dtype_options
 from alohamini.policies.registry import algorithm
 
@@ -46,6 +47,9 @@ def make_processor(model, stats, device, *, data_fields=None, action_fields=None
     transform = FieldTransforms(data_fields) if data_fields and active(data_fields) else None
     if action_fields and action_fields.mode == "slots":
         model.config.active_slot_indices = action_fields.model_indices(transform)
+    if action_fields and action_fields.mode == "compact" and action_fields.selected is None:
+        # Older checkpoints normalized the recorded vector before selecting coordinates.
+        stats = action_fields.compact_statistics(stats, transform)
     processor = component.processor(model, stats, device)
     if action_fields is not None:
         if action_fields.mode == "compact":
@@ -55,6 +59,18 @@ def make_processor(model, stats, device, *, data_fields=None, action_fields=None
     if transform is not None:
         return FieldProcessor(processor, transform, device, action_fields=action_fields)
     return processor
+
+
+def predict_physical_batch(component, model, processor, batch, fps, fields):
+    """Shared offline prediction path for calibrated and external datasets."""
+    decode = getattr(component, "predict_action_samples", None)
+    if decode is None:
+        values = processor.action(
+            model.predict_action_chunk(batch), context=batch.get("_action_context")
+        )
+    else:
+        values = decode(model, processor, batch, fps=fps)
+    return physical_prediction(values, getattr(model, "config", None), fields)
 
 
 def save_checkpoint(path, model, stats, samples, *, training, model_state=None):
@@ -280,6 +296,7 @@ class NativePolicy:
             action_width = len(action_names)
         if self.action_fields and self.action_fields.mode == "compact":
             action_width = len(self.action_fields.model_indices(self.field_transform))
+            action_names = self.action_fields.statistics_names(action_names, self.field_transform)
         actual = {k: (v.type, v.shape) for k, v in self.config.input_features.items()}
         if actual != expected or self.config.action_feature.shape != (action_width,):
             raise ValueError("Checkpoint feature dimensions/order do not match its data contract")
@@ -450,35 +467,29 @@ class NativePolicy:
             raise ValueError("This policy does not expose latent phase control")
         self.model.refresh_latent()
 
-    def execution_action(self, tensor, *, context=None):
-        """Restore physical outputs and apply the checkpoint's deployment scaling."""
+    def command_from_prediction(self, values):
+        """Bind the predicted channels and explicit holds at the Host command boundary."""
         self._require_fixed_current()
-        action = scale_action(
-            self.processor.action(tensor, context=context),
-            getattr(self.config, "inference_action_scale_dims", ()),
-            getattr(self.config, "inference_action_scale", 1.0),
-        )
-        if self.fixed_dimensions:
-            action = action.clone()
-            for name, value in self.fixed_dimensions["targets"].items():
-                action[..., self.names.index(name)] = value
-        return action
+        fields = getattr(self, "action_fields", None)
+        predicted = physical_prediction(values, self.config, fields)
+        targets = (self.fixed_dimensions or {}).get("targets", {})
+        if fields:
+            return fields.assemble(predicted, targets)
+        if targets:
+            predicted = predicted.clone()
+            for name, value in targets.items():
+                predicted[..., self.names.index(name)] = value
+        return predicted
+
+    def execution_action(self, tensor, *, context=None):
+        return self.command_from_prediction(self.processor.action(tensor, context=context))
 
     def predict_prepared_actions(self, batch):
-        """Batched physical commands for evaluation at dataset action offsets."""
-        decode = getattr(self.algorithm, "predict_action_samples", None)
-        if decode is None:
-            return self.execution_action(
-                self.model.predict_action_chunk(batch), context=batch.get("_action_context")
-            )
-        action = scale_action(
-            decode(self.model, self.processor, batch, fps=self.fps),
-            getattr(self.config, "inference_action_scale_dims", ()),
-            getattr(self.config, "inference_action_scale", 1.0),
+        """Physical predictions at dataset offsets, in active field order."""
+        return predict_physical_batch(
+            self.algorithm, self.model, self.processor, batch, self.fps,
+            getattr(self, "action_fields", None),
         )
-        for name, value in (self.fixed_dimensions or {}).get("targets", {}).items():
-            action[..., self.names.index(name)] = value
-        return action
 
     def fixed_input(self, sample):
         self._require_fixed_current()
@@ -518,19 +529,8 @@ class NativePolicy:
                 if k not in ("action", "action_is_pad")
             }])
         )
-        if getattr(self.algorithm, "predict_plan", None) is not None:
-            plan = self._plan_from_batch(batch)
-            start = max(0, plan.start_s)
-            times = np.arange(start, plan.end_s-1e-9, 1/self.fps)
-            return torch.tensor([plan.action_at(float(t)) for t in times])
         with self.inference_context():
-            return (
-                self.execution_action(
-                    self.model.predict_action_chunk(batch), context=batch.get("_action_context")
-                )[0]
-                .float()
-                .cpu()
-            )
+            return self.predict_prepared_actions(batch)[0].float().cpu()
 
     @torch.no_grad()
     def _query_language_batch(self, batch, *, kind, question=None, camera=None):

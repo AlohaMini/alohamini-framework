@@ -567,6 +567,7 @@ def record(
     profile_timing=False,
     fixed_dimensions=None,
     fixed_dataset=None,
+    action=None,
     video_encoding_workers=None,
     video_encoder="cpu",
     background_video_encoding=True,
@@ -611,11 +612,13 @@ def record(
             reference_path = WorkspacePaths().dataset(str(fixed_dataset))
         reference_info = dataset_info(reference_path)
     fixed_config, selected_fixed = recording_config(
-        path, fixed_dimensions, robot_model, resume=resume, reference_info=reference_info
+        path, fixed_dimensions, robot_model,
+        resume=resume, reference_info=reference_info, action=action,
     )
     from alohamini.datasets.record import state_names
 
-    active_sides = leader_sides(n for n in state_names(robot_model) if n not in selected_fixed)
+    active = [n for n in state_names(robot_model) if n not in selected_fixed]
+    active_sides = leader_sides(active)
     leader = BimanualLeader(
         robot_model,
         leader_id=leader_id,
@@ -660,6 +663,7 @@ def record(
             video_encoding_memory_mib=video_encoding_memory_mib,
             profile_timing=profile_timing,
             label_keyboard_lift="lift_axis.height_mm" not in selected_fixed,
+            action_fields={"version": 1, "active": active},
             **({"fixed_dimensions": fixed_config} if fixed_config else {}),
         )
         dataset_cleanup.enter_context(preserve_dataset(dataset))

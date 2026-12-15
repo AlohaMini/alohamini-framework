@@ -97,25 +97,31 @@ Vision-only copies retain videos and actions while removing numeric observation 
 | Omit `--state` | Follow the checkpoint or policy preset. Standard state inputs use `auto`. Vision-only presets use `none` |
 | `--state=auto` | Use joint positions, base velocity and lift height for platform data. Read the vector in recorded field order for external v3. Use `none` if the state is absent |
 | `--state=none` | Vision only, without creating a separate dataset copy |
+| `--state=arm_left,lift_axis` | Observe the left arm, gripper and lift height, including held positions |
 | `--state=joint_position,base_velocity,lift_height` | Explicitly select joint positions, base velocity and lift height |
 | `--state=joint_velocity,joint_current` | 28 arm velocity/current dimensions, including grippers |
 | `--cameras='["forward","wrist_right"]'` | Select cameras in the specified order; when omitted, follow the algorithm preset or use all recorded cameras if none is defined |
-| `--fixed-dimensions arm_right base lift_axis` | Add fixed groups or individual field names to a platform recording for this training run |
 
 State groups follow argument order. State inputs omit fixed fields by default. Policies requiring full state, such as π0.5, retain them.
 Actions keep recorded order. Mean/std normalization maps zero-variance fields to zero, including padded action history.
 Joint positions use calibrated coordinates, joint velocities use the corresponding coordinate units per second, and current uses A.
 Base velocities use m/s and deg/s, and lift height uses mm. Actions contain absolute arm-position targets, base velocities, and lift-height targets.
 
-### Fixed training dimensions
+### Select training actions
 
-Use `--fixed-dimensions` with `arm_left`, `arm_right`, `base`, `lift_axis` or named fields such as `arm_right_wrist_yaw.pos`. JSON configs use `"fixed_dimensions": ["arm_right", "base", "lift_axis"]`. The recording stays unchanged.
+`--action` selects what the model predicts. `--state` selects what it observes. These examples train the left arm and gripper only.
 
-- Recorded fixed targets take precedence. Additional positions use the mean of unique training action rows. Fixed base velocities are zero. Keep at least one action field active.
-- The platform selects the action layout automatically. ACT and B-Spline train smaller heads. SmolVLA and π0.5 mask fixed coordinates. G0.5 keeps the pretrained slot order and marks fixed slots inactive.
-- Joint token sequences such as π0-FAST retain their native loss. Fixed coordinates can contribute to this loss. The training log reports the selected layout.
-- The checkpoint stores field order and selection. Resume keeps the same layout and targets. Earlier checkpoints retain their saved heads. Evaluation restores full physical commands and reports errors on active fields for runs with saved selections.
-- A TCP pose stays active while any joint in its chain is active. Host TCP tracking requires all arm joints to be movable. Choose joint actions for deployment with fixed arm joints.
+| Recording | Training | Robot evaluation |
+| --- | --- | --- |
+| `--action arm_left` | Omit `--action` | Restore the recorded right arm and lift positions automatically. Base velocity is zero. |
+| All actions | `--action=arm_left` | Use `--fixed-current arm_right lift_axis base` to hold the startup pose. |
+| All actions | `--fixed-dimensions arm_right lift_axis base` | Use the right arm and lift action means from the training set automatically. Base velocity is zero. |
+
+The default `--action=auto` inherits the recording selection. A full recording defaults to all actions. Training may narrow the selection. Resume retains the checkpoint fields and order. Choose either an explicit `--action` selection or `--fixed-dimensions`.
+
+For platform data, use comma-separated groups (`arm_left`, `arm_right`, `lift_axis`, `base`) or field names. External LeRobot datasets require exact action names. Use `--state=arm_left` to observe the left arm alone or `--state=arm_left,lift_axis` to include lift height.
+
+Offline MAE covers only predicted fields. Joint token objectives such as π0-FAST require all actions. Select complete joint chains for TCP actions. Grippers are independent. Host TCP tracking requires movable joints on both arms.
 
 ### Joint, TCP, and relative targets
 
@@ -692,30 +698,17 @@ Evaluation records execution parameters and source-observation times. Cloud serv
 it uses the same `--inference.*` arguments, with the Pi reading configuration from the server handshake.
 Both machines must use the same platform version.
 
-### Fixed dimensions in training and inference
+### Hold joints during robot evaluation
 
-If data declares no fixed dimensions, explicitly add them to evaluation, for example:
+`alohamini evaluate` restores held positions from the checkpoint. For any actions omitted during training without a saved target, specify how to hold them before inference can start.
 
-```bash
-alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --policy.path ~/Alohamini_workspace/runs/pretrained_model \
-  --device cuda --fps 30 --episode_time 10 \
-  --fixed-dimensions arm_right \
-  --fixed-dataset ~/Alohamini_workspace/datasets/task_demo_ready
-```
+| Additional options | Effect |
+| --- | --- |
+| `--fixed-current arm_right lift_axis base` | Hold the right arm and lift at their startup positions. Base velocity is zero. |
+| `--fixed-dimensions arm_right lift_axis base` | Use saved positions first, then training action means for additional axes. Base velocity is zero. |
+| `--fixed-dimensions arm_right base --fixed-current lift_axis` | Use saved positions or training means for the right arm, zero base velocity and the current lift height. |
 
-Left/right arm, lift, base groups, and named joints are supported, using the same fields as collection options. Existing fixed configuration is inherited; additional selection only adds fixed dimensions.
-New position targets use the training **action mean in physical coordinates**. Corresponding state inputs for older models use the checkpoint's
-**state mean**. Real feedback remains available for safety checks and recording.
-A fixed base still receives zero velocity. Fixing dimensions active during training changes deployment conditions and does not reproduce original task performance.
-To hold positions arranged through teleoperation, `--fixed-current` requires no `--fixed-dataset` and reads no training data to select positions. It supports `arm_left`, `arm_right`,
-`lift_axis`, `base`, and individual named action fields. After model loading, the first fresh, controllable feedback in the Host handshake determines targets;
-execution waits for stability before inference. Later episodes in the same run reuse these targets without resampling. The base remains fixed at zero velocity.
-Selected fields override inherited checkpoint fixed targets; all other inherited targets remain unchanged.
-
-Specify the two sources separately, for example `--fixed-dimensions arm_right --fixed-current lift_axis`,
-to use the right arm's existing fixed target or training action mean while holding the lift at startup height. A field cannot appear in both selections.
-Omitting `--fixed-dataset` alone does not change the original mean-based meaning of `--fixed-dimensions`.
+`--fixed-current` reads measured positions on the first connection, overrides saved targets for those axes and reuses them across episodes in this run. Choose one source per axis. If the checkpoint lacks action means, add `--fixed-dataset <original_training_dataset_path>` alongside `--fixed-dimensions`.
 
 ### Cloud inference
 

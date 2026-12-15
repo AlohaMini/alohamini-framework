@@ -299,6 +299,15 @@ def test_xiaomi_state_action_slots_and_gripper_roundtrip():
     fields = ActionFields(names, dict.fromkeys(names[7:13], 0.0), "mask")
     slots = codec.active_slots(fields.model_indices(transform))
     assert slots == [*range(7), 14, 17, 18, 19]
+    left = ActionFields(names, {}, "mask", selected=names[:7])
+    from types import SimpleNamespace
+
+    model = SimpleNamespace(config=SimpleNamespace())
+    processor = SimpleNamespace(fields=codec)
+    algorithm("xiaomi_robotics1").bind_action_fields(model, processor, left)
+    assert processor.action_slots == model.config.active_action_slots == list(range(7))
+    with pytest.raises(ValueError, match="complete arm joint chain"):
+        ActionFields(names, {}, "mask", selected=names[:2]).model_indices(transform)
     partial = ActionFields(names, {names[8]: 0.0, names[6]: 0.0}, "mask")
     assert codec.active_slots(partial.model_indices(transform)) == [
         *range(6), *range(8, 15), 17, 18, 19

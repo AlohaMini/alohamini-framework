@@ -151,6 +151,8 @@ def training_statistics(
     contract = _contract(components, samples, options, kind)
     if sum((source is not None, checkpoint is not None, artifact is not None)) > 1:
         raise ValueError("Choose a statistics file, checkpoint statistics or shared artifact")
+    fields = getattr(samples, "action_fields", None)
+    transform = getattr(samples, "field_transform", None)
     if source:
         artifact = json.loads(Path(source).expanduser().read_text())
     if artifact is not None:
@@ -171,14 +173,16 @@ def training_statistics(
         stats = checkpoint["stats"]
     else:
         stats = components.statistics(samples, options)
+        if fields and fields.compact_stats:
+            stats = fields.compact_statistics(stats, transform)
     # Policy-specific layouts (including PI0.5 delta statistics) remain with the algorithm.
     expected = {k: (v.type, v.shape) for k, v in samples.input_features.items()}
+    features = samples.model_features if transform else samples.info["features"]
+    names = features["action"]["names"]
     components.validate_statistics(
         stats,
         expected,
-        samples.model_features["action"]["names"]
-        if getattr(samples, "field_transform", None)
-        else samples.info["features"]["action"]["names"],
+        fields.statistics_names(names, transform) if fields else names,
         manifest={
             "config": contract["model"],
             "action_fields": contract.get("action_fields"),

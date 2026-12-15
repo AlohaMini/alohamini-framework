@@ -156,6 +156,10 @@ class IntegrityChecker:
             raise ValueError(
                 "Feature names, order, units or dimensions do not match the robot model"
             )
+        if "action_fields" in self.info:
+            from alohamini.fixed import recorded_action_names
+
+            recorded_action_names(self.info)
         if self.info.get("image_paths_relative_to") != "episode_directory":
             raise ValueError("Unsupported image storage format")
         if self.info["version"] == 1:

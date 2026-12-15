@@ -69,6 +69,26 @@ def build_data(recording, tmp_path):
     return recipe, options, data
 
 
+def test_left_arm_selection_uses_declared_slots_and_preserves_state(recording, tmp_path):
+    from alohamini.learning.action_fields import configure_action_fields, physical_prediction
+    from alohamini.learning.policy import make_processor
+
+    recipe, options, data = build_data(recording, tmp_path)
+    configure_action_fields(data, recipe, options, {"action": "arm_left"})
+    fields = data.action_fields
+    model = recipe.build(options)
+    processor = make_processor(model, recipe.statistics(data), "cpu", action_fields=fields)
+    raw = next(iter(torch.utils.data.DataLoader(data, batch_size=2)))
+    raw["task"] = ["pick", "pick"]
+    batch = processor(raw)
+    selected = sorted(options["action_slots"][n] for n in fields.active_names)
+    assert batch["dof_mask"][0, 0].nonzero().flatten().tolist() == selected
+    assert len(selected) == 7 and len(data.selection.feature["names"]) == 18
+    decoded = processor.action(model.slots.unpack(batch["action"]))
+    predicted = physical_prediction(decoded, model.config, fields)
+    torch.testing.assert_close(predicted, raw["action"][..., :7])
+
+
 def test_named_slots_roundtrip_mask_and_validation():
     slots = NamedSlots(["x", "y"], {"x": 3, "y": 0}, 5)
     values = torch.randn(2, 3, 2, requires_grad=True)

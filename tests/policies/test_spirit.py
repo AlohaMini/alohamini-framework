@@ -196,6 +196,10 @@ def test_real_spirit_forward_backward_checkpoint_and_inference(recording, tmp_pa
 
 
 def test_cartesian_pipeline_keeps_base_lift_and_uses_shared_data_codecs():
+    from types import SimpleNamespace
+
+    from alohamini.learning.action_fields import ActionFields
+
     spec = descriptor()
     state = joint_state()
     action = np.repeat(state[None], 2, axis=0)
@@ -204,6 +208,13 @@ def test_cartesian_pipeline_keeps_base_lift_and_uses_shared_data_codecs():
     action[:, -4:] += [0.1, 0.2, 0.3, 4]
     config = type("Config", (), {"action_representation": "eef_delta", "kinematic_fields": spec})()
     fields = SpiritFields(config)
+    names = tuple(fields.geometry.names)
+    left = ActionFields(names, {}, "mask", selected=names[:7])
+    width = fields.geometry.width
+    model = SimpleNamespace(config=SimpleNamespace(encoded_action_dim=width),
+                            network=SimpleNamespace(action_in_proj=torch.nn.Linear(width, 4)))
+    algorithm("spirit").bind_action_fields(model, SimpleNamespace(fields=fields), left)
+    assert model.config.fixed_action_indices == tuple(range(fields.geometry.arm_offsets[1], width))
     encoded_state, encoded_action = fields.encode(state, action)
     np.testing.assert_equal(encoded_action[:, -4:], action[:, -4:])
     np.testing.assert_equal(encoded_state[-4:], state[-4:])
