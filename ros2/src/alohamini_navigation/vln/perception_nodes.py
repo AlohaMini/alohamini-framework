@@ -8,10 +8,11 @@ import os
 import signal
 from pathlib import Path as FilePath
 import time
-import urllib.request
 
 import cv2
 import numpy as np
+
+from alohamini.perception.depth_service import rectified_depth
 import rclpy
 from rclpy.signals import SignalHandlerOptions
 from rclpy.node import Node
@@ -129,10 +130,8 @@ class RGBGrid(SpatialNode):
 
     def depth(self,cam,data):
         image=self.cameras[cam].decode(data)
-        req=urllib.request.Request(f"http://127.0.0.1:{self.args.depth_port}/rectified/{cam}",
-                                   data=image.tobytes(),method="POST")
-        with urllib.request.urlopen(req,timeout=2) as r:
-            return image,np.frombuffer(r.read(640*480*4+1),"<f4").reshape(480,640)
+        url = f"http://127.0.0.1:{self.args.depth_port}"
+        return image, rectified_depth(url, cam, image)
 
     def tick(self):
         if self.pending is not None:

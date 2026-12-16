@@ -15,6 +15,15 @@ dependencies = []
 ascend = ["alohamini-platform[learning]", "torch-npu==2.9.0.post8", "av==15.1.0", "pandas>=2,<3"]
 online-rl = ["alohamini-platform[learning]", "gymnasium==1.2.3"]
 navigation = ["numpy>=2,<3", "opencv-python-headless==4.13.0.92", "pyyaml>=6", "pyzmq>=26", "websocket-client>=1.8,<2"]
+depth = [
+    "numpy>=2,<3",
+    "opencv-python-headless==4.13.0.92",
+    "torch>=2.6,<3",
+    "torchvision>=0.21,<1",
+    "timm==1.0.21",
+    "matplotlib==3.10.8",
+    "mmcv==1.7.2",
+]
 simulation = ["numpy>=1.26,<3"]
 simulation-assets = ["numpy>=1.26,<3", "scipy>=1.14,<2"]
 simulation-cad = ["alohamini-platform[simulation-assets]", "cadquery-ocp-novtk==7.9.3.1.1"]

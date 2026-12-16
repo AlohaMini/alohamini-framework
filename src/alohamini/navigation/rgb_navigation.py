@@ -45,31 +45,10 @@ def mounting(ext, model, camera):
     return moving, view
 
 
-def depth_canvas(width):
-    """Resized H and (top, bottom, left, right) in the wide Metric3D input."""
-    if width not in (384,518):
-        raise ValueError("expected 384 or 518")
-    height=round(width*480/640)
-    canvas_h=math.ceil(height/28)*28
-    canvas_w=round(canvas_h*16/9/28)*28
-    top,left=(canvas_h-height)//2,(canvas_w-width)//2
-    return height,(top,canvas_h-height-top,left,canvas_w-width-left)
-
-
-def mask_depth_padding(depth,width):
-    """Invalidate the upsampled padding halo; these pixels supply no map votes."""
-    if width==384:
-        depth[:,:24]=depth[:,-24:]=np.nan
-        depth[:12,:]=depth[-12:,:]=np.nan
-    elif width==518:
-        depth[:,:12]=depth[:,-12:]=np.nan
-    else:
-        raise ValueError("unexpected depth input width")
-
-
 class Rectifier:
     def __init__(self, folder, camera, model="alohamini2pro"):
-        import cv2
+        from alohamini.perception.rectification import rectification_maps
+
         folder = Path(folder).expanduser()
         if camera not in CAMERA_NAMES:
             raise ValueError(f"Unknown VLN camera: {camera}")
@@ -111,7 +90,7 @@ class Rectifier:
                 or not np.array_equal(rect["K_original"], K0) or not np.array_equal(rect["distortion_original"], D)
                 or not self.source.matches(self.K, self.T, (480,640))):
             raise ValueError(f"{camera}: inconsistent optical frames, rectification or base calibration")
-        self.maps = cv2.initUndistortRectifyMap(K0, D, None, self.K, (640,480), cv2.CV_32FC1)
+        self.maps = rectification_maps(K0, D, (640, 480), output_matrix=self.K)
         x,y = self.maps
         self.excluded, self.arrival_excluded = self.masks(x, y, self.view)
 

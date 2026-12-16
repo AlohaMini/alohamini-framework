@@ -1,10 +1,11 @@
 """Bounded LightNav and depth workers; the control thread owns the controller."""
 
 import math
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+
+from alohamini.perception.depth_service import rectified_depth
 
 from .configuration import required_cameras
 from .lightnav import exchange, request_prediction
@@ -84,9 +85,7 @@ class Perception:
     def _map(self, cam, jpeg, t, pose, lift):
         camera = self.cameras[cam]
         image = camera.decode(jpeg)
-        request = urllib.request.Request(f"{self.depth}/rectified/{cam}", data=image.tobytes())
-        with urllib.request.urlopen(request, timeout=2) as response:
-            depth = np.frombuffer(response.read(640 * 480 * 4 + 1), "<f4").reshape(480, 640)
+        depth = rectified_depth(self.depth, cam, image)
         fit = self.mapper.update(
             depth,
             camera.K,

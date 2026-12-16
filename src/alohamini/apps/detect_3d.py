@@ -8,24 +8,21 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-import cv2
-import numpy as np
 import zmq
 
 from alohamini.perception.detection import Detector, YoloDetector, targets
 from alohamini.perception.geometry import camera_transform, default_camera_transform
+from alohamini.perception.rgbd_stream import RGBDStream, decode_rgbd_bgr, subscribe_rgbd
 from alohamini.perception.target import MAX_AGE_S, TARGET_ENDPOINT
-from alohamini.protocol import parse_rgbd_message
 
 _CAMERA = "forward_d435i"
 _MAX_AGE_NS = int(MAX_AGE_S * 1e9)
 
 
 def _run(args, model: Detector, sub, pub, transform, serial):
-    session = None
+    stream = RGBDStream(_CAMERA, serial)
     target = args.target_frame
     missing_lift = False
-    sequence = 0
     last_fresh = time.monotonic()
     while True:
         if not sub.poll(5000):
@@ -36,37 +33,27 @@ def _run(args, model: Detector, sub, pub, transform, serial):
             if not sub.poll(0):
                 break
             parts = sub.recv_multipart()
-        frame, depth = parse_rgbd_message(parts)
-        if frame.camera_name != _CAMERA or (
-            serial is not None and serial != depth.calibration.serial
-        ):
-            raise ValueError("Camera name or RealSense serial changed or differs from calibration")
-        if session is None:
-            session, serial = frame.host_session_id, depth.calibration.serial
+        first = stream.session is None
+        frame, depth = stream.parse(parts)
+        if first:
             if transform is None:
                 transform = default_camera_transform(
-                    _CAMERA, serial, required=target is not None or pub is not None
+                    _CAMERA, stream.serial, required=target is not None or pub is not None
                 )
                 if transform is not None:
                     target = "base_link"
             print(
-                f"Receiving RGB-D from {_CAMERA} ({serial}), "
+                f"Receiving RGB-D from {_CAMERA} ({stream.serial}), "
                 f"frame={target or _CAMERA + '_camera_optical'}",
                 file=sys.stderr,
             )
-        if frame.host_session_id != session or frame.sequence <= sequence:
-            raise ValueError("Host session changed or RGB-D sequence regressed. Restart detect-3d")
-        sequence = frame.sequence
         if time.monotonic() - last_fresh > 5:
             raise ValueError(
                 "No fresh RGB-D results for 5 s. Check clocks, network and inference time"
             )
         if abs(time.time_ns() - frame.capture_unix_ns) > _MAX_AGE_NS:
             continue
-        image = cv2.imdecode(np.frombuffer(frame.jpeg, np.uint8), cv2.IMREAD_COLOR)
-        if image is None or image.shape[:2] != (frame.height, frame.width):
-            raise ValueError("Color JPEG dimensions differ from the stream metadata")
-        detections = model.detect(image)
+        detections = model.detect(decode_rgbd_bgr(frame))
         results = list(
             targets(
                 frame,
@@ -107,11 +94,6 @@ def detect_3d(args):
         Path(args.weights).expanduser(), args.confidence, args.class_id, args.device
     )
     with zmq.Context() as context, ExitStack() as sockets:
-        sub = sockets.enter_context(context.socket(zmq.SUB))
-        sub.linger = 0
-        sub.rcvhwm = 2
-        sub.maxmsgsize = 8 * 1024 * 1024
-        sub.subscribe(f"rgbd/{_CAMERA}".encode())
         try:
             pub = None
             if args.publish:
@@ -119,7 +101,7 @@ def detect_3d(args):
                 pub.linger = 0
                 pub.sndhwm = 2
                 pub.bind(TARGET_ENDPOINT)
-            sub.connect(f"tcp://{args.host}:{args.port}")
-            _run(args, model, sub, pub, transform, serial)
+            with subscribe_rgbd(context, args.host, _CAMERA, port=args.port) as sub:
+                _run(args, model, sub, pub, transform, serial)
         except zmq.ZMQError as error:
             raise RuntimeError(f"RGB-D transport error: {error}") from error

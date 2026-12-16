@@ -32,6 +32,9 @@ def manifests(tmp_path):
 def test_nested_extras_cover_native_algorithms_and_keep_host_light():
     pc = declared(ROOT, policy(ROOT)["pc_extras"])
     assert {"torch", "transformers", "timm", "ftfy", "protobuf", "pyyaml"} <= pc.keys()
+    depth = declared(ROOT, ["depth"])
+    assert {"mmcv", "torch", "timm", "opencv-python-headless"} <= depth.keys()
+    assert "mmcv" not in pc and "transformers" not in depth
     assert set(declared(ROOT, ["host"])) == {
         "numpy",
         "opencv-python-headless",

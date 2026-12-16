@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from alohamini.navigation.rgb_navigation import Rectifier,HSVContact,LiftHistory,PoseHistory,TargetMemory,depth_canvas,mask_depth_padding
+from alohamini.navigation.rgb_navigation import Rectifier,HSVContact,LiftHistory,PoseHistory,TargetMemory
+from alohamini.perception.metric3d import depth_canvas, mask_depth_padding
 from alohamini.navigation.local_grid import CalibrationSource
 from alohamini.navigation.state import Pose,load_config
 

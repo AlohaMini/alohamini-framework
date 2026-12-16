@@ -2,10 +2,10 @@
 import argparse
 from alohamini.paths import WorkspacePaths
 from pathlib import Path
-import urllib.request
 import time
 import json
-import cv2,numpy as np
+import numpy as np
+from alohamini.perception.depth_service import rectified_depth
 from alohamini.navigation.rgb_navigation import Rectifier
 from alohamini.navigation.local_grid import RollingLocalGrid
 from alohamini.navigation.state import Pose
@@ -13,8 +13,8 @@ from alohamini.navigation.state import Pose
 if __name__=="__main__":
     p=argparse.ArgumentParser();p.add_argument("image",type=Path);a=p.parse_args()
     c=Rectifier(WorkspacePaths().calibration / "cameras","forward");b=c.decode(a.image.read_bytes())
-    t=time.monotonic();req=urllib.request.Request("http://127.0.0.1:18642/rectified/forward",data=b.tobytes())
-    with urllib.request.urlopen(req,timeout=4) as response:z=np.frombuffer(response.read(),"<f4").reshape(480,640)
+    t=time.monotonic()
+    z=rectified_depth("http://127.0.0.1:18642", "forward", b, timeout=4)
     print("depth_ms",(time.monotonic()-t)*1000)
     u,v=c.maps
     floor=(v>=240)&(v<422)

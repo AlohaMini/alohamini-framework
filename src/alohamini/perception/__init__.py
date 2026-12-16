@@ -1,1 +1,1 @@
-"""RGB-D geometry and detection interfaces. No device, model or ROS initialization."""
+"""RGB and depth perception. Importing the package starts no device, model or ROS node."""

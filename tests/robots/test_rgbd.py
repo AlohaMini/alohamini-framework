@@ -13,11 +13,14 @@ import pytest
 import yaml
 
 from alohamini.apps.detect_3d import _run
+from alohamini.cli import main
 from alohamini.hardware.camera import CameraConfig, JpegSnapshot, OpenCVCamera, _capture
 from alohamini.hardware.realsense import RealSenseCapture
 from alohamini.perception.detection import Detection, targets
 from alohamini.perception.geometry import align_depth, camera_transform, default_camera_transform
+from alohamini.perception.rectification import rectification_maps
 from alohamini.perception.rgbd import Calibration, DepthFrame, Intrinsics, LiftSample
+from alohamini.perception.rgbd_stream import decode_rgbd_bgr
 from alohamini.perception.target import target_position
 from alohamini.protocol import parse_camera_message, parse_rgbd_message
 from alohamini.runtime.camera_stream import encode_camera_stream_message
@@ -57,6 +60,8 @@ def test_raw_depth_uses_a_separate_topic_and_bounds_decompression():
     assert parts[0] == b"rgbd/forward_d435i"
     color, depth = parse_rgbd_message(parts)
     assert color.jpeg == snap.jpeg and depth == snap.depth
+    with pytest.raises(ValueError, match="dimensions"):
+        decode_rgbd_bgr(dataclasses.replace(color, width=color.width + 1))
     with pytest.raises(ValueError):
         parse_camera_message(parts)
     for corrupted in (parts[3][:-1], parts[3] + b"extra", zlib.compress(bytes(10000))):
@@ -106,6 +111,20 @@ def test_pc_projection_converts_units_and_keeps_nearest_depth_at_overlaps():
     invalid = dataclasses.replace(CAL, rotation=(0.0,) * 9)
     with pytest.raises(ValueError, match="rigid"):
         align_depth(dataclasses.replace(depth, calibration=invalid))
+
+
+def test_rectification_maps_follow_input_and_output_calibration():
+    camera = np.array([[8, 0, 4], [0, 8, 3], [0, 0, 1]], float)
+    distortion = np.array([0.1, 0, 0, 0, 0])
+    original = rectification_maps(camera, distortion, (8, 6))
+    assert rectification_maps(camera.copy(), distortion.copy(), (8, 6)) is original
+    assert not original[0].flags.writeable
+    output = camera.copy()
+    output[0, 2] += 1
+    shifted = rectification_maps(camera, distortion, (8, 6), output_matrix=output)
+    np.testing.assert_allclose(shifted[0][:, 1:], original[0][:, :-1])
+    camera[0, 0] *= 2
+    assert not np.array_equal(rectification_maps(camera, distortion, (8, 6))[0], original[0])
 
 
 def test_calibrated_target_has_explicit_frame_and_rejects_stale_or_unverified_data(
@@ -209,6 +228,24 @@ def test_detection_rechecks_age_after_inference_and_refuses_camera_change():
     with pytest.raises(ValueError, match="serial"):
         _run(SimpleNamespace(target_frame="right_Base"), model, sub, pub, np.eye(4), "456")
     model.detect.assert_called_once()
+
+
+def test_detect_3d_subscribes_to_requested_port_and_rejects_repeated_frames(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    with patch("zmq.Context") as context, patch("alohamini.apps.detect_3d.YoloDetector") as model:
+        socket = context.return_value.__enter__.return_value.socket.return_value
+        sub = socket.__enter__.return_value
+        sub.poll.side_effect = [True, False, True, False]
+        sub.recv_multipart.side_effect = lambda: encode(snapshot(), rgbd=True)
+        model.return_value.detect.return_value = []
+        assert main(["detect-3d", "--host", "fake", "--port", "7001", "--weights", "model.pt"]) == 1
+        sub.connect.assert_called_once_with("tcp://fake:7001")
+        sub.subscribe.assert_called_once_with(b"rgbd/forward_d435i")
+        model.return_value.detect.assert_called_once()
+        assert model.return_value.detect.call_args.args[0][0, 0, 2] > 240  # YOLO receives BGR.
+        assert "sequence" in capsys.readouterr().err
 
 
 def test_host_transmits_unaligned_frames_only_when_paired_and_stops_on_profile_failure():

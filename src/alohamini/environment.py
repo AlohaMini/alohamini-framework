@@ -148,6 +148,16 @@ def command_packages(argv):
         return {"numpy", "opencv-python-headless", "pyzmq", "pyserial", "feetech-servo-sdk"}
     if command == "detect-3d":
         return {"numpy", "opencv-python-headless", "pyzmq", "torch", "torchvision", "pyyaml"}
+    if argv[:2] == ["perception", "depth"]:
+        return {
+            "numpy",
+            "opencv-python-headless",
+            "torch",
+            "torchvision",
+            "timm",
+            "matplotlib",
+            "mmcv",
+        }
     if command in {"train", "evaluate"} or argv[:2] == ["inference", "serve"]:
         return {
             "numpy",

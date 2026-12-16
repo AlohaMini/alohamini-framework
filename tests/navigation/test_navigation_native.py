@@ -1,7 +1,6 @@
 """Native session regression tests with synthetic sensors and a memory-only Host."""
 
 import hashlib
-import io
 import json
 import os
 import subprocess
@@ -212,8 +211,8 @@ def mock_inputs(
     calibration(tmp_path / "cal", mounts=mounts)
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     image = cv2.imencode(".jpg", np.zeros((480, 640, 3), np.uint8))[1].tobytes()
-    depth = np.ones((480, 640), "<f4").tobytes()
-    monkeypatch.setattr(perception.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(depth))
+    depth = np.ones((480, 640), "<f4")
+    monkeypatch.setattr(perception, "rectified_depth", lambda url, camera, bgr: depth)
     monkeypatch.setattr(
         perception.Perception, "_predict", lambda self, jpeg: (Pose(0.5, 0.0, 0.0),) * 10
     )
@@ -347,7 +346,7 @@ def test_native_navigation_session(tmp_path, monkeypatch, mode):
     else:
         assert states == ["observing"] and not sent
     assert list(output.glob("forward-*.jpg"))
-    rows = [json.loads(l) for l in (output / "events.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in (output / "events.jsonl").read_text().splitlines()]
     assert {"control", "grid", "reference"} <= {r["event"] for r in rows}
     if live:
         assert rows[-1]["event"] == "shutdown" and rows[-1]["standstill"]
@@ -383,7 +382,9 @@ def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     monkeypatch.setenv(
         "PYTHONPATH",
-        os.pathsep.join([str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")]),
+        os.pathsep.join(
+            [str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")]
+        ),
     )
     cli = [sys.executable, "-m", "alohamini.apps.navigation"]
     active = tmp_path / "logs/navigation/active.json"
@@ -397,7 +398,8 @@ def test_staged_navigation_across_terminals(tmp_path, monkeypatch):
             "import os, runpy; from pathlib import Path; from pytest import MonkeyPatch; "
             "from tests.navigation.test_navigation_native import mock_inputs; "
             "mock_inputs(Path(os.environ['ALOHAMINI_WORKSPACE']), MonkeyPatch(), 'staged', "
-            "waypoint='forward_left', mounts={'forward_left':'base_link','chest':'vertical_link'}); "
+            "waypoint='forward_left', "
+            "mounts={'forward_left':'base_link','chest':'vertical_link'}); "
             "runpy.run_module('alohamini.navigation.staged',run_name='__main__')"
         )
         return original_popen([command[0], "-c", bootstrap, *command[3:]], **kwargs)
