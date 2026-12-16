@@ -80,7 +80,7 @@ def test_expert_replays_distinct_seeds_and_reports_failed_attempts(tmp_path, mon
         ["--expert", "--agent", "ora"],
         ["--expert", "--episodes", "0"],
         ["--expert", "--episodes", "2", "--seed", "4294967295"],
-        ["--expert", "--task", "reach"],
+        ["--expert", "--program", "demo.py"],
         ["--program", "demo.py", "--episodes", "2"],
     ):
         with pytest.raises(SystemExit):
@@ -293,7 +293,8 @@ def test_only_completed_control_sessions_can_be_scored_once(tmp_path):
 @pytest.mark.skipif(
     not os.getenv("ALOHAMINI_FAST_RUA_SOURCE"), reason="requires the Fast-RUA harness"
 )
-def test_real_harness_isolated_episode(monkeypatch, tmp_path):
+@pytest.mark.parametrize("expert", [False, True])
+def test_real_harness_isolated_episode(monkeypatch, tmp_path, expert):
     from alohamini.perception.depth_service import Metric3DClient
 
     source = Path(os.environ["ALOHAMINI_FAST_RUA_SOURCE"])
@@ -318,6 +319,12 @@ target=robot.state().right.xyz
 # %%
 robot.goto("right",target)
 """)
+    if expert:
+        monkeypatch.setitem(
+            sys.modules,
+            "alohamini_embodichain.demonstrations",
+            SimpleNamespace(demonstration=lambda *_: program, DemonstrationFailed=RuntimeError),
+        )
     args = [
         "agent",
         "run",
@@ -325,16 +332,16 @@ robot.goto("right",target)
         str(source),
         "--task",
         "reach",
-        "--program",
-        str(program),
         "--output-dir",
         str(tmp_path),
         "--metric3d-url",
         "http://127.0.0.1:18644",
     ]
+    args.extend(["--expert"] if expert else ["--program", str(program)])
     assert cli._main(args) == 0
     (record,) = tmp_path.glob("*/result.json")
     result = json.loads(record.read_text())
+    assert result["program"] == program.name and result.get("expert", False) is expert
     assert result["success"] and result["turns"] == 2 and result["infrastructure_valid"]
     entries = [json.loads(row) for row in (record.parent / "cells.jsonl").read_text().splitlines()]
     assert requests == [("http://127.0.0.1:18644/metric3d", 1)]

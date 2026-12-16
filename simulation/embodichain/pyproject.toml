@@ -34,4 +34,9 @@ dependencies = [
 include = ["alohamini_embodichain*"]
 
 [tool.setuptools.package-data]
-alohamini_embodichain = ["materials/*.png", "assets/tangram_layouts.csv", "assets/black_studio_booth/**/*"]
+alohamini_embodichain = [
+    "materials/*.png",
+    "assets/tangram_layouts.csv",
+    "assets/black_studio_booth/**/*",
+    "assets/experts/*.py",
+]

@@ -2,12 +2,12 @@
 
 [English](../agents.md) | **简体中文**
 
-[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini`，从仓库根目录运行。默认使用 Fast-RUA 和 EmbodiChain，每次记录一个回合。
+[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini` 环境。默认使用 Fast-RUA 和 EmbodiChain，每次记录一个回合。
 
 | 运行方式 | 参数 | 适用范围 |
 |---|---|---|
-| 执行示例脚本 | `--program` | EmbodiChain 或 Host，无需模型或 API |
-| 采集七巧板示范 | `--expert` | EmbodiChain，无需模型或 API |
+| 运行自定义脚本 | `--program` | EmbodiChain 或 Host，无需模型或 API |
+| 运行内置示范 | `--expert` | EmbodiChain，无需模型或 API |
 | 本地模型推理 | `--local-model` | Fast-RUA，无需 API |
 | 调用模型网关 | `--api-base` 和 `--model` | Fast-RUA、ORA、Neso |
 
@@ -15,21 +15,20 @@
 
 ## EmbodiChain 仿真
 
-### 脚本演示
+### 内置示范
 
-`--program` 用仿真画面和深度执行预写脚本，无需加载模型或调用 API。颜色分拣需先[准备积木和收纳框](simulation.md)。
+`--expert` 按任务运行内置示范，无需模型或 API。颜色分拣和七巧板需要先[准备打印件](simulation.md)。任选一条命令运行，回合结束后关闭窗口。
 
 ```bash
-alohamini agent run --task reach --program examples/agents/reach.py --seed 42 --viewer
-alohamini agent run --task push --program examples/agents/push.py --seed 42 --viewer
-alohamini agent run --task color-sort --program examples/agents/color_sort.py --seed 42 --viewer
+alohamini agent run --task reach --expert --seed 42 --viewer
+alohamini agent run --task push --expert --seed 42 --viewer
+alohamini agent run --task color-sort --expert --seed 42 --viewer
+alohamini agent run --task tangram --expert --seed 42 --viewer
 ```
 
-任选一条命令运行，回合结束后关闭窗口。去掉 `--viewer` 可无窗口运行。
+### 批量采集
 
-### 七巧板示范采集
-
-先[准备七巧板打印件](simulation.md)。`--expert` 从指定种子开始，逐个生成并回放示范。`--episodes` 是尝试次数，结束时输出成功数。
+去掉 `--viewer` 可无窗口运行。`--episodes` 指定从 `--seed` 开始连续尝试的回合数，最后一行显示成功数。
 
 ```bash
 alohamini agent run --task tangram --expert --seed 42 --episodes 10 \
@@ -85,7 +84,7 @@ alohamini agent run --task reach \
 
 ## 原生 Host
 
-在树莓派上[启动 Host](alohamini.md#4-启动树莓派-host) 并启用 `forward`。将 `PI_IP` 和型号换成实际值。默认只读，以下命令查看状态和图像。
+在树莓派上[启动 Host](alohamini.md#4-启动树莓派-host) 并启用 `forward`。将 `PI_IP` 和型号换成实际值。在仓库根目录运行以下命令，以只读模式查看状态和图像。
 
 ```bash
 alohamini agent run --backend host \

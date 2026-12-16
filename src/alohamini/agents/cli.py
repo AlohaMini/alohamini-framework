@@ -61,9 +61,9 @@ def _parser():
     run.add_argument(
         "--vision-on-cpu", action="store_true", help="Run the local vision encoder on CPU"
     )
-    mode.add_argument("--program", type=Path, help="Local demonstration with # %% cells")
+    mode.add_argument("--program", type=Path, help="Run a custom Python script with # %%%% cells")
     mode.add_argument(
-        "--expert", action="store_true", help="Generate and replay a simulation demonstration"
+        "--expert", action="store_true", help="Run the simulation task's built-in demonstration"
     )
     run.add_argument("--episodes", type=int, default=1, help="Consecutive seeds for --expert")
     run.add_argument("--api-base")
@@ -110,6 +110,7 @@ def _run(args, *, demonstration=None):
         )
     root = (args.output_dir or WorkspacePaths().runs / "agents").expanduser().resolve()
     instruction = args.instruction or args.task
+    program = demonstration if isinstance(demonstration, Path) else args.program
     metadata = {
         "bench": args.backend,
         "task": args.task,
@@ -117,7 +118,7 @@ def _run(args, *, demonstration=None):
         "instruction": instruction,
         "agent": args.agent,
         "model": str(args.local_model) if args.local_model else args.model,
-        "program": args.program.name if args.program else None,
+        "program": program.name if program else None,
     }
     if demonstration is not None:
         metadata["expert"] = True
@@ -130,10 +131,10 @@ def _run(args, *, demonstration=None):
     with ExitStack() as display, ExitStack() as stack:
         sys.path.insert(0, str(harness))
         stack.callback(sys.path.remove, str(harness))
-        if demonstration is not None:
+        if program:
+            agent = Program(program.expanduser())
+        elif demonstration is not None:
             agent = Program(cells=demonstration)
-        elif args.program:
-            agent = Program(args.program.expanduser())
         elif args.local_model:
             from alohamini.agents.fast_rua.local import LocalFastRua
 
@@ -200,13 +201,13 @@ def _demonstrate(args):
     successes = 0
     for seed in range(args.seed, args.seed + args.episodes):
         try:
-            cells = demonstration(args.task, seed, args.asset_dir)
+            source = demonstration(args.task, seed, args.asset_dir)
         except DemonstrationFailed as exc:
             print(f"Seed {seed}: {exc}", file=sys.stderr)
             continue
         episode = argparse.Namespace(**vars(args))
         episode.seed = seed
-        if _run(episode, demonstration=cells) == 0:
+        if _run(episode, demonstration=source) == 0:
             successes += 1
     print(json.dumps({"attempted": args.episodes, "successful": successes}))
     return 0 if successes == args.episodes else 2
@@ -222,8 +223,6 @@ def main(argv, *, in_simulator=False):
         return 0
     if args.expert and (args.backend != "embodichain" or args.agent != "fast_rua"):
         parser.error("--expert requires Fast-RUA simulation")
-    if args.expert and args.task != "tangram":
-        parser.error("--expert requires --task tangram")
     if args.episodes < 1 or (args.episodes != 1 and not args.expert):
         parser.error("Use --expert with a positive --episodes count for batch collection")
     if args.expert and (args.seed < 0 or args.seed + args.episodes > 2**32):

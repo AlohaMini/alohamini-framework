@@ -39,7 +39,7 @@ Use `--size 4B|9B` for Qwen3.5 or `--size 27B` (default) for Qwen3.8. Optional a
 
 ### Single-GPU LoRA
 
-Use the `alohamini` environment, a BF16-capable CUDA GPU and the local `4B` model. Collect [tangram demonstrations](../../../../docs/agents.md#tangram-demonstrations) with distinct seeds. Use fresh dataset and adapter directories.
+Use the `alohamini` environment, a BF16-capable CUDA GPU and the local `4B` model. Collect [tangram demonstrations](../../../../docs/agents.md#batch-collection) with distinct seeds. Use fresh dataset and adapter directories.
 
 ```bash
 w=~/Alohamini_workspace

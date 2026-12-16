@@ -1,4 +1,4 @@
-"""Turn successful contact demonstrations into replayable Fast-RUA decisions."""
+"""Select a bundled Fast-RUA program or generate a layout-specific demonstration."""
 
 from pathlib import Path
 
@@ -9,6 +9,8 @@ from .agent import _CLOSED, _OPEN, _pose
 from .manipulation import Manipulation
 from .runtime import open_world
 from .scene import make_scene
+
+_PROGRAMS = {"reach": "reach.py", "push": "push.py", "color-sort": "color_sort.py"}
 
 
 class DemonstrationFailed(RuntimeError):
@@ -62,10 +64,13 @@ class _Teacher(Manipulation):
         return result
 
 
-def demonstration(task: str, seed: int, asset_dir: Path | None = None) -> list[str]:
-    """Generate one cell per piece and a final return, for replay on a fresh scene."""
+def demonstration(task: str, seed: int, asset_dir: Path | None = None) -> Path | list[str]:
+    """Return a bundled program path or tangram cells to replay on a fresh scene."""
+    if task in _PROGRAMS:
+        return Path(__file__).with_name("assets") / "experts" / _PROGRAMS[task]
     if task != "tangram":
-        raise ValueError("Automatic demonstrations require the tangram task")
+        choices = ", ".join((*_PROGRAMS, "tangram"))
+        raise ValueError(f"No demonstration for {task!r}. Choose from {choices}.")
     scene = make_scene(task, seed, 0, asset_dir)
     with open_world(scene) as world:
         teacher = _Teacher(world)

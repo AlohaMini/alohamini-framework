@@ -292,8 +292,8 @@ def test_failed_teacher_never_returns_partial_cells(layout, monkeypatch):
     world, scene, _ = layout
     monkeypatch.setattr(demonstrations, "make_scene", lambda *_: scene)
     monkeypatch.setattr(demonstrations, "open_world", lambda *_: nullcontext(world))
-    with pytest.raises(ValueError, match="tangram"):
-        demonstrations.demonstration("push", 9)
+    with pytest.raises(ValueError, match="No demonstration"):
+        demonstrations.demonstration("../push", 9)
     monkeypatch.setattr(Manipulation, "_solve", Mock(side_effect=ValueError("IK")))
     with pytest.raises(demonstrations.DemonstrationFailed, match="seed 9: IK"):
         demonstrations.demonstration("tangram", 9)
