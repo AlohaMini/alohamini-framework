@@ -71,6 +71,61 @@ def test_agent_checkout_uses_workspace_and_allows_override(tmp_path, monkeypatch
     assert agent_cli.main([*args, "--source", str(override)], in_simulator=True) == override
 
 
+def test_expert_replays_distinct_seeds_and_reports_failed_attempts(tmp_path, monkeypatch, capsys):
+    from alohamini.agents import runtime, session
+
+    args = ["run", "--task", "tangram", "--source", str(tmp_path), "--seed", "42"]
+    for extra in (
+        ["--expert", "--backend", "host"],
+        ["--expert", "--agent", "ora"],
+        ["--expert", "--episodes", "0"],
+        ["--expert", "--episodes", "2", "--seed", "4294967295"],
+        ["--expert", "--task", "reach"],
+        ["--program", "demo.py", "--episodes", "2"],
+    ):
+        with pytest.raises(SystemExit):
+            agent_cli.main([*args, *extra], in_simulator=True)
+    entry = tmp_path / "harness/src/rua_harness/kernel/worker.py"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    attempts = []
+    recordings = []
+
+    def demonstrate(task, seed, asset_dir):
+        assert task == "tangram" and asset_dir is None
+        attempts.append(seed)
+        if seed == 43:
+            raise RuntimeError("teacher failed")
+        return [f"robot.wait({seed})", "robot.home()"]
+
+    def record(root, meta):
+        recordings.append(meta)
+        return nullcontext((SimpleNamespace(observe=None), meta))
+
+    def replay(agent, *args, **kwargs):
+        seed = recordings[-1]["seed"]
+        assert agent.decide(None).code == f"robot.wait({seed})"
+        assert agent.decide(None).code == "robot.home()"
+        assert agent.decide(None) is None
+        return {"success": seed == 42}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "alohamini_embodichain.demonstrations",
+        SimpleNamespace(DemonstrationFailed=RuntimeError, demonstration=demonstrate),
+    )
+    monkeypatch.setattr(agent_cli, "_backend", lambda args: nullcontext(Robot()))
+    monkeypatch.setattr(cells, "Cells", lambda *args: nullcontext())
+    monkeypatch.setattr(session, "record_episode", record)
+    monkeypatch.setattr(runtime, "run_episode", replay)
+    assert agent_cli.main([*args, "--expert", "--episodes", "3"], in_simulator=True) == 2
+    assert attempts == [42, 43, 44]
+    assert [item["seed"] for item in recordings if item["expert"]] == [42, 44]
+    assert json.loads(capsys.readouterr().out) == {"attempted": 3, "successful": 1}
+    assert agent_cli.main([*args, "--expert"], in_simulator=True) == 0
+    assert json.loads(capsys.readouterr().out) == {"attempted": 1, "successful": 1}
+
+
 def test_host_roles_and_read_only_default(monkeypatch):
     backend = Mock()
     monkeypatch.setitem(

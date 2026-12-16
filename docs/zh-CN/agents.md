@@ -2,11 +2,12 @@
 
 [English](../agents.md) | **简体中文**
 
-[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini`，从仓库根目录运行。默认使用 Fast-RUA 和 EmbodiChain，每次 `alohamini agent run` 记录一个回合。
+[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini`，从仓库根目录运行。默认使用 Fast-RUA 和 EmbodiChain，每次记录一个回合。
 
 | 运行方式 | 参数 | 适用范围 |
 |---|---|---|
-| 执行示例脚本 | `--program` | Fast-RUA，无需模型或 API |
+| 执行示例脚本 | `--program` | EmbodiChain 或 Host，无需模型或 API |
+| 采集七巧板示范 | `--expert` | EmbodiChain，无需模型或 API |
 | 本地模型推理 | `--local-model` | Fast-RUA，无需 API |
 | 调用模型网关 | `--api-base` 和 `--model` | Fast-RUA、ORA、Neso |
 
@@ -14,19 +15,34 @@
 
 ## EmbodiChain 仿真
 
-在仓库根目录用 Bash 依次运行到达、推动和颜色分拣。示例使用仿真提供的 RGB 和对齐深度，无需实体相机或 SAM3。
+### 脚本演示
 
-```bash
-for task in reach push color-sort; do
-  alohamini agent run --task "$task" \
-    --program "examples/agents/${task//-/_}.py" --seed 42
-done
-```
-
-默认无窗口运行。加 `--viewer` 可在 PC 实时查看仿真，回合结束后关闭窗口退出。观测图像保存在回合目录的 `pictures/`。
+`--program` 用仿真画面和深度执行预写脚本，无需加载模型或调用 API。颜色分拣需先[准备积木和收纳框](simulation.md)。
 
 ```bash
 alohamini agent run --task reach --program examples/agents/reach.py --seed 42 --viewer
+alohamini agent run --task push --program examples/agents/push.py --seed 42 --viewer
+alohamini agent run --task color-sort --program examples/agents/color_sort.py --seed 42 --viewer
+```
+
+任选一条命令运行，回合结束后关闭窗口。去掉 `--viewer` 可无窗口运行。
+
+### 七巧板示范采集
+
+先[准备七巧板打印件](simulation.md)。`--expert` 从指定种子开始，逐个生成并回放示范。`--episodes` 是尝试次数，结束时输出成功数。
+
+```bash
+alohamini agent run --task tangram --expert --seed 42 --episodes 10 \
+  --output-dir ~/Alohamini_workspace/runs/agents/tangram
+```
+
+### 七巧板模型推理
+
+按回合导出并[训练 LoRA](../../src/alohamini/rl/fast_rua/README.md#single-gpu-lora) 后，用原始基座加载适配器。省略 `--lora` 可单独评估基座。
+
+```bash
+alohamini agent run --task tangram --seed 100 --local-model 4B \
+  --lora ~/Alohamini_workspace/runs/fast_rua/tangram-lora --viewer
 ```
 
 ## Fast-RUA 本地推理

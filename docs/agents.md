@@ -2,11 +2,12 @@
 
 **English** | [简体中文](zh-CN/agents.md)
 
-[Install the agent dependencies](install.md#robot-agents), activate `alohamini` on the PC and run from the repository root. Each `alohamini agent run` records one episode. The defaults are Fast-RUA and EmbodiChain.
+[Install the agent dependencies](install.md#robot-agents), activate `alohamini` on the PC and run from the repository root. The defaults are Fast-RUA, EmbodiChain and one episode.
 
 | Mode | Options | Agents |
 |---|---|---|
-| Example script | `--program` | Fast-RUA, no model or API required |
+| Example script | `--program` | EmbodiChain or Host, no model or API required |
+| Tangram demonstrations | `--expert` | EmbodiChain, no model or API required |
 | Local inference | `--local-model` | Fast-RUA, no API required |
 | Model gateway | `--api-base` and `--model` | Fast-RUA, ORA, Neso |
 
@@ -14,19 +15,34 @@ If your Fast-RUA checkout is elsewhere, add `--source PATH`.
 
 ## EmbodiChain simulation
 
-Run the reach, push and colour sorting scripts in Bash from the repository root. They use simulated RGB and aligned depth and require no physical camera or SAM3 service.
+### Scripted demos
 
-```bash
-for task in reach push color-sort; do
-  alohamini agent run --task "$task" \
-    --program "examples/agents/${task//-/_}.py" --seed 42
-done
-```
-
-The simulation runs without a window by default. Add `--viewer` to watch it live on the PC. Close the window after the episode to exit. Camera observations are saved in the episode's `pictures/` directory.
+`--program` runs a fixed script with simulated RGB and depth. No model or API is required. [Prepare the blocks and basket](simulation.md) before running `color-sort`.
 
 ```bash
 alohamini agent run --task reach --program examples/agents/reach.py --seed 42 --viewer
+alohamini agent run --task push --program examples/agents/push.py --seed 42 --viewer
+alohamini agent run --task color-sort --program examples/agents/color_sort.py --seed 42 --viewer
+```
+
+Run one command at a time. Close the viewer after the episode, or omit `--viewer` to run headlessly.
+
+### Tangram demonstrations
+
+[Prepare the tangram assets](simulation.md). Use `--expert` to generate and replay demonstrations on consecutive seeds. `--episodes` counts attempts. The last line reports the number of successful replays.
+
+```bash
+alohamini agent run --task tangram --expert --seed 42 --episodes 10 \
+  --output-dir ~/Alohamini_workspace/runs/agents/tangram
+```
+
+### Tangram inference
+
+After [export and LoRA training](../src/alohamini/rl/fast_rua/README.md#single-gpu-lora), load the adapter with its original base. Omit `--lora` to evaluate the base alone.
+
+```bash
+alohamini agent run --task tangram --seed 100 --local-model 4B \
+  --lora ~/Alohamini_workspace/runs/fast_rua/tangram-lora --viewer
 ```
 
 ## Local Fast-RUA inference

@@ -1,6 +1,6 @@
 # Fast-RUA
 
-Install the [official environments](https://github.com/roboterax/Fast-RUA/blob/ff50c03655fc18ed111396f810a199d93b56a0b9/docs/getting_started/installation.md) at revision `ff50c03`. The [agent setup](../../../../docs/install.md#robot-agents) provides the default checkout. Use `--source PATH` to select another checkout. Use the harness interpreter for evaluation and GRPO, and the SFT interpreter for data checks and fine-tuning.
+Follow the [agent setup](../../../../docs/install.md#robot-agents) for the Fast-RUA checkout and [single-GPU LoRA](#single-gpu-lora). Use `--source PATH` to select another checkout. For the [official environments](https://github.com/roboterax/Fast-RUA/blob/ff50c03655fc18ed111396f810a199d93b56a0b9/docs/getting_started/installation.md) at revision `ff50c03`, use the harness interpreter for evaluation and GRPO and the SFT interpreter for full language model training.
 
 ## Simulation
 
@@ -37,6 +37,25 @@ Export splits by episode and skips failed Python calls. `index` checks every tra
 
 Use `--size 4B|9B` for Qwen3.5 or `--size 27B` (default) for Qwen3.8. Optional arguments include `--config FILE` for an upstream YAML recipe, `--reference-processor DIR` for a shared processor, and `--teacher DIR` for VQA co-training.
 
+### Single-GPU LoRA
+
+Use the `alohamini` environment, a BF16-capable CUDA GPU and the local `4B` model. Collect [tangram demonstrations](../../../../docs/agents.md#tangram-demonstrations) with distinct seeds. Use fresh dataset and adapter directories.
+
+```bash
+w=~/Alohamini_workspace
+data="$w/datasets/fast_rua_tangram"
+alohamini train fast_rua --output_dir "$data" export \
+  --episodes-dir "$w/runs/agents/tangram" --val-ratio 0.1 --seed 42
+alohamini train fast_rua --output_dir "$data" index --model 4B --max-length 16384
+alohamini train fast_rua --output_dir "$w/runs/fast_rua/tangram-lora" lora \
+  --model 4B --dataset "$data" --steps 100 --grad-accum 8 \
+  --lr 1e-4 --rank 16 --alpha 32 --max-length 16384
+```
+
+Each microbatch contains one decision. Only the final Python call is supervised. The base model stays frozen. LoRA updates the language model's full and linear attention projections. Overlong decisions raise an error.
+
+Validation runs at the last step and optionally every `--eval-steps N` updates. The output contains `metrics.jsonl`, `summary.json`, `adapter_config.json` and `adapter.safetensors`. Pass this directory to `agent run --lora` with the same base and processor. Omit `--load-in-4bit`.
+
 ## Online GRPO
 
 Use the upstream Ray cluster, patched verl and a 27B checkpoint. `--dry-run` prints the launch command. Remove it to train. Use a new output directory for each run. Reusing a run resumes from `ckpt/`.
@@ -60,4 +79,4 @@ alohamini train fast_rua --python /env/harness/bin/python \
   --tasks reach push color-sort --train-seeds 0-99 --val-seeds 100-109 --server-n 8 --dry-run
 ```
 
-The launcher writes task and tool configurations under `embodichain/`. Seed ranges are inclusive and must be disjoint. Set `--server-n` between the GRPO group size (`N`, default 8) and available simulator slots. Use `--asset-dir` for custom assets and `--sam3-url` for SAM3. Set `TRAINER_NNODES`, `ROLLOUT_NNODES` and `BATCH` to override the upstream defaults of 2 trainer nodes, 3 rollout nodes and 128 groups per step.
+Use `--tasks tangram` for the three-piece board. The launcher writes task and tool configurations under `embodichain/`. Seed ranges are inclusive and must be disjoint. Set `--server-n` between the GRPO group size (`N`, default 8) and available simulator slots. Use `--asset-dir` for custom assets and `--sam3-url` for SAM3. Set `TRAINER_NNODES`, `ROLLOUT_NNODES` and `BATCH` to override the upstream defaults of 2 trainer nodes, 3 rollout nodes and 128 groups per step.

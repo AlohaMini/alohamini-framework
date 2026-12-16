@@ -17,14 +17,14 @@ class Program:
 
     stop_on_error = True
 
-    def __init__(self, path):
-        from rua_harness.runtime.script import cells_of
+    def __init__(self, path=None, *, cells=None):
+        if path is not None:
+            from rua_harness.runtime.script import cells_of
 
-        code = path.read_text(encoding="utf-8")
-        cells = cells_of(code)
-        self.cells = iter(cells)
-        if not cells:
+            cells = cells_of(path.read_text(encoding="utf-8"))
+        if not cells or any(not isinstance(cell, str) or not cell.strip() for cell in cells):
             raise ValueError("Empty demonstration")
+        self.cells = iter(cells)
 
     prompt = staticmethod(prompt)
 
