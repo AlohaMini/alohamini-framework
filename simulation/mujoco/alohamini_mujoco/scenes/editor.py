@@ -31,6 +31,7 @@ class SceneEditor:
         collision_bundle=None,
         inertial_bundle=None,
         asset_catalog=None,
+        appearance=ModelProfile.appearance,
     ):
         source = Path(source).expanduser().resolve()
         self.output = Path(output).expanduser().resolve()
@@ -49,6 +50,7 @@ class SceneEditor:
             locked_positions={} if self.configuration["base_mode"] == "kinematic" else None,
             collision_bundle=collision_bundle,
             inertial_bundle=inertial_bundle,
+            appearance=appearance,
         )
         self.robot = build_model(profile=self.profile, scene=scene)
         self.model, self.data = self.robot.model, self.robot.data()

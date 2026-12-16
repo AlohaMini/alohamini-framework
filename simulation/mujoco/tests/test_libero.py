@@ -175,6 +175,15 @@ def test_scene_keeps_robot_inertia_and_named_free_object_transforms(scene_robot)
     assert not robot.scene.goal_status(robot, data)["passed"]
 
 
+def test_attached_scene_keeps_robot_lights_and_scene_colors(scene_robot, studio_robot):
+    model = scene_robot.scene.attach_to(studio_robot).model
+    assert model.nlight == studio_robot.model.nlight
+    np.testing.assert_array_equal(model.light_dir, studio_robot.model.light_dir)
+    shell = model.material("alohamini_chassis_white")
+    assert model.geom("base_cad_link__visual_0").matid[0] == shell.id
+    assert model.geom("libero_floor_visual").matid[0] == -1
+
+
 def test_object_layout_translation_uses_world_axes_and_preserves_model(scene_robot):
     original = scene_robot.data()
     offset = np.array([-0.1, 0.02, 0.0])
@@ -461,12 +470,16 @@ def test_reference_rejects_changed_physics_or_corrupted_episode(reference_scene)
     from alohamini_mujoco.scenes.libero.retarget import ReferenceMotion
 
     robot, directory, recipe = reference_scene
-    changed = ET.fromstring(robot.xml)
-    changed.find("option").set("timestep", ".002")
-    with pytest.raises(ValueError, match="physics differ"):
-        ReferenceMotion(
-            replace(robot, xml=ET.tostring(changed, encoding="unicode")), directory, recipe
-        )
+    for tag, key, value in (
+        ("visual/headlight", "ambient", "0.38 0.38 0.40"),
+        ("option", "timestep", ".002"),
+    ):
+        changed = ET.fromstring(robot.xml)
+        changed.find(tag).set(key, value)
+        with pytest.raises(ValueError, match="physics differ"):
+            ReferenceMotion(
+                replace(robot, xml=ET.tostring(changed, encoding="unicode")), directory, recipe
+            )
     with (directory / "episode.hdf5").open("ab") as stream:
         stream.write(b"corruption")
     with pytest.raises(ValueError, match="episode checksum"):
@@ -661,6 +674,11 @@ def test_evaluation_uses_si_observations_and_reports_task_failure(
     assert report["trials"][0]["replay"]["maximum_state_error"] == 0
     np.testing.assert_allclose(observed[0][0].numpy(), follower.target, atol=1e-6)
     if not interactive:
+        changed = ET.fromstring(robot.xml)
+        changed.find("visual/headlight").set("ambient", "0.38 0.38 0.40")
+        different = replace(robot, xml=ET.tostring(changed, encoding="unicode"))
+        with pytest.raises(ValueError, match="Evaluation model differs"):
+            evaluate_policy(different, policy.checkpoint_path, [0], tmp_path / "mismatch")
         batch = evaluate_policy(
             robot, policy.checkpoint_path, [1, 0], tmp_path / "batch", horizon_s=0.1
         )

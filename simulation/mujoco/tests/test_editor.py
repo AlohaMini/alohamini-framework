@@ -4,17 +4,25 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import pytest
+from alohamini_mujoco import cli
 from alohamini_mujoco.runtime.model import build_model
-from alohamini_mujoco.scenes.editor import SceneEditor
 from alohamini_mujoco.scenes.research import ResearchScene
 
 
-def test_editor_saves_world_pose_and_camera_and_keeps_last_valid_scene(tmp_path):
+def test_editor_saves_world_pose_and_camera_and_keeps_last_valid_scene(tmp_path, monkeypatch):
     example = Path(__file__).resolve().parents[3] / "examples/simulation/pick_place"
     source = example / "tabletop.json"
     source_text = source.read_text()
     output = tmp_path / "scene.json"
-    editor = SceneEditor(source, output, task_config=example / "task.json")
+    opened = []
+    monkeypatch.setattr(cli, "_route_viewer_files", lambda argv: None)
+    monkeypatch.setattr("alohamini_mujoco.scenes.editor.run_editor", opened.append)
+    assert cli.main([
+        "edit", "--scene-config", str(source), "--output", str(output),
+        "--task-config", str(example / "task.json"), "--appearance", "studio",
+    ]) == 0
+    editor, = opened
+    assert editor.model.nmat == 8
     selected = editor.model.body("scene__cube")
     mocap = selected.mocapid[0]
     initial = editor.positions[mocap].copy()

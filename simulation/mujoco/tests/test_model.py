@@ -14,6 +14,7 @@ from alohamini_mujoco.runtime.compilation import compile_xml, load_xml
 from alohamini_mujoco.runtime.export import export_robot
 from alohamini_mujoco.runtime.model import ModelProfile, build_model
 
+from alohamini.model import get_robot_model
 from alohamini.simulation.assets.meshes import binary_stl, ray_x_intersections
 
 
@@ -47,6 +48,55 @@ def test_native_frames_inertias_meshes_and_mass_matrix_match_urdf(robot):
             ).hexdigest()
             == digest
         )
+
+
+def test_pro_finishes_apply_only_to_visual_geometries(robot, studio_robot):
+    assert robot.model.nmat == robot.model.nlight == 0
+    assert "appearance" not in robot.manifest
+    assert studio_robot.manifest["appearance"] == "studio"
+    model = studio_robot.model
+    for field in ("body_mass", "body_inertia", "geom_contype", "geom_conaffinity", "geom_friction"):
+        np.testing.assert_array_equal(getattr(model, field), getattr(robot.model, field))
+    assert model.nmat == 8
+    finishes = {}
+    for geom in ET.fromstring(studio_robot.xml).iter("geom"):
+        name = geom.get("name")
+        record = studio_robot.geometry[name]
+        material_id = model.geom(name).matid[0]
+        if record["kind"] == "collision":
+            assert material_id == -1
+        else:
+            assert material_id >= 0 and "rgba" not in geom.attrib
+            finishes[record["link"]] = model.material(material_id).name
+    assert len(finishes) == 26
+    assert finishes["base_cad_link"] == "alohamini_chassis_white"
+    assert finishes["vertical_link"] == "alohamini_lift_white"
+    assert finishes["wheel3"] == "alohamini_wheel_rubber"
+    for side in ("left", "right"):
+        assert finishes[f"{side}_Base"] == "alohamini_arm_black"
+        assert finishes[f"{side}_Wrist_Pitch_Roll"] == "alohamini_servo_obsidian"
+        assert finishes[f"{side}_Fixed_Jaw"] == "alohamini_jaw_fixed"
+        assert finishes[f"{side}_Moving_Jaw"] == "alohamini_jaw_moving"
+        assert finishes[f"{side}_camera"] == "alohamini_camera_gloss"
+    np.testing.assert_allclose(model.vis.headlight.ambient, [0.38, 0.38, 0.40])
+    assert model.nlight == 2
+    assert model.light("alohamini_key_light").castshadow[0]
+    assert not model.light("alohamini_fill_light").castshadow[0]
+
+
+def test_edu_keeps_urdf_colors_and_original_lighting():
+    edu = get_robot_model("alohamini2edu")
+    robot = build_model(edu)
+    assert robot.model.nmat == robot.model.nlight == 0
+    np.testing.assert_allclose(robot.model.vis.headlight.ambient, [0.4, 0.4, 0.4])
+    np.testing.assert_allclose(robot.model.vis.headlight.diffuse, [0.7, 0.7, 0.7])
+    assert all(
+        "rgba" in geom.attrib
+        for geom in ET.fromstring(robot.xml).iter("geom")
+        if geom.get("group") == "2"
+    )
+    with pytest.raises(ValueError, match="requires alohamini2pro"):
+        build_model(edu, ModelProfile(appearance="studio"))
 
 
 def test_gravity_generalized_forces_match_urdf_potential_energy(robot):
@@ -125,6 +175,8 @@ def test_export_is_relocatable_and_does_not_overwrite(robot, tmp_path):
 
 
 def test_profiles_reject_fabricated_inertia_and_bad_locks():
+    with pytest.raises(ValueError, match="Unknown robot appearance"):
+        ModelProfile(appearance="unknown")
     with pytest.raises(ValueError, match="no measured/declared inertia"):
         build_model(profile=ModelProfile(description="planning", locked_positions={}))
     with pytest.raises(ValueError, match="Unknown profile joint"):

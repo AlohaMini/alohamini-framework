@@ -12,7 +12,7 @@ from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.statistics import sample_arguments
 
 
-def episode(root, *, reset=0, split="train"):
+def episode(root, *, reset=0, split="train", appearance=None):
     """Small storage fixture; physics admission is covered in simulation tests."""
     root.mkdir(parents=True)
     names, units = ["elbow_joint", "vertical_move"], ["rad", "m"]
@@ -21,6 +21,9 @@ def episode(root, *, reset=0, split="train"):
     rgb = np.empty((3, 32, 32, 3), dtype=np.uint8)
     rgb[:] = np.array([[[[240, 50, 10]]], [[[100, 90, 80]]], [[[20, 30, 220]]]])
     environment = {"scene": {"task_index": 8, "reset_index": reset}}
+    rendering = {"geom_groups": [2], "site_groups": [], "frames": "none"}
+    if appearance is not None:
+        environment["appearance"] = rendering["appearance"] = appearance
     with h5py.File(root / "episode.hdf5", "w") as file:
         file.attrs["env_args"] = json.dumps(environment)
         group = file.create_group("data/demo_0")
@@ -47,7 +50,7 @@ def episode(root, *, reset=0, split="train"):
         "mujoco_version": "3.12.0",
         "collection_settings": {"fps": 20, "reset_settle_s": 0.5},
         "physics_steps_per_command": 50,
-        "observation_rendering": {"geom_groups": [2], "site_groups": [], "frames": "none"},
+        "observation_rendering": rendering,
         "episode": "episode.hdf5",
         "episode_sha256": _digest(root / "episode.hdf5"),
         "cameras": ["agentview"],
@@ -112,6 +115,16 @@ def test_simulation_does_not_train_on_reserved_or_rejected_episodes(tmp_path):
     batch(tmp_path, [("train", True)], complete=False)
     with pytest.raises(ValueError, match="completed reference batch"):
         SimulationSource(tmp_path)
+
+
+def test_simulation_preserves_appearance_and_rejects_mixed_rendering(tmp_path):
+    episode(tmp_path / "studio", appearance="studio")
+    episode(tmp_path / "default", reset=1)
+    source = SimulationSource(tmp_path / "studio", verify=True)
+    assert source.info["simulation"]["observation_rendering"]["appearance"] == "studio"
+    batch(tmp_path, [("studio", True), ("default", True)])
+    with pytest.raises(ValueError, match="rendering protocols"):
+        SimulationSource(tmp_path, verify=True)
 
 
 def test_simulation_hdf_handles_are_not_pickled(tmp_path):

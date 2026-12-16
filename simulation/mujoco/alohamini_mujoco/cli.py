@@ -16,6 +16,7 @@ import mujoco
 
 from alohamini.paths import WorkspacePaths
 
+from .runtime.appearance import APPEARANCES
 from .runtime.control import FollowerSettings, JointTrajectory
 from .runtime.model import ModelProfile, build_model
 
@@ -200,6 +201,13 @@ def main(argv=None):
     )
     importer.add_argument("--tasks", type=int, nargs="+", default=list(range(10)))
     importer.add_argument("--output", type=_path_argument, required=True)
+    for command in (view, edit, inspect, collect, evaluate):
+        command.add_argument(
+            "--appearance",
+            choices=APPEARANCES,
+            default=ModelProfile.appearance,
+            help="Robot materials and lighting (default: urdf). Match the reference or checkpoint.",
+        )
     for command in (view, edit, replay, evaluate):
         command.add_argument(
             "--window-egl-device",
@@ -261,6 +269,7 @@ def main(argv=None):
                 camera_name=args.camera_name, collision_bundle=args.collision_bundle,
                 inertial_bundle=args.inertial_bundle,
                 asset_catalog=asset_catalog,
+                appearance=args.appearance,
             )
             run_editor(editor)
             return 0
@@ -319,6 +328,7 @@ def main(argv=None):
                 collision_bundle=args.collision_bundle,
                 inertial_bundle=args.inertial_bundle,
                 actuator_profile=args.actuator_profile,
+                appearance=args.appearance,
             ),
             scene=scene,
         )

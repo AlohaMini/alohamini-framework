@@ -572,6 +572,8 @@ def collect_episode(
             "episode": "attempt.hdf5",
             "admitted": False,
         }
+        if "appearance" in robot.manifest:
+            manifest["observation_rendering"]["appearance"] = robot.manifest["appearance"]
         if generation is not None:
             manifest["generation"] = generation
         (stage / "dataset.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")

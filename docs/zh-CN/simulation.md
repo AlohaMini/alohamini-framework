@@ -77,6 +77,8 @@ alohamini-mujoco view --window-egl-device 0
 
 省略 `--window-egl-device 0` 使用桌面默认 OpenGL 设备。机器人资产随平台安装，默认固定底盘。
 
+默认使用 URDF 配色。AlohaMini2 Pro 可加 `--appearance studio` 启用分部件材质和双灯照明。参考回合采集和策略评估需与源数据使用相同的外观。
+
 指定升降初值并暂停启动：
 
 ```bash

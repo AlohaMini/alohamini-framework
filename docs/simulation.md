@@ -77,6 +77,8 @@ alohamini-mujoco view --window-egl-device 0
 
 Omit `--window-egl-device 0` to use the desktop's default OpenGL device. Robot assets are installed with the platform; the base is fixed by default.
 
+The default appearance uses URDF colors. On AlohaMini2 Pro, add `--appearance studio` for per-part materials and two directional lights. Match the source data's appearance when collecting from a reference episode or evaluating a policy.
+
 Set the initial lift position and start paused:
 
 ```bash
