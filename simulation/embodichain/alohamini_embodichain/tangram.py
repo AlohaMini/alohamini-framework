@@ -18,8 +18,9 @@ from embodichain.lab.sim.material import VisualMaterialCfg
 from embodichain.lab.sim.shapes import CompoundShapeCfg, MeshCfg, MeshCollisionCfg, ShapePartCfg
 from scipy.spatial import ConvexHull
 
+from . import black_studio
 from .runtime import FPS, tabletop_initial_positions
-from .studio import TABLE_Z, backdrop, table
+from .studio import TABLE_Z
 
 # The Shape_shorter print has a 2 mm floor and 12 mm flanges under 57 mm knobs.
 FLOOR = 0.002
@@ -105,6 +106,7 @@ class Piece:
 @dataclass(frozen=True)
 class TangramScene:
     studio: ClassVar[bool] = True
+    environment: ClassVar = black_studio
     seed: int
     ordinal: int
     entities: tuple
@@ -113,7 +115,8 @@ class TangramScene:
 
     def description(self):
         return {
-            "recipe": "alohamini_printed_three_slot_v2",
+            "recipe": "alohamini_printed_three_slot_v3",
+            "environment": black_studio.description(),
             "initial_joint_positions": tabletop_initial_positions(),
             "seed": self.seed,
             "ordinal": self.ordinal,
@@ -152,8 +155,7 @@ def make_scene(asset_dir: Path | None, seed: int, ordinal: int):
     slots = _slots(kit.mesh("board"))
     contact = CollisionPropertiesCfg(contact_offset=0.0005, rest_offset=0.0)
     entities = [
-        table(),
-        backdrop(),
+        *black_studio.furniture(),
         RigidObjectCfg(
             uid="board",
             body_type="static",

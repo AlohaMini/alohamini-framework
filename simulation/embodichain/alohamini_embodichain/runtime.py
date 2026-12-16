@@ -192,8 +192,9 @@ def open_world(
                     )
             if studio_scene and sim.has_native_renderer:
                 sim.set_ground_plane_visibility(False)
-                sim.add_visual_object(studio.floor())
-                for light in studio.lights():
+                environment = getattr(scene, "environment", studio)
+                sim.add_visual_object(environment.floor())
+                for light in environment.lights():
                     sim.add_light(light)
             sim.prepare()
             if sim.has_native_renderer:
