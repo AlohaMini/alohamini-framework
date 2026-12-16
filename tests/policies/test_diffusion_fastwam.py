@@ -19,7 +19,7 @@ from alohamini.learning.processor import Processor
 from alohamini.policies.registry import algorithm
 
 
-def check_named_action(policy, data):
+def check_named_action(policy, data, *, ticks=1):
     from tests.datasets.test_dataset import jpeg
 
     from alohamini.model import get_robot_model
@@ -46,9 +46,11 @@ def check_named_action(policy, data):
         },
         images={"forward": jpeg()},
     )
-    action = policy.select_action(snapshot)
-    assert list(action) == policy.names
-    assert all(torch.isfinite(torch.tensor(value)) for value in action.values())
+    for tick in range(ticks):
+        snapshot.received_s = 1 + tick / policy.fps
+        action = policy.select_action(snapshot)
+        assert list(action) == policy.names
+        assert all(torch.isfinite(torch.tensor(value)) for value in action.values())
     policy.reset()
 
 
@@ -230,6 +232,9 @@ def test_tail_exclusion_tracks_window_and_preserves_explicit_values(kind, window
 
 
 def test_diffusion_real_loss_queue_and_checkpoint(recording, tmp_path, monkeypatch):
+    from alohamini.learning.trajectory_execution import prepare_execution
+    from alohamini.trajectory_execution import ExecutionConfig
+
     recipe = algorithm("diffusion")
     options = diffusion_options()
     data = AlohaMiniDataset(
@@ -269,6 +274,12 @@ def test_diffusion_real_loss_queue_and_checkpoint(recording, tmp_path, monkeypat
     assert model.select_action(live)[0, 0] == 2
     model.reset()
     assert all(not q for q in model._queues.values())
+    # One of the eight diffusion rows precedes the current observation.
+    execution = ExecutionConfig(continuity="blend")
+    with pytest.raises(ValueError, match="shorter"):
+        prepare_execution(loaded, execution, blend_steps=7)
+    prepare_execution(loaded, execution, blend_steps=2)
+    check_named_action(loaded, data, ticks=3)
 
 
 def test_diffusion_pretrained_defaults_pipeline(recording, tmp_path, monkeypatch):

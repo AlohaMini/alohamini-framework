@@ -9,16 +9,18 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from tests.robots.test_model_coordinate_binding import standard_robot
-from tests.training.test_native_learning import recording as recording
 
+from alohamini.apps.replay import load_episode
 from alohamini.datasets.lerobotv3 import export_lerobot
 from alohamini.datasets.record import StateSelection, state_names
 from alohamini.datasets.tools import check_dataset
 from alohamini.learning.calibration import reference_binding
 from alohamini.learning.data import AlohaMiniDataset
+from alohamini.learning.fixed import dataset_summary
 from alohamini.learning.lerobot import LeRobotSource
 from alohamini.model import get_robot_model
+from tests.robots.test_model_coordinate_binding import standard_robot
+from tests.training.test_native_learning import recording as recording
 
 _path = Path(__file__).parents[2] / "scripts/standardize_legacy_dataset.py"
 _spec = importlib.util.spec_from_file_location("standardize_legacy_dataset", _path)
@@ -165,6 +167,19 @@ def test_dataset_copy_stats_training_and_cross_robot_binding(recording, tmp_path
     assert "training_only" not in samples.info
     assert samples._storage.has_safety_metadata is annotated
     if not annotated:
+        episode = load_episode(output, 0)
+        np.testing.assert_array_equal(
+            episode.actions, result["action"].to_pylist()[: len(episode.actions)]
+        )
+        assert not any(episode.host_requests)
+        manifest = {
+            "source_info": samples._storage.info,
+            "table_sha256": {str(path.relative_to(output)): conversion.file_digest(path)},
+            "training": {"train_episodes": [0]},
+        }
+        np.testing.assert_allclose(
+            dataset_summary(manifest, output)["mean"], episode.actions.mean(0)
+        )
         assert samples.records == [{}] * len(samples.rows)
         assert not list((output / "meta/safety").glob("*.jsonl"))
     assert samples[0]["action"].shape == (2, 18)
@@ -173,6 +188,22 @@ def test_dataset_copy_stats_training_and_cross_robot_binding(recording, tmp_path
     reference_binding(samples.info["robot_metadata"], standard_robot(4095))
     with pytest.raises(FileExistsError):
         conversion.convert(source, plan, output=output)
+    if not annotated:
+        info = json.loads((output / "meta/info.json").read_text())
+        annotation_path = output / "meta/alohamini.json"
+        original = annotation_path.read_bytes()
+        incomplete = json.loads(original)
+        del incomplete["capture_metadata"]
+        annotation_path.write_text(json.dumps(incomplete))
+        with pytest.raises(ValueError, match="provenance"):
+            LeRobotSource(output, info)
+        annotation_path.write_bytes(original)
+        manifest = output / "meta/coordinate_conversion.json"
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        with pytest.raises(ValueError, match="provenance"):
+            load_episode(output, 0)
+        with pytest.raises(ValueError, match="provenance"):
+            LeRobotSource(output, info)
 
 
 def test_missing_safety_requires_bound_conversion_manifest(recording, tmp_path):

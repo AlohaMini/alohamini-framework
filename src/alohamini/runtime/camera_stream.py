@@ -10,11 +10,14 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Mapping
+import zlib
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from uuid import uuid4
 
 from alohamini._validation import finite_number, identifier
 from alohamini.hardware.camera import JpegSnapshot
+from alohamini.perception.rgbd import LiftSample
 from alohamini.protocol import CAMERA_STREAM_SCHEMA_VERSION
 
 
@@ -26,8 +29,9 @@ def encode_camera_stream_message(
     host_session_id: str,
     host_monotonic_s: float | None = None,
     host_unix_ns: int | None = None,
+    rgbd: bool = False,
 ) -> list[bytes]:
-    """Build ``[topic, metadata_json, jpeg]`` for one newly captured frame."""
+    """RGB-D has a separate topic and appends raw Z16 to the same color capture."""
     host_monotonic_s = time.monotonic() if host_monotonic_s is None else host_monotonic_s
     host_unix_ns = time.time_ns() if host_unix_ns is None else host_unix_ns
     identifier(camera_name, "camera_name")
@@ -70,11 +74,21 @@ def encode_camera_stream_message(
             "unix_ns": int(host_unix_ns),
         },
     }
-    return [
-        f"camera/{camera_name}".encode(),
+    if rgbd:
+        depth = snapshot.depth
+        if depth is None or (depth.calibration.color.width, depth.calibration.color.height) != (
+            snapshot.width, snapshot.height
+        ):
+            raise ValueError("Missing or mismatched raw depth")
+        metadata["depth"] = depth.metadata()
+    parts = [
+        f"{'rgbd' if rgbd else 'camera'}/{camera_name}".encode(),
         json.dumps(metadata, separators=(",", ":")).encode("utf-8"),
         snapshot.jpeg,
     ]
+    if rgbd:
+        parts.append(zlib.compress(depth.data, level=1))
+    return parts
 
 
 class CameraStreamPublisher:
@@ -89,6 +103,7 @@ class CameraStreamPublisher:
         host_session_id: str | None = None,
         max_age_ms: int = 500,
         poll_interval_s: float = 0.002,
+        lift_at_capture: Callable[[float], LiftSample | None] | None = None,
     ) -> None:
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Camera stream port must be an integer in [1, 65535]")
@@ -113,6 +128,7 @@ class CameraStreamPublisher:
         identifier(self.host_session_id, "host_session_id")
         self.max_age_ms = float(max_age_ms)
         self.poll_interval_s = float(poll_interval_s)
+        self._lift_at_capture = lift_at_capture
         self._stop_event = threading.Event()
         self._started_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -160,7 +176,7 @@ class CameraStreamPublisher:
 
     def _run(self) -> None:
         context = socket = None
-        active = set()
+        active = {}
         try:
             import zmq
 
@@ -179,6 +195,11 @@ class CameraStreamPublisher:
             last_warning: dict[str, float] = {}
             subscriptions: set[bytes] = set()
             topics = {name: f"camera/{name}".encode() for name in self.cameras}
+            depth_topics = {
+                name: f"rgbd/{name}".encode() for name, camera in self.cameras.items()
+                if getattr(getattr(camera, "config", None), "realsense_depth", False)
+            }
+            all_topics = (*topics.values(), *depth_topics.values())
             while not self._stop_event.is_set():
                 # A subscription flood cannot starve frame delivery or shutdown.
                 for _ in range(64):
@@ -189,7 +210,7 @@ class CameraStreamPublisher:
                     if not subscription:
                         continue
                     prefix = subscription[1:]
-                    if not any(topic.startswith(prefix) for topic in topics.values()):
+                    if not any(topic.startswith(prefix) for topic in all_topics):
                         continue
                     if subscription[0] == 1:
                         subscriptions.add(prefix)
@@ -197,14 +218,20 @@ class CameraStreamPublisher:
                         subscriptions.discard(prefix)
                 published_any = False
                 for camera_name, camera in self.cameras.items():
-                    wanted = any(topics[camera_name].startswith(prefix) for prefix in subscriptions)
-                    if wanted != (camera_name in active):
-                        camera.set_stream_enabled(wanted)
-                        if wanted:
-                            active.add(camera_name)
+                    preview = any(topics[camera_name].startswith(p) for p in subscriptions)
+                    depth = camera_name in depth_topics and any(
+                        depth_topics[camera_name].startswith(p) for p in subscriptions
+                    )
+                    if (preview, depth) != active.get(camera_name, (False, False)):
+                        if depth:
+                            camera.set_stream_enabled(preview, depth=True)
                         else:
-                            active.discard(camera_name)
-                    if not wanted:
+                            camera.set_stream_enabled(preview)
+                        if preview or depth:
+                            active[camera_name] = (preview, depth)
+                        else:
+                            active.pop(camera_name)
+                    if not (preview or depth):
                         continue
                     try:
                         snapshot = camera.read_stream_snapshot()
@@ -217,16 +244,24 @@ class CameraStreamPublisher:
                         ):
                             continue
                         sequences[camera_name] += 1
-                        parts = encode_camera_stream_message(
-                            camera_name,
-                            snapshot,
-                            sequences[camera_name],
-                            host_session_id=self.host_session_id,
-                        )
-                        socket.send_multipart(parts, flags=zmq.NOBLOCK)
                         last_timestamps[camera_name] = snapshot.capture_monotonic_s
-                        self._increment_stats(published=1.0)
-                        published_any = True
+                        for rgbd, requested in (
+                            (False, preview and snapshot.preview),
+                            (True, depth and snapshot.depth is not None),
+                        ):
+                            if requested:
+                                if rgbd and self._lift_at_capture is not None:
+                                    lift = self._lift_at_capture(snapshot.capture_monotonic_s)
+                                    snapshot = replace(
+                                        snapshot, depth=replace(snapshot.depth, lift=lift)
+                                    )
+                                parts = encode_camera_stream_message(
+                                    camera_name, snapshot, sequences[camera_name],
+                                    host_session_id=self.host_session_id, rgbd=rgbd,
+                                )
+                                socket.send_multipart(parts, flags=zmq.NOBLOCK)
+                                self._increment_stats(published=1.0)
+                                published_any = True
                     except zmq.Again:
                         self._increment_stats(dropped=1.0)
                     except Exception as error:

@@ -23,16 +23,18 @@ planning_xml = model.description_xml("planning")
 将地址和型号换成实际配置；树莓派启动方式见[使用手册](alohamini.md)。
 
 ```python
-from alohamini.client import HostClient
+from alohamini.client import HostClient, wait_for_cameras
 
 with HostClient("robot-host", expected_model="alohamini2pro") as robot:
     snapshot = robot.read()
     print(snapshot.robot_model)
     print(snapshot.payload["_safety"])
 
-    snapshot = robot.read(include_images=True)
-    forward_jpeg = snapshot.images.get("forward")
+    snapshot = wait_for_cameras(robot, ["forward"], timeout_s=1.0)
+    forward_jpeg = snapshot.images["forward"]
 ```
+
+`wait_for_cameras()` 等待一次响应包含全部指定相机的首帧。`read(include_images=True)` 直接返回本次响应，图像可能为空。
 
 ## 请求与响应
 
@@ -134,5 +136,7 @@ Host 开启相机时，在同一监听地址的 TCP 5557 提供独立发布通�
 - `host_session_id` 与 5556 状态中的 Host 会话一致；每路 `sequence` 在本次会话内递增。客户端应在会话改变时重置序号检查。
 - `capture_monotonic_s` 标记相机读取完成，不是曝光时间；`capture_unix_ns` 由同机时钟对 `host_clock_reference` 换算。跨机器使用墙上时间前须同步系统时钟。
 - JPEG 可直接用于 ROS `CompressedImage`。
+
+启用深度后，`rgbd/forward_d435i` 按需发布 `[topic, metadata_json, jpeg, z16le_zlib]`。PC 对齐深度，`detect-3d` 丢弃时差超过 0.5 秒的帧。使用 `--publish` 向 `127.0.0.1:5558` 发布固定相机目标时，须有已验收的外参和采集前 40 ms 内的有效升降反馈。
 
 订阅仅使用已开启的相机，不取得运动控制权，也不消耗数采游标。慢订阅者可能丢帧，不阻塞 Host 控制。`--profile_timing` 下的 `[HOST CAMERA STREAM avg ms/frame]` 单独报告订阅流的编码耗时。

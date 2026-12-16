@@ -108,7 +108,9 @@ Use `alohamini find-port` to inspect serial ports. Custom ports require both `--
 
 ## 3. Cameras
 
-On the Raspberry Pi, stop the Host using the cameras before discovery:
+For the D435i, [look up the SDK serial](install.md#2-raspberry-pi). No `/dev/am_camera_*` alias is needed.
+
+Stop the Host before listing V4L2 cameras on the Raspberry Pi.
 
 ```bash
 conda activate alohamini_host
@@ -165,23 +167,29 @@ Confirm that each preview matches its persistent name and physical mounting posi
 conda activate alohamini_host
 alohamini host --robot_model <MODEL>
 ```
-The Host control rate is 50 Hz. Cameras are requested at 640×480 and 30 Hz.
+The Host runs at 50 Hz. Cameras default to 640×480 at 30 fps.
 
-Supported camera names are `forward`, `forward_left`, `forward_right`, `backward`, `chest`, `wrist_left`, and `wrist_right`, mapped to `/dev/am_camera_<NAME>`. EDU defaults to dual forward cameras and the right wrist (`forward_left forward_right wrist_right`); other models default to one forward camera and the right wrist. Override model defaults with `--cameras`, separating names with spaces.
+V4L2 camera names are `forward`, `forward_left`, `forward_right`, `backward`, `chest`, `wrist_left`, and `wrist_right`, mapped to `/dev/am_camera_<NAME>`. EDU defaults to dual forward cameras and the right wrist (`forward_left forward_right wrist_right`); other models default to one forward camera and the right wrist. Override model defaults with `--cameras`, separating names with spaces.
 
 ROS 2 and other clients can subscribe to enabled cameras; see [ROS 2](ros2.md).
 
-By default, the Host captures MJPG at 640×480 and 30 fps. The `5557` preview forwards one out of every two original JPEG frames, up to 15 fps. Image requests on `5556` use full-rate capture and may need to wait for the first frame after an idle period.
+MJPG preview on `5557` runs at up to 15 fps. Image requests on `5556` use the full capture rate and may wait for a fresh frame after an idle period.
 
 | Setting | Append to the startup command |
 | --- | --- |
 | Forward camera only | `--cameras forward` |
 | EDU dual forward cameras only | `--cameras forward_left forward_right` |
+| Front D435i and right wrist camera | `--cameras forward_d435i wrist_right --realsense-serial <SDK_SERIAL>` |
+| D435i 3D localization | `--realsense-depth` (5 Hz by default). Optionally add `--rgbd-fps 10` or `--realsense-imu`. |
 | No cameras | `--cameras` without names |
 | Legacy capture for cameras without MJPG | `--no-camera-mjpeg` |
 | Actual rates and timings | `--profile_timing` |
 | Serial ports | `--left_port /dev/ttyACM0 --right_port /dev/ttyACM1` |
 | Robot calibration file | `--calibration /absolute/path/AlohaMiniRobot.json` |
+| Tuned right shoulder and elbow PID | `--right-arm-pid tuned` |
+| Right-arm gravity compensation | `--right-arm-gravity` |
+
+The two right-arm options can be used independently or together on AlohaMini2Pro for slow, unloaded tests on a level floor. Tuned PID requires STS3095 firmware 3.10. Gravity compensation requires the `.reference.json` file paired with the robot's Home calibration.
 
 ## 5. Inspect state from the PC
 
@@ -193,6 +201,14 @@ alohamini inspect --host <PI_IP> --model <MODEL>
 ```
 
 Reads one state snapshot without sending motion commands. On connection failure, check the Host, IP address, and model on both sides. See the [client API](host-protocol.md) for fields, units, and Python usage.
+
+For D435i localization, enable depth on the Host and synchronize both clocks. Run the following command on a PC with `ultralytics` installed.
+
+```bash
+alohamini detect-3d --host <PI_IP> --weights <MODEL.pt> --class-id <ID>
+```
+
+Coordinates default to the camera optical frame. With accepted extrinsics, the detector reports `base_link` coordinates in meters for [offline MoveIt validation](ros2.md#moveit).
 
 ## 6. PC teleoperation
 
@@ -213,7 +229,7 @@ Use the same `--teleop.id` as calibration. Defaults are 50 Hz control, 30 Hz ima
 | `w` / `s` | Base forward / backward |
 | `z` / `x` | Base left / right |
 | `a` / `d` | Base rotate left / right |
-| `t` / `g` | Increase / decrease speed level |
+| `t` / `g` | Increase / decrease base speed. Teleoperation and recording start at level 2 (0.20 m/s per axis, 60°/s yaw). |
 | `u` / `j` | Lift up / down |
 | `h` → type a height → Enter | Move to and hold an absolute height in mm. Backspace edits, Space cancels, and `u` / `j` take over |
 | `q`, Esc, Ctrl+C | Exit teleoperation |
@@ -288,20 +304,19 @@ During recording, press `h` to enter a height. The confirmed height is recorded 
 
 Use `dataset check --decode-videos` for a full content check.
 
-To fix selected joints for a task, first place the robot by teleoperation, exit teleoperation, and append the following to the collection command:
+### Select recording actions
 
-```bash
---fixed-dimensions arm_right lift_axis
-```
+| Options for `alohamini record` | Controls |
+| --- | --- |
+| Omit for a new dataset or use `--action all` | Both arms, grippers, lift and base |
+| `--action arm_left` | Left arm and gripper |
+| `--action arm_left,lift_axis` | Left arm, left gripper and lift |
 
-Supported groups are `arm_left`, `arm_right` (including the gripper), `lift_axis`, and `base`. Individual action fields such as
-`arm_right_elbow_flex.pos` and `lift_axis.height_mm` are also supported. Fixing an entire arm removes the need to connect its leader. Cameras on a fixed arm are still recorded normally.
-Fixing the base commands zero velocity; it does not hold a world-frame position.
-To keep a wrist camera fixed in space, also select any parent axes that move it, such as the lift, as required by the task. Fixing an arm does not automatically lock the lift.
+Use teleoperation to position any arms or lift you want to hold. Exit teleoperation before recording. Unselected joints and lift hold their starting positions. Unselected base velocities are zero. Connect leaders only for the selected arms. The dataset retains all enabled cameras, full commands and measured feedback.
 
-To start a new dataset with the same fixed targets, use `--dataset pickup_02 --fixed-dataset pickup_01`. The reference can be a workspace dataset name or an absolute path. Recording starts after feedback confirms that all saved targets have been reached within tolerance.
+Separate groups or field names such as `arm_left_gripper.pos` with commas. To control only the left arm, use either `--action arm_left` or `--fixed-dimensions arm_right lift_axis base`.
 
-When appending with `--resume`, the destination dataset supplies its own fixed targets.
+`--resume` reuses the original selection and held positions. To reuse held positions in a new dataset, use `--dataset pickup_02 --fixed-dataset pickup_01`. The reference can be a workspace dataset name or an absolute path. Recording starts when the robot reaches the saved positions.
 
 Recordings use the LeRobot v3 dataset format.
 
@@ -368,7 +383,9 @@ The timeline synchronizes the saved camera views, action targets, measured joint
 
 ### Action replay
 
-Replay moves the robot; it does not just play video. Exit teleoperation or recording, place the robot at the demonstration starting pose, and clear the motion area.
+`alohamini replay` drives the robot using the full commands saved in the episode. Training selections have no effect on replay. If both arms moved in the demonstration, both will move during replay.
+
+Exit teleoperation or recording, place the robot at the demonstration starting pose, and clear the motion area.
 
 ```bash
 alohamini replay --dataset pickup_01 \

@@ -131,6 +131,10 @@ def parse_training_args(argv=None):
     parser.add_argument("--output_dir")
     parser.add_argument("--run_name")
     parser.add_argument(
+        "--action",
+        help="Actions in recorded order. Use auto, all or comma-separated groups/names.",
+    )
+    parser.add_argument(
         "--state",
         help="Select input fields with auto (dataset metadata), none, or comma-separated groups. "
         "Omit to follow the policy preset.",
@@ -194,6 +198,10 @@ def parse_training_args(argv=None):
     parser.add_argument("--fps", type=int, help="Trajectory FPS (default: recorded)")
     parser.add_argument("--downsample_rate", type=int, help="Stride between eligible window starts")
     parser.add_argument("--drop_last", type=boolean)
+    parser.add_argument(
+        "--fixed-dimensions", nargs="+",
+        help="Additional fixed action fields or groups: arm_left, arm_right, base, lift_axis",
+    )
     parser.add_argument("--cameras", type=json.loads)
     parser.add_argument("--image_size", type=json.loads)
     parser.add_argument("--image_resize_mode", choices=("stretch", "pad"))

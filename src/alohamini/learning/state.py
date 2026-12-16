@@ -86,9 +86,9 @@ class RecordedStateSelection:
         return values[[index for _, index, _, _ in self.columns]]
 
 
-def select_state(info, selection, *, exclude_fixed=False):
+def select_state(info, selection, *, exclude_fixed=False, extra_fixed=()):
     if selection == "none":
         return None
     if info.get("training_only"):
         return RecordedStateSelection(info, selection)
-    return StateSelection(info, selection, exclude_fixed=exclude_fixed)
+    return StateSelection(info, selection, exclude_fixed=exclude_fixed, extra_fixed=extra_fixed)

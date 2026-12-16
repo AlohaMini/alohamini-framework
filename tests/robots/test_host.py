@@ -499,7 +499,21 @@ class HostLifecycleTests(unittest.TestCase):
     def test_camera_free_host_has_no_camera_publisher(self):
         host, _ = host_fixture()
         self.assertIsNone(host._camera_stream)
+        self.assertIsNone(host._rgbd_heights)
         host.close()
+
+    def test_rgbd_uses_only_recent_prior_lift_feedback(self):
+        camera = OpenCVCamera(CameraConfig(None, realsense_serial="123", realsense_depth=True))
+        host, _ = host_fixture(cameras={"forward_d435i": camera})
+        self.addCleanup(host.close)
+        host._rgbd_heights.extend([(10.0, 0.17), (10.02, 0.18)])
+        sample = host._lift_at_capture(10.016)
+        self.assertAlmostEqual(sample.height_m, 0.17)
+        self.assertAlmostEqual(sample.age_s, 0.016)
+        self.assertIsNone(host._lift_at_capture(9.99))
+        self.assertIsNone(host._lift_at_capture(10.08))
+        host._rgbd_heights.append((10.035, -0.01))
+        self.assertIsNone(host._lift_at_capture(10.036))
 
     def test_cleanup_failure_is_reported_after_all_resources_are_closed(self):
         host, _ = host_fixture()
@@ -733,6 +747,38 @@ class CameraPairingTests(unittest.TestCase):
     "Host dependencies unavailable",
 )
 class HostIntegrationTests(unittest.TestCase):
+    def test_fixed_evaluation_cold_start_does_not_leave_a_motion_command_active(self):
+        from alohamini.apps.evaluation import run_evaluation
+        from alohamini.datasets.record import state_names
+        from tests.inference.test_replay import replay_snapshot
+
+        def prepare():
+            self.host._metadata["motors"] = replay_snapshot().payload["_robot_metadata"]["motors"]
+            self.host.begin_lift_homing()
+
+        self.serials["/dev/test-left"].set(11, 69, 2, 50)
+        self.hooks.put(prepare)
+        state = self.wait_for(lambda p: p["_safety"]["lift_homing_phase"] == "complete")
+        policy = Mock(robot_metadata=state.payload["_robot_metadata"])
+        policy.fixed_dimensions = {"version": 1, "targets": {"x.vel": 0.0}}
+        names = state_names("alohamini2pro")
+        seen = []
+
+        def select(snapshot):
+            status = snapshot.payload["_safety"]
+            seen.append((status["phase"], status["control_epoch"]))
+            if len(seen) == 1:
+                self.assertEqual(status["target_source"], "idle")
+                time.sleep(status["command_watchdog_timeout_s"] + 0.1)
+            return {key: snapshot.payload[key] for key in names}
+
+        policy.select_action.side_effect = select
+        count = run_evaluation(self.client, policy, "alohamini2pro", duration_s=3.0)
+        self.assertGreater(count, 1)
+        self.assertEqual(len(seen), count + 1)
+        self.assertEqual(seen[:2], [("ready", seen[0][1]), ("ready", seen[0][1] + 1)])
+        self.assertEqual(self.client.read().payload["_safety"]["watchdog_events"], 0)
+
     def test_native_evaluation_uses_real_transport_records_and_stops_owned_base(self):
         from tests.datasets.test_dataset import jpeg
         from tests.inference.test_replay import replay_snapshot
@@ -1032,6 +1078,13 @@ class HostIntegrationTests(unittest.TestCase):
             lambda p: p["_safety"]["command"].get("sequence") == identity.sequence
         )
         self.assertEqual(actual.payload["_safety"]["control_owner"], self.client.client_id)
+        receipt = actual.payload["_safety"]["applied_actions"][-1]
+        self.assertEqual(receipt["status"], "applied")
+        self.assertEqual(
+            receipt["targets"]["arm_left_shoulder_pan.pos"],
+            actual.payload["_safety"]["accepted_targets"]["arm_left_shoulder_pan.pos"],
+        )
+        self.assertGreater(receipt["targets"]["x.vel"], 0)
         self.assertEqual(self.serials["/dev/test-left"].get(1, 42, 2), 2200)
         self.assertNotEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
 
@@ -1088,6 +1141,7 @@ class HostIntegrationTests(unittest.TestCase):
         )
         rejected = self.wait_for(lambda p: p["_safety"]["rejected_commands"] > 0)
         self.assertIsNone(rejected.payload["_safety"]["control_owner"])
+        self.assertEqual(rejected.payload["_safety"]["applied_actions"], [])
         self.assertEqual(rejected.payload["_safety"]["phase"], "ready")
         self.assertEqual(self.serials["/dev/test-left"].get(1, 42, 2), 3000)
 
@@ -1343,7 +1397,7 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(len(frames), 12)
         self.assertTrue(all(not s.images for s, _ in frames))
         self.assertTrue(all(len(action) == 18 for _, action in frames))
-        self.assertTrue(all(action["x.vel"] == 0.15 for _, action in frames))
+        self.assertTrue(all(action["x.vel"] == 0.20 for _, action in frames))
         self.assertIn(2200, register_targets)
         stopped = self.client.read().payload["_safety"]
         self.assertEqual(stopped["rejected_commands"], 0)

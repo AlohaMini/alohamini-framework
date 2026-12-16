@@ -59,6 +59,50 @@ def test_goal_policy_training_save_and_direct(tmp_path, weight):
     assert reference.shape == (2, 2, 2)
 
 
+def test_padded_and_live_history_use_the_same_constant_action_encoding():
+    from alohamini.policies.intact.adapter import IntactProcessor
+
+    config = algorithm("intact").config_class(
+        input_features={"observation.images.forward": dict(type="VISUAL", shape=[3, 224, 224])},
+        output_features={"action": dict(type="ACTION", shape=[2])},
+    )
+    stats = {
+        "observation.images.forward": dict(mean=[[[0.0]]] * 3, std=[[[1.0]]] * 3),
+        "action": dict(mean=[4.0, 570.0], std=[2.0, 0.0], min=[1.0, 570.0], max=[7.0, 570.0]),
+    }
+    processor = IntactProcessor(config, stats, "cpu")
+    history = AppliedActionHistory(config.action_block, ["joint", "lift"])
+    start = history.read(dict(command_result_schema=1, command_results=[]))
+    live = processor(dict(past_action=start))["past_action"]
+    padding = torch.ones(start.shape[:2], dtype=torch.bool)
+    padded = processor(dict(past_action=torch.ones_like(start), past_action_is_pad=padding))[
+        "past_action"
+    ]
+    torch.testing.assert_close(live, padded)
+    torch.testing.assert_close(live, torch.tensor([-2.0, 0.0]).expand_as(live))
+
+    from alohamini.learning.action_fields import ActionFields, CompactActionProcessor
+
+    fields = ActionFields(("joint", "lift"), {"lift": 570.0}, "compact")
+    compact = CompactActionProcessor(
+        IntactProcessor(config, fields.compact_statistics(stats, None), "cpu"), fields
+    )
+    prepared = compact(dict(past_action=start, action=start))
+    torch.testing.assert_close(prepared["past_action"], live[..., :1])
+    torch.testing.assert_close(prepared["action"], live[..., :1])
+    assert prepared["_action_low"].tolist() == [-1.5]
+    assert prepared["_action_high"].tolist() == [1.5]
+    history = AppliedActionHistory(config.action_block, ["joint", "lift"], active=(0,))
+    history.read(dict(command_result_schema=1, command_results=[]))
+    applied = dict(result_id=1, status="applied", targets={"joint": 6.0})
+    row = history.read(dict(command_result_schema=1, command_results=[applied]))
+    assert compact(dict(past_action=row))["past_action"][0, -1].tolist() == [1.0]
+    decoded = compact.action(prepared["action"])
+    assert decoded.shape[-1] == 1
+    full = fields.assemble(decoded, fields.targets)
+    torch.testing.assert_close(full, torch.tensor([0.0, 570.0]).expand_as(full))
+
+
 def test_applied_history_ignores_old_and_rejected_commands():
     history = AppliedActionHistory(2, ["j"])
 
@@ -77,6 +121,15 @@ def test_applied_history_ignores_old_and_rejected_commands():
     assert read(event(7, "applied", 2), event(8, "applied", 3)) == [2.0, 3.0]
     with pytest.raises(ValueError, match="lost"):
         read(event(10, "applied", 4))
+
+    live = AppliedActionHistory(2, ["j"])
+    payload = dict(host_session_id="robot", control_epoch=1, applied_actions=[])
+    assert live.read(payload).count_nonzero() == 0
+    payload["applied_actions"] = [event(1, "applied", 3), event(2, "applied", 4)]
+    assert live.read(payload).flatten().tolist() == [3, 4]
+    assert live.read(payload).flatten().tolist() == [3, 4]
+    with pytest.raises(ValueError, match="session changed"):
+        live.read({**payload, "control_epoch": 2})
 
 
 def test_sadl_bridge_gradient_reaches_encoder_only():

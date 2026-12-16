@@ -11,6 +11,7 @@ from .configuration_dm05 import DM05Config
 
 
 class DM05Algorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
     visual_backbone_modules = ("model.model.vlm.model.vision_tower",)
 
     processor_fields = ("assets_path",)

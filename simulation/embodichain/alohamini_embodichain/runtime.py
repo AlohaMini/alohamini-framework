@@ -37,7 +37,7 @@ def _joint_specification():
 def tabletop_initial_positions():
     """Use the arms' calibration capture pose and the tabletop lift setting in URDF metres."""
     # At this height the folded fingers clear the 750 mm table as the jaws open.
-    return {**_joint_specification().capture_positions, "vertical_move": 0.24}
+    return {**_joint_specification().capture_positions, "vertical_move": 0.54}
 
 
 @dataclass(frozen=True)

@@ -215,6 +215,8 @@ class PI05BatchProcessor:
     def __call__(self, batch):
         ki = self.config.training_recipe == "ki"
         result = self.prepare_observations(batch, actions_on_cpu=ki)
+        if "action" in result and (fixed := getattr(self, "fixed_action_indices", ())):
+            result["action"][..., fixed] = 0
         if "action" in result and ki:
             from .fast_tokenizer import FASTTokenizer
 
@@ -280,9 +282,14 @@ class PI05TrainModel(torch.nn.Module):
         return (param for param in self.parameters() if param.requires_grad)
 
     def forward(self, batch):
-        # Author's mean includes padded coordinates and repeated tail targets.
+        def flow_mean(losses):
+            # Unmodified recipes include padded coordinates and repeated tail targets.
+            if active := getattr(self, "active_action_indices", ()):
+                losses = losses[..., active]
+            return losses.mean()
+
         if self.config.training_recipe == "flow":
-            flow = self.network(batch["observation"], batch["action"]).mean()
+            flow = flow_mean(self.network(batch["observation"], batch["action"]))
             loss, outputs = self.config.flow_loss_weight * flow, {"flow_loss": flow.detach()}
         else:
             flow, fast = self.network(
@@ -293,7 +300,7 @@ class PI05TrainModel(torch.nn.Module):
                 knowledge_insulation=True,
                 ce_chunk_size=self.config.ce_chunk_size,
             )
-            flow, fast = flow.mean(), fast.mean()
+            flow, fast = flow_mean(flow), fast.mean()
             loss = self.config.flow_loss_weight * flow + self.config.fast_loss_weight * fast
             outputs = {
                 "flow_loss": flow.detach(),
@@ -336,6 +343,16 @@ class PI05TrainModel(torch.nn.Module):
 
 
 class PI05Algorithm(ResourceAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        from alohamini.learning.action_fields import mask_flow_inputs
+
+        mask_flow_inputs(model.network.action_in_proj, fields.fixed)
+        model.active_action_indices = fields.active
+        processor.fixed_action_indices = fields.fixed
+
     from .reference import PI05ReferenceFeatures as reference_features
 
     training_parameter_fields = {"chunk_size": "network.action_horizon"}

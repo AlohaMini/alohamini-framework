@@ -482,8 +482,19 @@ def test_training_entry_resolves_fields_and_resumes_without_input_description(
         data=settings["data"],
         save_freq=1,
     )
+    if rotation:
+        cfg.update(action="auxiliary", val_episodes=[1])
     checkpoint = train(cfg)
     model_path, manifest = read_checkpoint(checkpoint)
+    if rotation:
+        metrics = json.loads((output / "offline-evaluation.json").read_text())
+        assert list(metrics["mae_by_action"]) == ["auxiliary"]
+        policy = NativePolicy(model_path, device="cpu", offline=True)
+        assert policy.config.action_feature.shape == (1,)
+        anchor = source[0]["observation.state"].unsqueeze(0)
+        decoded = policy.processor.action(torch.zeros(1, 3, 1), context=anchor)
+        assert decoded.shape == (1, 3, 1)
+        assert torch.isfinite(decoded).all()
     assert manifest["data_fields"]["action_representation"] == "tcp_delta"
     assert "kinematics" not in manifest["data_fields"]
     specification.unlink()
@@ -493,3 +504,6 @@ def test_training_entry_resolves_fields_and_resumes_without_input_description(
     _, restored = read_checkpoint(resumed)
     assert restored["data_fields"] == manifest["data_fields"]
     assert restored["training"]["steps"] == 2
+    if rotation:
+        assert restored["action_fields"] == manifest["action_fields"]
+        assert restored["action_fields"]["active"] == ["auxiliary"]

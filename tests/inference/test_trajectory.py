@@ -9,7 +9,12 @@ import pytest
 from scipy.interpolate import BSpline
 
 from alohamini.learning.trajectory_execution import TrajectoryExecutor
-from alohamini.trajectory import BSplineActionPlan, DenseActionPlan, plan_from_dict
+from alohamini.trajectory import (
+    BSplineActionPlan,
+    DenseActionPlan,
+    committed_prefix,
+    plan_from_dict,
+)
 from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
 
 
@@ -192,13 +197,54 @@ def test_reset_discards_inflight_plan_and_resets_model_in_worker_only():
     executor.close()
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_expired_startup_spline_needs_new_observation_before_deadline(timeout, caplog):
+    clock = SimpleNamespace(now=100.0)
+    worker = Worker()
+    executor = TrajectoryExecutor(
+        continuity_policy("phase"),
+        ExecutionConfig(enabled=True, continuity="phase", startup_timeout_s=2.0),
+        clock=lambda: clock.now,
+        executor=worker,
+    )
+    first = SimpleNamespace(request_started_s=100.0)
+    assert executor.select_action(first) is None
+    clock.now = 101.1
+    worker.complete()
+    assert executor.select_action(first) is None
+    assert executor.plan is None and len(worker.jobs) == 1
+    assert "worker_s=1.1000" in caplog.text
+    fresh = SimpleNamespace(request_started_s=clock.now)
+    assert executor.select_action(fresh) is None
+    assert len(worker.jobs) == 2
+    clock.now = 102.2 if timeout else 101.2
+    worker.complete()
+    if timeout:
+        with pytest.raises(RuntimeError, match="startup timed out.*plan_end_s=1.0000"):
+            executor.select_action(fresh)
+        assert executor.plan is None
+    else:
+        assert executor.select_action(fresh) is not None
+        assert executor.plan_sampled_s == fresh.request_started_s
+
+
 def test_expired_plan_and_unsupported_continuity_are_rejected():
     executor, policy, clock, worker = setup_executor()
     executor.select_action(SimpleNamespace(request_started_s=100.0))
     clock.now = 101.1
     worker.complete()
+    # Cold-start expiry retries a new input, keeping the original startup timeout.
+    assert executor.select_action(SimpleNamespace(request_started_s=101.1)) is None
+    assert len(worker.jobs) == 2
+    clock.now = 101.2
+    worker.complete()
+    assert executor.select_action(SimpleNamespace(request_started_s=101.2)) == {"q": 1}
+    clock.now = 101.6
+    executor.select_action(SimpleNamespace(request_started_s=101.6))
+    clock.now = 102.7
+    worker.complete()
     with pytest.raises(RuntimeError, match="expired"):
-        executor.select_action(SimpleNamespace(request_started_s=101.1))
+        executor.select_action(SimpleNamespace(request_started_s=102.7))
     with pytest.raises(ValueError, match="does not support"):
         TrajectoryExecutor(policy, ExecutionConfig(enabled=True, continuity="rtc"))
     executor.close()
@@ -253,3 +299,108 @@ def test_phase_alignment_matches_decoded_command_at_the_handover_time():
     prefix = ActionPrefix(("q",), (0.0, 0.1, 0.2, 0.3), [[0.6]] * 4, 0.2)
     aligned = align_phase(plan, prefix)
     assert aligned.action_at(0.2)[0] == pytest.approx(0.6, abs=1e-5)
+
+
+def test_spline_handover_between_last_control_tick_and_end():
+    clock = SimpleNamespace(now=100.0)
+    worker = Worker()
+    policy = continuity_policy("phase", fps=30)
+    old = BSplineActionPlan(("q",), [0] * 4 + [0.28] * 4, [[0], [0.1], [0.2], [0.3]])
+    predict = policy.predict_plan
+
+    def first_short_plan(snapshot, *, prefix, continuity):
+        if prefix is None:
+            return old
+        return predict(snapshot, prefix=prefix, continuity=continuity)
+
+    policy.predict_plan = first_short_plan
+    executor = TrajectoryExecutor(
+        policy,
+        ExecutionConfig(enabled=True, continuity="phase"),
+        clock=lambda: clock.now,
+        executor=worker,
+    )
+    try:
+        executor.select_action(SimpleNamespace(request_started_s=clock.now))
+        clock.now = 100.1092
+        worker.complete()
+        # 150 ms remain. A 30 Hz grid ends at 133 ms, before the 142.5 ms handover.
+        clock.now = 100.1347
+        executor.select_action(SimpleNamespace(request_started_s=100.13))
+        assert executor.execution_timing["plan_end_s"] == old.end_s
+        delay = 0.1092 + 1 / 30
+        clock.now = 100.13 + delay
+        worker.complete()
+        action = executor.select_action(SimpleNamespace(request_started_s=clock.now))
+        assert executor.plan_sampled_s == 100.13
+        assert action["q"] == pytest.approx(old.action_at(0.13 + delay)[0], abs=1e-5)
+    finally:
+        executor.close()
+
+
+def test_spline_handover_cannot_use_an_expired_endpoint():
+    plan = BSplineActionPlan(("q",), [0] * 4 + [0.25] * 4, [[0], [1], [2], [3]])
+    with pytest.raises(ValueError, match=r"delay_s=0\.125000.*remaining_s=0\.125000"):
+        committed_prefix(plan, offset_s=0.125, fps=30, delay_s=0.125)
+
+
+def test_dense_blend_only_changes_shared_unexpired_rows_and_keeps_discrete_values():
+    names = ("joint", "speed", "fixed")
+    old = DenseActionPlan(names, [[i, -1, 0.3] for i in range(7)], 0.1)
+    new = DenseActionPlan(names, [[i + 13, 1, 0.3] for i in range(7)], 0.1)
+    result = new.blend_from(old, previous_age_s=0.3, age_s=0, direct=("speed",))
+    assert [r[0] for r in result.actions] == pytest.approx([5, 8, 11, 14, 17, 18, 19])
+    assert all(r[1:] == (1, 0.3) for r in result.actions)
+    assert old.actions[3] == (3, -1, 0.3) and new.actions[0][0] == 13
+    # At receipt row 0 is past. Only row 1 fits before the old age limit.
+    late = new.blend_from(old, previous_age_s=0.41, age_s=0.11, max_age_s=0.5)
+    assert late.actions[1][0] == pytest.approx(9)
+    assert late.actions[2:] == new.actions[2:]
+    assert new.blend_from(old, previous_age_s=0.71, age_s=0) is new
+    with pytest.raises(ValueError, match="layout"):
+        new.blend_from(DenseActionPlan(("other",), [[1]], 0.1), previous_age_s=0, age_s=0)
+
+
+def test_async_blend_retries_cold_start_and_uses_actual_delivery_time():
+    clock = SimpleNamespace(now=10.0)
+    worker = Worker()
+    policy = SimpleNamespace(
+        names=["q"], fps=10, reset=Mock(), validate_blend=Mock(), blend_generation=1,
+        blend_direct=(), plan_capabilities=PlanCapabilities(),
+        predict_plan=Mock(side_effect=[
+            DenseActionPlan(("q",), [[v]] * 7, 0.1) for v in [99, 0, 10, 20]
+        ]),
+    )
+    executor = TrajectoryExecutor(
+        policy, ExecutionConfig(enabled=True, continuity="blend", replan_interval_s=0.5),
+        clock=lambda: clock.now, executor=worker,
+    )
+
+    def step(now, sampled=None):
+        clock.now = now
+        return executor.select_action(SimpleNamespace(request_started_s=sampled or now))
+
+    assert step(10) is None
+    clock.now = 10.81
+    worker.complete()
+    assert step(10.81, 10) is None and len(worker.jobs) == 1
+    assert step(10.82) is None
+    worker.complete()
+    assert step(10.93) == {"q": 0}
+    step(11.13)
+    assert len(worker.jobs) == 3
+    worker.complete()
+    # Two rows have elapsed on the incoming plan. One complete overlap row remains.
+    assert step(11.34)["q"] == pytest.approx(5)
+    assert policy.predict_plan.call_args.kwargs == {"prefix": None, "continuity": "none"}
+    policy.blend_generation += 1
+    step(11.45)
+    worker.complete()
+    assert step(11.56) == {"q": 20}
+    executor.close()
+
+
+@pytest.mark.parametrize("kind", ["tcp", "bspline"])
+def test_blend_rejects_non_dense_plans(kind):
+    with pytest.raises(ValueError, match="dense"):
+        PlanCapabilities(kinds=(kind,)).resolve(ExecutionConfig(enabled=True, continuity="blend"))

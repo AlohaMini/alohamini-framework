@@ -2,7 +2,7 @@
 
 [English](../simulation.md) | **简体中文**
 
-先完成[仿真环境安装](install.md#4-仿真)。以下命令在仓库根目录、对应环境中执行。
+以下命令在仓库根目录执行。默认后端 EmbodiChain 和其他仿真环境的安装步骤见[仿真环境安装](install.md#4-仿真)。
 
 ## EmbodiChain 桌面任务
 
@@ -62,6 +62,10 @@ alohamini sim compare-trace samples.csv --phase pulse_12 --output comparison.jso
 
 选择反馈有效的一段连续动作。CSV 需要 `phase`、`elapsed_s`、`frame_fault`，以及每个关节的 `<URDF 关节名>.target_rad` 与 `<URDF 关节名>.actual_rad`。回放从实测姿态启动，每个目标保持至下一次采样。对照使用固定底盘和默认仿真驱动，结果对应所选关节运动。
 
+## 视频场景重建
+
+`alohamini-video2sim` 使用 LingBot-Map 2.0 从视频重建静态场景。安装、生成碰撞网格和在 Isaac Sim 中查看 NuRec 场景的步骤见[视频场景重建指南](../../simulation/video2sim/README.zh-CN.md)。
+
 ## MuJoCo
 
 打开整机并使用 EGL 设备 0 渲染：
@@ -77,10 +81,10 @@ alohamini-mujoco view --window-egl-device 0
 
 ```bash
 alohamini-mujoco view --window-egl-device 0 \
-  --initial-positions '{"vertical_move":0.2}' --paused
+  --initial-positions '{"vertical_move":0.5}' --paused
 ```
 
-`--initial-positions` 使用 URDF 关节名；旋转关节单位 rad，升降单位 m，范围为 `[-0.3, 0.3]`。
+`--initial-positions` 使用 URDF 关节名。旋转关节用 rad，升降范围为 0～0.6 m。
 
 打开黑色桌面与方块场景；修改 JSON 可调整物体和机器人初态：
 

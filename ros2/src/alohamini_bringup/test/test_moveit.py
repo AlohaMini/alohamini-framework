@@ -11,7 +11,13 @@ import pytest
 import rclpy
 import yaml
 from action_msgs.msg import GoalStatus
-from alohamini_validation.validate_moveit import Validator, check_collision_states, model_context
+from alohamini_validation.validate_moveit import (
+    Validator,
+    check_collision_states,
+    matrix_to_quaternion,
+    model_context,
+)
+from alohamini_validation.validate_target import _arm_coordinates, plan_target
 from ament_index_python.packages import get_package_share_directory
 from builtin_interfaces.msg import Duration
 from moveit_msgs.action import ExecuteTrajectory
@@ -63,11 +69,20 @@ def test_validator_uses_served_model_joints_and_keeps_the_lift_reference(
         )
     )
     assert positions.keys() == active
-    assert positions["vertical_move"] == 0.2
+    assert positions["vertical_move"] == 0.5
     assert positions["left_shoulder_pan"] == 0.1
     assert ("root_x_axis_joint" in positions) is virtual_base
     with pytest.raises(ValueError, match="absent from the served MoveIt model"):
         Validator.fill_state(context, request.robot_state, {"unknown_joint": 0.0})
+
+
+def test_target_validation_rejects_a_centered_lift_on_a_stale_moveit_node():
+    description = get_robot_model("alohamini2pro").description_tree("collision")
+    description.find("joint[@name='vertical_move']/limit").attrib.update(lower="-0.3", upper="0.3")
+    node = SimpleNamespace(description_xml=ET.tostring(description))
+    sample = dict(robot_model="alohamini2pro", height_m=0.1, minimum_m=0, maximum_m=0.6, age_s=0)
+    with pytest.raises(ValueError, match="MoveIt lift coordinates"):
+        _arm_coordinates(node, "right_Base", [0, 0, 0], sample)
 
 
 def test_offline_rviz_targets_only_offline_move_group():
@@ -79,7 +94,8 @@ def test_offline_rviz_targets_only_offline_move_group():
         if display["Class"] == "moveit_rviz_plugin/MotionPlanning"
     )
     assert planning["Move Group Namespace"] == "/alohamini_plan_only"
-    assert planning["Robot Description"].startswith("/alohamini_plan_only/")
+    # This is a node-local parameter, also used to construct a node name.
+    assert planning["Robot Description"] == "robot_description"
     assert planning["Planning Scene Topic"].startswith("/alohamini_plan_only/")
 
 
@@ -110,7 +126,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
                 seed = [0.0, -1.571, 1.571, 0.0, 0.0, 0.0]
                 for side in ("left", "right"):
                     base, tcp = validator.fk_in_model(side, seed)
-                    validator.default_state["vertical_move"] = 0.1
+                    validator.default_state["vertical_move"] = 0.4
                     lower_base, lower_tcp = validator.fk_in_model(side, seed)
                     np.testing.assert_allclose(
                         lower_base[:3, 3] - base[:3, 3], [0, 0, -0.1], atol=1e-12
@@ -118,7 +134,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
                     np.testing.assert_allclose(
                         lower_tcp[:3, 3] - tcp[:3, 3], [0, 0, -0.1], atol=1e-12
                     )
-                    validator.default_state["vertical_move"] = 0.2
+                    validator.default_state["vertical_move"] = 0.5
                     target = validator.fk(side, seed)
                     recovered = validator.ik(side, target, seed)
                     np.testing.assert_allclose(validator.fk(side, recovered), target, atol=1e-4)
@@ -134,7 +150,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
             for resource, target in (
                 ("left_arm", 0.1),
                 ("right_arm", 0.1),
-                ("lift", 0.01),
+                ("lift", 0.31),
                 ("left_gripper", -0.1),
                 ("right_gripper", -0.1),
             ):
@@ -146,7 +162,7 @@ def test_moveit_executes_through_the_native_host_bridge(robot, tmp_path):
                 deadline = time.monotonic() + 5
                 while True:
                     observed = node.observation_count
-                    until(lambda: node.observation_count > observed)
+                    until(lambda observed=observed: node.observation_count > observed)
                     query = GetPlanningScene.Request()
                     query.components.components = PlanningSceneComponents.ROBOT_STATE
                     current = state_client.call_async(query)
@@ -307,6 +323,35 @@ def test_offline_moveit_plans_without_publishing_hardware_state(ros, tmp_path, j
             response = result.result().motion_plan_response
             assert response.error_code.val == MoveItErrorCodes.SUCCESS, log_path.read_text()
             assert response.trajectory.joint_trajectory.points
+            if not joycon_preview:
+                validator = Validator()
+                try:
+                    q = [0.12, -1.4, 1.45, 0.05, 0.1, 0.05]
+                    goal = validator.fk("right", q)
+                    _, in_base = validator.fk_in_model("right", q)
+                    lift = dict(robot_model="alohamini2pro", height_m=0.5, minimum_m=0.1,
+                                maximum_m=0.55, age_s=0.012)
+                    point = in_base[:3, 3].tolist()
+                    lower, _ = _arm_coordinates(
+                        validator, "right_Base", point, {**lift, "height_m": 0.4}
+                    )
+                    assert lower == pytest.approx(goal[:3, 3] + [0, 0, 0.1])
+                    sample = {
+                        "frame_id": "base_link", "camera_name": "forward_d435i", "lift": lift,
+                        "camera_serial": "test", "sequence": 1, "host_session_id": "test",
+                        "class_id": 1, "timestamp": time.time(), "confidence": 0.9,
+                        "x": point[0], "y": point[1], "z": point[2],
+                    }
+                    report = plan_target(
+                        validator, validator.create_client(GetMotionPlan, "plan_kinematic_path"),
+                        sample, arm="right", camera="forward_d435i", serial="test", class_id=1,
+                        quaternion=matrix_to_quaternion(goal), offset=[0., 0., 0.],
+                    )
+                    assert report["points"] > 1 and report["executed"] is False
+                    assert report["target_xyz_m"] == pytest.approx(goal[:3, 3])
+                    assert report["vertical_move_m"] == pytest.approx(0.5)
+                finally:
+                    validator.destroy_node()
             for executable in ("validate_moveit", "validate_tf"):
                 validation = subprocess.run(
                     ["ros2", "run", "alohamini_validation", executable],

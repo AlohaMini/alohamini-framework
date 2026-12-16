@@ -32,6 +32,13 @@ class LiftCalibration:
             if span <= 0:
                 raise ValueError(f"{name} must be positive")
 
+    @classmethod
+    def from_joint(cls, joint, soft_min_m: float, soft_max_m: float):
+        """Home is zero. Host soft limits restrict targets without changing the metre scale."""
+        if not joint.lower <= soft_min_m < soft_max_m <= joint.upper + 1e-9:
+            raise ValueError("Host lift limits exceed the model's lift travel")
+        return cls(joint.lower, joint.upper, joint.lower, joint.upper)
+
     def height_to_position(self, height_m: float) -> float:
         """Transform feedback without hiding physical-range overrun by clamping."""
         finite_number(height_m, "height_m")

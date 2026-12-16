@@ -28,7 +28,7 @@ DEFAULT_STATE = {
     "root_x_axis_joint": 0.0,
     "root_y_axis_joint": 0.0,
     "root_z_rotation_joint": 0.0,
-    "vertical_move": 0.2,
+    "vertical_move": 0.5,
     "wheel1_joint": 0.0,
     "wheel2_joint": 0.0,
     "wheel3_joint": 0.0,

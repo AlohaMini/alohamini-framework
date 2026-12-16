@@ -23,6 +23,7 @@ def loss_counts(batch):
 
 
 class ACTAlgorithm(ResourceAlgorithm):
+    action_field_mode = "compact"
     visual_backbone_modules = ("model.backbone",)
 
     allow_scratch = True
@@ -171,6 +172,13 @@ class ACTAlgorithm(ResourceAlgorithm):
 
 
 class AMACTAlgorithm(ACTAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        if not set(fields.fixed).issubset(model.config.fixed_action_dims):
+            raise ValueError("AM-ACT fixed loss dimensions differ from checkpoint")
+
     supports_field_transforms = False
     kind = "am_act"
 
@@ -182,6 +190,11 @@ class AMACTAlgorithm(ACTAlgorithm):
     def prepare_options(self, options, samples):
         from alohamini.policies.am_act.classification import prepare_options
 
+        fields = getattr(samples, "action_fields", None)
+        if fields is not None and fields.mode == "mask":
+            options["fixed_action_dims"] = sorted(
+                set(options.get("fixed_action_dims", ())) | set(fields.fixed)
+            )
         prepare_options(options, samples)
 
     def apply_preset(self, settings):

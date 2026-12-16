@@ -440,7 +440,16 @@ def test_backend_pi_capture_does_not_compare_pi_timestamps_to_cloud_clock(monkey
     monkeypatch.setattr(
         "alohamini.client.control_feedback_valid", Mock(side_effect=AssertionError("Pi clock only"))
     )
-    backend = NativePlanPolicy("checkpoint", chunk_size=3, fixed_current="lift_axis")
+    policy.validate_blend = Mock()
+    policy.blend_direct = ("lift_axis.height_mm",)
+    policy.blend_generation = 2
+    execution = ExecutionConfig(enabled=True, continuity="blend" if kind == "smolvla" else "none")
+    backend = NativePlanPolicy(
+        "checkpoint", chunk_size=3, fixed_current="lift_axis", execution=execution
+    )
+    assert policy.validate_blend.called == (kind == "smolvla")
+    if kind == "smolvla":
+        assert backend.blend_metadata == {"generation": 2, "direct": ["lift_axis.height_mm"]}
     fixed = {"version": 1, "targets": {"lift_axis.height_mm": live.payload["lift_axis.height_mm"]}}
     backend.initialize(live, "pi-client", 30, fixed=fixed)
     assert policy._fixed_current_bound

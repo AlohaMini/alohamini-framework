@@ -16,7 +16,8 @@ alohamini train --policy.type=pi0 \
 
 Requires named, original 18-dimensional state/action with mean/std normalization. The 12 arm joints are relative to current state;
 grippers, base, and lift retain absolute commands. Continuous state feeds the action expert; language contains no discretized state.
-Normalization uses `(x-mean)/(std+1e-6)`, computing relative actions before fitting training statistics, without clipping or quantile-based sample filtering.
+Fit statistics after relative action conversion. Coordinates with positive standard deviation use `(x-mean)/(std+1e-6)` without clipping or quantile-based sample filtering.
+Constant coordinates encode as zero and decode to their training mean before restoring the current joint offsets.
 π0 uses neither π0.5 q01/q99 nor `span_floors`.
 Defaults predict/execute 50 steps with 10 flow-inference steps; reduce execution using `--policy.n_action_steps`.
 Select fine-tuning scope with `--policy.finetuning_mode=full/a/b/c/d`; see [π0.5](../pi05/README.md) for meanings.

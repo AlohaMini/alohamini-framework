@@ -97,6 +97,7 @@ alohamini dataset export ~/Alohamini_workspace/datasets/task_demo_ready \
 | 省略 `--state` | 沿用检查点或算法预设。常规状态输入使用 `auto`，纯视觉预设使用 `none` |
 | `--state=auto` | 平台数据选关节位置、底盘速度和升降高度。外部 v3 按原字段顺序读取状态向量。缺少状态时按 `none` 处理 |
 | `--state=none` | 纯视觉，无需另存数据副本 |
+| `--state=arm_left,lift_axis` | 显式读取左臂、夹爪与升降高度，含保持位置的轴 |
 | `--state=joint_position,base_velocity,lift_height` | 显式选择关节位置、底盘速度和升降高度 |
 | `--state=joint_velocity,joint_current` | 双臂 28 维速度/电流，含夹爪 |
 | `--cameras='["forward","wrist_right"]'` | 按给定顺序选择相机；省略时按算法预设选择，无预设则使用全部记录相机 |
@@ -104,6 +105,22 @@ alohamini dataset export ~/Alohamini_workspace/datasets/task_demo_ready \
 平台字段按参数顺序组装。默认从状态输入中排除固定维度，要求完整状态的策略（如 π0.5）保留这些维度。策略仍会校验必需的输入字段。
 关节位置使用标定坐标，关节速度为对应坐标单位/秒，电流为 A；
 底盘速度为 m/s、deg/s，升降高度为 mm。action 为双臂绝对位置目标、底盘速度及升降高度目标。
+
+### 选择训练动作
+
+`--action` 选择要预测的动作，`--state` 选择模型能看到的状态。下表以只训练左臂和左夹爪为例。
+
+| 录制时 | 训练时 | 真机推理时 |
+| --- | --- | --- |
+| 已用 `--action arm_left` | 省略 `--action` | 自动恢复右臂和升降轴的录制位置，底盘速度为零 |
+| 录制了整机 | `--action=arm_left` | 用 `--fixed-current arm_right lift_axis base` 保持启动时的姿态 |
+| 录制了整机 | `--fixed-dimensions arm_right lift_axis base` | 自动使用训练集右臂和升降轴的动作均值，底盘速度为零 |
+
+默认 `--action=auto` 沿用录制选择。整机录制时默认训练全部动作。训练只能从录制时可控的动作中选择，续训沿用检查点的字段和顺序。`--action` 和 `--fixed-dimensions` 选用一种。
+
+平台数据可用 `arm_left`、`arm_right`、`lift_axis`、`base` 或具体字段名，多个字段用逗号分隔。外部 LeRobot 数据按原始动作字段名选择。只观察左臂用 `--state=arm_left`，同时观察升降高度用 `--state=arm_left,lift_axis`。
+
+离线 MAE 只统计预测字段。π0-FAST 等整体编码策略要求完整动作。TCP 动作须选完整关节链，夹爪可单选。真机 TCP 跟踪要求双臂关节均可动。
 
 ### 关节、TCP 与相对目标
 
@@ -650,14 +667,16 @@ ACT 异步执行时须关闭时间融合：`--policy.temporal_ensemble_coeff non
 支持语言规划的策略可在本地 `evaluate` 或云端 `inference serve` 中追加
 `--language-replan-interval-s=2 --task='任务指令'`。默认关闭；按观测时间更新子任务，切换时清空旧动作队列，每个回合重置。
 
-异步模式默认根据剩余轨迹时间与预测耗时自动重规划。必要时可调整：
+本地评估在固定目标就位后请求支持 `control.idle` 的 Host 进入静止状态，确认后开始预测。首条有效预测直接执行。若观测过期，清空动作队列并用新观测重算。等待首条动作的时间计入回合时长。
+
+同步和异步模式均可设置以下两项时限。增大等待时限不会延长 Host 的反馈有效期或运动看门狗时限。
 
 | 参数 | 默认值 | 用途 |
 |---|---|---|
-| `--inference.replan_interval_s` | 自动（TCP 为 `0.25`） | 重规划时间预算，单位秒 |
-| `--inference.prediction_lead_s` | `0.1` | 提前预测预算下限，单位秒 |
-| `--inference.max_prediction_age_s` | `5` | 源观测最大年龄，单位秒 |
-| `--inference.startup_timeout_s` | `15` | 首次及 TCP 同步块间预测等待上限，单位秒 |
+| `--inference.startup_timeout_s` | `15` | 首条动作等待上限，含重试。同步 TCP 块间等待也用此值 |
+| `--inference.max_prediction_age_s` | `5` | 预测所用观测的最大年龄。同步动作还需满足 Host 反馈有效期 |
+
+异步模式按剩余轨迹时间与预测耗时自动重规划。`--inference.replan_interval_s` 设置重规划时间预算（TCP 默认 0.25 秒），`--inference.prediction_lead_s` 设置提前预测时间下限（默认 0.1 秒）。
 
 TCP 执行及异步执行的 `--fps` 是命令查询频率，可与 checkpoint 数据 FPS 不同。
 
@@ -678,30 +697,30 @@ TCP 暂不支持 `rtc`、ACT 时间融合、单个手臂关节固定覆盖及 Ho
 使用相同 `--inference.*` 参数，Pi 从服务端握手读取配置。
 两端必须使用相同平台版本。
 
-### 固定维度的训练与推理
+#### 动作块重叠融合
 
-数据没有声明固定维度时，可在评估命令中显式补选，例如：
+对于能独立预测多步关节目标的策略，可在评估命令中追加以下参数。默认关闭。
 
-```bash
-alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --policy.path ~/Alohamini_workspace/runs/pretrained_model \
-  --device cuda --fps 30 --episode_time 10 \
-  --fixed-dimensions arm_right \
-  --fixed-dataset ~/Alohamini_workspace/datasets/task_demo_ready
-```
+| 模式 | 参数 | 衔接方式 |
+|---|---|---|
+| 本地同步 | `--inference.continuity blend --policy.n_action_steps 3` | 每执行 3 步重新预测。执行步数须小于预测长度 |
+| 本地或云端异步 | `--inference.type async --inference.continuity blend` | 按到达时间对齐，只融合仍有效的重叠动作。云端在 `inference serve` 设置，省略 `--policy.n_action_steps` |
 
-支持左右臂、升降、底盘组和具名关节，字段与采集选项相同。已有固定配置继续继承，补选只增加固定维度。
-新增位置目标使用训练 **action 的物理坐标均值**；旧模型相应 state 输入采用 checkpoint 的
-**state 均值**。真实反馈仍用于安全检查和记录。
-固定底盘仍为零速度。把训练中活动的维度改为固定，会改变部署条件，不等同于恢复原任务效果。
-保持遥操摆好的当前位置，`--fixed-current` 不需要 `--fixed-dataset`，也不读取训练数据来决定位置。支持 `arm_left`、`arm_right`、
-`lift_axis`、`base` 和单个具名动作字段。模型加载后，Host 握手的首次新鲜、可控制反馈决定目标，
-随后确认稳定再开始推理；本次运行的后续回合沿用同一目标，不重新采样。底盘仍固定为零速度。
-选中字段会覆盖 checkpoint 中继承的固定目标，其余继承目标保持不变。
+以 7 步预测、同步执行 3 步为例，重叠的 4 步依次采用新预测的 20%、40%、60%、80%，其余权重来自上一块。融合在动作解码后进行，固定目标和离散速度直接使用新块的值。
 
-两种来源可以分开指定，例如 `--fixed-dimensions arm_right --fixed-current lift_axis`，
-表示右臂用原有固定目标或训练动作均值、升降保持启动时高度。同一字段不能同时出现在两组选项中。
-仅省略 `--fixed-dataset` 不会改变 `--fixed-dimensions` 原有的均值语义。
+ACT／AM-ACT 使用此模式时加 `--policy.temporal_ensemble_coeff none`。TCP 跟踪、BSP、RTC 和依赖逐步执行缓存的策略不支持此模式。
+
+### 真机推理时固定关节
+
+`alohamini evaluate` 自动沿用检查点保存的固定位置。对模型不预测、检查点也未保存固定值的轴，启动前须指定保持方式。
+
+| 追加参数 | 效果 |
+| --- | --- |
+| `--fixed-current arm_right lift_axis base` | 右臂和升降轴保持本次启动时的位置，底盘速度为零 |
+| `--fixed-dimensions arm_right lift_axis base` | 优先使用已保存的位置，新增位置取训练集动作均值，底盘速度为零 |
+| `--fixed-dimensions arm_right base --fixed-current lift_axis` | 右臂使用保存的位置或训练均值，底盘速度为零，升降轴保持现场高度 |
+
+`--fixed-current` 在首次连接时读取实测位置，覆盖所选轴的已保存位置，本次运行的所有回合共用。同一轴只能指定一种来源。若检查点缺少动作均值，可配合 `--fixed-dimensions` 传入 `--fixed-dataset <原训练数据集路径>`。
 
 ### 云端推理
 

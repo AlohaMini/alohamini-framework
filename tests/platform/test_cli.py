@@ -216,6 +216,44 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *options]), 0)
                 self.assertIs(open_host.call_args.kwargs["camera_mjpeg"], expected)
 
+    def test_host_selects_realsense_only_with_explicit_role_and_serial(self):
+        args = ["host", "--robot_model", "alohamini2pro"]
+        with patch("alohamini.runtime.startup.open_host") as open_host:
+            self.assertEqual(main(args + ["--cameras", "forward_d435i"]), 1)
+            self.assertEqual(main(args + ["--realsense-serial", "123456"]), 1)
+            self.assertEqual(main(args + ["--realsense-depth"]), 1)
+            self.assertEqual(main(args + ["--realsense-imu"]), 1)
+            self.assertEqual(main(args + ["--rgbd-fps", "10"]), 1)
+            open_host.assert_not_called()
+            self.assertEqual(main(args + [
+                "--cameras", "forward_d435i", "wrist_right", "--realsense-serial", "123456",
+            ]), 0)
+        cameras = open_host.call_args.kwargs["cameras"]
+        self.assertEqual(cameras["forward_d435i"].realsense_serial, "123456")
+        self.assertIsNone(cameras["forward_d435i"].device)
+        self.assertEqual(cameras["wrist_right"].device, "/dev/am_camera_wrist_right")
+        self.assertIsNone(cameras["wrist_right"].realsense_serial)
+        self.assertFalse(cameras["forward_d435i"].realsense_depth)
+        with patch("alohamini.runtime.startup.open_host") as open_host:
+            self.assertEqual(main(args + [
+                "--cameras", "forward_d435i", "--realsense-serial", "123456",
+                "--realsense-depth", "--realsense-imu", "--rgbd-fps", "10",
+            ]), 0)
+            self.assertTrue(open_host.call_args.kwargs["cameras"]["forward_d435i"].realsense_imu)
+            self.assertEqual(open_host.call_args.kwargs["cameras"]["forward_d435i"].rgbd_fps, 10)
+
+    def test_host_right_arm_pid_and_gravity_are_independent(self):
+        for options, expected in (
+            ([], ("default", False)),
+            (["--right-arm-pid", "tuned"], ("tuned", False)),
+            (["--right-arm-gravity"], ("default", True)),
+            (["--right-arm-pid", "tuned", "--right-arm-gravity"], ("tuned", True)),
+        ):
+            with patch("alohamini.runtime.startup.open_host") as open_host:
+                self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *options]), 0)
+                kwargs = open_host.call_args.kwargs
+                self.assertEqual((kwargs["right_arm_pid"], kwargs["right_arm_gravity"]), expected)
+
     def test_teleoperation_accepts_existing_cli_names_with_optional_profile(self):
         for profile in ([], ["--teleop.arm_profile", "am-leader-6dof"]):
             with patch("alohamini.apps.teleoperation.teleoperate") as teleoperate:

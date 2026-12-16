@@ -713,8 +713,13 @@ def test_collect_cli_selects_task_checkpoint_hardware_and_fixed_axes(
 
 @pytest.mark.parametrize("sides", [("left",), ("right",), ("left", "right"), ()])
 def test_collect_command_runs_episode_scoring_and_cleanup_through_cli(tmp_path, monkeypatch, sides):
+    from io import BytesIO
+
+    from PIL import Image
+
     from alohamini.apps.collection import native, rlt, scored_session
     from alohamini.cli import _main
+    from alohamini.errors import ResponseTimeoutError
 
     names = state_names("alohamini2pro")
     learned = [
@@ -723,6 +728,10 @@ def test_collect_command_runs_episode_scoring_and_cleanup_through_cli(tmp_path, 
     sent = []
     command_times = {}
     command_cycles = {}
+    cameras = [] if sides else ["forward"]
+    startup_frames = []
+    image = BytesIO()
+    Image.new("RGB", (64, 48)).save(image, format="JPEG")
 
     class Client:
         client_id = "client"
@@ -737,12 +746,28 @@ def test_collect_command_runs_episode_scoring_and_cleanup_through_cli(tmp_path, 
             pass
 
         def connect_control(self):
-            return snapshot(time.monotonic())
+            result = snapshot(time.monotonic())
+            result.payload["_robot_metadata"]["cameras"] = cameras
+            return result
+
+        def refresh(self, **kwargs):
+            assert not sent
+            if cameras and not startup_frames:
+                startup_frames.append(None)
+                raise ResponseTimeoutError("waiting for initial Host feedback")
+            result = self.read(**kwargs)
+            startup_frames.append(list(result.images))
+            return result
 
         def read(self, **_kwargs):
-            result = snapshot(time.monotonic())
+            result = self.connect_control()
             self.host_cycle += 2
             result.payload["_host_timing"]["state_sequence"] = self.host_cycle
+            if cameras and self.host_cycle > 2:
+                result.images["forward"] = image.getvalue()
+                result.payload["_host_timing"]["camera_capture_monotonic_s"] = {
+                    "forward": result.request_started_s
+                }
             if sent:
                 result.payload["_safety"].update(
                     command=asdict(sent[-1][1]),
@@ -770,6 +795,7 @@ def test_collect_command_runs_episode_scoring_and_cleanup_through_cli(tmp_path, 
             self.events = iter(
                 [
                     [],
+                    *([[]] if cameras else []),  # Poll for cancellation on transport timeout.
                     [],  # The first ready collection tick starts the episode.
                     [("key", "c")],
                     [("key", "h")],
@@ -804,7 +830,7 @@ def test_collect_command_runs_episode_scoring_and_cleanup_through_cli(tmp_path, 
                     "names": names,
                     ("learned_names" if sides else "receipt_fields"): learned,
                 },
-                cameras=[],
+                cameras=cameras,
             )
 
         def poll(self):
@@ -851,6 +877,7 @@ def test_collect_command_runs_episode_scoring_and_cleanup_through_cli(tmp_path, 
             "place",
         ]
     assert _main(argv) == 0
+    assert startup_frames == ([None, [], ["forward"]] if cameras else [[]])
     summaries = list((tmp_path / "episodes").glob("*/episode.json"))
     assert len(summaries) == 1
     summary = json.loads(summaries[0].read_text())

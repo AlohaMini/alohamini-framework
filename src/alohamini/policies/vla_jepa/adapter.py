@@ -12,6 +12,13 @@ from .configuration_vla_jepa import VLAJEPAConfig
 
 
 class VLAJEPAAlgorithm(ChunkAlgorithm):
+    action_field_mode = "compact"
+
+    @staticmethod
+    def select_action_field_mode(options):
+        mode = options.get("base_weights_mode", "backbones")
+        return "compact" if mode == "backbones" else "native"
+
     training_parameter_fields = {"nheads": "action_num_heads", "dec_layers": "action_num_layers"}
     visual_backbone_modules = ("model.qwen.model.model.visual",)
 
@@ -108,7 +115,8 @@ class VLAJEPAAlgorithm(ChunkAlgorithm):
     @staticmethod
     def prepare_options(options, samples):
         options["state_dim"] = samples.input_features["observation.state"].shape[0]
-        options["action_dim"] = samples.output_features["action"].shape[0]
+        outputs = options.get("output_features", samples.output_features)
+        options["action_dim"] = outputs["action"].shape[0]
         if options.get("enable_world_model", True):
             selected = list(options["input_features"])
             cameras = options.get("world_model_cameras", []) or [

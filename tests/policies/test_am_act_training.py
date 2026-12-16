@@ -1,16 +1,73 @@
 import json
 import shutil
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 import torch
 from safetensors.torch import load_file
+
+from alohamini.apps.teleoperation import KeyboardTargets
+from alohamini.datasets.record import _EpisodeWriter
+from alohamini.learning.policy import NativePolicy
+from alohamini.learning.statistics import prepare_statistics
+from alohamini.learning.train import launch_training, train
+from alohamini.learning.train_config import parse_training_args
+from tests.datasets.test_dataset import frame, jpeg, metadata
 from tests.policies.test_am_act import conditional_options
 from tests.training.test_native_learning import recording as recording
 
-from alohamini.learning.train import launch_training
-from alohamini.learning.train_config import parse_training_args
+
+def test_keyboard_levels_match_prepared_statistics_and_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "workspace"))
+    root = tmp_path / "speeds"
+    robot = metadata()
+    for motor in robot["motors"].values():
+        motor.update(drive_mode=0, range_min=0, range_max=4095)
+    with closing(_EpisodeWriter(root, fps=30, task="drive", robot_metadata=robot)) as dataset:
+        for keys in (["", "wza", "gwd", "s"], ["twza", ""]):
+            keyboard = KeyboardTargets()
+            dataset.begin_episode()
+            for i, pressed in enumerate(keys):
+                value = frame(dataset)
+                value["action"][:] = i
+                for name, speed in keyboard.base_targets(set(pressed)).items():
+                    value["action"][dataset.names.index(name)] = speed
+                targets = dict(zip(dataset.names, value["action"].tolist(), strict=True))
+                assert dataset.add_frame(value, {"forward": jpeg()}, {"requested_action": targets})
+            dataset.save_episode()
+
+    config = dict(
+        policy="am_act",
+        dataset=str(root),
+        state="none",
+        device="cpu",
+        steps=1,
+        output_dir=str(tmp_path / "run"),
+        image_size=[32, 32],
+        batch_size=2,
+        num_workers=0,
+        train_episodes=[0],
+        val_episodes=[1],
+        model=conditional_options(),
+    )
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    stats = prepare_statistics(root, tmp_path / "stats.json", config=path)
+    centers = [[-0.2, -0.15, 0, 0.15, 0.2], [-0.2, 0, 0.2], [-60, -45, 0, 45, 60]]
+    assert json.loads(stats.read_text())["contract"]["model"]["discrete_action_values"] == centers
+    train({**config, "stats": str(stats)})
+    policy = NativePolicy(tmp_path / "run/checkpoint", offline=True)
+    assert policy.config.discrete_action_values == centers
+    # Force known class choices so this checks decoding in Host units, independent of loss.
+    with torch.no_grad():
+        for head, index in zip(policy.model.model.discrete_action_heads, [4, 0, 1], strict=True):
+            head.weight.zero_()
+            head.bias.zero_()
+            head.bias[index] = 1
+    chunk = policy.predict({"observation.images.forward": torch.zeros(3, 32, 32)})
+    torch.testing.assert_close(chunk[:, 14:17], torch.tensor([[0.20, -0.20, -45.0]]).expand(3, -1))
 
 
 @pytest.mark.parametrize("unannotated", [False, True])
@@ -95,14 +152,13 @@ def test_conditional_training_statistics_validation_and_exact_resume(
     manifest = json.loads((resumed / "policy.json").read_text())
     saved = manifest["config"]
     assert saved["discrete_action_dims"] == [14, 15, 16]
+    assert saved["discrete_action_values"] == [[-0.15, 0, 0.15], [-0.15, 0, 0.15], [-45, 0, 45]]
     assert saved["discrete_action_class_counts"] == [[0, 1, 3], [0, 1, 3], [0, 4, 0]]
     assert saved["discrete_action_class_weights"][2] == [5, 1, 5]
     assert saved["prior_type"] == "conditional_gaussian"
     assert bool(manifest["source_info"].get("training_only")) == unannotated
     assert (tmp_path / "resumed/offline-evaluation.json").is_file()
     if unannotated:
-        from alohamini.learning.policy import NativePolicy
-
         with pytest.raises(ValueError, match="offline training only"):
             NativePolicy(resumed)
         # A new dataset can reactivate a previously unseen direction while the
@@ -117,7 +173,7 @@ def test_conditional_training_statistics_validation_and_exact_resume(
         values = table.to_pylist()
         next(r for r in values if r["episode_index"] == 0 and r["frame_index"] == 1)["action"][
             14
-        ] = -0.15
+        ] = -0.20
         pq.write_table(pa.Table.from_pylist(values, schema=table.schema), file)
         fine = run(
             {
@@ -129,6 +185,7 @@ def test_conditional_training_statistics_validation_and_exact_resume(
             }
         )
         fine_manifest = json.loads((fine / "policy.json").read_text())
+        assert fine_manifest["config"]["discrete_action_values"] == saved["discrete_action_values"]
         assert saved["discrete_action_active_classes"][0] == [False, True, True]
         assert fine_manifest["config"]["discrete_action_active_classes"][0] == [True] * 3
         assert fine_manifest["config"]["discrete_action_class_counts"][0] == [1, 1, 2]

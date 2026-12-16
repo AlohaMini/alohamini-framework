@@ -65,6 +65,12 @@ def hashes(root):
 def test_v3_merge_preserves_media_actions_timing_and_remaps_tasks(tmp_path):
     first = capture(tmp_path / "first", "demo", 10)
     second = capture(tmp_path / "second", "correct", 20, label_keyboard_lift=True)
+    sidecar = second / "meta/alohamini.json"
+    info = json.loads(sidecar.read_text())
+    names = info["source_info"]["features"]["action"]["names"]
+    selection = {"version": 1, "active": names}
+    info["source_info"]["action_fields"] = selection
+    sidecar.write_text(json.dumps(info))
     output = tmp_path / "merged"
     source_hashes = hashes(first) + hashes(second)
     report = merge([first, second], output)
@@ -97,6 +103,12 @@ def test_v3_merge_preserves_media_actions_timing_and_remaps_tasks(tmp_path):
         for row in old:
             row["episode_index"] = index
         assert new == old
+    merged = json.loads((output / "meta/alohamini.json").read_text())
+    assert merged["source_info"]["action_fields"] == selection
+    selection["active"] = names[:-1]
+    sidecar.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="action_fields"):
+        merge([first, second], tmp_path / "conflict")
     stats = json.loads((output / "meta/stats.json").read_text())
     assert stats["action"]["mean"] == [15.0] * 18
     assert stats["index"]["mean"] == [2.5]

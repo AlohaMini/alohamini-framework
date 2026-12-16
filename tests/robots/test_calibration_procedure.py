@@ -148,6 +148,9 @@ class CalibrationProcedureTests(unittest.TestCase):
             path = self.root / f"am_leader_bi_{side}.json"
             values = load_motor_calibration(path, self.actuators[side])
             profile = load_reference_profile(path, "alohamini2pro")
+            self.assertEqual(
+                profile["specification_sha256"], ModelJointSpecification.from_model().arm_signature
+            )
             self.assertEqual(len(values), 7)
             self.assertEqual(len(profile["reference_ticks"]), 14)
             for motor in self.actuators[side]:

@@ -52,6 +52,8 @@ class ConditionedHead(nn.Module):
         self, state, state_mask, action, action_mask, frequency, timestep, features, latent=None
     ):
         language, language_mask, images, points, context = features
+        if hasattr(self.config, "active_action_indices"):
+            action = action * action_mask[:, None]
         values = torch.cat((state, action), dim=1)
         mask = torch.cat((state_mask, action_mask[:, None].expand(-1, action.shape[1], -1)), dim=1)
         x = self.state_adaptor(torch.cat((values, mask), dim=-1))
@@ -322,7 +324,12 @@ class ACDiTPolicy(ChunkPolicy):
         errors = (
             predicted.float() - (targets if cfg.prediction_type == "sample" else noise).float()
         ).square()
-        if cfg.mask_padding_loss:
+        if hasattr(cfg, "active_action_indices"):
+            valid = mask[:, None].expand_as(errors)
+            if cfg.mask_padding_loss:
+                valid = valid * (~batch["action_is_pad"])[..., None]
+            loss = (errors * valid).sum() / valid.sum().clamp_min(1)
+        elif cfg.mask_padding_loss:
             valid = (~batch["action_is_pad"])[..., None].to(errors.dtype)
             loss = (errors * valid).sum() / (valid.sum() * cfg.padded_dim).clamp_min(1)
         else:

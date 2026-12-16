@@ -3,6 +3,7 @@
 import torch
 from torchvision.transforms.v2.functional import resize
 
+from alohamini.learning.processor import normalize_mean_std
 from alohamini.policies.chunk import local_bpe_assets
 
 from .semantic import validate_layout
@@ -34,10 +35,11 @@ class LingBotProcessor:
         }
         self.active = [i for i, slot in enumerate(config.layout["slots"]) if slot is not None]
         self.slots = [config.layout["slots"][i] for i in self.active]
+        self.action_slots = self.slots
 
     def _normalize(self, key, value):
         s = self.stats[key]
-        return (value - s["mean"]) / (s["std"] + 1e-8)
+        return normalize_mean_std(value, s["mean"], s["std"])
 
     def _pack(self, value):
         result = value.new_zeros((*value.shape[:-1], 55))
@@ -64,12 +66,17 @@ class LingBotProcessor:
                 )
         mask = torch.zeros(len(state), 55, dtype=torch.bool, device=self.device)
         mask[:, self.slots] = True
-        result["state_joint_mask"] = result["action_joint_mask"] = mask
+        result["state_joint_mask"] = mask
+        mask = torch.zeros_like(mask)
+        mask[:, self.action_slots] = True
+        result["action_joint_mask"] = mask
         if "action" in batch:
             action = batch["action"].to(self.device).clone()
             dims = self.config.layout["relative"]
             action[..., dims] -= state[:, None, dims]
-            result["action"] = self._pack(self._normalize("action", action))
+            result["action"] = self._pack(self._normalize("action", action)).masked_fill(
+                ~mask[:, None], 0
+            )
             result["joint_mask"] = mask[:, None] & ~result["action_is_pad"][..., None]
         frames = []
         present = {}
@@ -133,7 +140,8 @@ class LingBotProcessor:
         if context is None:
             raise ValueError("LingBot decoding requires the observation anchor")
         single = tensor.ndim == 2
-        value = tensor[:, None] if single else tensor
+        # Decode physical actions in FP32, including the anchor for held coordinates.
+        value = (tensor[:, None] if single else tensor).float()
         result = context[:, None].expand(-1, value.shape[1], -1).clone().to(value)
         s = self.stats["action"]
         decoded = value[..., self.slots] * s["std"][self.active] + s["mean"][self.active]

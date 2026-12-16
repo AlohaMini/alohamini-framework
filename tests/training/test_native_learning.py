@@ -775,12 +775,14 @@ def test_policy_statistics_reuse_without_building_model(recording, tmp_path, mon
 
 def test_statistics_cli_and_training_selection_match(recording, tmp_path, monkeypatch):
     from alohamini.cli import main
+    from alohamini.learning.action_fields import configure_action_fields
     from alohamini.learning.statistics import sample_arguments, training_statistics
     from alohamini.policies.registry import algorithm
 
     cfg = dict(
         policy="act",
         state="none",
+        action="arm_left",
         dataset=str(recording),
         val_episodes=[1],
         image_size=[32, 32],
@@ -798,9 +800,15 @@ def test_statistics_cli_and_training_selection_match(recording, tmp_path, monkey
     args, episodes, validation = sample_arguments(cfg, components, options)
     assert episodes == [0] and validation == [1]
     data = AlohaMiniDataset(**args, episodes=episodes)
-    options.update(input_features=data.input_features, output_features=data.output_features)
+    configure_action_fields(data, components, options, cfg)
     artifact = training_statistics(components, data, options, "act", path)
-    assert artifact["stats"]["action"]["mean"] == [1.5] * 18
+    active = artifact["contract"]["action_fields"]["active"]
+    assert active == data.info["features"]["action"]["names"][:7]
+    configure_action_fields(data, components, options, {"action": "arm_right"})
+    with pytest.raises(ValueError, match="do not match"):
+        training_statistics(components, data, options, "act", path)
+    configure_action_fields(data, components, options, cfg)
+    assert artifact["stats"]["action"]["mean"] == [1.5] * 7
     options["chunk_size"] = 4
     with pytest.raises(ValueError, match="do not match"):
         training_statistics(components, data, options, "act", path)

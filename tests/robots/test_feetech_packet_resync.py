@@ -1,12 +1,13 @@
 """Malformed servo traffic must not consume a following complete legal reply."""
 
 import importlib.util
+import os
 from unittest.mock import patch
 
 import pytest
-from tests.robots.test_feedback import MemorySerial, motors, packet
 
 from alohamini.hardware.feetech import FeetechFeedbackReader, _PacketPort
+from tests.robots.test_feedback import MemorySerial, motors, packet
 
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("scservo_sdk") is None, reason="optional Feetech SDK not installed"
@@ -55,6 +56,36 @@ def test_complete_replies_split_across_reads_are_not_mistaken_for_broken_packets
     result = read(serial)
     assert set(result.samples) == {"joint_1", "joint_2"}
     assert not result.failures
+    assert len(serial.writes) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX serial descriptor")
+@pytest.mark.parametrize("arrival", ["ready", "timeout", "descheduled"])
+def test_empty_read_waits_only_for_remaining_budget_and_preserves_partial_packet(arrival):
+    wire = packet(1)
+    serial = MemorySerial([wire[:4]])
+    serial.fileno = lambda: 17
+    now = [1.0]
+
+    def wait(readers, writers, errors, timeout):
+        assert (readers, writers, errors) == ([17], [], [])
+        assert timeout == pytest.approx(0.0083)
+        if arrival == "timeout":
+            now[0] += timeout
+            return [], [], []
+        serial.pending = wire[4:]
+        now[0] += 0.001 if arrival == "ready" else 0.012
+        return readers, [], []
+
+    with (
+        patch("alohamini.hardware.feetech.time.monotonic", side_effect=lambda: now[0]),
+        patch("alohamini.hardware.feetech.select.select", side_effect=wait) as select,
+        patch.object(serial, "read", wraps=serial.read) as read_bytes,
+    ):
+        result = FeetechFeedbackReader(serial, motors(1), clock_id="test").read()
+    select.assert_called_once()
+    assert bool(result.samples) == (arrival == "ready")
+    assert read_bytes.call_count == (4 if arrival == "ready" else 2)
     assert len(serial.writes) == 1
 
 

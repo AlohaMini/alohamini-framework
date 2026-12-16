@@ -235,6 +235,7 @@ def test_final_eval_releases_optimizer_and_ema_after_checkpoint(recording, tmp_p
 
     def check_memory(policy, *args, **kwargs):
         assert held and all(ref() is None for ref in held)
+        assert policy.action_fields.active == tuple(range(7))
         expected = load_file(output / "checkpoint-ema/model.safetensors")
         for name, param in policy.model.state_dict().items():
             torch.testing.assert_close(param, expected[name], rtol=0, atol=0)
@@ -244,11 +245,14 @@ def test_final_eval_releases_optimizer_and_ema_after_checkpoint(recording, tmp_p
     monkeypatch.setattr(training, "offline_evaluate", check_memory)
     training.train(dict(
         dataset=str(recording), output_dir=str(output), policy="act", device="cpu",
-        state="none", train_episodes=[0], val_episodes=[1], batch_size=2,
+        state="none", action="arm_left", train_episodes=[0], val_episodes=[1], batch_size=2,
         steps=2, eval_steps=0, num_workers=0, cpu_threads=1, image_size=[32, 32],
         ema={"enable": True, "decay": 0.9}, model=model_options(state=False),
     ))
-    assert json.loads((output / "offline-evaluation.json").read_text())["weights"] == "ema"
+    metrics = json.loads((output / "offline-evaluation.json").read_text())
+    assert metrics["weights"] == "ema"
+    assert len(metrics["mae_by_action"]) == 7
+    assert all(name.startswith("arm_left_") for name in metrics["mae_by_action"])
 
 
 @pytest.mark.parametrize(

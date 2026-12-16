@@ -180,7 +180,8 @@ def test_mapping_and_units_match_existing_host_and_ros_names(bridge):
     assert len(joints.name) == 15
     assert "left_wrist_yaw_joint" in joints.name
     assert "right_gripper" in joints.name
-    assert joints.position == pytest.approx([0.0] * 15, abs=0.002)
+    expected = [0.3 if name == "vertical_move" else 0.0 for name in joints.name]
+    assert joints.position == pytest.approx(expected, abs=0.002)
     assert not joints.effort  # Current is not joint torque.
     velocity = bridge.base_velocity_pub.publish.call_args.args[0]
     assert velocity.twist.angular.z == pytest.approx(math.pi / 2)
@@ -391,6 +392,19 @@ def test_invalid_observations_clear_freshness_and_never_publish(bridge, change):
     assert not bridge.mapper.decoder._previous
 
 
+def test_missing_host_feedback_validity_is_reported_as_incompatible(bridge):
+    bridge.handle_observation(observation())
+    bridge.commands = Mock()
+    snapshot = observation(sample=10.02)
+    snapshot.payload["_safety"].pop("feedback_valid")
+    bridge.receiver.take.return_value = snapshot, 0, ""
+    bridge.on_timer()
+    assert bridge.last_observation_monotonic is None
+    assert bridge.measured_joint_pub.publish.call_count == 1
+    assert "Incompatible Host response" in bridge.last_observation_error
+    bridge.commands.fail.assert_called_once_with(bridge.last_observation_error)
+
+
 def test_delayed_response_and_calibration_changes_are_rejected(bridge):
     old = observation()
     old.request_started_s -= 1
@@ -409,7 +423,7 @@ def test_lift_overrun_is_not_hidden_by_display_clamping(bridge):
     snapshot.payload["lift_axis.height_mm"] = 610.0
     bridge.handle_observation(snapshot)
     message = bridge.measured_joint_pub.publish.call_args.args[0]
-    assert message.position[message.name.index("vertical_move")] == pytest.approx(0.31)
+    assert message.position[message.name.index("vertical_move")] == pytest.approx(0.61)
 
 
 def test_explicit_host_wall_stamp_does_not_fall_back_to_receipt(bridge):
@@ -450,7 +464,8 @@ def test_new_robot_uses_its_own_host_binding_without_pc_files(raw, robot_model):
         snapshot.payload, snapshot.payload["_robot_metadata"]
     )
     assert len(positions) == 15
-    assert tuple(positions.values()) == pytest.approx([0] * 15, abs=0.002)
+    assert positions["vertical_move"] == pytest.approx(0.3)
+    assert all(abs(q) <= 0.002 for name, q in positions.items() if name != "vertical_move")
     for name, target in (
         ("left_shoulder_pan", 0.2),
         ("right_shoulder_lift", -0.2),
@@ -485,8 +500,8 @@ def test_host_lift_soft_limits_do_not_rescale_the_model_coordinate():
     snapshot.payload["lift_axis.height_mm"] = 200.0
     mapper = JointMapper()
     positions = mapper.observation_to_joint_positions(snapshot.payload, metadata)
-    assert positions["vertical_move"] == pytest.approx(-0.1)
-    assert mapper.lift_urdf_to_height(-0.1) == pytest.approx(200.0)
+    assert positions["vertical_move"] == pytest.approx(0.2)
+    assert mapper.lift_urdf_to_height(0.2) == pytest.approx(200.0)
 
 
 def test_raw_encoder_overrun_is_not_hidden_by_normalized_feedback(bridge):
@@ -651,6 +666,28 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
     receiver.commands.step.assert_any_call(client, None)
     receiver.commands.fail.assert_not_called()
     assert receiver.take()[1] == 0
+
+
+def test_embedded_bridge_measures_without_public_command_inputs(ros, host):
+    port, state = host
+    node = AlohaMiniBridge(
+        local_controller=True,
+        parameter_overrides=[
+            Parameter("observation_port", value=port),
+            Parameter("command_port", value=state["command_port"]),
+        ],
+    )
+    try:
+        deadline = time.monotonic() + 3.0
+        while not node.measurement and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.02)
+        snapshot, positions = node.measurement
+        assert positions["vertical_move"] == snapshot.payload["lift_axis.height_mm"] / 1000
+        assert not any(s.srv_name.endswith("/command_enable") for s in node.services)
+        assert node.actions is None and node.cmd_subscription is None
+        assert not state["commands"]
+    finally:
+        node.destroy_node()
 
 
 @pytest.mark.parametrize("existing", ["local_reservation", "legacy_publisher"])

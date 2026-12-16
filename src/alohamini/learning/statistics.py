@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from alohamini.datasets.tools import dataset_info
+from alohamini.learning.action_fields import configure_action_fields
 from alohamini.learning.checkpoint import resolve_pretrained, validate_pretrained
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.data_fields import active, prepare_fields
@@ -37,6 +38,7 @@ def sample_arguments(cfg, components, options):
         root=str(root),
         **components.sample_spec(options, cameras=cameras),
         state=state,
+        fixed_dimensions=cfg.get("fixed_dimensions"),
         fps=cfg.get("fps"),
         downsample_rate=cfg.get("downsample_rate", 1),
         cameras=cfg.get("cameras"),
@@ -127,6 +129,8 @@ def _contract(components, samples, options, kind):
         contract["image_pad_value"] = samples.image_pad_value
     if getattr(samples, "field_transform", None) is not None:
         contract["data_fields"] = samples.field_transform.configuration
+    if getattr(samples, "action_fields", None) is not None:
+        contract["action_fields"] = samples.action_fields.manifest()
     return _canonical(contract)
 
 
@@ -147,6 +151,8 @@ def training_statistics(
     contract = _contract(components, samples, options, kind)
     if sum((source is not None, checkpoint is not None, artifact is not None)) > 1:
         raise ValueError("Choose a statistics file, checkpoint statistics or shared artifact")
+    fields = getattr(samples, "action_fields", None)
+    transform = getattr(samples, "field_transform", None)
     if source:
         artifact = json.loads(Path(source).expanduser().read_text())
     if artifact is not None:
@@ -167,16 +173,19 @@ def training_statistics(
         stats = checkpoint["stats"]
     else:
         stats = components.statistics(samples, options)
+        if fields and fields.compact_stats:
+            stats = fields.compact_statistics(stats, transform)
     # Policy-specific layouts (including PI0.5 delta statistics) remain with the algorithm.
     expected = {k: (v.type, v.shape) for k, v in samples.input_features.items()}
+    features = samples.model_features if transform else samples.info["features"]
+    names = features["action"]["names"]
     components.validate_statistics(
         stats,
         expected,
-        samples.model_features["action"]["names"]
-        if getattr(samples, "field_transform", None)
-        else samples.info["features"]["action"]["names"],
+        fields.statistics_names(names, transform) if fields else names,
         manifest={
             "config": contract["model"],
+            "action_fields": contract.get("action_fields"),
             "source_info": samples.info,
             "state_feature": samples.selection.feature if samples.selection else None,
         },
@@ -243,10 +252,8 @@ def prepare_statistics(root, output, *, config=None):
         args, episodes, _ = sample_arguments(cfg, components, options)
         samples = AlohaMiniDataset(**args, episodes=episodes)
         samples = prepare_fields(samples, cfg, components, options=options)
-        options.update(
-            input_features=samples.input_features, output_features=samples.output_features
-        )
         manifest = validate_pretrained(cfg, samples)
+        configure_action_fields(samples, components, options, cfg, checkpoint=manifest)
         if hasattr(components, "prepare_options"):
             components.prepare_options(options, samples)
         artifact = training_statistics(

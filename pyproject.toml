@@ -46,6 +46,11 @@ lingbot_va = ["alohamini-platform[learning]", "ftfy==6.3.1"]
 cosmos3_nano = ["alohamini-platform[learning]"]
 cosmos3_edge = ["alohamini-platform[learning]"]
 g05 = ["alohamini-platform[learning]"]
+g05-cuda = [
+    "alohamini-platform[g05]",
+    "flash-linear-attention==0.6.1",
+    "causal-conv1d==1.7.0",
+]
 multi_task_dit = ["alohamini-platform[learning]"]
 cdp = ["alohamini-platform[learning]"]
 dit_policy = ["alohamini-platform[learning]"]

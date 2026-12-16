@@ -249,11 +249,14 @@ def test_hand_eye_solver_preserves_transform_direction(
                 "T_base_from_mount": document(base_mount),
             }
         )
+    fixed = calibration_type == "eye_to_hand"
+    camera = "forward_d435i" if fixed else "forward"
     save_manifest(
         tmp_path,
         {
             "calibration_type": calibration_type,
-            "camera_name": "forward",
+            "camera_name": camera,
+            **({"realsense_serial": "01234"} if fixed else {}),
             "base_frame": "base_link",
             "gripper_frame": "tool_link",
             "mount_link": "camera_mount",
@@ -265,7 +268,7 @@ def test_hand_eye_solver_preserves_transform_direction(
         env,
         "load_camera_info_document",
         lambda path: {
-            "camera_name": "forward",
+            "camera_name": camera,
             "frame_id": "camera_optical",
             "distortion_model": "plumb_bob",
         },
@@ -342,6 +345,8 @@ def test_hand_eye_solver_preserves_transform_direction(
         load_extrinsic(output)
     assert load_extrinsic(output, allow_candidate=True)[:2] == ("camera_mount", "camera_optical")
     assert result["status"] == "candidate_hand_eye_requires_review"
+    if fixed:
+        assert result["realsense_serial"] == "01234"
     assert result["parent_frame"] == (
         "tool_link" if calibration_type == "eye_in_hand" else "base_link"
     )

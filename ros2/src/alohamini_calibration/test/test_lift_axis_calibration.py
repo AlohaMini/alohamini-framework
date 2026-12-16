@@ -168,7 +168,7 @@ def test_lift_candidate_matches_existing_ros_mapping_schema():
         {"physical_height_mm": 262.0, "raw_tick": 100, "extended_ticks": -7692.0},
     ]
     result = MODULE.build_document(
-        samples, observation(), SimpleNamespace(urdf_q_at_home_m=-0.3, host="127.0.0.1", port=5556)
+        samples, observation(), SimpleNamespace(urdf_q_at_home_m=0.0, host="127.0.0.1", port=5556)
     )
     mechanism, urdf = result["mechanism"], result["urdf"]
     mapping = LiftCalibration(
@@ -177,7 +177,7 @@ def test_lift_candidate_matches_existing_ros_mapping_schema():
         urdf["q_at_physical_min_m"],
         urdf["q_at_physical_max_m"],
     )
-    assert mapping.height_to_position(0.262) == pytest.approx(-0.038)
+    assert mapping.height_to_position(0.262) == pytest.approx(0.262)
     assert result["status"] == "candidate_requires_review"
     assert result["source"]["command_port_used"] is False
 

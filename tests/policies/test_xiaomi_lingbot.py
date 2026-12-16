@@ -293,6 +293,26 @@ def test_xiaomi_state_action_slots_and_gripper_roundtrip():
     assert np.count_nonzero(packed[:, [7, 15, 16]]) == 0
     np.testing.assert_allclose(codec.decode(raw, packed), delta, atol=1e-6)
 
+    from alohamini.learning.action_fields import ActionFields
+
+    names = tuple(codec.geometry.names)
+    fields = ActionFields(names, dict.fromkeys(names[7:13], 0.0), "mask")
+    slots = codec.active_slots(fields.model_indices(transform))
+    assert slots == [*range(7), 14, 17, 18, 19]
+    left = ActionFields(names, {}, "mask", selected=names[:7])
+    from types import SimpleNamespace
+
+    model = SimpleNamespace(config=SimpleNamespace())
+    processor = SimpleNamespace(fields=codec)
+    algorithm("xiaomi_robotics1").bind_action_fields(model, processor, left)
+    assert processor.action_slots == model.config.active_action_slots == list(range(7))
+    with pytest.raises(ValueError, match="complete arm joint chain"):
+        ActionFields(names, {}, "mask", selected=names[:2]).model_indices(transform)
+    partial = ActionFields(names, {names[8]: 0.0, names[6]: 0.0}, "mask")
+    assert codec.active_slots(partial.model_indices(transform)) == [
+        *range(6), *range(8, 15), 17, 18, 19
+    ]
+
 
 def test_lingbot_slot_order_and_explicit_lift_extension():
     from alohamini.policies.lingbot_vla_v2.semantic import (
@@ -351,6 +371,64 @@ def numeric_stats(kind):
             "action": {"mean": [[0.0] * 60] * 2, "std": [[1.0] * 60] * 2},
         }
     return stats
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_lingbot_low_precision_actions_decode_in_fp32(tmp_path, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from alohamini.policies.lingbot_vla_v2.processor import LingBotProcessor
+
+    kind = "lingbot_vla_v2"
+    config = algorithm(kind).config_class(**options(kind, tmp_path / "assets"))
+    stats = numeric_stats(kind)
+    stats["action"]["mean"][0] = 0.125
+    stats["action"]["std"][0] = 1.5
+    processor = LingBotProcessor(config, stats, device)
+    context = torch.zeros(1, 18, device=device)
+    context[0, 0] = 84.125
+    context[0, -1] = 573.76465
+    prediction = torch.zeros(1, 2, 55)
+    prediction[0, :, 0] = torch.tensor([0.25, -0.25])
+    prediction[..., 28] = 0.5
+    expected = context[:, None].expand(-1, 2, -1).clone()
+    expected[0, :, 0] = torch.tensor([84.625, 83.875])
+    expected[..., 6] = 0.5
+    for dtype in (torch.bfloat16, torch.float16):
+        values = prediction.to(device=device, dtype=dtype)
+        chunk = processor.action(values, context=context)
+        single = processor.action(values[:, 0], context=context)
+        torch.testing.assert_close(chunk, expected, rtol=0, atol=0)
+        torch.testing.assert_close(single, expected[:, 0], rtol=0, atol=0)
+
+
+def test_lingbot_fixed_actions_keep_state_slots_and_mask_noise(tmp_path):
+    from types import SimpleNamespace
+
+    from alohamini.learning.action_fields import ActionFields
+    from alohamini.policies.lingbot_vla_v2.processor import LingBotProcessor
+
+    kind = "lingbot_vla_v2"
+    recipe = algorithm(kind)
+    config = recipe.config_class(**options(kind, tmp_path / "assets"))
+    processor = LingBotProcessor(config, numeric_stats(kind), "cpu")
+    names = tuple(config.layout["names"])
+    fields = ActionFields(names, {names[0]: 0.0, names[6]: 0.0}, "mask")
+    projection = torch.nn.Linear(55, 1, bias=False)
+    model = SimpleNamespace(config=config, model=SimpleNamespace(action_in_proj=projection))
+    recipe.bind_action_fields(model, processor, fields)
+    batch = processor(raw_batch(kind))
+    fixed = [0, 28]
+    assert batch["state_joint_mask"][:, fixed].all()
+    assert not batch["action_joint_mask"][:, fixed].any()
+    assert not batch["joint_mask"][..., fixed].any()
+    assert not batch["action"][..., fixed].count_nonzero()
+    assert batch["joint_mask"][0, 0, 1] and not batch["joint_mask"][1, 1].any()
+    test_input = torch.ones(2, 3, 55)
+    projection(test_input).sum().backward()
+    assert not projection.weight.grad[:, fixed].count_nonzero()
+    assert projection.weight.grad[0, 1] == 6
+    assert torch.all(test_input == 1)
 
 
 @pytest.mark.parametrize("kind", ["xiaomi_robotics1", "lingbot_vla_v2"])

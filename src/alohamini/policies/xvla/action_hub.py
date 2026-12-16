@@ -406,11 +406,11 @@ class AutoActionSpace(BaseActionSpace):
             f"Shape mismatch: pred {pred.shape} vs target {target.shape}"
         )
 
-        # only compute loss on the real dimensions
+        indices = getattr(self, "active_action_indices", slice(None, self.real_dim))
         joints_loss = (
             self.mse(
-                pred[:, :, : self.real_dim],
-                target[:, :, : self.real_dim],
+                pred[:, :, indices],
+                target[:, :, indices],
             )
             * self.JOINTS_SCALE
         )
@@ -421,7 +421,11 @@ class AutoActionSpace(BaseActionSpace):
         """
         Pad action from real_dim to max_dim for the model.
         """
-        return proprio, self._pad_to_model_dim(action)
+        action = self._pad_to_model_dim(action)
+        if fixed := getattr(self, "fixed_action_indices", ()):
+            action = action.clone()
+            action[..., fixed] = 0
+        return proprio, action
 
     def postprocess(self, action: torch.Tensor) -> torch.Tensor:
         """

@@ -23,16 +23,18 @@ planning_xml = model.description_xml("planning")
 Replace the address and model with the actual configuration. See the [user guide](alohamini.md) for Raspberry Pi startup.
 
 ```python
-from alohamini.client import HostClient
+from alohamini.client import HostClient, wait_for_cameras
 
 with HostClient("robot-host", expected_model="alohamini2pro") as robot:
     snapshot = robot.read()
     print(snapshot.robot_model)
     print(snapshot.payload["_safety"])
 
-    snapshot = robot.read(include_images=True)
-    forward_jpeg = snapshot.images.get("forward")
+    snapshot = wait_for_cameras(robot, ["forward"], timeout_s=1.0)
+    forward_jpeg = snapshot.images["forward"]
 ```
+
+`wait_for_cameras()` waits for one reply with frames from all requested cameras. A single `read(include_images=True)` may return an empty image map.
 
 ## Requests and responses
 
@@ -134,5 +136,7 @@ When cameras are enabled, the Host provides a separate publication channel on TC
 - `host_session_id` matches the Host session in the 5556 state; each stream's `sequence` increases within that session. Clients should reset sequence checks when the session changes.
 - `capture_monotonic_s` marks completion of the camera read, not exposure time; `capture_unix_ns` is converted using the same machine's `host_clock_reference`. Synchronize system clocks before using wall-clock timestamps across machines.
 - JPEG data can be used directly in ROS `CompressedImage`.
+
+With depth enabled, `rgbd/forward_d435i` publishes `[topic, metadata_json, jpeg, z16le_zlib]` on demand. The PC aligns depth. `detect-3d` drops frames with clock differences over 0.5 s. Publishing fixed-camera targets to `127.0.0.1:5558` with `--publish` requires accepted extrinsics and valid lift feedback within 40 ms before capture.
 
 Subscriptions use cameras that are already enabled, acquire no motion control, and consume no recording cursor. Slow subscribers may drop frames without blocking Host control. With `--profile_timing`, `[HOST CAMERA STREAM avg ms/frame]` reports subscription-stream encoding time separately.

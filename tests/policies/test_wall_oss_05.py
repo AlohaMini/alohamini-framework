@@ -5,19 +5,19 @@ from copy import deepcopy
 
 import pytest
 import torch
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.policies.slots import NamedSlots
 from alohamini.policies.wall_oss_05.adapter import WallOSS05Algorithm
+from tests.training.test_native_learning import recording as recording
 
 
 def tiny_options(path):
-    from tests.policies.test_eo1 import tiny_options as qwen_options
     from transformers import Qwen2_5_VLProcessor
 
     from alohamini.policies.wall_oss_05.processor import ACTION_TOKEN, PROPRIO_TOKEN
+    from tests.policies.test_eo1 import tiny_options as qwen_options
 
     options = qwen_options(path)
     processor = Qwen2_5_VLProcessor.from_pretrained(path, local_files_only=True)
@@ -69,6 +69,26 @@ def build_data(recording, tmp_path):
     return recipe, options, data
 
 
+def test_left_arm_selection_uses_declared_slots_and_preserves_state(recording, tmp_path):
+    from alohamini.learning.action_fields import configure_action_fields, physical_prediction
+    from alohamini.learning.policy import make_processor
+
+    recipe, options, data = build_data(recording, tmp_path)
+    configure_action_fields(data, recipe, options, {"action": "arm_left"})
+    fields = data.action_fields
+    model = recipe.build(options)
+    processor = make_processor(model, recipe.statistics(data), "cpu", action_fields=fields)
+    raw = next(iter(torch.utils.data.DataLoader(data, batch_size=2)))
+    raw["task"] = ["pick", "pick"]
+    batch = processor(raw)
+    selected = sorted(options["action_slots"][n] for n in fields.active_names)
+    assert batch["dof_mask"][0, 0].nonzero().flatten().tolist() == selected
+    assert len(selected) == 7 and len(data.selection.feature["names"]) == 18
+    decoded = processor.action(model.slots.unpack(batch["action"]))
+    predicted = physical_prediction(decoded, model.config, fields)
+    torch.testing.assert_close(predicted, raw["action"][..., :7])
+
+
 def test_named_slots_roundtrip_mask_and_validation():
     slots = NamedSlots(["x", "y"], {"x": 3, "y": 0}, 5)
     values = torch.randn(2, 3, 2, requires_grad=True)
@@ -79,6 +99,14 @@ def test_named_slots_roundtrip_mask_and_validation():
     torch.testing.assert_close(slots.unpack(packed), values)
     slots.unpack(packed).sum().backward()
     torch.testing.assert_close(values.grad, torch.ones_like(values))
+    subset = NamedSlots(["x", "y"], {"x": 3, "y": 0}, 5, active=[1])
+    assert subset.mask(1, device="cpu").tolist() == [[True, False, False, False, False]]
+    reduced = subset.unpack(subset.pack(values))
+    assert reduced[..., 0].count_nonzero() == 0
+    torch.testing.assert_close(reduced[..., 1], values[..., 1])
+    for invalid in ([], [1, 1], [-1], [2]):
+        with pytest.raises(ValueError, match="Active fields"):
+            NamedSlots(["x", "y"], {"x": 3, "y": 0}, 5, active=invalid)
     for mapping in ({"x": 1}, {"x": 1, "y": 1}, {"x": 5, "y": 0}):
         with pytest.raises(ValueError):
             NamedSlots(["x", "y"], mapping, 5)

@@ -46,6 +46,23 @@ class PlanBufferTests(unittest.TestCase):
         self.assertIsNone(self.buffer.pop(3, 100.3))
         self.assertIsNone(self.buffer.pop(5, 100.5))
 
+    def test_blend_uses_pi_arrival_time_and_never_crosses_a_subtask(self):
+        buffer = PlanBuffer("session", {"epoch": 1}, ["joint.pos"], 10, 1.0, ["dense"], blend=True)
+
+        def deliver(number, tick, now, target, generation):
+            body = self.actions(number, tick, [[target]] * 6)
+            buffer.remember(number, tick, 100 + tick / 10)
+            body["blend"] = dict(generation=generation, direct=[])
+            buffer.accept(body, now=now, tick=tick + 1)
+            return buffer.pop(tick + 1, now)
+
+        self.assertEqual(deliver(1, 0, 100.1, 0, 1), {"joint.pos": 0})
+        self.assertEqual(deliver(2, 2, 100.3, 12, 1), {"joint.pos": 3})
+        self.assertEqual(deliver(3, 4, 100.5, 20, 2), {"joint.pos": 20})
+        buffer.remember(4, 6, 100.6)
+        with self.assertRaisesRegex(ProtocolError, "blending contract"):
+            buffer.accept(dict(self.actions(4, 6), blend={}), now=100.7, tick=7)
+
     def test_age_boundary_and_missed_horizon_cannot_supply_actions(self):
         for now, tick in ((101.0, 0), (100.2, 6), (99.9, 0)):
             with self.subTest(now=now, tick=tick):
@@ -133,6 +150,7 @@ class FakeHost:
         self.sent = []
         self.acknowledge = True
         self.context_change_after = None
+        self.cameras = ["front"]
         self.missing_camera_after = None
         self.refreshes = 0
         self.refresh_delays = {}
@@ -141,7 +159,7 @@ class FakeHost:
     def connect_control(self):
         self.events.append("host-connect")
 
-    def refresh(self, *, include_images):
+    def refresh(self, *, include_images, timeout_s=None):
         assert include_images
         self.refreshes += 1
         started = self.clock()
@@ -151,6 +169,7 @@ class FakeHost:
         payload["lift_axis.reference_sequence"] = 1
         payload["_robot_metadata"] = dict(
             robot_model=MODEL,
+            cameras=list(self.cameras),
             motors={
                 name.removesuffix(".pos"): dict(
                     normalization="range_0_100" if "gripper" in name else "range_m100_100"
@@ -191,6 +210,7 @@ class FakeLink:
         self.actions_enabled = True
         self.fail_after = None
         self.closed = False
+        self.cameras = ["front"]
         self.names = sorted(command_target_keys(MODEL) - {"lift_axis.stop"})
 
     def start(self):
@@ -202,7 +222,7 @@ class FakeLink:
             fixed = body["fixed"]
             self.pending.append(("ready", dict(
                 session=body["session"], id=body["id"], context=body["context"], fps=body["fps"],
-                names=self.names, cameras=["front"], plan_kinds=["dense"],
+                names=self.names, cameras=self.cameras, plan_kinds=["dense"],
                 execution=ExecutionConfig(enabled=True, replan_interval_s=0.2).to_dict(),
                 fixed_current=list(fixed["targets"]) if fixed else [],
             ), {}))
@@ -286,6 +306,83 @@ class RemoteSessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError, "incompatible policy contract"):
             self.run_session()
         self.assertEqual(self.client.sent, [])
+        self.assert_stopped_and_closed()
+
+    def test_cold_start_waits_for_one_fresh_snapshot_of_only_the_policy_cameras(self):
+        self.client.cameras = ["front", "wrist", "unused"]
+        self.link.cameras = ["front", "wrist"]
+        refresh = self.client.refresh
+
+        def warming(**kwargs):
+            snapshot = refresh(**kwargs)
+            n = self.client.refreshes
+            # Empty hello, then partial frames, then both with a cached wrist image.
+            if n in (1, 3):
+                snapshot.images.clear()
+            if n >= 3:
+                snapshot.images["wrist"] = JPEG
+            host_time = 50 + n / 10
+            stamps = dict.fromkeys(snapshot.images, host_time)
+            if n == 4:
+                stamps["wrist"] = 50.0
+            snapshot.payload["_host_timing"] = {
+                "state_sample_started_monotonic_s": host_time,
+                "camera_capture_monotonic_s": stamps,
+            }
+            return snapshot
+
+        with patch.object(self.client, "refresh", side_effect=warming):
+            stats = self.run_session()
+        first = self.link.observations[0]
+        self.assertEqual(first["tick"], 0)
+        timing = first["snapshot"]["payload"]["_host_timing"]
+        self.assertEqual(timing["camera_capture_monotonic_s"], {"front": 50.5, "wrist": 50.5})
+        self.assertEqual(stats["sent"], 3)
+        self.assert_stopped_and_closed()
+
+    def test_unconfigured_camera_fails_at_handshake_without_waiting(self):
+        self.link.cameras = ["wrist"]
+        with self.assertRaisesRegex(ProtocolError, "not enabled.*wrist"):
+            self.run_session()
+        self.assertEqual(self.client.refreshes, 1)
+        self.assertFalse(self.client.sent)
+        self.assert_stopped_and_closed()
+
+    def test_camera_warmup_expires_without_observation_or_motion(self):
+        self.client.missing_camera_after = 1
+        with self.assertRaisesRegex(RuntimeError, "Timed out.*camera frames: front"):
+            self.run_session()
+        self.assertAlmostEqual(self.clock.now, 101.0, delta=0.11)
+        self.assertFalse(self.link.observations)
+        self.assertFalse(self.client.sent)
+        self.assert_stopped_and_closed()
+
+    def test_camera_worker_failure_does_not_wait_for_startup_timeout(self):
+        refresh = self.client.refresh
+
+        def failed(**kwargs):
+            snapshot = refresh(**kwargs)
+            snapshot.payload["_camera_status"] = {"errors": {"front": "camera unplugged"}}
+            return snapshot
+
+        self.client.missing_camera_after = 1
+        with (
+            patch.object(self.client, "refresh", side_effect=failed),
+            self.assertRaisesRegex(RuntimeError, "front failed: camera unplugged"),
+        ):
+            self.run_session()
+        self.assertEqual(self.client.refreshes, 2)
+        self.assertFalse(self.link.observations)
+        self.assertFalse(self.client.sent)
+        self.assert_stopped_and_closed()
+
+    def test_camera_warmup_rechecks_host_context_before_first_observation(self):
+        self.client.missing_camera_after = 1
+        self.client.context_change_after = 3
+        with self.assertRaisesRegex(RuntimeError, "Host session, control epoch"):
+            self.run_session()
+        self.assertFalse(self.link.observations)
+        self.assertFalse(self.client.sent)
         self.assert_stopped_and_closed()
 
     def test_missing_first_action_times_out_without_motion(self):

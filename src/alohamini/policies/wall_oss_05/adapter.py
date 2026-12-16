@@ -12,6 +12,7 @@ from .configuration_wall_oss_05 import WallOSS05Config
 
 
 class WallOSS05Algorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
     visual_backbone_modules = ("model.visual",)
 
     processor_fields = ("assets_path",)
@@ -125,6 +126,19 @@ class WallOSS05Algorithm(ChunkAlgorithm):
         width = batch["action"].shape[-1]
         count = int((~mask).sum()) if mask is not None else batch["action"].numel() // width
         return {"_flow_weight": count * width}
+
+    @classmethod
+    def make_loss_counter(cls, config, stats):
+        indices = getattr(config, "active_slot_indices", None)
+        if indices is None:
+            return cls.loss_counts
+
+        def count(batch):
+            mask = batch.get("action_is_pad")
+            steps = int((~mask).sum()) if mask is not None else batch["action"].shape[:2].numel()
+            return {"_flow_weight": len(indices) * steps}
+
+        return count
 
     @staticmethod
     def metric_specs(config):

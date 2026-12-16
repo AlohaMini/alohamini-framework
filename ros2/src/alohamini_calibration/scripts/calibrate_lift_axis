@@ -189,7 +189,7 @@ def parse_args():
     parser.add_argument("--port", type=int, default=5556, help="Host observation port")
     parser.add_argument("--timeout-sec", type=float, default=2.0)
     parser.add_argument("--samples-per-point", type=int, default=10)
-    parser.add_argument("--urdf-q-at-home-m", type=float, default=-0.3)
+    parser.add_argument("--urdf-q-at-home-m", type=float, default=0.0)
     parser.add_argument(
         "--output", type=Path, help="New candidate YAML; defaults to workspace calibration/hardware"
     )

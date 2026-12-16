@@ -127,6 +127,20 @@ def side_calibration(spec, side, actuators, positions, *, leader, installed=None
     )
 
 
+def _matches_reference(profile, spec):
+    descriptor = spec.descriptor
+    return (
+        type(profile.get("schema_version")) is int
+        and profile["schema_version"] == 1
+        and profile.get("protocol") == PROTOCOL
+        and profile.get("robot_model") == spec.model.model_id
+        and spec.matches_arm_signature(profile.get("specification_sha256"))
+        and profile.get("reference_pose") == descriptor["reference_pose"]
+        and profile.get("capture_pose") == descriptor["calibration_pose"]["name"]
+        and profile.get("boundary_policy") == descriptor["boundary_policy"]
+    )
+
+
 def reference_coordinates(metadata):
     """Validate the recorded model binding before comparing device-independent units."""
     profile = metadata.get("reference_calibration")
@@ -138,15 +152,8 @@ def reference_coordinates(metadata):
     if (
         type(metadata.get("schema_version")) is not int
         or metadata["schema_version"] != 1
-        or type(profile.get("schema_version")) is not int
-        or profile["schema_version"] != 1
         or profile.get("role") != "robot"
-        or profile.get("protocol") != PROTOCOL
-        or profile.get("robot_model") != spec.model.model_id
-        or profile.get("specification_sha256") != spec.signature
-        or profile.get("reference_pose") != spec.descriptor["reference_pose"]
-        or profile.get("capture_pose") != spec.descriptor["calibration_pose"]["name"]
-        or profile.get("boundary_policy") != spec.descriptor["boundary_policy"]
+        or not _matches_reference(profile, spec)
     ):
         raise ValueError("Reference profile differs from the model coordinate specification")
     coordinates, references, captures = {}, {}, {}
@@ -189,7 +196,7 @@ def reference_coordinates(metadata):
             raise ValueError("Reference encoder ticks differ from the generated model binding")
     except (KeyError, TypeError) as error:
         raise ValueError("Incomplete model reference metadata") from error
-    return spec.signature, coordinates
+    return spec.arm_signature, coordinates
 
 
 def json_bytes(value):
@@ -259,37 +266,25 @@ def load_reference_profile(calibration_path, robot_model, *, allow_previous=Fals
     if not path.exists():
         return None
     profile = json.loads(path.read_text())
-    target = ModelJointSpecification.from_model(robot_model)
     source_model = profile.get("robot_model")
     leader = profile.get("role") == "leader"
-    spec = target
+    if not leader and source_model != robot_model:
+        raise ValueError("Reference profile differs from the requested robot model")
     if allow_previous:
         spec = ModelJointSpecification.from_signature(
             source_model, profile.get("specification_sha256")
         )
-        target = ModelJointSpecification.from_model(
-            robot_model, **({"version": 1} if spec.descriptor["specification_version"] == 1 else {})
-        )
+    else:
+        spec = ModelJointSpecification.from_model(source_model)
     if leader and source_model != robot_model:
-        if not allow_previous:
-            spec = ModelJointSpecification.from_model(source_model)
-        # Leaders encode joint coordinates, not the follower's asset identity.
-        # EDU has its own sensor-equipped description but shares Pro's arm
-        # coordinates and Home pose. Validate the saved profile against its
-        # original model below; never rewrite its model name or signature.
-        if spec.joints != target.joints or spec.capture_positions != target.capture_positions:
+        # Compare arm coordinates at the recorded version, retaining the leader's identity.
+        options = {"version": 1} if spec.descriptor["specification_version"] == 1 else {}
+        target = ModelJointSpecification.from_model(robot_model, **options)
+        if not spec.shares_arm_coordinates(target):
             raise ValueError("Reference profile uses incompatible leader joint coordinates")
-    if not leader and source_model != robot_model:
-        raise ValueError("Reference profile differs from the requested robot model")
     digest = hashlib.sha256(calibration_path.read_bytes()).hexdigest()
     if (
-        profile.get("schema_version") != 1
-        or profile.get("protocol") != PROTOCOL
-        or profile.get("robot_model") != spec.model.model_id
-        or profile.get("specification_sha256") != spec.signature
-        or profile.get("reference_pose") != spec.descriptor["reference_pose"]
-        or profile.get("capture_pose") != spec.descriptor["calibration_pose"]["name"]
-        or profile.get("boundary_policy") != spec.descriptor["boundary_policy"]
+        not _matches_reference(profile, spec)
         or profile.get("calibration_sha256", {}).get(calibration_path.name) != digest
     ):
         raise ValueError(

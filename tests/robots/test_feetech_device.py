@@ -1835,17 +1835,38 @@ class FeetechDeviceTests(unittest.TestCase):
         with patch.object(self.serial, "reply", side_effect=ack_before_read):
             self.assertEqual(self.device._read_register("joint", 40, 1), 1)
 
-    def test_delayed_register_replies_work_without_extending_cyclic_feedback_budget(self):
+    def test_delayed_last_full_reply_needs_no_retransmission(self):
+        serial = DelayedRegisterSerial()
+        serial.delay = 0
+        self.factory.return_value = serial
+        with patch("time.monotonic", side_effect=serial.clock):
+            self.device.connect("delayed-session")
+            serial.requests.clear()
+            serial.set(1, 69, 2, 123)
+            reply = serial.reply
+
+            def delay_joint(motor_id, instruction, address, data=b""):
+                serial.delay = 0.012 if motor_id == 1 else 0
+                reply(motor_id, instruction, address, data)
+
+            with patch.object(serial, "reply", side_effect=delay_joint):
+                batch = self.device.read_feedback()
+        self.assertFalse(batch.failures)
+        self.assertEqual(batch.samples["joint"].registers["current_raw"], 123)
+        self.assertEqual([packet[4] for packet in serial.requests], [0x82])
+        self.assertFalse(self.device._feedback_retry)
+
+    def test_sustained_delays_remain_bounded_during_feedback_recovery(self):
         serial = DelayedRegisterSerial()
         self.factory.return_value = serial
         with patch("time.monotonic", side_effect=serial.clock):
             self.device.connect("delayed-session")
             self.assertGreater(serial.clock(), 0.008)
-            # Normal feedback retains its short, shared runtime budget.
+            # Both responses are delayed and fragmented on every request.
             started = serial.clock()
             self.assertTrue(self.device.read_feedback().failures)
-            # Full-block read plus the existing bounded critical-feedback fallback.
-            self.assertLess(serial.clock() - started, 0.025)
+            # 8.52 ms full block, 10 ms receive grace and 20 ms shared fallback.
+            self.assertLessEqual(serial.clock() - started, 0.0396)
             # Let old replies arrive, then drain before this independent check.
             serial.clock.now += 0.050
             serial.reset_input_buffer()

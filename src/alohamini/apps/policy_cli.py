@@ -134,6 +134,10 @@ def run_policy(options, *, dagger=None):
         )
         if key in options
     }
+    if execution.continuity == "blend" and execution.enabled and "n_action_steps" in overrides:
+        raise ValueError(
+            "Async blend uses --inference.replan_interval_s instead of --policy.n_action_steps"
+        )
     if checkpoint is not None:
         from pathlib import Path
 
@@ -145,6 +149,12 @@ def run_policy(options, *, dagger=None):
         def load_checkpoint():
             from alohamini.learning.policy import NativePolicy
 
+            # For a crossfade this is a scheduling interval. Preserve the full
+            # checkpoint horizon, including models with a fixed native queue.
+            settings = dict(overrides)
+            blend_steps = None
+            if execution.continuity == "blend" and not execution.enabled:
+                blend_steps = settings.pop("n_action_steps", None)
             policy = NativePolicy(
                 checkpoint,
                 device=device or "cuda",
@@ -154,7 +164,7 @@ def run_policy(options, *, dagger=None):
                     if overrides.get("calibration_mode") == "legacy_normalized"
                     else {}
                 ),
-                **overrides,
+                **settings,
             )
             if qplanner_path:
                 from alohamini.rl.qplanning.deployment import attach
@@ -162,7 +172,9 @@ def run_policy(options, *, dagger=None):
                 attach(policy, qplanner_path, **planner_options)
             from alohamini.learning.trajectory_execution import prepare_execution
 
-            return prepare_execution(policy, execution, control_fps=options["fps"])
+            return prepare_execution(
+                policy, execution, control_fps=options["fps"], blend_steps=blend_steps
+            )
 
         options["policy_factory"] = load_checkpoint
     elif qplanner_path or device is not None or overrides or execution != type(execution)():

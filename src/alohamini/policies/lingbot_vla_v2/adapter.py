@@ -66,6 +66,25 @@ def _configure_cameras(cfg):
 
 
 class LingBotAlgorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        from alohamini.learning.action_fields import mask_flow_inputs
+
+        layout = model.config.layout
+        if tuple(layout["names"]) != fields.names:
+            raise ValueError("LingBot action field order does not match semantic slots")
+        slots = layout["slots"]
+        active = [slots[i] for i in fields.active if slots[i] is not None]
+        if not active:
+            raise ValueError("LingBot requires an active action slot")
+        mask_flow_inputs(
+            model.model.action_in_proj, [slots[i] for i in fields.fixed if slots[i] is not None]
+        )
+        processor.action_slots = active
+        model.config.active_action_slots = active
+
     training_parameter_fields = {"nheads": "action_num_attention_heads"}
     visual_backbone_modules = ("model.qwenvl.model.visual",)
 
@@ -245,12 +264,13 @@ class LingBotAlgorithm(ChunkAlgorithm):
         }
 
     def metric_specs(self, config):
+        slots = getattr(config, "active_action_slots", config.layout["slots"])
         specs = [
             MetricSpec(
                 "flow_loss",
                 "flow_loss",
                 "valid_actions",
-                loss_count("_loss_weight", sum(s is not None for s in config.layout["slots"])),
+                loss_count("_loss_weight", sum(s is not None for s in slots)),
                 console="flow",
             )
         ]

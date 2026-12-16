@@ -40,6 +40,25 @@ def test_physical_root_and_legacy_fk_agree_for_all_retained_frames(description):
             np.testing.assert_allclose(actual[name], expected[name], rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("model", ["alohamini2pro", "alohamini2edu"])
+def test_lift_origin_preserves_arm_base_height_and_fixed_camera(model):
+    robot = get_robot_model(model)
+    geometry = Description(robot)
+    lift = geometry.joints["vertical_move"]
+    assert (lift.lower, lift.upper) == (0.0, 0.6)
+    poses = {
+        state.get("name"): float(state.find("joint[@name='vertical_move']").get("value"))
+        for state in robot.description_tree("semantic").findall("group_state[@group='lift']")
+    }
+    assert poses == {"bottom": 0.0, "middle": 0.3, "top": 0.6}
+    fixed = geometry.forward({"vertical_move": 0.0})["front_camera"]
+    for height in poses.values():
+        frames = geometry.forward({"vertical_move": height})
+        for side in ("left", "right"):
+            assert frames[f"{side}_Base"][2, 3] == pytest.approx(0.273696 + height)
+        np.testing.assert_allclose(frames["front_camera"], fixed)
+
+
 def test_base_inverse_and_forward_match_actual_axle_geometry(description):
     kinematics = BaseKinematics(description)
     for velocity in (
@@ -102,18 +121,18 @@ def test_fixed_groups_preserve_mass_and_world_inertia(description):
 
 
 def test_position_command_limits_include_feedforward_and_native_precision(description):
-    control = PositionControl(description, ["vertical_move", "left_gripper"], [0.2, 0])
+    control = PositionControl(description, ["vertical_move", "left_gripper"], [0.5, 0])
     lower = description.joints["left_gripper"].lower
     endpoint = PositionControl(description, ["left_gripper"], [np.float32(lower)])
     endpoint.restore(endpoint.state())
     assert endpoint.target[0] == lower
-    control.set_goal([0.3, np.float32(lower)])
+    control.set_goal([0.6, np.float32(lower)])
     assert control.goal[1] == lower
     with pytest.raises(ValueError, match="outside URDF limits"):
-        control.set_goal([0.31, 0])
-    effort = control.effort(np.array([0.2, 0]), np.zeros(2), np.array([1000, 1000]))
+        control.set_goal([0.61, 0])
+    effort = control.effort(np.array([0.5, 0]), np.zeros(2), np.array([1000, 1000]))
     np.testing.assert_allclose(effort, control.effort_limits)
-    assert control.target[0] - 0.2 <= 0.05 * control.timestep + 1e-15
+    assert control.target[0] - 0.5 <= 0.05 * control.timestep + 1e-15
 
 
 def test_scene_has_explicit_geometry_and_rejects_unknown_fields(tmp_path):

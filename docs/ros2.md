@@ -91,7 +91,7 @@ Once the shared command channel is enabled, both arms, grippers, lift, and base 
 | Interface | Message type | Position units |
 | --- | --- | --- |
 | `/left_arm_controller/follow_joint_trajectory`, `/right_arm_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | rad |
-| `/lift_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | m (URDF `vertical_move`, not height above the ground) |
+| `/lift_controller/follow_joint_trajectory` | `control_msgs/action/FollowJointTrajectory` | `vertical_move`, 0–0.6 m above home |
 | `/left_gripper_controller/gripper_cmd`, `/right_gripper_controller/gripper_cmd` | `control_msgs/action/GripperCommand` | rad |
 
 Trajectories use timed position points with linear interpolation and a zero start timestamp. Position-error tolerances and cancellation are supported; a new goal for the same control group preempts the old one. Velocity/acceleration fields are not feedforward inputs; nonzero velocity/acceleration tolerances and effort feedforward are rejected. Gripper `max_effort` must be zero. The Host enforces current protection; returned `effort=NaN` means no force estimate is available. Contact preventing target completion returns `stalled=true`, without claiming a successful grasp.
@@ -99,6 +99,8 @@ Trajectories use timed position points with linear interpolation and a zero star
 `/left_arm_controller/joint_jog` and `/right_arm_controller/joint_jog` accept `control_msgs/msg/JointJog`, using the standard six-joint order and rad increments. `/lift_controller/joint_jog` uses the velocity field of `vertical_move` (m/s); a nonzero value selects direction for a default 50 mm lookahead target, without guaranteeing constant motion at that speed. Supply a current ROS timestamp and send continuously. Expired inputs are discarded; arms hold the latest feedback position when input stops. For lift stopping, the Host first zeros velocity, then locks subsequent local height feedback. The lift needs a valid height reference.
 
 ## MoveIt
+
+To plan a lift move in RViz, select `lift`, set `vertical_move` under **Joints**, and click **Plan**.
 
 Connect to the Host, publish real state, and start MoveIt:
 
@@ -118,6 +120,17 @@ ros2 launch alohamini_moveit_config plan_only.launch.py
 ```
 
 Offline state, TF, and planning services use `/alohamini_plan_only` and cannot execute on hardware. Add `use_rviz:=false` without a graphical interface.
+
+Keep the offline planner running. Add `--publish` to [`detect-3d`](alohamini.md#5-inspect-state-from-the-pc) and validate the target in a ROS terminal.
+
+```bash
+ros2 run alohamini_validation validate_target --arm right --serial <D435I_SERIAL> \
+  --class-id <ID> --orientation-xyzw <X> <Y> <Z> <W>
+```
+
+Save accepted extrinsics under `calibration/cameras/extrinsics/forward_d435i/<SERIAL>.yaml` in the workspace or pass `--extrinsic <PATH>` to `detect-3d`. Use meters for translation from the optical frame to `base_link` and quote `realsense_serial`.
+
+Offline planning uses the lift height at capture. Specify TCP orientation and optional `--offset-m X Y Z` in the selected arm base frame.
 
 Model and offline validation:
 
@@ -225,6 +238,8 @@ ros2 launch alohamini_camera camera.launch.py host:=<PI_IP> \
 
 Extrinsics need a status starting with `accepted_`, `T_mount_link_from_camera_optical.xyz_m`, and explicit `quaternion_xyzw` or `quaternion_wxyz`. Candidates are rejected by default; frames in calibration files are not overridden.
 
+The color optical frame for `forward_d435i` is `forward_d435i_camera_optical`. Its intrinsics file is `intrinsics/forward_d435i.yaml`. 3D detection uses the calibration sent with each frame.
+
 ## Lift measurement and asset import
 
 Arms use Host Home calibration. The lift uses the Host height reference in millimeters, automatically converted to metric model joint coordinates. Restart the Host and ROS bringup after recalibration.
@@ -290,11 +305,41 @@ ros2 run alohamini_calibration calibrate_hand_eye \
   --capture-dir <HAND_EYE_CAPTURE_DIR> --intrinsics <RIGHT_WRIST_INTRINSICS_FILE>
 ```
 
-`--preset` accepts `forward`, `backward`, `chest`, `wrist_left`, `wrist_right`, or a YAML path. Explicit arguments override presets; solving defaults to configuration and board files saved in the capture directory. If board metadata is missing, provide `--board` and `--optical-frame`.
+For a fixed D435i, secure the board to the right wrist. Capture with `--preset forward_d435i --realsense-serial <SERIAL>` and solve with matching color intrinsics.
+
+`--preset` accepts `forward`, `forward_d435i`, `backward`, `chest`, `wrist_left`, `wrist_right`, or a YAML path. CLI arguments override the preset. If the capture lacks board metadata, pass `--board` and `--optical-frame`.
 
 Change arm poses using existing controls; sampling occurs automatically after each pose settles. Include multiple rotation axes. For fixed cameras, use `eye_to_hand`: fix the board to the arm, keep the camera, base, and lift stationary during capture, and specify the corresponding topics and frames. The tool looks up TF at image timestamps; it does not automatically verify clock synchronization or timestamp configuration.
 
 Candidates are saved under `intrinsics/` and `extrinsics/`. Check reprojection error, alignment at independent poses, and physical dimensions before changing status to an `accepted_` prefix and installing as described above. Name intrinsics `<CAMERA_NAME>.yaml`. Do not enable extrinsics solely because the solver succeeded.
+
+## Fixed D435i and right-arm joint calibration (AlohaMini2Pro)
+
+For simulation only, run `ros2 run alohamini_calibration joint_hand_eye simulate`.
+
+**The lift homes at Host startup. Calibration moves the right arm.** Secure the ChArUco board to the right wrist. Keep all motors connected and the camera, base and lift fixed. Check clearance before each move. The default collision model omits the board and table.
+
+```bash
+# Raspberry Pi
+alohamini host --robot_model alohamini2pro --cameras forward_d435i \
+  --realsense-serial <SERIAL> --realsense-depth
+```
+
+Center the entire board in the image. Close other controllers and the ROS bridge. Keep the Host running.
+
+```bash
+# PC
+ros2 launch alohamini_calibration joint_hand_eye.launch.py host:=<PI_IP>
+```
+
+In the camera window, press `A` to set the center and `P` to plan. Review the path in RViz and press Space for one move. Sampling starts when the arm settles. Press `N` to skip or `Q` to stop and exit. Saved samples are retained.
+
+Collect at least 24 fitting poses and 8 validation poses. Reports go to `calibration/cameras/joint_hand_eye/`. Check joint offsets 2–5 and the camera transform together against independently measured points. Do not install the transform alone.
+
+```bash
+# Recompute offline
+ros2 run alohamini_calibration joint_hand_eye solve --capture-dir <CAPTURE_DIR>
+```
 
 ## EDU navigation
 

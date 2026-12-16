@@ -11,6 +11,10 @@ from .processor_smolvla import SmolVLAProcessor, fit_statistics
 
 
 class SmolVLAAlgorithm(ResourceAlgorithm):
+    action_field_mode = "mask"
+
+    action_input_projection = "model.action_in_proj"
+
     training_parameter_fields = {"enc_layers": "num_vlm_layers", "dec_layers": "num_expert_layers"}
     visual_backbone_modules = ("model.vlm_with_expert.vlm.model.vision_model",)
 
@@ -36,6 +40,7 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
     @staticmethod
     def metric_specs(config):
         width = min(config.action_feature.shape[0], config.max_action_dim)
+        width = len(getattr(config, "active_action_indices", range(width)))
         specs = [
             MetricSpec(
                 "loss_flow",

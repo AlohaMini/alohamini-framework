@@ -286,6 +286,8 @@ class SmolVLAPolicy(nn.Module):
         losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
         original_action_dim = self.config.action_feature.shape[0]
         losses = losses[:, :, :original_action_dim]
+        if active := getattr(self.config, "active_action_indices", ()):
+            losses = losses[..., active]
         loss_dict["losses_after_forward"] = losses.detach().mean()
 
         if actions_is_pad is not None:

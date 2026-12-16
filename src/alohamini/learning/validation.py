@@ -53,7 +53,10 @@ def is_padding_batch(loader, number):
     return isinstance(sampler, EvaluationBatchSampler) and sampler.is_padding_batch(number)
 
 
-def timed_batches(loader, *, device="cpu", label="Evaluation", log_freq=50, action_offsets=None):
+def timed_batches(
+    loader, *, device="cpu", label="Evaluation", log_freq=50, action_offsets=None,
+    action_window=slice(None),
+):
     """Report host-side loader waits and step times while devices run asynchronously."""
     if type(log_freq) is not int or log_freq < 1:
         raise ValueError("eval_log_freq must be a positive integer")
@@ -74,7 +77,7 @@ def timed_batches(loader, *, device="cpu", label="Evaluation", log_freq=50, acti
         if not padding:
             samples += len(batch["action"])
         if not padding and "action_is_pad" in batch:
-            mask = ~batch["action_is_pad"]
+            mask = ~batch["action_is_pad"][..., action_window]
             if action_offsets is not None:
                 mask = mask & (torch.tensor(action_offsets) >= 0)[None]
             valid += int(mask.sum())

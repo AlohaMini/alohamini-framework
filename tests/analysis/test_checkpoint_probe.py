@@ -150,16 +150,19 @@ def test_input_digest_tracks_tensor_contents_and_field_names():
 def test_capture_restores_an_existing_checkpoint_with_reproducible_outputs(recording, tmp_path):
     from tests.training.test_native_learning import model_options
 
+    from alohamini.learning.action_fields import configure_action_fields
     from alohamini.learning.data import AlohaMiniDataset
     from alohamini.learning.policy import make_policy, save_checkpoint
+    from alohamini.learning.statistics import training_statistics
     from alohamini.policies.registry import algorithm
     from env.checkpoint_probe import capture
 
     samples = AlohaMiniDataset(recording, episodes=[0], chunk_size=3, image_size=(32, 32))
     options = model_options()
-    options.update(input_features=samples.input_features, output_features=samples.output_features)
+    recipe = algorithm("act")
+    configure_action_fields(samples, recipe, options, {"action": "lift_axis"})
     model = make_policy("act", options)
-    stats = algorithm("act").statistics(samples)
+    stats = training_statistics(recipe, samples, options, "act")["stats"]
     checkpoint = tmp_path / "checkpoint"
     save_checkpoint(checkpoint, model, stats, samples, training={})
     cases = [
@@ -177,6 +180,8 @@ def test_capture_restores_an_existing_checkpoint_with_reproducible_outputs(recor
     assert compare(old, new)["passed"]
     row = old["cases"]["act"]
     assert row["sample_locations"] == [[0, 0], [0, 1]]
+    assert row["action_names"] == ["lift_axis.height_mm"]
+    assert len(row["actions"][0][0]) == len(row["targets"][0][0]) == 1
     assert len(row["targets"]) == len(row["valid_action_mask"]) == 2
     cases[0]["acceptance"] = {"metric": "mae", "atol": [0.] * len(row["action_names"])}
     assert compare(old, new)["cases"]["act"]["acceptance_metric"] == "mae"

@@ -15,7 +15,7 @@ class Robot:
         self.writes = []
 
     def get_qpos_limits(self, *, joint_ids):
-        return torch.tensor([[[-np.pi, np.pi], [-0.3, 0.3], [-3.5, 0.02]]])[:, joint_ids]
+        return torch.tensor([[[-np.pi, np.pi], [0.0, 0.6], [-3.5, 0.02]]])[:, joint_ids]
 
     def set_qpos(self, pose, *, joint_ids, target):
         assert not target
@@ -76,7 +76,7 @@ def test_source_clock_and_encoder_branch_are_shared_with_visible_objects(world):
     ("times", "positions", "message"),
     [
         ([0, 0.03], [[3.12, 0, -1], [-3.12, 0, -1]], "continuous branch"),
-        ([0, 0.03], [[0.1, 0, -1], [0.2, 0.301, -1]], "vertical_move"),
+        ([0, 0.03], [[0.1, 0, -1], [0.2, 0.601, -1]], "vertical_move"),
         ([0, 0.03], [[0.1, 0, -1], [0.2, 0, np.nan]], "non-finite"),
         ([0, 0], [[0.1, 0, -1], [0.2, 0, -1]], "strictly increasing"),
     ],

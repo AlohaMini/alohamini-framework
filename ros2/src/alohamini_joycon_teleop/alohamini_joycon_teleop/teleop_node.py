@@ -220,7 +220,7 @@ class JoyConTeleop(Node):
         initial_positions = {
             joint.attrib["name"]: float(joint.attrib["value"])
             for group in semantic.findall("group_state")
-            if group.attrib["name"] in ("home", "closed")
+            if group.attrib["name"] in ("home", "closed", "middle")
             for joint in group.findall("joint")
         }
         unknown = initial_positions.keys() - self.positions.keys()
@@ -274,6 +274,9 @@ class JoyConTeleop(Node):
             for geometry in self.kinematics.values():
                 geometry.ik_client = self.ik_worker
         self.preview_base = [0.0, 0.0, 0.0]
+        lift_limit = description.find("joint[@name='vertical_move']/limit")
+        self.lift_min = float(lift_limit.attrib["lower"])
+        self.lift_max = float(lift_limit.attrib["upper"])
         self.lift_target = self.positions["vertical_move"]
         self.measured_lift = self.lift_target
         self.lift_active = False
@@ -1487,8 +1490,8 @@ class JoyConTeleop(Node):
         speed = float(self.get_parameter("lift_speed_m_s").value)
         if not self.hardware_mode:
             self.lift_target = max(
-                -0.3,
-                min(0.3, self.lift_target + vertical * speed * dt),
+                self.lift_min,
+                min(self.lift_max, self.lift_target + vertical * speed * dt),
             )
             self.positions["vertical_move"] = self.lift_target
             self.lift_active = abs(vertical) > 1.0e-9

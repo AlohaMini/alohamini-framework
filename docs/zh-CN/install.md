@@ -74,7 +74,14 @@ python -m pip install --require-hashes --no-build-isolation -r env/host-linux-aa
 python -m pip install --no-deps --no-build-isolation -e '.[host]'
 ```
 
-Host 环境包含舵机、相机和通信依赖。
+**D435i（可选）**　在 `alohamini_host` 中安装 SDK 并查询序列号。已有可用的 `pyrealsense2` 时跳过第一行。
+
+```bash
+python -m pip install --only-binary=:all: pyrealsense2-extended==2.58.3.10794.post1
+python -c "import pyrealsense2 as rs; print([d.get_info(rs.camera_info.serial_number) for d in rs.context().query_devices()])"
+```
+
+若列表为空，检查 USB 连接和 [RealSense 设备权限](https://github.com/realsenseai/librealsense/blob/v2.58.3/doc/installation.md)，重新插拔相机。
 
 ## 3. 可选扩展
 

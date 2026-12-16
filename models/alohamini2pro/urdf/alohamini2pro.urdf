@@ -114,11 +114,11 @@
     </collision>
   </link>
   <joint name="vertical_move" type="prismatic">
-    <origin xyz="0 0 0.096196" rpy="0 0 0" />
+    <origin xyz="0 0 -0.203804" rpy="0 0 0" />
     <parent link="base_cad_link" />
     <child link="vertical_link" />
     <axis xyz="0 0 1" />
-    <limit lower="-0.3" upper="0.3" effort="74.2" velocity="0.05" />
+    <limit lower="0" upper="0.6" effort="74.2" velocity="0.05" />
   </joint>
   <link name="chest_camera">
     <visual name="chest_camera__visual_0">

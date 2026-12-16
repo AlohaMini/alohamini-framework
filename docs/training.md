@@ -97,13 +97,31 @@ Vision-only copies retain videos and actions while removing numeric observation 
 | Omit `--state` | Follow the checkpoint or policy preset. Standard state inputs use `auto`. Vision-only presets use `none` |
 | `--state=auto` | Use joint positions, base velocity and lift height for platform data. Read the vector in recorded field order for external v3. Use `none` if the state is absent |
 | `--state=none` | Vision only, without creating a separate dataset copy |
+| `--state=arm_left,lift_axis` | Observe the left arm, gripper and lift height, including held positions |
 | `--state=joint_position,base_velocity,lift_height` | Explicitly select joint positions, base velocity and lift height |
 | `--state=joint_velocity,joint_current` | 28 arm velocity/current dimensions, including grippers |
 | `--cameras='["forward","wrist_right"]'` | Select cameras in the specified order; when omitted, follow the algorithm preset or use all recorded cameras if none is defined |
 
-Platform fields follow argument order. State inputs exclude fixed dimensions by default. Policies requiring the full state, such as π0.5, retain those dimensions. Each policy checks its required inputs.
+State groups follow argument order. State inputs omit fixed fields by default. Policies requiring full state, such as π0.5, retain them.
+Actions keep recorded order. Mean/std normalization maps zero-variance fields to zero, including padded action history.
 Joint positions use calibrated coordinates, joint velocities use the corresponding coordinate units per second, and current uses A.
 Base velocities use m/s and deg/s, and lift height uses mm. Actions contain absolute arm-position targets, base velocities, and lift-height targets.
+
+### Select training actions
+
+`--action` selects what the model predicts. `--state` selects what it observes. These examples train the left arm and gripper only.
+
+| Recording | Training | Robot evaluation |
+| --- | --- | --- |
+| `--action arm_left` | Omit `--action` | Restore the recorded right arm and lift positions automatically. Base velocity is zero. |
+| All actions | `--action=arm_left` | Use `--fixed-current arm_right lift_axis base` to hold the startup pose. |
+| All actions | `--fixed-dimensions arm_right lift_axis base` | Use the right arm and lift action means from the training set automatically. Base velocity is zero. |
+
+The default `--action=auto` inherits the recording selection. A full recording defaults to all actions. Training may narrow the selection. Resume retains the checkpoint fields and order. Choose either an explicit `--action` selection or `--fixed-dimensions`.
+
+For platform data, use comma-separated groups (`arm_left`, `arm_right`, `lift_axis`, `base`) or field names. External LeRobot datasets require exact action names. Use `--state=arm_left` to observe the left arm alone or `--state=arm_left,lift_axis` to include lift height.
+
+Offline MAE covers only predicted fields. Joint token objectives such as π0-FAST require all actions. Select complete joint chains for TCP actions. Grippers are independent. Host TCP tracking requires movable joints on both arms.
 
 ### Joint, TCP, and relative targets
 
@@ -591,7 +609,7 @@ python -m alohamini.learning.evaluate \
   --output ~/Alohamini_workspace/runs/act_01/offline-review.json
 ```
 
-Evaluation uses checkpoint cameras, fields, image sizes, and normalization statistics, reporting per-action-dimension MAE in original units and a data-validation report.
+Evaluation uses checkpoint cameras, fields, image sizes and normalization statistics. The report includes MAE, bias, RMSE and prediction/target standard deviations per active action field in original units. These statistics cover the same valid, unpadded steps.
 Data must retain matching calibration, action semantics, and FPS; validation episodes must not duplicate training demonstrations. Offline error is not hardware task success rate.
 
 ## 7. Hardware evaluation
@@ -652,14 +670,16 @@ Disable temporal ensembling for asynchronous ACT: `--policy.temporal_ensemble_co
 Policies supporting language planning accept the following in local `evaluate` or cloud `inference serve`:
 `--language-replan-interval-s=2 --task='task instruction'`. Disabled by default; subtasks update by observation time, clearing the old action queue on changes and resetting each episode.
 
-Asynchronous mode replans automatically using remaining trajectory time and prediction latency. Adjust if needed:
+After fixed targets settle, local evaluation asks a Host supporting `control.idle` to stop motion and waits for confirmation before predicting. The first valid prediction runs directly. Expired observations clear the action queue and trigger a new prediction from fresh input. Startup counts toward the episode duration.
+
+Both synchronous and asynchronous evaluation accept these limits in seconds. Increasing the startup timeout leaves the Host feedback deadline and motion watchdog unchanged.
 
 | Argument | Default | Purpose |
 |---|---|---|
-| `--inference.replan_interval_s` | Automatic (`0.25` for TCP) | Replanning time budget in seconds |
-| `--inference.prediction_lead_s` | `0.1` | Minimum advance-prediction budget in seconds |
-| `--inference.max_prediction_age_s` | `5` | Maximum source-observation age in seconds |
-| `--inference.startup_timeout_s` | `15` | Maximum wait for first prediction and between synchronous TCP chunks, in seconds |
+| `--inference.startup_timeout_s` | `15` | Maximum wait for the first action, including retries. Also applies between synchronous TCP chunks. |
+| `--inference.max_prediction_age_s` | `5` | Maximum source-observation age. Synchronous actions must also meet the Host feedback deadline. |
+
+Asynchronous mode replans using remaining trajectory time and prediction latency. Set `--inference.replan_interval_s` for a replanning budget (TCP defaults to 0.25 s) and `--inference.prediction_lead_s` for a minimum lead time (default 0.1 s).
 
 For TCP and asynchronous execution, `--fps` is the command-query rate and may differ from checkpoint data FPS.
 
@@ -680,30 +700,30 @@ Evaluation records execution parameters and source-observation times. Cloud serv
 it uses the same `--inference.*` arguments, with the Pi reading configuration from the server handshake.
 Both machines must use the same platform version.
 
-### Fixed dimensions in training and inference
+#### Blending overlapping action chunks
 
-If data declares no fixed dimensions, explicitly add them to evaluation, for example:
+For policies that independently predict multiple joint targets, append one of the following options. Blending is off by default.
 
-```bash
-alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --policy.path ~/Alohamini_workspace/runs/pretrained_model \
-  --device cuda --fps 30 --episode_time 10 \
-  --fixed-dimensions arm_right \
-  --fixed-dataset ~/Alohamini_workspace/datasets/task_demo_ready
-```
+| Mode | Options | Handover |
+|---|---|---|
+| Local synchronous | `--inference.continuity blend --policy.n_action_steps 3` | Predict again after 3 steps. The interval must be shorter than the prediction horizon. |
+| Local or cloud asynchronous | `--inference.type async --inference.continuity blend` | Align at arrival and blend only the unexpired overlap. Omit `--policy.n_action_steps`. For cloud inference set these options on `inference serve`. |
 
-Left/right arm, lift, base groups, and named joints are supported, using the same fields as collection options. Existing fixed configuration is inherited; additional selection only adds fixed dimensions.
-New position targets use the training **action mean in physical coordinates**. Corresponding state inputs for older models use the checkpoint's
-**state mean**. Real feedback remains available for safety checks and recording.
-A fixed base still receives zero velocity. Fixing dimensions active during training changes deployment conditions and does not reproduce original task performance.
-To hold positions arranged through teleoperation, `--fixed-current` requires no `--fixed-dataset` and reads no training data to select positions. It supports `arm_left`, `arm_right`,
-`lift_axis`, `base`, and individual named action fields. After model loading, the first fresh, controllable feedback in the Host handshake determines targets;
-execution waits for stability before inference. Later episodes in the same run reuse these targets without resampling. The base remains fixed at zero velocity.
-Selected fields override inherited checkpoint fixed targets; all other inherited targets remain unchanged.
+With 7 predicted steps and 3 executed synchronously, the new chunk contributes 20%, 40%, 60% and 80% across the 4 overlapping steps. The previous chunk supplies the remaining weight. Blending operates on decoded targets and passes fixed targets and discrete speeds through unchanged.
 
-Specify the two sources separately, for example `--fixed-dimensions arm_right --fixed-current lift_axis`,
-to use the right arm's existing fixed target or training action mean while holding the lift at startup height. A field cannot appear in both selections.
-Omitting `--fixed-dataset` alone does not change the original mean-based meaning of `--fixed-dimensions`.
+For ACT/AM-ACT, add `--policy.temporal_ensemble_coeff none`. TCP tracking, BSP, RTC and policies that require stepwise execution caches are incompatible with blending.
+
+### Hold joints during robot evaluation
+
+`alohamini evaluate` restores held positions from the checkpoint. For any actions omitted during training without a saved target, specify how to hold them before inference can start.
+
+| Additional options | Effect |
+| --- | --- |
+| `--fixed-current arm_right lift_axis base` | Hold the right arm and lift at their startup positions. Base velocity is zero. |
+| `--fixed-dimensions arm_right lift_axis base` | Use saved positions first, then training action means for additional axes. Base velocity is zero. |
+| `--fixed-dimensions arm_right base --fixed-current lift_axis` | Use saved positions or training means for the right arm, zero base velocity and the current lift height. |
+
+`--fixed-current` reads measured positions on the first connection, overrides saved targets for those axes and reuses them across episodes in this run. Choose one source per axis. If the checkpoint lacks action means, add `--fixed-dataset <original_training_dataset_path>` alongside `--fixed-dimensions`.
 
 ### Cloud inference
 

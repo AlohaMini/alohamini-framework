@@ -297,6 +297,7 @@ class AlohaMiniDataset(Dataset):
         delta_indices=None,
         state=StateSelection.DEFAULT,
         exclude_fixed_state=True,
+        fixed_dimensions=None,
         cameras=None,
         image_size=DEFAULT_IMAGE_SIZE,
         image_resize_mode="stretch",
@@ -457,8 +458,12 @@ class AlohaMiniDataset(Dataset):
                 "Selected dataset has no original state coordinates; "
                 "use state='none' or export default state"
             )
+        from alohamini.learning.action_fields import additional_fixed_fields
+
+        self.extra_fixed = additional_fixed_fields(self.info, fixed_dimensions)
         self.selection = select_state(
-            self.info, self.state, exclude_fixed=self.fixed_state_excluded
+            self.info, self.state, exclude_fixed=self.fixed_state_excluded,
+            extra_fixed=self.extra_fixed,
         )
         available_cameras = self.info.get("cameras")
         if available_cameras is None:

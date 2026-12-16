@@ -108,7 +108,9 @@ USB 绑定完成后才进入 Home 标定。首次或重做时，将双从臂一�
 
 ## 3. 相机
 
-在树莓派查找相机，先停止占用相机的 Host：
+D435i 按 [安装指南](install.md#2-树莓派) 查询 SDK 序列号，无需绑定 `/dev/am_camera_*`。
+
+查找 V4L2 相机前，先停止树莓派上的 Host。
 
 ```bash
 conda activate alohamini_host
@@ -165,23 +167,29 @@ alohamini find-cameras opencv
 conda activate alohamini_host
 alohamini host --robot_model <型号>
 ```
-Host 控制频率为 50 Hz，相机请求配置为 640×480、30 Hz。
+Host 控制频率为 50 Hz。相机默认以 640×480、30 fps 采集。
 
-相机名称可选 `forward`、`forward_left`、`forward_right`、`backward`、`chest`、`wrist_left`、`wrist_right`，对应 `/dev/am_camera_<名称>`。EDU 默认开启双前视与右腕（`forward_left forward_right wrist_right`），其他机型默认开启单前视与右腕。用 `--cameras` 覆盖机型默认配置，多个名称用空格分隔。
+V4L2 相机名称可选 `forward`、`forward_left`、`forward_right`、`backward`、`chest`、`wrist_left`、`wrist_right`，对应 `/dev/am_camera_<名称>`。EDU 默认开启双前视与右腕（`forward_left forward_right wrist_right`），其他机型默认开启单前视与右腕。用 `--cameras` 覆盖机型默认配置，多个名称用空格分隔。
 
 ROS2 等客户端可订阅已开启的相机，见 [ROS2](ros2.md)。
 
-Host 默认以 640×480、30 fps 采集 MJPG。`5557` 预览每两帧转发一帧原始 JPEG，最高 15 fps。`5556` 图像请求使用全帧率采集，空闲后首次请求可能需要等待新帧。
+MJPG 预览（`5557`）最高 15 fps。图像请求（`5556`）使用全帧率，空闲后首次请求可能需要等待新帧。
 
 | 需要调整的内容 | 启动命令后追加 |
 | --- | --- |
 | 仅开启前视相机 | `--cameras forward` |
 | 仅开启 EDU 双前视相机 | `--cameras forward_left forward_right` |
+| 前视 D435i 与右腕相机 | `--cameras forward_d435i wrist_right --realsense-serial <SDK序列号>` |
+| D435i 三维定位 | `--realsense-depth`（默认 5 Hz）。可加 `--rgbd-fps 10` 或 `--realsense-imu` |
 | 不开启相机 | `--cameras`，后面不填名称 |
 | 旧相机兼容模式 | `--no-camera-mjpeg` |
 | 查看实际 Hz 与耗时 | `--profile_timing` |
 | 指定串口 | `--left_port /dev/ttyACM0 --right_port /dev/ttyACM1` |
 | 指定整机标定文件 | `--calibration /绝对路径/AlohaMiniRobot.json` |
+| 使用右肩和右肘的实测 PID | `--right-arm-pid tuned` |
+| 启用右臂重力补偿 | `--right-arm-gravity` |
+
+两个选项可单独或同时启用，适用于 AlohaMini2Pro 在平地上的空载低速测试。实测 PID 要求 STS3095 固件 3.10。重力补偿要求机器人 Home 标定配套的 `.reference.json` 文件。
 
 ## 5. PC 查询状态
 
@@ -193,6 +201,14 @@ alohamini inspect --host <树莓派_IP> --model <型号>
 ```
 
 只读取一次状态，不发送运动命令。连接失败时先确认 Host、IP、两端型号；字段单位与 Python 调用见[客户端接口](host-protocol.md)。
+
+使用 D435i 三维定位时，在 Host 启用深度，同步两端时钟，并在装有 `ultralytics` 的 PC 上运行以下命令。
+
+```bash
+alohamini detect-3d --host <树莓派_IP> --weights <模型.pt> --class-id <类别编号>
+```
+
+默认输出相机光学系坐标。加载已验收的外参后输出 `base_link` 坐标（米），可用于 [MoveIt 离线验证](ros2.md#moveit)。
 
 ## 6. PC 遥操
 
@@ -213,7 +229,7 @@ alohamini teleoperate \
 | `w` / `s` | 底盘前进 / 后退 |
 | `z` / `x` | 底盘左移 / 右移 |
 | `a` / `d` | 底盘左转 / 右转 |
-| `t` / `g` | 提高 / 降低速度档位 |
+| `t` / `g` | 底盘升档 / 降档。遥操和录制默认二档，单轴平移 0.20 m/s，转向 60°/s |
 | `u` / `j` | 升降上升 / 下降 |
 | `h` → 输入高度 → Enter | 到达并保持指定的绝对高度（mm）。Backspace 修改，空格取消，`u` / `j` 接管 |
 | `q`、Esc、Ctrl+C | 退出遥操 |
@@ -288,20 +304,19 @@ NVENC 与 CPU 编码的图像像素和文件大小可能不同。
 
 完整内容检查使用 `dataset check --decode-videos`。
 
-任务需要固定部分关节时，先遥操摆好位置，退出遥操，再在上述采集命令后追加：
+### 选择录制动作
 
-```bash
---fixed-dimensions arm_right lift_axis
-```
+| 给 `alohamini record` 追加的参数 | 可控制的部分 |
+| --- | --- |
+| 新建时省略，或用 `--action all` | 双臂、夹爪、升降轴和底盘 |
+| `--action arm_left` | 左臂和左夹爪 |
+| `--action arm_left,lift_axis` | 左臂、左夹爪和升降轴 |
 
-支持 `arm_left`、`arm_right`（含夹爪）、`lift_axis`、`base`，也可逐个指定
-`arm_right_elbow_flex.pos`、`lift_axis.height_mm` 等动作字段。固定整个手臂时无需连接该侧主臂。固定臂上的相机继续正常记录。
-底盘固定表示零速度，不是世界坐标位置保持。
-若要保持腕相机的空间位置，还需按任务选择会带动它的升降等父轴；固定手臂不会自动锁住升降。
+只控制左臂时，先遥操摆好右臂和升降轴，再退出遥操。录制时右臂和升降轴保持起始位置，底盘速度为零。只需连接左侧主臂。所有已启用的相机、整机动作和实测反馈都会保存。
 
-新建数据集时，用 `--dataset pickup_02 --fixed-dataset pickup_01` 沿用上一份数据集的全部固定目标。参考数据集可填写工作区数据集名称或绝对路径。实测反馈确认各固定维度到达目标容差内后开始采帧。
+`--action` 用逗号分隔动作组或字段名，如 `arm_left_gripper.pos`。只控制左臂也可写成 `--fixed-dimensions arm_right lift_axis base`。两种写法选一种。
 
-追加采集用 `--resume`，程序自动恢复目标数据集自身保存的固定值。
+`--resume` 沿用原数据集的选择和固定位置。新建数据集时，用 `--dataset pickup_02 --fixed-dataset pickup_01` 复用已有的固定位置。参考数据集可填工作区名称或绝对路径。机器人到位后开始采帧。
 
 录制结果为 LeRobot v3 数据集。
 
@@ -368,7 +383,9 @@ alohamini dataset view ~/Alohamini_workspace/datasets/pickup_01 --episode 0
 
 ### 动作回放
 
-回放会驱动整机，不是播放视频。先退出遥操或数采，将机器人置于示教起始姿态，并清空运动区域。
+`alohamini replay` 按回合中保存的整机动作驱动机器人。若示范中双臂都动，即使训练时只选左臂，回放仍会驱动双臂。
+
+先退出遥操或数采，将机器人置于示教起始姿态，并清空运动区域。
 
 ```bash
 alohamini replay --dataset pickup_01 \

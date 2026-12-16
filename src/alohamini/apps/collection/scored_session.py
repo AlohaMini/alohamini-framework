@@ -18,7 +18,7 @@ from alohamini.apps.collection.v3_worker import collection_publisher
 from alohamini.apps.collection.workers import LeaderReader
 from alohamini.apps.replay import TargetRanges
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
-from alohamini.client import HostClient, control_feedback_valid
+from alohamini.client import HostClient, control_feedback_valid, wait_for_cameras
 from alohamini.datasets.experience.storage import (
     RUN_METADATA,
     EpisodeRecorder,
@@ -854,22 +854,37 @@ def run(
                 return
         initial_context = context_for(initial)
         initial_metadata = initial.payload["_robot_metadata"]
+        camera_deadline = None
+        remaining = 1.0
+
+        def validate_setup(snapshot):
+            nonlocal camera_deadline
+            if (
+                context_for(snapshot) != initial_context
+                or snapshot.payload["_robot_metadata"] != initial_metadata
+            ):
+                raise RuntimeError("Host calibration or control context changed during setup")
+            # Initial transport outages have their own cancellable retry loop.
+            if camera_deadline is None:
+                camera_deadline = snapshot.request_started_s + remaining
+
         while True:
             try:
-                initial = client.read(include_images=True)
-                if (
-                    context_for(initial) != initial_context
-                    or initial.payload["_robot_metadata"] != initial_metadata
-                ):
-                    raise RuntimeError("Host calibration or control context changed during setup")
-                missing = set(ready["cameras"]) - initial.images.keys()
-                if missing:
-                    raise ValueError(f"Host lacks required policy cameras: {sorted(missing)}")
+                initial = wait_for_cameras(
+                    client,
+                    ready["cameras"],
+                    fps=ready["fps"],
+                    validate=validate_setup,
+                    timeout_s=remaining,
+                )
                 break
             except ResponseTimeoutError:
                 if any(value == "q" for _, value in console.poll()):
                     return
-                continue
+                if camera_deadline is not None:
+                    remaining = camera_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
         session = session_type(client, inference, leader, config, ready, initial)
         session.finished = [
             {key: row[key] for key in session.summary_fields if key in row}

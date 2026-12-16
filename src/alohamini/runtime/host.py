@@ -17,9 +17,10 @@ from alohamini.calibration.servo import MotorCalibration
 from alohamini.errors import ProtocolError
 from alohamini.kinematics import OmniBaseKinematics
 from alohamini.model import RobotModel
+from alohamini.perception.rgbd import MAX_LIFT_AGE_S, LiftSample
 from alohamini.protocol import IDLE_LEASE, command_target_keys, decode_command, encode_reply
 from alohamini.runtime.arm_contact import ArmJointSpec
-from alohamini.runtime.arm_control import ArmController
+from alohamini.runtime.arm_control import ArmController, PositionFeedforward
 from alohamini.runtime.base_lift_control import BaseLiftController
 from alohamini.runtime.camera_stream import CameraStreamPublisher
 from alohamini.runtime.lifecycle import (
@@ -129,6 +130,8 @@ class NativeHost:
         camera_port: int = 5557,
         motor_calibrations: Mapping[str, MotorCalibration] | None = None,
         reference_calibration: Mapping | None = None,
+        right_arm_pid: str = "default",
+        right_arm_feedforward: PositionFeedforward | None = None,
     ) -> None:
         if not isinstance(model, RobotModel):
             raise TypeError("Expected RobotModel")
@@ -172,14 +175,19 @@ class NativeHost:
             from alohamini.model.joint_spec import ModelJointSpecification
 
             spec = ModelJointSpecification.from_model(model)
-            if reference_calibration.get("specification_sha256") != spec.signature:
+            if not spec.matches_arm_signature(reference_calibration.get("specification_sha256")):
                 raise ValueError("Reference calibration differs from the model joint specification")
             insets = {
                 row.host_field.removesuffix(".pos"): row.command_inset
                 for row in spec.joints.values() if row.unit == "rad"
             }
         self.control = RobotController(
-            ArmController(devices, joints, command_insets_rad=insets),
+            ArmController(
+                devices,
+                joints,
+                command_insets_rad=insets,
+                position_feedforward=right_arm_feedforward,
+            ),
             BaseLiftController(
                 devices,
                 wheels=tuple(by_name[f"base_{side}_wheel"] for side in ("left", "back", "right")),
@@ -195,12 +203,21 @@ class NativeHost:
         ):
             raise ValueError("Provide at most 16 named cameras")
         self._camera_buffer = RecordingCameraBuffer()
+        self._rgbd_heights = (
+            deque(maxlen=8)
+            if any(
+                getattr(getattr(camera, "config", None), "realsense_depth", False) is True
+                for camera in self._cameras.values()
+            )
+            else None
+        )
         self._camera_stream = (
             CameraStreamPublisher(
                 self._cameras,
                 port=camera_port,
                 bind_host=bind_host,
                 host_session_id=self.supervisor.status.host_session_id,
+                lift_at_capture=self._lift_at_capture if self._rgbd_heights is not None else None,
             )
             if self._cameras
             else None
@@ -213,6 +230,8 @@ class NativeHost:
         self._last_identity = None
         self._accepted_at = None
         self._requested = {}
+        # A short applied-only history is independent of command ownership and rejection handling.
+        self._applied_actions = deque(maxlen=8)
         self._last_error = None
         self._rejected = self._dropped_responses = self._overruns = 0
         # Diagnostics only; the supervisor remains the sole watchdog authority.
@@ -237,6 +256,10 @@ class NativeHost:
             profile = next(iter(arm_profiles))
             arm_profile.update(
                 arm_goal_velocity=profile.goal_velocity, arm_acceleration=profile.acceleration
+            )
+        if right_arm_pid != "default" or right_arm_feedforward is not None:
+            arm_profile.update(
+                right_arm_pid=right_arm_pid, right_arm_gravity=right_arm_feedforward is not None
             )
         self._metadata = {
             "schema_version": 1,
@@ -475,6 +498,34 @@ class NativeHost:
             positions.update({f"{name}.pos": value for name, value in converted.items()})
         return positions
 
+    def _record_applied_action(self) -> None:
+        """Snapshot controller targets after acceptance, in the recording's physical units."""
+        targets = self._wire_positions(self.control.arms.sent_targets)
+        base = self.control.base_lift.base_target
+        if base is not None:
+            body = base.body_velocity
+            targets.update({
+                "x.vel": body.x_m_s,
+                "y.vel": body.y_m_s,
+                "theta.vel": math.degrees(body.yaw_rad_s),
+            })
+        height = self.control.base_lift.lift_target_height_m
+        if height is not None:
+            targets["lift_axis.height_mm"] = height * 1000
+        number = self._applied_actions[-1]["result_id"] + 1 if self._applied_actions else 1
+        self._applied_actions.append({"result_id": number, "status": "applied", "targets": targets})
+
+    def _lift_at_capture(self, stamp: float) -> LiftSample | None:
+        """Camera thread. Only use feedback received on or before this camera read."""
+        limits = self._metadata["lift_axis"]
+        lo, hi = limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000
+        for received, height in reversed(tuple(self._rgbd_heights)):
+            if received <= stamp:
+                if stamp - received <= MAX_LIFT_AGE_S and lo <= height <= hi:
+                    return LiftSample(self.model.model_id, height, lo, hi, stamp - received)
+                break
+        return None
+
     def _payload(self, result: CycleResult) -> dict:
         status = result.status
         feedback_valid = status.phase in (HostPhase.READY, HostPhase.ACTIVE)
@@ -567,6 +618,7 @@ class NativeHost:
                 "command": asdict(self._last_identity) if self._last_identity else {},
                 "target_source": self._target_source,
                 "requested_targets": dict(self._requested),
+                "applied_actions": list(self._applied_actions),
                 "accepted_targets": self._wire_positions(self.control.arms.sent_targets),
                 "accepted_at_monotonic_s": self._accepted_at,
                 "joint_holds": {
@@ -682,6 +734,15 @@ class NativeHost:
             before = self.control.arms.sent_targets
             watchdog_events = self.supervisor.status.watchdog_events
             result = self.supervisor.cycle(poll_command=poll_command)
+            if self._rgbd_heights is not None:
+                height = self.control.base_lift.lift_height_m
+                if height is None or result.status.phase not in (HostPhase.READY, HostPhase.ACTIVE):
+                    self._rgbd_heights.clear()
+                else:
+                    for batch in result.feedback:
+                        if "lift_axis" in batch.samples:
+                            self._rgbd_heights.append((batch.received_s, height))
+                            break
             self.timing_ms.update(self.supervisor.timing_ms)
             if self.control.arms.sent_targets and (
                 result.command_applied or before != self.control.arms.sent_targets
@@ -694,6 +755,7 @@ class NativeHost:
                 and self._last_identity.control_epoch != result.status.control_epoch
             ):
                 self._last_identity = None
+                self._applied_actions.clear()
                 self._requested.clear()
                 self._accepted_at = None
                 if self._target_source != "idle" or result.status.watchdog_events > watchdog_events:
@@ -706,6 +768,7 @@ class NativeHost:
                     self._accepted_at = None
                 else:
                     self._target_source = "command"
+                    self._record_applied_action()
                     self._requested.update(targets)
                     self._requested.update(
                         {key: targets.get(key, 0.0) for key in ("x.vel", "y.vel", "theta.vel")}

@@ -239,12 +239,18 @@ class RecordingLoopTests(unittest.TestCase):
         self.assertEqual(self.stop_call.args[2].sequence, 1)
 
     def test_image_aligned_old_state_uses_current_subsequent_action_and_matching_feedback(self):
+        self.keyboard.read.return_value = {"w", "x", "d"}
         self.run_loop()
         self.assertEqual(self.calls, ["read", "input", "send"] * 5)
         self.assertEqual(len(self.frames), 3)
         value, images, log = self.frames[1]
         self.assertEqual(value["observation.state"][0], 0.0)
         self.assertEqual(value["action"][0], 23.0)
+        for name, speed in (("x.vel", 0.20), ("y.vel", -0.20), ("theta.vel", -60)):
+            dim = self.dataset.features["action"]["names"].index(name)
+            self.assertEqual(self.client.send_command.call_args_list[2].args[0][name], speed)
+            self.assertEqual(value["action"][dim], speed)
+            self.assertEqual(log["requested_action"][name], speed)
         self.assertEqual(value["observation.motor_current_raw"][0], 10.0)
         self.assertEqual(value["motor_feedback.current_raw_valid"][0], 1.0)
         self.assertEqual(log["host_timing"]["state_sample_monotonic_s"], 100)

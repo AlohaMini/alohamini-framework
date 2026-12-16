@@ -3,6 +3,8 @@
 # Feedback layout/sign decoding adapted from LeRobot FeetechMotorsBus.
 """Read-only STS feedback, using a caller-owned nonblocking serial connection."""
 
+import os
+import select
 import threading
 import time
 from collections.abc import Sequence
@@ -14,6 +16,7 @@ from alohamini.model import ActuatorSpec
 
 _START = 56
 _SIZE = 15
+_IO_BUDGET_S = 0.008
 _MODELS = frozenset({"sts3215", "sts3250", "sts3095"})
 _SERIAL_WRITE_TIMEOUT_HINT = (
     "USB/serial write timed out; check USB cable, hub, and serial connection; "
@@ -23,7 +26,7 @@ _INPUT_VOLTAGE_HINT = (
     "Servo reported input voltage outside its configured limits; "
     "check voltage at the servo and configured voltage limits"
 )
-# name, offset within the block, width, sign-magnitude bit (if encoded)
+# Name, block offset, width, sign bit to decode in the stored register value.
 _FIELDS = (
     ("position_raw", 0, 2, 15),
     ("velocity_raw", 2, 2, 15),
@@ -32,12 +35,18 @@ _FIELDS = (
     ("temperature_raw", 7, 1, None),
     ("status_raw", 9, 1, None),
     ("moving", 10, 1, None),
-    ("current_raw", 13, 2, None),
+    ("current_raw", 13, 2, None),  # Preserve the full word for diagnostics and recording.
 )
 
 
+def decode_current_a(raw: int) -> float:
+    """STS register 69 uses bit 15 for direction and 6.5 mA per count."""
+    magnitude = raw & 0x7FFF
+    return (-magnitude if raw & 0x8000 else magnitude) * 0.0065
+
+
 def decode_feedback(block: bytes, *, packet_error: int = 0) -> MotorFeedback:
-    """Decode the shared STS block; current is unsigned, load is not joint torque."""
+    """Decode the shared STS block, retaining the raw current alongside signed amperes."""
     if not isinstance(block, bytes) or len(block) != _SIZE:
         raise ValueError("Expected exactly 15 feedback bytes")
     values = {}
@@ -46,7 +55,7 @@ def decode_feedback(block: bytes, *, packet_error: int = 0) -> MotorFeedback:
         if sign_bit is not None:
             value = (value & ((1 << sign_bit) - 1)) * (-1 if value & (1 << sign_bit) else 1)
         values[name] = value
-    return MotorFeedback(values, packet_error, current_a=values["current_raw"] * 0.0065)
+    return MotorFeedback(values, packet_error, current_a=decode_current_a(values["current_raw"]))
 
 
 class SerialConnection(Protocol):
@@ -74,6 +83,7 @@ class _PacketPort:
         self.serial = serial
         self.deadline = deadline
         self.write_timeout_s = write_timeout_s
+        self.write_started = False
         self.is_using = False
         self._rx_buffer = bytearray()
 
@@ -90,6 +100,7 @@ class _PacketPort:
     def writePort(self, packet: list[int]) -> int:
         self._check_deadline()
         if self.write_timeout_s is None:
+            self.write_started = True
             return self.serial.write(bytes(packet))
         previous = self.serial.write_timeout
         try:
@@ -97,6 +108,7 @@ class _PacketPort:
                 self.write_timeout_s, max(0.0, self.deadline - time.monotonic())
             )
             self._check_deadline()
+            self.write_started = True
             return self.serial.write(bytes(packet))
         finally:
             self.serial.write_timeout = previous
@@ -110,6 +122,20 @@ class _PacketPort:
 
     def isPacketTimeout(self) -> bool:
         return time.monotonic() >= self.deadline
+
+    def _wait_for_input(self) -> bool:
+        # POSIX pyserial exposes the tty descriptor. Leave timeout=0 on the
+        # shared port and wait only after an empty read, never between packets
+        # already in the kernel buffer. Other transports may have no descriptor.
+        fileno = getattr(self.serial, "fileno", None)
+        if os.name != "posix" or fileno is None:
+            return not self.isPacketTimeout()
+        fd = fileno()
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        readable, _, _ = select.select([fd], [], [], remaining)
+        return bool(readable) and not self.isPacketTimeout()
 
     def read_packet(self) -> tuple[list[int], int]:
         """Keep overlapping replies when a malformed frame loses synchronization.
@@ -161,7 +187,7 @@ class _PacketPort:
             if chunk:
                 received.extend(chunk)
                 saw_data = True
-            elif self.isPacketTimeout():
+            elif not self._wait_for_input():
                 return [], COMM_RX_CORRUPT if saw_data else COMM_RX_TIMEOUT
 
 
@@ -173,8 +199,8 @@ class FeetechFeedbackReader:
     missing ID cannot hide later healthy motors. Serial has no transaction IDs:
     clearing pending input cannot prove that a delayed reply is newly sampled.
 
-    The budget is wire time plus 8 ms, as in the deployed block reader. This is a
-    bounded software wait, not a hard real-time guarantee of OS/USB scheduling.
+    The default budget is wire time plus 8 ms. Cyclic feedback can reserve
+    extra time to finish receiving the same transaction after transmission.
     """
 
     def __init__(
@@ -209,6 +235,11 @@ class FeetechFeedbackReader:
         self._thread_id = threading.get_ident()
         self._validate_port()
 
+    @property
+    def read_budget_s(self) -> float:
+        # Request: 8 + N bytes; replies: (6 + 15) * N bytes; 8N1 framing.
+        return (8 + 22 * len(self._motors)) * 10 / self._serial.baudrate + _IO_BUDGET_S
+
     def _validate_port(self) -> float:
         port = self._serial
         if not port.is_open or port.timeout != 0:
@@ -217,31 +248,40 @@ class FeetechFeedbackReader:
             raise ValueError("Invalid serial baud rate")
         if (port.bytesize, port.parity, port.stopbits) != (8, "N", 1):
             raise ValueError("STS feedback requires 8N1 serial framing")
-        # Request: 8 + N bytes; replies: (6 + 15) * N bytes; 8N1 framing.
-        budget = (8 + 22 * len(self._motors)) * 10 / port.baudrate + 0.008
+        budget = self.read_budget_s
         finite_number(port.write_timeout, "serial write_timeout")
         if not 0 < port.write_timeout <= budget:
             raise ValueError("Serial write_timeout must be positive and within the read budget")
         return budget
 
-    def read(self, names: Sequence[str] | None = None) -> FeedbackBatch:
-        return self._read(names, position_only=False)
+    def read(
+        self, names: Sequence[str] | None = None, *, receive_grace_s: float = 0.0
+    ) -> FeedbackBatch:
+        finite_number(receive_grace_s, "feedback receive grace")
+        if not 0 <= receive_grace_s <= 0.050 - _IO_BUDGET_S:
+            raise ValueError("Invalid feedback receive grace")
+        return self._read(names, position_only=False, receive_grace_s=receive_grace_s)
 
     def read_positions(
-        self, names: Sequence[str] | None = None, *, timeout_s: float = 0.008
+        self, names: Sequence[str] | None = None, *, timeout_s: float = _IO_BUDGET_S
     ) -> FeedbackBatch:
         """Read Present_Position; calibration can allow a longer non-control wait."""
         finite_number(timeout_s, "position read timeout")
-        if not 0.008 <= timeout_s <= 0.050:
+        if not _IO_BUDGET_S <= timeout_s <= 0.050:
             raise ValueError("Position read timeout must be between 8 and 50 ms")
         return self._read(names, position_only=True, timeout_s=timeout_s)
 
     def _read(
-        self, names: Sequence[str] | None, *, position_only: bool, timeout_s: float = 0.008
+        self,
+        names: Sequence[str] | None,
+        *,
+        position_only: bool,
+        timeout_s: float = _IO_BUDGET_S,
+        receive_grace_s: float = 0.0,
     ) -> FeedbackBatch:
         if threading.get_ident() != self._thread_id:
             raise RuntimeError("Serial feedback must be read by its owning thread")
-        budget = self._validate_port() + timeout_s - 0.008
+        budget = self._validate_port() + timeout_s - _IO_BUDGET_S
         selected = list(self._motors.values()) if names is None else list(names)
         if len(set(selected)) != len(selected) or not set(selected) <= set(self._motors.values()):
             raise ValueError("Feedback selection must contain distinct configured motors")
@@ -255,7 +295,7 @@ class FeetechFeedbackReader:
         port = _PacketPort(
             self._serial,
             started + budget,
-            write_timeout_s=timeout_s if timeout_s > 0.008 else None,
+            write_timeout_s=timeout_s if timeout_s > _IO_BUDGET_S else None,
         )
         samples, failures = {}, {}
         missing_reason = "Feedback reply missing before deadline"
@@ -274,6 +314,9 @@ class FeetechFeedbackReader:
                 )
             else:
                 phase = "reply receive"
+                # Keep partial packets and the original start time. A second
+                # identical SyncRead could leave an unidentifiable late reply.
+                port.deadline += receive_grace_s
                 while len(samples) < len(ids) and not port.isPacketTimeout():
                     packet, result = port.read_packet()
                     if result == COMM_RX_CORRUPT:

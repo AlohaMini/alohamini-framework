@@ -17,8 +17,8 @@
     "source_sha256": "2d9b768357f40ab9742215c2f8fa9aa30a8a4c2e4eee8d25995c19ae08797c70",
     "physical_min_m": 0.0,
     "physical_max_m": 0.6,
-    "position_min_m": -0.3,
-    "position_max_m": 0.3,
+    "position_min_m": 0.0,
+    "position_max_m": 0.6,
     "configured_lead_m_per_rev": 0.131,
     "sample_count": 5,
     "fit_rms_error_m": 0.007055547746856804
@@ -62,7 +62,7 @@
     "config/gripper_collision.json": "404949321bbc8fede3e5a7af98bc9b9062c2a743165521909c0d6a53ee741e46",
     "config/gripper_reference.json": "838e91c69848b4078b7f8dee389c70b42b5f80e5df92512e00a21d8e8e39e52b",
     "config/planar_base.urdf": "ac32a58b9c4b672276ae8bb85fc5972fc9d00169a59847557d7a069c30468c32",
-    "config/structural_collision.json": "063ee5b69f0849c9c87d6dd750b7b37f82806f2b9480b7dc172361a30d1654e7",
+    "config/structural_collision.json": "f7703df1895edfeb3762cda006d7aa8c9e44d936ebc021aa7f3a5cfeec323add",
     "meshes/collision/reference/fixed_jaw.npz": "24b80fdfca15c73e3e72c8db026f3e797dc6dfe9e741eb0f33db02b0b71d8a5a",
     "meshes/collision/reference/moving_jaw.npz": "99005ec68e304c001bab143e0f97c6ca8507ea0c9c65f4ff0425aa3f2fd1faa1",
     "meshes/collision/structural/091a6af8d138d4d3835f6720b00083b74f1c64e739215719aea3ce6461735004.obj": "091a6af8d138d4d3835f6720b00083b74f1c64e739215719aea3ce6461735004",
@@ -161,8 +161,8 @@
     "meshes/visual/right_camera.STL": "d6573d3a98352ccf784996440a8299474f4c9692f9ed2ae5e44ac499e2b93e05",
     "meshes/visual/right_wrist_yaw.STL": "287208b4608245740a148f45c31668b3de975772fa15cdbfb910cd405d39b511",
     "meshes/visual/vertical_link.STL": "ca0df2d2b789b805c808a7550d2974bf005571db91b2ac3bb929df770011da66",
-    "srdf/alohamini2pro.srdf": "eb2ca182c095d3ce7ab47dbd8272888c5ae310c88793946d2b1aadfc6a42c945",
-    "urdf/alohamini2pro.urdf": "5293b7147a5ea56e201ab011bc1289b3781c2e1cabf64cf2705a71d7282648c9"
+    "srdf/alohamini2pro.srdf": "75c5346e8aee26e42117a5bede0ab860d3a956db28da12e5b9e6f8288b479848",
+    "urdf/alohamini2pro.urdf": "8a40b7b9c0c6d37a9586765b8c7f0d8ea29dc221f75409743db902918e81f754"
   },
   "mesh_transport": {
     "meshes/visual/indexed/f31785cf8c7de7f73b4b8d8a9972ae0332393e99a06b6ed9e01efc8e199ecd77.obj": {

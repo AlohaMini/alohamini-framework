@@ -35,11 +35,11 @@ def prepare_reference_upgrade(paths, robot_model, *, leader):
     if set(profile["calibration_sha256"]) != {path.name for path in paths.values()}:
         raise ValueError("Reference profile identifies different calibration files")
     spec = ModelJointSpecification.from_model(profile["robot_model"])
-    target = ModelJointSpecification.from_model(robot_model)
-    if spec.joints != target.joints or spec.capture_positions != target.capture_positions:
-        raise ValueError("Reference profile uses incompatible leader joint coordinates")
-    if profile["specification_sha256"] == spec.signature:
+    if spec.matches_arm_signature(profile["specification_sha256"]):
         return None
+    if leader and profile["robot_model"] != robot_model:
+        if not spec.shares_arm_coordinates(ModelJointSpecification.from_model(robot_model)):
+            raise ValueError("Reference profile uses incompatible leader joint coordinates")
     old_spec = ModelJointSpecification.from_signature(
         profile["robot_model"], profile["specification_sha256"]
     )
@@ -107,7 +107,7 @@ def prepare_reference_upgrade(paths, robot_model, *, leader):
         merged = {m.name: updated[m.bus][m.name] for m in spec.model.actuators}
         updated = {side: merged for side in updated}
         payloads = {paths["left"]: calibration_bytes(merged)}
-    result["specification_sha256"] = spec.signature
+    result["specification_sha256"] = spec.arm_signature
     result["calibration_sha256"] = {
         path.name: hashlib.sha256(data).hexdigest() for path, data in payloads.items()
     }

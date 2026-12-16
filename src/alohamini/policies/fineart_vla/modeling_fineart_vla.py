@@ -14,6 +14,7 @@ import math
 import torch
 from torch.nn import functional as F
 
+from alohamini.learning.action_fields import active_action_values
 from alohamini.policies.chunk import ChunkPolicy, any_rank_active
 from alohamini.policies.pi05.configuration_pi05 import PI05Config
 from alohamini.policies.pi05.modeling_pi05 import PI0Pytorch, make_att_2d_masks
@@ -90,7 +91,8 @@ class FineARTNetwork(PI0Pytorch):
             predicted = self.action_out_proj(suffix_out.float()).view(b, k, h, d)
             target = (noise - repeated).view(k, b, h, d).transpose(0, 1)
             physical = cfg.action_feature.shape[0]
-            flow = (predicted - target).square()[..., :physical].mean((1, 2, 3))
+            error = active_action_values((predicted - target)[..., :physical], cfg)
+            flow = error.square().mean((1, 2, 3))
         else:
             # No rank has a flow target. Leave the expert and its gradients untouched.
             (hidden, _), _ = self.paligemma_with_expert(

@@ -2,18 +2,17 @@
 
 import numpy as np
 import torch
-from tests.training.test_native_learning import recording as recording
 
 from alohamini.learning.data import AlohaMiniDataset
 from alohamini.learning.policy import NativePolicy, save_checkpoint
 from alohamini.policies.pi0.processor_pi0 import PI0Processor
 from alohamini.policies.registry import algorithm
+from tests.training.test_native_learning import recording as recording
 
 
 def tiny_options(tmp_path, monkeypatch):
-    from tests.policies.test_lerobot_algorithms import small_pi05
-
     from alohamini.policies.pi05 import tokenizer
+    from tests.policies.test_lerobot_algorithms import small_pi05
 
     options = small_pi05(tmp_path, monkeypatch)
 
@@ -68,3 +67,20 @@ def test_pi0_mean_std_inverse_and_relative_anchor_do_not_use_quantiles():
     encoded = processor.encode_actions(values, state)
     padded = torch.nn.functional.pad(encoded, (0, 14))
     torch.testing.assert_close(processor.restore_actions(padded, state), values)
+
+
+def test_pi0_constant_actions_and_fixed_prefix_use_the_normalization_origin():
+    stats = {
+        key: {"mean": [3.0] * 17 + [570.0], "std": [2.0] * 17 + [0.0]}
+        for key in ("state", "actions")
+    }
+    processor = PI0Processor(stats, tokenizer=None)
+    state = torch.zeros(1, 18)
+    targets = torch.zeros(1, 2, 18)
+    raw = processor.normalize("actions", targets.numpy())
+    assert raw[0, 0, -1] == 0 and raw[0, 0, 0] < -1
+    prefix = processor.encode_actions(targets, state, fixed_indices=(0,))
+    assert (prefix[..., [0, 17]] == 0).all()
+    torch.testing.assert_close(prefix[..., 1], torch.from_numpy(raw[..., 1]))
+    restored = processor.restore_actions(torch.full_like(prefix, 100.0), state)
+    assert (restored[..., -1] == 570.0).all()

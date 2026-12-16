@@ -130,6 +130,8 @@ class HandEyeCapture(Node):
             "samples": self.samples,
         }
         manifest["optical_frame"] = self.image_frame
+        if getattr(args, "realsense_serial", None):
+            manifest["realsense_serial"] = args.realsense_serial
         if getattr(args, "preset_document", None):
             manifest["hand_eye_preset"] = {
                 **args.preset_document,
@@ -309,6 +311,7 @@ class HandEyeCapture(Node):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=camera_name, required=True)
+    parser.add_argument("--realsense-serial", help="SDK serial selected on the Host")
     parser.add_argument(
         "--calibration-type",
         choices=("eye_in_hand", "eye_to_hand"),
@@ -349,6 +352,12 @@ def main() -> int:
             "min_rotation_deg": "minimum_rotation_delta_deg",
         },
     )
+    if args.camera == "forward_d435i":
+        serial = args.realsense_serial
+        if not serial or not serial.isascii() or not serial.isalnum():
+            parser.error("forward_d435i requires the Host --realsense-serial")
+    elif args.realsense_serial is not None:
+        parser.error("--realsense-serial requires forward_d435i")
     if (
         args.count < 3
         or args.min_translation_m < 0.0

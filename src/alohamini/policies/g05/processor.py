@@ -22,7 +22,10 @@ from .tokenizer_g05 import (
 
 def prepare_samples(config, numeric, *, metadata_only=False):
     result = dict(numeric)
-    action_slots = NamedSlots(config.action_names, config.action_slots, config.policy_action_dim)
+    action_slots = NamedSlots(
+        config.action_names, config.action_slots, config.policy_action_dim,
+        active=getattr(config, "active_slot_indices", None),
+    )
     state_slots = NamedSlots(config.state_names, config.state_slots, config.policy_state_dim)
     result["observation.state"] = state_slots.pack(result["observation.state"])
     if result["observation.state"].ndim == 2:
@@ -123,8 +126,8 @@ class G05LossCounter:
     def __call__(self, batch):
         cfg = self.config
         length = len(batch["action"])
-        physical = len(cfg.action_names)
-        padded = cfg.policy_action_dim - physical
+        physical = len(getattr(cfg, "active_slot_indices", cfg.action_names))
+        padded = cfg.policy_action_dim - len(cfg.action_names)
         invalid = batch.get("action_is_pad", torch.zeros(length, cfg.chunk_size, dtype=torch.bool))
         padding_weight = cfg.author_model_config["fm"]["padding_action_weight"]
         flow = (

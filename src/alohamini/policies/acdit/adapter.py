@@ -16,6 +16,17 @@ from .processor_acdit import ACDiTProcessor
 
 
 class ACDiTAlgorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        held = model.action_slots[list(model.config.fixed_action_indices)]
+        model.action_mask[held] = 0
+        model.base_mask[held] = 0
+        if model.body is None and not model.base_mask.any():
+            raise ValueError("AC-DiT mobility training requires at least one active base control")
+
+
     allow_scratch = True
     tokenizer_fields = ("assets_path",)
     asset_fields = ("assets_path",)
@@ -146,16 +157,22 @@ class ACDiTAlgorithm(ChunkAlgorithm):
         )
 
     def metric_specs(self, config):
+        width = config.padded_dim
+        units = "padded_action_elements"
+        if active := getattr(config, "active_action_indices", ()):
+            width = sum(
+                config.stage == "full" or config.action_names[i] in config.base_action_names
+                for i in active
+            )
+            units = "active_action_elements"
         return [
             MetricSpec(
                 "loss_diffusion",
                 "diffusion_loss",
-                "valid_padded_action_elements"
-                if config.mask_padding_loss
-                else "padded_action_elements",
+                f"valid_{units}" if config.mask_padding_loss else units,
                 loss_count(
                     "_loss_weight",
-                    config.padded_dim * (1 if config.mask_padding_loss else config.chunk_size),
+                    width * (1 if config.mask_padding_loss else config.chunk_size),
                 ),
                 console="diffusion",
             )

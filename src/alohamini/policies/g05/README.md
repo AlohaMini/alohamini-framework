@@ -36,7 +36,19 @@ CoT text training requires `predict_cot=true text_loss_weight=1 use_language_rec
 with `Subtask: ${subtask}` declaring the target in the recipe; `runtime_system=system2` enables inference CoT.
 LoRA, RTC, compilation, and distributed execution of this new policy remain unvalidated.
 
-Without `flash-linear-attention` / `causal-conv1d`, linear attention uses a slower PyTorch path;
-current validation covers that path, while accelerated kernels remain unvalidated.
+### Optional CUDA inference kernels
+
+Install on the Linux machine running the model, in the existing CUDA PyTorch environment.
+Use a matching `causal-conv1d` wheel for the Python, PyTorch, CUDA and GPU versions.
+Source builds require a compatible CUDA toolkit and C++ compiler.
+
+```bash
+python -m pip install ninja packaging
+python -m pip install --no-build-isolation -e '.[g05-cuda]'
+```
+
+Restart the model process after installation. Without these packages Transformers uses slower
+PyTorch kernels. The robot Host uses neither package.
+
 Code and weights are subject to noncommercial and other conditions in the [G0.5 Community License](LICENSE-G0.5).
 This project does not imply endorsement by Galaxea.

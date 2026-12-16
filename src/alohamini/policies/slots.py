@@ -4,7 +4,7 @@
 class NamedSlots:
     """Slot indices place coordinates; they do not infer frames, units or joint semantics."""
 
-    def __init__(self, names, mapping, width):
+    def __init__(self, names, mapping, width, *, active=None):
         if type(width) is not int or width < 1:
             raise ValueError("Model slot width must be a positive integer")
         if (
@@ -22,6 +22,13 @@ class NamedSlots:
         if len(set(values)) != len(values):
             raise ValueError("Coordinate slots must be distinct")
         self.names, self.indices, self.width = tuple(names), tuple(values), width
+        self.active = tuple(range(len(names))) if active is None else tuple(active)
+        if (
+            not self.active or len(set(self.active)) != len(self.active)
+            or any(type(i) is not int or not 0 <= i < len(names) for i in self.active)
+        ):
+            raise ValueError("Active fields must select distinct positions in the named layout")
+        self.used = tuple(self.indices[i] for i in self.active)
 
     def _indices(self, device):
         import torch
@@ -32,7 +39,10 @@ class NamedSlots:
         if tensor.shape[-1] != len(self.names):
             raise ValueError("Tensor width differs from the named coordinate layout")
         result = tensor.new_zeros((*tensor.shape[:-1], self.width))
-        return result.index_copy(-1, self._indices(tensor.device), tensor)
+        if self.used == self.indices:
+            return result.index_copy(-1, self._indices(tensor.device), tensor)
+        result[..., self.used] = tensor[..., self.active]
+        return result
 
     def unpack(self, tensor):
         if tensor.shape[-1] != self.width:
@@ -43,5 +53,5 @@ class NamedSlots:
         import torch
 
         result = torch.zeros(*shape, self.width, dtype=torch.bool, device=device)
-        result[..., list(self.indices)] = True
+        result[..., list(self.used)] = True
         return result

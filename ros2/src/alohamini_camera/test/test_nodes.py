@@ -275,6 +275,19 @@ def test_dual_front_zmq_stream_reaches_distinct_ros_topics_without_intrinsics(
         observer.destroy_node()
 
 
+def test_realsense_stream_keeps_its_own_optical_frame_and_intrinsics(ros, publisher, tmp_path):
+    calibration = tmp_path / "intrinsics"
+    calibration.mkdir()
+    (calibration / "forward.yaml").write_text(yaml.safe_dump(camera_info()))
+    node = camera(ros, publisher, tmp_path)
+    assert node.camera_info_documents["forward"] is not None
+    assert node.camera_info_documents["forward_d435i"] is None
+    assert node.frame_ids["forward_d435i"] == "forward_d435i_camera_optical"
+    node.publish_frame(parse_camera_message(parts(camera="forward_d435i")))
+    assert node.received["forward_d435i"] == 1
+    assert node.received["forward"] == 0
+
+
 def extrinsic_document():
     return {
         "status": "accepted_hand_eye",

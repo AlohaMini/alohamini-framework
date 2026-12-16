@@ -30,7 +30,7 @@ def machine(standard, reference_tick=2048, direction=1, drive_mode=0):
             homing_offset=123,
         )
     metadata = dict(robot_model="alohamini2pro", motors=motors)
-    binding = DeviceJointSpace(standard, encoders, LiftCalibration(0, 0.6, -0.3, 0.3), metadata)
+    binding = DeviceJointSpace(standard, encoders, LiftCalibration(0, 0.6, 0, 0.6), metadata)
     return binding, metadata
 
 
@@ -44,17 +44,17 @@ def test_fixed_model_endpoints_and_gripper_direction(standard):
             left_shoulder_pan=-2.196660488252487,
             left_gripper=0.32,
             right_gripper=-1.8030294104,
-            vertical_move=-0.3,
+            vertical_move=0.0,
         )
     )
-    assert standard.decode_targets(dict(vertical_move=1))["vertical_move"] == pytest.approx(0.3)
+    assert standard.decode_targets(dict(vertical_move=1))["vertical_move"] == pytest.approx(0.6)
     assert standard.encode_positions(
-        dict(left_gripper=0.32, right_gripper=-1.8030294104, vertical_move=0)
+        dict(left_gripper=0.32, right_gripper=-1.8030294104, vertical_move=0.3)
     ) == pytest.approx(dict(left_gripper=0, right_gripper=1, vertical_move=0.5))
 
 
 def test_feedback_overrun_is_visible_but_cannot_become_a_target(standard):
-    observed = standard.encode_positions({"vertical_move": 0.31})
+    observed = standard.encode_positions({"vertical_move": 0.61})
     assert observed["vertical_move"] > 1
     with pytest.raises(ValueError, match="standard range"):
         standard.decode_targets(observed)
@@ -123,9 +123,9 @@ def test_narrow_device_travel_rejects_instead_of_stretching_standard(standard):
 def test_lift_metres_are_not_rescaled_to_fit_a_shorter_mechanism(standard):
     device, metadata = machine(standard)
     with pytest.raises(ValueError, match="metre scale"):
-        DeviceJointSpace(standard, device.encoders, LiftCalibration(0, 0.58, -0.3, 0.3), metadata)
+        DeviceJointSpace(standard, device.encoders, LiftCalibration(0, 0.58, 0, 0.6), metadata)
     short = DeviceJointSpace(
-        standard, device.encoders, LiftCalibration(0, 0.58, -0.3, 0.28), metadata
+        standard, device.encoders, LiftCalibration(0, 0.58, 0, 0.58), metadata
     )
     assert short.host_targets_from_standard({"vertical_move": 0.5}, robot_metadata=metadata)[
         "lift_axis.height_mm"
@@ -154,7 +154,7 @@ def test_raw_feedback_does_not_inherit_host_normalization_saturation(standard):
     )
     expected = 0.006135923151513 + 152 * math.tau / 4096
     assert observed["left_shoulder_pan"] == pytest.approx(expected)
-    assert observed["vertical_move"] == pytest.approx(0)
+    assert observed["vertical_move"] == pytest.approx(0.3)
 
 
 def test_captured_mapping_is_required_and_preserves_device_specific_zeros(standard):
@@ -187,7 +187,7 @@ def test_captured_mapping_is_required_and_preserves_device_specific_zeros(standa
     lift = dict(
         robot_model="alohamini2pro",
         mechanism=dict(physical_min_mm=0, physical_max_mm=600),
-        urdf=dict(q_at_physical_min_m=-0.3, q_at_physical_max_m=0.3),
+        urdf=dict(q_at_physical_min_m=0.0, q_at_physical_max_m=0.6),
     )
     bound = DeviceJointSpace.from_mappings(standard, arms, lift, metadata)
     assert bound.host_targets_from_standard({"left_gripper": 0.5}, robot_metadata=metadata)

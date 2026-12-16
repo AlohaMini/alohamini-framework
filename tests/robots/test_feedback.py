@@ -92,11 +92,12 @@ class FeedbackValueTests(unittest.TestCase):
         self.assertIsNone(sample.position_rad)
         self.assertIsNone(sample.velocity_rad_s)
 
-    def test_current_is_unsigned_and_negative_zero_is_zero(self):
+    def test_negative_zero_positions_and_signed_current_preserve_the_current_word(self):
         sample = decode_feedback(block(position=0x8000, velocity=0x8000, current=0x8001))
         self.assertEqual(sample.registers["position_raw"], 0)
         self.assertEqual(sample.registers["velocity_raw"], 0)
-        self.assertEqual(sample.registers["current_raw"], 32769)
+        self.assertEqual(sample.registers["current_raw"], 0x8001)
+        self.assertAlmostEqual(sample.current_a, -0.0065)
 
     def test_block_and_error_validation(self):
         for value in (b"", bytes(14), bytes(16), [0] * 15):

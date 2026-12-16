@@ -11,6 +11,7 @@ from .preset import apply_preset
 
 
 class LeWMAlgorithm(ChunkAlgorithm):
+    action_field_mode = "compact"
     training_parameter_fields = {"enc_layers": "encoder_depth", "nheads": "encoder_heads"}
     visual_backbone_modules = ("world.encoder",)
 

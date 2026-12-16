@@ -201,6 +201,22 @@ def test_slow_policy_reads_once_per_tick_without_post_inference_refresh(setup):
     assert client.read.call_count == 1 + policy.select_action.call_count
 
 
+def test_first_action_timeout_is_separate_from_maximum_observation_age(setup):
+    clock, client, policy, _ = setup
+    policy.execution = {"startup_timeout_s": 0.5, "max_prediction_age_s": 0.2}
+    original = policy.select_action.side_effect
+
+    def slow(snapshot):
+        clock.sleep(0.3)
+        return original(snapshot)
+
+    policy.select_action.side_effect = slow
+    with pytest.raises(TimeoutError, match="first action"):
+        run_evaluation(client, policy, "alohamini2pro", duration_s=1.5)
+    assert policy.select_action.call_count == policy.reset.call_count == 2
+    assert not client.sent
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -316,9 +332,15 @@ def test_host_joint_warning_and_gripper_hold_do_not_reset_policy(setup, gripper)
     policy.reset.assert_called_once()
 
 
-def test_expired_inference_is_not_sent_and_next_tick_resumes_after_watchdog_release(setup):
+@pytest.mark.parametrize("handover", [False, True])
+def test_expired_inference_is_not_sent_and_next_tick_resumes_after_watchdog_release(
+    setup, handover
+):
     clock, client, policy, _ = setup
     original = policy.select_action.side_effect
+    intervention = Mock(stopped=False, phase="policy") if handover else None
+    if handover:
+        intervention.action.return_value = None
 
     def select(snapshot):
         if policy.select_action.call_count == 1:
@@ -331,10 +353,75 @@ def test_expired_inference_is_not_sent_and_next_tick_resumes_after_watchdog_rele
 
     policy.select_action.side_effect = select
     with patch("builtins.input") as prompt:
-        assert run_evaluation(client, policy, "alohamini2pro", duration_s=1.5) > 1
+        assert run_evaluation(
+            client, policy, "alohamini2pro", duration_s=1.5, intervention=intervention
+        ) > 1
+    if handover:
+        assert intervention.feedback_lost.called
     assert all(entry[2].control_epoch == 1 for entry in client.sent)
     assert policy.reset.call_count == 2
     prompt.assert_not_called()
+
+
+@pytest.mark.parametrize("recovery", ["fresh", "missing", "error"])
+def test_expired_inference_waits_for_fresh_policy_cameras_on_recovery(setup, recovery, caplog):
+    clock, client, policy, _ = setup
+    cameras = ["forward", "wrist_left"]
+    client.state.payload["_robot_metadata"]["cameras"] = cameras
+    client.state.payload["_safety"]["command_watchdog_timeout_s"] = 2.0
+    policy.manifest = {"cameras": cameras}
+    select = policy.select_action.side_effect
+    reads = []
+
+    def capture(host):
+        resumed = policy.select_action.call_count > 0
+        if resumed:
+            reads.append(clock.now)
+        image_names = cameras
+        if resumed:
+            if recovery == "error":
+                host.state.payload["_camera_status"] = {"errors": {"forward": "capture failed"}}
+            if len(reads) == 1 or recovery != "fresh":
+                image_names = []
+            elif len(reads) == 2:
+                image_names = ["wrist_left"]
+        # Both JPEGs exist on the third reply, but one predates the restart.
+        stamps = dict.fromkeys(image_names, clock.now)
+        if len(reads) == 3 and "forward" in stamps:
+            stamps["forward"] = reads[0] - 0.1
+        host.state.payload["_host_timing"] = {
+            "state_sample_started_monotonic_s": clock.now,
+            "camera_capture_monotonic_s": stamps,
+        }
+        host.state.images.clear()
+        host.state.images.update(dict.fromkeys(image_names, b"new" if resumed else b"first"))
+
+    def predict(snapshot):
+        if policy.select_action.call_count == 1:
+            clock.sleep(2.55)
+        else:
+            assert snapshot.images == dict.fromkeys(cameras, b"new")
+            assert len(reads) >= 4
+        return select(snapshot)
+
+    client.on_read = capture
+    policy.select_action.side_effect = predict
+    if recovery == "fresh":
+        assert run_evaluation(client, policy, "alohamini2pro", duration_s=2.9) > 1
+        assert client.sent[0][0] == pytest.approx(reads[3])
+        assert policy.reset.call_count == 2
+    else:
+        if recovery == "error":
+            with pytest.raises(RuntimeError, match="Host camera forward failed: capture failed"):
+                run_evaluation(client, policy, "alohamini2pro", duration_s=4)
+            assert len(reads) == 1
+        else:
+            with pytest.raises(ValueError, match="Missing policy camera: forward, wrist_left"):
+                run_evaluation(client, policy, "alohamini2pro", duration_s=4)
+            assert 1 - 1 / 30 <= clock.now - reads[0] <= 1
+        policy.select_action.assert_called_once()
+        assert not client.sent
+    assert "已丢弃本次动作" in caplog.text and "生成耗时 2.550s" in caplog.text
 
 
 def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):

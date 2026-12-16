@@ -45,7 +45,7 @@ def binding(*, standard=None, reference_tick=2048, direction=1, drive_mode=0, en
         )
     metadata = dict(robot_model="alohamini2pro", motors=motors)
     return DeviceJointSpace(
-        standard, encoders, LiftCalibration(0, 0.6, -0.3, 0.3), metadata
+        standard, encoders, LiftCalibration(0, 0.6, 0, 0.6), metadata
     ), metadata
 
 
@@ -139,6 +139,25 @@ def test_folded_capture_is_separate_from_the_existing_model_coordinate_reference
     }
     other = ModelJointSpecification(specification.model, descriptor)
     assert other.joints == specification.joints
+    assert other.arm_signature != specification.arm_signature
+
+
+def test_arm_reference_survives_independent_lift_and_sampling_changes(specification):
+    data = specification.descriptor
+    published_digest = "b8f12793ca0831ce539f7dde3235a7bb3af2e53fd8477bb84f010f12d4993224"
+    data["lift"]["limits_m"] = [0.05, 0.55]
+    data["reference_capture"]["samples"] += 1
+    updated = ModelJointSpecification(specification.model, data)
+    assert updated.signature != specification.signature
+    assert updated.shares_arm_coordinates(specification)
+    assert updated.arm_signature == specification.arm_signature
+    assert updated.matches_arm_signature(published_digest)
+
+    data["boundary_policy"]["command_inset_deg"] = 1
+    changed = ModelJointSpecification(specification.model, data)
+    assert not changed.shares_arm_coordinates(specification)
+    assert not changed.matches_arm_signature(published_digest)
+    assert not changed.matches_arm_signature(specification.arm_signature)
 
 
 @pytest.mark.parametrize("model", ["alohamini2", "alohamini2pro", "alohamini2edu"])
@@ -147,6 +166,11 @@ def test_v1_contract_remains_available_without_changing_recorded_ranges(model):
     old = ModelJointSpecification.from_model(model, version=1)
     assert ModelJointSpecification.from_signature(model, old.signature).signature == old.signature
     assert current.signature != old.signature
+    for spec in (old, current):
+        assert spec.matches_arm_signature(spec.signature)
+        resolved = ModelJointSpecification.from_signature(model, spec.arm_signature)
+        assert resolved.signature == spec.signature
+    assert not current.matches_arm_signature(old.signature)
     assert current.capture_positions == old.capture_positions
     for side in ("left", "right"):
         assert old.joints[f"{side}_wrist_flex"].upper == math.radians(87)
@@ -243,7 +267,7 @@ def test_encoder_wrap_does_not_become_a_false_endpoint(direction):
 def test_angular_tolerance_cannot_expand_lift_or_gripper_semantics():
     device, meta = binding()
     with pytest.raises(ValueError, match="lift interval"):
-        device.project_positions({"vertical_move": 0.301}, robot_metadata=meta)
+        device.project_positions({"vertical_move": 0.601}, robot_metadata=meta)
     closed = device.standard.joints["left_gripper"].position_at_min
     result = device.project_positions({"left_gripper": closed}, robot_metadata=meta)
     assert result.positions["left_gripper"] == closed
