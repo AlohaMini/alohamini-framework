@@ -17,6 +17,17 @@ from alohamini.model import get_robot_model
 from alohamini.model.joint_spec import ModelJointSpecification
 
 
+def test_gensim_workers_can_load_the_sdk_without_changing_the_parent_env(monkeypatch, capfd):
+    import os
+
+    from alohamini_embodichain.cli import main
+
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    assert main(["gensim", "scene", "generate", "--help"]) == 0
+    assert "--image" in capfd.readouterr().out
+    assert "PYTHONPATH" not in os.environ
+
+
 def test_native_import_resolves_every_original_visual_and_collision_mesh(tmp_path):
     model = get_robot_model(MODEL)
     path, joints = _import_urdf(model, tmp_path)

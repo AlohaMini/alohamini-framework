@@ -2,6 +2,10 @@
 
 from importlib import import_module
 
+from alohamini.simulation.embodichain import activate_sdk
+
+activate_sdk()
+
 TASKS = {
     "reach": "Move the right gripper above the blue block.",
     "push": "Push the blue block onto the orange square with the right gripper.",

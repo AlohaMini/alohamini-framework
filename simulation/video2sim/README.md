@@ -10,7 +10,7 @@ source ~/.venvs/alohamini-video2sim/bin/activate
 python -m pip install -e ./simulation/video2sim
 ```
 
-For a new environment shared with EmbodiChain, add `-e ./simulation/video2sim` to the same `pip install` command in the [EmbodiChain setup](../../docs/install.md#4-simulation). Both tools can use the standard `open3d==0.19.0` package. If this is the only Open3D distribution in your existing environment, activate it and run just the last command above. If it contains `open3d-cpu` or another Open3D version, use the standalone installation.
+To share the [PC environment with EmbodiChain](../../docs/install.md#1-pc), activate `alohamini` and run only the last command above. Use a separate environment if you have `open3d-cpu` or any Open3D version other than `open3d==0.19.0`.
 
 Install [LingBot-Map 2.0](https://github.com/Robbyant/lingbot-map-v2) and its FlashInfer dependencies in that environment. Download `model_weights.pt` and `config.json` from the [Base Streaming checkpoint](https://huggingface.co/robbyant/lingbot-map-v2-base-streaming) into the same directory. The published weights are licensed CC BY-NC 4.0.
 

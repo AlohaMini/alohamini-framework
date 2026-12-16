@@ -41,7 +41,7 @@ The project uses Python from the Conda environments below; activate the appropri
 
 ## 1. PC
 
-Supported on Linux x86_64 (glibc 2.28+). GPU training and inference require an NVIDIA driver compatible with CUDA 13.
+Supported on Linux x86_64 (glibc 2.31+). GPU training and inference require an NVIDIA driver compatible with CUDA 13.
 
 On a fresh Ubuntu / Debian installation, first install the build tools required by keyboard input:
 
@@ -54,11 +54,10 @@ Create and install the environment:
 ```bash
 conda create -n alohamini --file env/explicit-pc-linux-64.txt
 conda activate alohamini
-python -m pip install --require-hashes --no-build-isolation -r env/pc-linux-64.lock
-python -m pip install --no-deps --no-build-isolation -e '.[pc]'
+python env/manage.py sync --role pc
 ```
 
-The PC environment includes dependencies for teleoperation, data collection, notebooks, and policy training.
+The PC environment includes teleoperation, data collection, notebooks, policy training and EmbodiChain simulation. To skip simulation or use glibc 2.28–2.30, add `--without-simulation` to `sync` and `check`.
 Prepare base weights and tokenizers as needed; see [Training and deployment](training.md).
 
 **Keyboard teleoperation requires an X11 desktop.**
@@ -135,13 +134,10 @@ python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 Activate `alohamini` on a Linux PC and run from the repository root. All agents require the Fast-RUA checkout. Running Python cells also requires Landlock and seccomp.
 
 ```bash
-python -m pip install --no-build-isolation -e '.[agents]'
 RUA="${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/tools/Fast-RUA"
 git clone https://github.com/roboterax/Fast-RUA.git "$RUA"
 git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 ```
-
-For simulation, [install EmbodiChain](#4-simulation).
 
 For [local Fast-RUA inference](agents.md#local-fast-rua-inference) on the PC, choose one of `4B-SFT`, `9B-SFT`, `27B-SFT`, `27B-RL` or `27B-Real`. Skip this step for scripts and model gateways.
 
@@ -189,17 +185,14 @@ For agents, run `alohamini perception depth --model metric3d` on the default por
 
 ### EmbodiChain (default task backend)
 
-On a Linux x86-64 PC with NVIDIA graphics, run the following from the repository root. The platform starts the simulator with its own Python 3.12 interpreter.
+Run on a PC with an NVIDIA GPU. To add simulation to an existing environment, run `alohamini env sync --role pc`.
 
 ```bash
 conda activate alohamini
-python simulation/embodichain/install.py
 alohamini sim demo reach --headless
 ```
 
-The installer verifies the source and DexSim engine and installs Torch 2.15, LeRobot 0.7.1 and the agent tools in the simulator environment. Shared simulation resources download on first launch. For driver requirements and optional image-to-scene services, see the [EmbodiChain installation guide](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html).
-
-If the simulation environment is elsewhere, set `ALOHAMINI_EMBODICHAIN_PYTHON` to its Python executable.
+Shared resources download on first launch. See the [driver requirements](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html). Only set `ALOHAMINI_EMBODICHAIN_PYTHON` when using a separate simulator interpreter.
 
 ### MuJoCo
 

@@ -60,8 +60,12 @@ def test_deployment_manifests_match_their_roles():
         assert host.keys() == declared(ROOT, ["host"]).keys()
 
 
-def test_embodichain_install_verifies_inputs_and_preserves_physics(tmp_path):
+def test_embodichain_install_verifies_inputs_and_preserves_physics(tmp_path, monkeypatch):
+    import json
+    import runpy
+    import sys
     import tarfile
+    from types import SimpleNamespace
 
     import tomllib
 
@@ -82,13 +86,63 @@ def test_embodichain_install_verifies_inputs_and_preserves_physics(tmp_path):
     assert not destination.exists()
     install._download(destination, archive.as_uri(), install.file_sha256(archive))
     source = install._prepare_source(destination, tmp_path / "build")
-    dependencies = tomllib.loads((source / "pyproject.toml").read_text())["project"]["dependencies"]
-    assert "dexsim_engine==0.7.0rc1" in dependencies
-    assert "lerobot[training]==0.7.1" in dependencies
-    assert {"torch==2.15.0", "torchvision==0.29.2", "torchcodec==0.17.0"} <= set(dependencies)
-    adapter = tomllib.loads((ROOT / "simulation/embodichain/pyproject.toml").read_text())
-    version = (source / "VERSION").read_text().strip()
-    assert f"embodichain=={version}" in adapter["project"]["dependencies"]
+    assert (source / "pyproject.toml").read_bytes() == (root / "pyproject.toml").read_bytes()
+    assert (source / "VERSION").read_text().strip() == install.SDK_VERSION
+    adapter = ROOT / "simulation/embodichain"
+    project = tomllib.loads((adapter / "pyproject.toml").read_text())["project"]
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "pc"))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(install, "WorkspacePaths", lambda: SimpleNamespace(root=tmp_path / "data"))
+    monkeypatch.setattr(
+        install, "_download", lambda path, *_: archive if path.suffix == ".gz" else path
+    )
+    directory = install.sdk_path()
+    assert directory.is_relative_to(sys.prefix)
+    installed = {}
+
+    def distribution(name):
+        if name not in installed:
+            raise install.metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    def run(command, *, check):
+        assert command[0] == sys.executable and "--no-deps" in command and check
+        if "-e" in command:
+            assert command[-1] == adapter
+            origin = {"url": adapter.as_uri(), "dir_info": {"editable": True}}
+            installed[project["name"]] = SimpleNamespace(
+                version=project["version"], read_text=lambda _: json.dumps(origin)
+            )
+            return
+        target = command[command.index("--target") + 1]
+        assert target.is_relative_to(sys.prefix) and command[-1].name == install.ENGINE
+        for name, module, version in (
+            ("embodichain", "embodichain", install.SDK_VERSION),
+            ("dexsim-engine", "dexsim", install.ENGINE_VERSION),
+        ):
+            (target / module).mkdir(parents=True)
+            (target / module / "__init__.py").touch()
+            info = target / f"{module}-{version}.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+
+    monkeypatch.setattr(install.metadata, "distribution", distribution)
+    monkeypatch.setattr(install.subprocess, "run", run)
+    assert {row["package"] for row in install.missing_components()} == {
+        "embodichain",
+        "dexsim-engine",
+        project["name"],
+    }
+    install.install()
+    assert install.missing_components() == []
+    assert str(directory) not in sys.path
+    for _ in range(2):
+        runpy.run_path(str(adapter / "alohamini_embodichain/__init__.py"))
+    assert sys.path.count(str(directory)) == 1
+    monkeypatch.setattr(install.subprocess, "run", lambda *args, **kwargs: None)
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        install._install_sdk(directory)
+    assert install.missing_components() == []
 
 
 def test_project_pin_change_requires_lock_regeneration(manifests):
@@ -110,6 +164,69 @@ def test_pin_cannot_override_project_range(manifests):
     path.write_text(path.read_text().replace(f"torch=={old}", "torch==99999.0.0"))
     with pytest.raises(ValueError, match="violates project"):
         pc_input(manifests)
+
+
+def test_simulation_lock_extends_the_pc_without_replacing_shared_packages(manifests, monkeypatch):
+    from pathlib import Path
+
+    from env import dependencies
+
+    lock = manifests / "env/pc-simulation-linux-64.lock"
+    lock.unlink(missing_ok=True)
+    check(manifests)
+    manifest = manifests / "simulation/embodichain/pyproject.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(
+        '[project]\nname="sim"\ndependencies=["alohamini-platform[simulation]", '
+        '"numpy>=2", "sim-driver[viewer]==1", "other; sys_platform == \'win32\'"]\n'
+    )
+    with pytest.raises(ValueError, match="pc-simulation-linux-64.lock"):
+        check(manifests)
+
+    base = manifests / "env/pc-linux-64.lock"
+    original = base.read_bytes()
+    driver = "sim-driver==1"
+    shared = requirements(base)["numpy"][1]
+
+    def resolve(command, **kwargs):
+        source = Path(command[3])
+        output = Path(command[command.index("--output-file") + 1])
+        if output.name != lock.name:
+            assert "sim-driver" not in source.read_text()
+            if output.name.startswith("linux-"):
+                host = requirements(manifests / "env" / f"host-{output.name}")
+                output.write_text("\n".join(line for _, line in host.values()) + "\n")
+            elif output in (base, manifests / "ci.lock"):
+                output.write_bytes(original)
+            return
+        assert command[command.index("--constraint") + 1] == str(base)
+        assert command[command.index("--python-platform") + 1] == "x86_64-manylinux_2_31"
+        assert source.read_text().splitlines() == ["numpy>=2", "sim-driver[viewer]==1"]
+        if lock.exists():
+            assert requirements(output) == requirements(lock)
+        output.write_text(f"--only-binary :all:\n{shared}\n{driver}\n")
+
+    monkeypatch.setattr(dependencies.subprocess, "run", resolve)
+    root = ["--root", str(manifests)]
+    dependencies.main(["ci-lock", *root, "--output", str(manifests / "ci.lock")])
+    with pytest.raises(ValueError, match="Missing SHA256"):
+        dependencies.main(["refresh", *root])
+    assert not lock.exists()
+    driver += " --hash=sha256:" + "a" * 64
+    dependencies.main(["refresh", *root])
+    first = lock.read_bytes()
+    dependencies.refresh_simulation(manifests)
+    assert lock.read_bytes() == first and base.read_bytes() == original
+    assert set(requirements(lock)) == {"sim-driver"}
+    dependencies.main(["check", *root])
+
+    lock.write_text(f"{driver}\n{shared}\n")
+    with pytest.raises(ValueError, match="duplicate.*numpy"):
+        check(manifests)
+    lock.write_text(driver)
+    manifest.write_text(manifest.read_text().replace("numpy>=2", "numpy>=100"))
+    with pytest.raises(ValueError, match="numpy.*violates project"):
+        check(manifests)
 
 
 def test_lock_requires_hashes(manifests):

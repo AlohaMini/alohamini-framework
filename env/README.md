@@ -14,6 +14,8 @@ python env/dependencies.py refresh --group models --report /tmp/dependency-chang
 
 A selected group updates only that group and its transitive dependencies, keeping other groups locked, without automatic downgrades or major upgrades. For coordinated group migrations, explicitly change project declarations or deployment constraints first, then run `refresh` without `--group` and run regression checks.
 
+PC sync includes EmbodiChain by default. `refresh` resolves `simulation/embodichain/pyproject.toml` against the PC lock and writes only additional packages to `pc-simulation-linux-64.lock`. The simulation adapter loads the verified EmbodiChain and DexSim SDKs from `$CONDA_PREFIX/share/alohamini/`. Use `--without-simulation` for a training-only PC when running `env sync` or `env check`.
+
 ## Ascend training
 
 Linux aarch64, Ascend 910B, CANN 9.1.x and Python 3.11 use the [Ascend training lock](ascend-linux-aarch64.lock). Install in a dedicated environment from the repository root.

@@ -2,10 +2,10 @@ name: Dependency validation
 
 on:
   pull_request:
-    paths: ["pyproject.toml", "environment.yml", "env/**", "src/**", "models/**", "tests/**", ".github/**"]
+    paths: ["pyproject.toml", "environment.yml", "env/**", "simulation/embodichain/pyproject.toml", "simulation/embodichain/install.py", "src/**", "models/**", "tests/**", ".github/**"]
   push:
     branches: [main]
-    paths: ["pyproject.toml", "environment.yml", "env/**", "src/**", "models/**", "tests/**", ".github/**"]
+    paths: ["pyproject.toml", "environment.yml", "env/**", "simulation/embodichain/pyproject.toml", "simulation/embodichain/install.py", "src/**", "models/**", "tests/**", ".github/**"]
   workflow_dispatch:
 
 permissions:

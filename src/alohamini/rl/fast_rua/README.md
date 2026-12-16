@@ -51,12 +51,12 @@ Choose `--bench libero|libero_robotiq` or supply an upstream `--config FILE`. Se
 
 ### EmbodiChain
 
-Install AlohaMini in the verl and simulator environments. Provide the same shared paths on all nodes. Advertise Ray resource `embodichain` on simulator nodes and reserve a separate rendering GPU with `--sim-gpu` or per-node `ALOHAMINI_EMBODICHAIN_GPU`.
+Activate the [PC environment](../../../../docs/install.md#1-pc) for simulation and install AlohaMini in the verl environment. Provide the same paths on all nodes. Advertise Ray resource `embodichain` on simulator nodes and reserve a separate rendering GPU with `--sim-gpu` or per-node `ALOHAMINI_EMBODICHAIN_GPU`.
 
 ```bash
 alohamini train fast_rua --python /env/harness/bin/python \
   --output_dir /runs/rua-ec grpo --model /models/Fast-RUA-27B-SFT --work-dir /data/rua-work \
-  --bench embodichain --sim-python /env/embodichain/bin/python --sim-gpu 0 \
+  --bench embodichain --sim-python "$CONDA_PREFIX/bin/python" --sim-gpu 0 \
   --tasks reach push color-sort --train-seeds 0-99 --val-seeds 100-109 --server-n 8 --dry-run
 ```
 

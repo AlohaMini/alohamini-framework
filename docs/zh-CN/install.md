@@ -41,7 +41,7 @@ sudo apt install -y python3 python-is-python3
 
 ## 1. PC
 
-适用于 Linux x86_64（glibc 2.28+）。GPU 训练与推理需要兼容 CUDA 13 的 NVIDIA 驱动。
+适用于 Linux x86_64（glibc 2.31+）。GPU 训练与推理需要兼容 CUDA 13 的 NVIDIA 驱动。
 
 Ubuntu / Debian 首次安装时，先准备键盘依赖的编译工具：
 
@@ -54,11 +54,10 @@ sudo apt install build-essential linux-libc-dev
 ```bash
 conda create -n alohamini --file env/explicit-pc-linux-64.txt
 conda activate alohamini
-python -m pip install --require-hashes --no-build-isolation -r env/pc-linux-64.lock
-python -m pip install --no-deps --no-build-isolation -e '.[pc]'
+python env/manage.py sync --role pc
 ```
 
-PC 环境包含遥操、数采、Notebook 和策略训练依赖。
+PC 环境默认包含遥操、数采、Notebook、策略训练和 EmbodiChain 仿真。无需仿真或使用 glibc 2.28–2.30 时，在 `sync` 和 `check` 命令后加 `--without-simulation`。
 基座权重和 tokenizer 按需准备，见[训练与部署](training.md)。
 
 **键盘遥操需要 X11 桌面。**
@@ -135,13 +134,10 @@ python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 在 Linux PC 上激活 `alohamini`，进入仓库根目录。所有智能体均需 Fast-RUA 源码，执行 Python 代码还需内核支持 Landlock 和 seccomp。
 
 ```bash
-python -m pip install --no-build-isolation -e '.[agents]'
 RUA="${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/tools/Fast-RUA"
 git clone https://github.com/roboterax/Fast-RUA.git "$RUA"
 git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 ```
-
-运行仿真示例还需[安装 EmbodiChain](#4-仿真)。
 
 在 PC 上运行 [Fast-RUA 本地推理](agents.md#fast-rua-本地推理) 时，任选一个版本下载。可选 `4B-SFT`、`9B-SFT`、`27B-SFT`、`27B-RL`、`27B-Real`。脚本示例与模型网关可跳过此步。
 
@@ -189,17 +185,14 @@ python -m pip install --no-build-isolation -e '.[depth]'
 
 ### EmbodiChain（默认任务后端）
 
-在配有 NVIDIA 显卡的 Linux x86-64 PC 上，从仓库根目录执行以下命令。平台会调用独立的 Python 3.12 解释器运行仿真。
+在配有 NVIDIA 显卡的 PC 上运行。已有环境可用 `alohamini env sync --role pc` 补装仿真依赖。
 
 ```bash
 conda activate alohamini
-python simulation/embodichain/install.py
 alohamini sim demo reach --headless
 ```
 
-安装器会校验源码和 DexSim 引擎，在独立环境中安装 Torch 2.15、LeRobot 0.7.1 与智能体工具。首次启动会下载公共仿真资源。显卡驱动要求及可选的照片生成场景服务见 [EmbodiChain 安装说明](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html)。
-
-如使用其他仿真环境路径，将 `ALOHAMINI_EMBODICHAIN_PYTHON` 设为该环境的 Python 可执行文件。
+首次启动会下载公共仿真资源。[驱动要求](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html)。仅在使用独立仿真环境时，将 `ALOHAMINI_EMBODICHAIN_PYTHON` 设为该环境的 Python 可执行文件。
 
 ### MuJoCo
 

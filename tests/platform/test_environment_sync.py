@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -217,26 +218,189 @@ def sync_setup(repository, monkeypatch, tmp_path):
 
     def run(command, **kwargs):
         calls.append(command)
-        if "--report" in command:
-            Path(command[command.index("--report") + 1]).write_text(
-                json.dumps(
-                    {
-                        "install": [
-                            {"metadata": {"name": "torch", "version": "2.15.0"}},
-                            {"metadata": {"name": "transformers", "version": "5.22.1"}},
-                        ]
-                    }
+        if "--require-hashes" in command:
+            versions = {}
+            for index, option in enumerate(command):
+                if option == "-r":
+                    versions.update(env.read_lock(Path(command[index + 1]))[0])
+            if "--report" in command:
+                plan = [
+                    {"metadata": {"name": name, "version": version}}
+                    for name, version in versions.items()
+                ]
+                Path(command[command.index("--report") + 1]).write_text(
+                    json.dumps({"install": plan})
                 )
-            )
-        elif "install" in command and "--require-hashes" in command:
-            distributions[:] = [
-                distribution("torch", "2.15.0+cu132"),
-                distribution("transformers", "5.22.1"),
-            ]
+            else:
+                distributions[:] = [distribution(name, v) for name, v in versions.items()]
         return subprocess.CompletedProcess(command, 0, stdout="torch==2.11.0\n")
 
     monkeypatch.setattr(env.subprocess, "run", run)
     return repository, calls, distributions
+
+
+@pytest.fixture
+def simulation_setup(sync_setup):
+    root, _, _ = sync_setup
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "alohamini-platform"\nversion = "0.1.0.dev0"\n'
+    )
+    (root / "env/pc-simulation-linux-64.lock").write_text("trimesh==4.12.2\n")
+    adapter = root / "simulation/embodichain"
+    adapter.mkdir(parents=True)
+    (adapter / "pyproject.toml").write_text(
+        '[project]\nname = "alohamini-embodichain"\nversion = "0.1.0.dev1"\n'
+        'dependencies = ["alohamini-platform[simulation]", "trimesh>=4.12,<5"]\n'
+    )
+    sdk = root / "src/alohamini/simulation/embodichain.py"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_text('VERSION = "0.3.3"\n')
+    (adapter / "install.py").write_text("""
+from pathlib import Path
+
+marker = Path(__file__).with_name("installed")
+
+def missing_components():
+    if marker.exists():
+        return []
+    return [{"package": "embodichain", "installed": None, "expected": "0.3.3"}]
+
+def install():
+    marker.touch(exist_ok=False)
+""")
+    return sync_setup
+
+
+def test_pull_hook_can_check_dirty_manifests_before_running_installers(simulation_setup):
+    root, _, _ = simulation_setup
+    installer = root / "simulation/embodichain/install.py"
+    installer.write_text("raise AssertionError('installer ran before the checkout check')\n")
+    snapshot = env.dependency_snapshot(root, env.lock_path(root, "pc"))
+    assert {Path(name).relative_to(root).as_posix() for name in snapshot} == {
+        "env/pc-linux-64.lock",
+        "env/pc-simulation-linux-64.lock",
+        "env/dependencies.toml",
+        "pyproject.toml",
+        "simulation/embodichain/pyproject.toml",
+        "simulation/embodichain/install.py",
+        "src/alohamini/simulation/embodichain.py",
+    }
+    assert snapshot[str(installer)] == installer.read_bytes()
+    host = env.dependency_snapshot(root, env.lock_path(root, "host"))
+    assert str(installer) not in host and str(root / "env/host-linux-64.lock") in host
+
+
+def test_pc_sync_plans_and_checks_simulation_by_default(simulation_setup, monkeypatch, capsys):
+    from alohamini import cli
+
+    root, calls, _ = simulation_setup
+    marker = root / "simulation/embodichain/installed"
+    assert cli.main(["env", "check", "--role", "pc", "--json"]) == 1
+    before = json.loads(capsys.readouterr().out)
+    assert {"trimesh", "embodichain"} <= {d["package"] for d in before["differences"]}
+    checkout = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", ["manage.py", "sync", "--role", "pc", "--dry-run"])
+    with pytest.raises(SystemExit, match="^0$"):
+        runpy.run_path(str(checkout / "env/manage.py"), run_name="__main__")
+    assert {"trimesh", "embodichain"} <= set(json.loads(capsys.readouterr().out)["install"])
+    assert not marker.exists()
+    monkeypatch.setattr(sys, "argv", ["install.py"])
+    with pytest.raises(SystemExit, match="^0$"):
+        runpy.run_path(str(checkout / "simulation/embodichain/install.py"), run_name="__main__")
+    assert marker.exists()
+    plans = [c for c in calls if "--require-hashes" in c]
+    assert len(plans) == 3
+    for command in plans:
+        assert [Path(command[i + 1]).name for i, arg in enumerate(command) if arg == "-r"] == [
+            "pc-linux-64.lock",
+            "pc-simulation-linux-64.lock",
+        ]
+    assert env.main(["check", "--role", "pc"]) == 0
+    # Re-running sync must not reinstall an already matching SDK.
+    env.sync_environment(root, "pc")
+
+
+def test_training_only_pc_skips_simulation_and_host_rejects_flag(simulation_setup, capsys):
+    root, calls, _ = simulation_setup
+    options = ["--role", "pc", "--without-simulation"]
+    assert env.main(["check", *options]) == 1
+    assert "sync --role pc --without-simulation" in capsys.readouterr().out
+    assert env.main(["sync", *options]) == 0
+    assert all(c.count("-r") == 1 for c in calls if "--require-hashes" in c)
+    assert not (root / "simulation/embodichain/installed").exists()
+    capsys.readouterr()
+    assert env.main(["check", *options, "--json"]) == 0
+    base = json.loads(capsys.readouterr().out)
+    full = env.inspect_environment(root, "pc")
+    assert full["lock_sha256"] != base["lock_sha256"]
+    assert {d["package"] for d in full["differences"]} == {"trimesh", "embodichain"}
+    assert [d["package"] for d in env.inspect_environment(root, "host")["differences"]] == ["numpy"]
+    with pytest.raises(SystemExit, match="2"):
+        env.main(["sync", "--role", "host", "--without-simulation"])
+
+
+def test_runtime_simulation_checks_follow_backend_and_interpreter(
+    simulation_setup, monkeypatch, capsys
+):
+    _, _, distributions = simulation_setup
+    distributions[:] = [distribution("torch", "2.15.0"), distribution("transformers", "5.22.1")]
+    monkeypatch.delenv("ALOHAMINI_EMBODICHAIN_PYTHON", raising=False)
+    monkeypatch.setattr(env.importlib.util, "find_spec", lambda name: object())
+    for argv in (["sim", "replay"], ["agent", "run"], ["agent", "run", "--backend=embodichain"]):
+        monkeypatch.setattr(env, "_WARNED", set())
+        with env.runtime_environment(argv):
+            pass
+        warning = capsys.readouterr().err
+        assert "trimesh" in warning and "embodichain" in warning
+    monkeypatch.setattr(env, "_WARNED", set())
+    for argv in (
+        ["train"],
+        ["collect", "score"],
+        ["collect", "rlt"],
+        ["dataset", "select"],
+        ["agent", "score"],
+        ["agent", "run", "--backend", "host"],
+        ["agent", "run", "--backend=host"],
+    ):
+        with env.runtime_environment(argv):
+            pass
+    from alohamini.simulation import cli
+
+    monkeypatch.setattr(env.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(cli, "simulator_python", lambda: Path(sys.executable))
+    with env.runtime_environment(["sim"]):
+        pass
+    monkeypatch.setenv("ALOHAMINI_EMBODICHAIN_PYTHON", "/sim/python")
+    monkeypatch.setattr(env.importlib.util, "find_spec", lambda name: object())
+    for argv in (["sim"], ["agent", "run"]):
+        with env.runtime_environment(argv):
+            pass
+    assert not capsys.readouterr().err
+
+
+def test_conflicting_simulation_lock_stops_before_pip(simulation_setup):
+    root, calls, _ = simulation_setup
+    (root / "env/pc-simulation-linux-64.lock").write_text("torch==2.8.0\n")
+    with pytest.raises(ValueError, match="Conflicting lock entries for torch"):
+        env.sync_environment(root, "pc")
+    assert not any("pip" in c for c in calls)
+
+
+def test_sync_checks_planned_editables_and_keeps_external_conflicts(simulation_setup):
+    root, calls, distributions = simulation_setup
+    distributions.append(
+        distribution("alohamini_embodichain", "0.1.0.dev0", ["embodichain==0.3.3"])
+    )
+    env.sync_environment(root, "pc", dry_run=True)
+    assert "--dry-run" in calls[-1]
+    distributions.append(distribution("other", "1", ["alohamini-embodichain==0.1.0.dev0"]))
+    with pytest.raises(ValueError, match="other requires alohamini-embodichain"):
+        env.sync_environment(root, "pc", dry_run=True)
+    distributions.pop()
+    (root / "env/pc-simulation-linux-64.lock").write_text("trimesh==4.10.0\n")
+    with pytest.raises(ValueError, match="alohamini-embodichain requires trimesh"):
+        env.sync_environment(root, "pc", dry_run=True)
 
 
 def test_sync_checks_plan_installs_hashed_lock_and_verifies(sync_setup, tmp_path, capsys):
@@ -297,14 +461,26 @@ def test_active_task_prevents_environment_changes(sync_setup, monkeypatch):
     assert not calls
 
 
-def test_checkout_change_during_resolution_prevents_install(sync_setup, monkeypatch, tmp_path):
-    root, calls, _ = sync_setup
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "env/pc-linux-64.lock",
+        "env/pc-simulation-linux-64.lock",
+        "simulation/embodichain/install.py",
+        "simulation/embodichain/pyproject.toml",
+        "src/alohamini/simulation/embodichain.py",
+    ],
+)
+def test_checkout_change_during_resolution_prevents_install(
+    simulation_setup, monkeypatch, tmp_path, changed
+):
+    root, calls, _ = simulation_setup
     original = env.subprocess.run
 
     def change(command, **kwargs):
         result = original(command, **kwargs)
         if "--dry-run" in command:
-            (root / "env/pc-linux-64.lock").write_text("torch==2.16.0\n")
+            (root / changed).write_text("# changed during resolution\n")
         return result
 
     monkeypatch.setattr(env.subprocess, "run", change)

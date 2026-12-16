@@ -10,10 +10,13 @@ import json
 import os
 import platform
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import tomllib
@@ -41,6 +44,13 @@ def lock_path(root, role):
     return root / "env" / (f"host-{arch}.lock" if role == "host" else "pc-linux-64.lock")
 
 
+def _merge_versions(versions, additions):
+    for name, version in additions.items():
+        if name in versions and versions[name] != version:
+            raise ValueError(f"Conflicting lock entries for {name}")
+        versions[name] = version
+
+
 def read_lock(path, seen=()):
     path = path.resolve()
     if path in seen:
@@ -54,13 +64,72 @@ def read_lock(path, seen=()):
         else:
             match = re.match(r"([\w.-]+)==([^\s;]+)", line)
             child = {canonical(match[1]): match[2]} if match else {}
-        for name, version in child.items():
-            if name in versions and versions[name] != version:
-                raise ValueError(f"Conflicting lock entries for {name}")
-            versions[name] = version
+        _merge_versions(versions, child)
     if not versions:
         raise ValueError(f"Empty dependency lock: {path}")
     return versions, sources
+
+
+@dataclass
+class _Deployment:
+    locks: list[Path]
+    versions: dict[str, str]
+    sources: dict[str, bytes]
+    installer: Path | None = None
+    missing: list[dict] = field(default_factory=list)
+    install_components: Callable[[], None] | None = None
+
+
+def _deployment_files(root, lock, *, without_simulation=False, names=None):
+    versions, sources = read_lock(lock)
+    for path in (root / "pyproject.toml", root / "env/dependencies.toml"):
+        if path.is_file():
+            sources[str(path.resolve())] = path.read_bytes()
+    if names is not None:
+        versions = {key: versions[key] for key in set(names) & versions.keys()}
+    deployment = _Deployment([lock], versions, sources)
+    simulation = root / "env/pc-simulation-linux-64.lock"
+    if (
+        lock.name != "pc-linux-64.lock"
+        or without_simulation
+        or (names is not None and "alohamini-embodichain" not in names)
+        or not simulation.is_file()
+    ):
+        return deployment
+
+    extra, files = read_lock(simulation)
+    _merge_versions(versions, extra)
+    sources.update(files)
+    deployment.locks.append(simulation)
+    adapter = root / "simulation/embodichain"
+    installer = adapter / "install.py"
+    for path in (installer, adapter / "pyproject.toml"):
+        sources[str(path.resolve())] = path.read_bytes()
+    sdk = root / "src/alohamini/simulation/embodichain.py"
+    if sdk.is_file():
+        sources[str(sdk.resolve())] = sdk.read_bytes()
+    deployment.installer = installer
+    return deployment
+
+
+def dependency_snapshot(root, lock):
+    """Read manifests for pull hooks without executing a potentially modified installer."""
+    return _deployment_files(root, lock).sources
+
+
+def _deployment_plan(root, role, *, without_simulation=False, names=None):
+    deployment = _deployment_files(
+        root, lock_path(root, role), without_simulation=without_simulation, names=names
+    )
+    if deployment.installer is None:
+        return deployment
+    components = runpy.run_path(str(deployment.installer))
+    if not all(callable(components.get(key)) for key in ("missing_components", "install")):
+        raise ValueError("仿真安装器与当前代码不匹配，请检查 simulation/embodichain/install.py。")
+    deployment.missing = components["missing_components"]()
+    if deployment.missing:
+        deployment.install_components = components["install"]
+    return deployment
 
 
 def installed_distributions():
@@ -80,16 +149,17 @@ def _python_version(root, role):
     return config["ascend"]["python"] if role == "ascend" else config["python"]
 
 
-def inspect_environment(root, role, names=None):
-    expected, sources = read_lock(lock_path(root, role))
+def inspect_environment(root, role, names=None, *, without_simulation=False):
+    deployment = _deployment_plan(root, role, names=names, without_simulation=without_simulation)
+    expected = deployment.versions
     installed = installed_versions()
-    selected = expected.keys() if names is None else set(names) & expected.keys()
     differences = [
         {"package": name, "installed": installed.get(name), "expected": expected[name]}
-        for name in sorted(selected)
+        for name in sorted(expected)
         if installed.get(name) != expected[name]
         and ("+" in expected[name] or installed.get(name, "").split("+", 1)[0] != expected[name])
     ]
+    differences.extend(deployment.missing)
     python_expected = _python_version(root, role)
     python_actual = f"{sys.version_info.major}.{sys.version_info.minor}"
     if python_actual != python_expected:
@@ -97,7 +167,7 @@ def inspect_environment(root, role, names=None):
             0, {"package": "python", "installed": python_actual, "expected": python_expected}
         )
     fingerprint = hashlib.sha256()
-    for name, data in sorted(sources.items()):
+    for name, data in sorted(deployment.sources.items()):
         fingerprint.update(Path(name).name.encode())
         fingerprint.update(data)
     return {
@@ -127,6 +197,20 @@ def command_packages(argv):
     if not argv or "--help" in argv or "-h" in argv or argv[0] in {"env", "paths", "inspect"}:
         return set()
     command = argv[0]
+    if command == "sim" or argv[:2] == ["agent", "run"]:
+        if command == "agent" and (
+            "--backend=host" in argv
+            or any(argv[i : i + 2] == ["--backend", "host"] for i in range(2, len(argv)))
+        ):
+            return set()
+        if os.environ.get("ALOHAMINI_EMBODICHAIN_PYTHON"):
+            return set()
+        if importlib.util.find_spec("alohamini_embodichain") is None:
+            from alohamini.simulation.cli import simulator_python
+
+            if simulator_python().is_file():
+                return set()
+        return {"alohamini-embodichain", "torch", "numpy", "opencv-python-headless"}
     if argv[:2] in (["train", "sac"], ["evaluate", "sac"]):
         return {"numpy", "torch", "safetensors"}
     if command == "collect":
@@ -281,7 +365,7 @@ def active_python_processes(prefix=None, proc=Path("/proc")):
     return sorted(result)
 
 
-def projected_conflicts(plan):
+def projected_conflicts(plan, *, editables=()):
     from packaging.markers import default_environment
     from packaging.requirements import Requirement
 
@@ -291,6 +375,9 @@ def projected_conflicts(plan):
         info = item["metadata"]
         name = canonical(info["name"])
         versions[name], requirements[name] = info["version"], info.get("requires_dist", [])
+    for project in editables:
+        name = canonical(project["name"])
+        versions[name], requirements[name] = project["version"], project.get("dependencies", [])
     conflicts = []
     for name, rows in requirements.items():
         for row in rows:
@@ -305,14 +392,6 @@ def projected_conflicts(plan):
     return sorted(set(conflicts))
 
 
-def dependency_snapshot(root, lock):
-    _, sources = read_lock(lock)
-    for path in (root / "pyproject.toml", root / "env/dependencies.toml"):
-        if path.is_file():
-            sources[str(path.resolve())] = path.read_bytes()
-    return sources
-
-
 def ensure_snapshot(sources):
     if any(
         not Path(path).is_file() or Path(path).read_bytes() != data
@@ -321,14 +400,13 @@ def ensure_snapshot(sources):
         raise RuntimeError("同步期间依赖文件发生变化；请按当前代码重新运行同步。")
 
 
-def sync_environment(root, role, *, dry_run=False):
+def sync_environment(root, role, *, dry_run=False, without_simulation=False):
     prefix = Path(sys.prefix)
     if not (prefix / "conda-meta").is_dir() and sys.prefix == sys.base_prefix:
         raise ValueError("请先激活 Conda 或 venv 环境，不在系统 Python 中同步。")
     python_expected = _python_version(root, role)
     if f"{sys.version_info.major}.{sys.version_info.minor}" != python_expected:
         raise ValueError(f"需要 Python {python_expected}；请按安装文档重新创建环境。")
-    lock = lock_path(root, role)
     from alohamini.paths import WorkspacePaths
 
     with environment_lock(exclusive=not dry_run):
@@ -336,21 +414,30 @@ def sync_environment(root, role, *, dry_run=False):
         if active and not dry_run:
             raise RuntimeError(f"当前环境仍有 Python 进程：{active}；请先结束任务/Notebook。")
         subprocess.run([sys.executable, str(root / "env/dependencies.py"), "check"], check=True)
-        expected, _ = read_lock(lock)
+        deployment = _deployment_plan(root, role, without_simulation=without_simulation)
+        sources = deployment.sources
+        # The hash-locked pip plan does not include the editable projects installed afterwards.
+        editables = []
+        if deployment.install_components is not None:
+            editables = [
+                tomllib.loads(data.decode())["project"]
+                for name, data in sources.items()
+                if Path(name).name == "pyproject.toml"
+            ]
         # Detect incompatible packages outside the platform lock before downloading.
         extras = projected_conflicts(
             {
                 "install": [
                     {"metadata": {"name": name, "version": version, "requires_dist": []}}
-                    for name, version in expected.items()
+                    for name, version in deployment.versions.items()
                 ]
-            }
+            },
+            editables=editables,
         )
         if extras:
             raise ValueError(
                 "锁文件之外的包与目标环境冲突；请先处理这些包或使用独立环境：\n" + "\n".join(extras)
             )
-        sources = dependency_snapshot(root, lock)
         pip = [sys.executable, "-m", "pip"]
         with tempfile.TemporaryDirectory(prefix="alohamini-env-plan-") as temp:
             frozen = Path(temp) / "checkout"
@@ -358,18 +445,13 @@ def sync_environment(root, role, *, dry_run=False):
                 destination = frozen / Path(name).relative_to(root.resolve())
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(data)
-            install = [
-                *pip,
-                "install",
-                "--require-hashes",
-                "--no-build-isolation",
-                "-r",
-                str(frozen / lock.relative_to(root)),
-            ]
+            install = [*pip, "install", "--require-hashes", "--no-build-isolation"]
+            for lock in deployment.locks:
+                install.extend(["-r", str(frozen / lock.relative_to(root))])
             plan_path = Path(temp) / "plan.json"
             subprocess.run([*install, "--dry-run", "--report", str(plan_path)], check=True)
             plan = json.loads(plan_path.read_text())
-            conflicts = projected_conflicts(plan)
+            conflicts = projected_conflicts(plan, editables=editables)
             if conflicts:
                 raise ValueError(
                     "同步会遇到依赖冲突；请先处理额外安装的包或使用独立环境：\n"
@@ -380,7 +462,8 @@ def sync_environment(root, role, *, dry_run=False):
                 print(
                     json.dumps(
                         {
-                            "install": [x["metadata"]["name"] for x in plan["install"]],
+                            "install": [x["metadata"]["name"] for x in plan["install"]]
+                            + [x["package"] for x in deployment.missing],
                             "active_processes": active,
                         },
                         ensure_ascii=False,
@@ -399,9 +482,12 @@ def sync_environment(root, role, *, dry_run=False):
                     [*pip, "install", "--no-deps", "--no-build-isolation", "-e", f"{root}[{role}]"],
                     check=True,
                 )
+                if deployment.install_components is not None:
+                    ensure_snapshot(sources)
+                    deployment.install_components()
                 subprocess.run([*pip, "check"], check=True)
                 ensure_snapshot(sources)
-                report = inspect_environment(root, role)
+                report = inspect_environment(root, role, without_simulation=without_simulation)
                 if not report["matched"]:
                     raise RuntimeError("安装后的版本仍与锁文件不一致；请运行 alohamini env check。")
             except (Exception, KeyboardInterrupt) as exc:
@@ -426,18 +512,27 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="alohamini env", description="检查和同步当前代码的依赖")
     parser.add_argument("operation", choices=["check", "sync"])
     parser.add_argument("--role", choices=["pc", "host", "ascend"], default=inferred_role())
+    parser.add_argument(
+        "--without-simulation", action="store_true", help="仅检查或同步 PC 基础环境，跳过仿真"
+    )
     parser.add_argument("--dry-run", action="store_true", help="仅解析同步计划，不安装")
     parser.add_argument("--json", action="store_true", help="输出环境检查 JSON")
     args = parser.parse_args(argv)
+    if args.without_simulation and args.role != "pc":
+        parser.error("--without-simulation 仅适用于 --role pc")
     root = checkout()
     if root is None:
         parser.error("需要从源码仓库以 editable 方式安装 AlohaMini。")
     try:
         if args.operation == "sync":
-            sync_environment(root, args.role, dry_run=args.dry_run)
+            sync_environment(
+                root, args.role, dry_run=args.dry_run, without_simulation=args.without_simulation
+            )
             return 0
         with environment_lock():
-            report = inspect_environment(root, args.role)
+            report = inspect_environment(
+                root, args.role, without_simulation=args.without_simulation
+            )
             manifests = subprocess.run(
                 [sys.executable, str(root / "env/dependencies.py"), "check"],
                 capture_output=True,
@@ -458,6 +553,7 @@ def main(argv=None):
                 "依赖与当前代码一致。"
                 if report["matched"]
                 else f"同步命令：alohamini env sync --role {args.role}"
+                + (" --without-simulation" if args.without_simulation else "")
             )
         return 0 if report["matched"] else 1
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
