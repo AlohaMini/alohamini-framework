@@ -13,14 +13,32 @@ from .configuration_longwam import LongWAMConfig
 
 
 class LongWAMAlgorithm(ChunkAlgorithm):
+    action_field_modes = ("mask", "compact")
+    action_input_projection = "dit.action.action_encoder"
+
+    @staticmethod
+    def select_action_field_mode(options):
+        return "compact" if options.get("reinitialize_embodiment_heads") else "mask"
+
+    training_parameter_fields = {"chunk_size": "action_horizon"}
+
     tokenizer_fields = ("tokenizer_path",)
     asset_fields = ("tokenizer_path",)
     config_class = LongWAMConfig
     # Every control tick must reach the model's history, even while executing queued actions.
     queues_online_observations = True
     supports_remote_chunks = False
-    # Joint video/action layers call projections directly: block parents aren't invoked.
-    fsdp_classes = ("WanRMSNorm",)
+    # The joint attention path calls Wan submodules directly, bypassing
+    # WanTransformerBlock.forward and the self-attention module's forward.
+    fsdp_classes = (
+        "UMT5Block",
+        "WanResidualBlock",
+        "WanAttentionBlock",
+        "WanResample",
+        "WanTimeTextImageEmbedding",
+        "FeedForward",
+        "WanRMSNorm",
+    )
 
     def apply_preset(self, settings):
         cfg = deepcopy(settings)
@@ -84,7 +102,8 @@ class LongWAMAlgorithm(ChunkAlgorithm):
     @staticmethod
     def prepare_options(options, samples):
         options["camera_keys"] = [f"observation.images.{c}" for c in samples.cameras]
-        options["action_dim"] = samples.output_features["action"].shape[0]
+        outputs = options.get("output_features", samples.output_features)
+        options["action_dim"] = outputs["action"].shape[0]
         options["proprio_dim"] = samples.input_features["observation.state"].shape[0]
 
     @staticmethod

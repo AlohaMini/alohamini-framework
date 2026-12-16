@@ -12,9 +12,15 @@ from .configuration_fineart_vla import FineARTVLAConfig
 
 
 class FineARTVLAAlgorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+    action_input_projection = "network.action_in_proj"
+
+    training_parameter_fields = {"chunk_size": "network.action_horizon"}
+    visual_backbone_modules = ("network.paligemma_with_expert.paligemma.model.vision_tower",)
+
     asset_fields = ("assets_path", "fast_tokenizer_path")
     config_class = FineARTVLAConfig
-    fsdp_classes = ("GemmaRMSNorm", "Embedding")
+    fsdp_classes = ("SiglipEncoderLayer", "GemmaMLP", "GemmaRMSNorm", "Embedding")
     language_query_kinds = ("subtask", "vqa")
     supports_field_transforms = True
 

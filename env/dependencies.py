@@ -73,17 +73,18 @@ def exact_version(req):
     return specs[0].version
 
 
-def declared(root, extras, *, architecture="x86_64", system="Linux"):
+def declared(root, extras, *, architecture="x86_64", system="Linux", python=None):
     project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
     name = canonicalize_name(project["name"])
+    python = python or policy(root)["python"]
     environment = {
         **default_environment(),
         "sys_platform": {"Darwin": "darwin", "Windows": "win32"}.get(system, "linux"),
         "os_name": "nt" if system == "Windows" else "posix",
         "platform_system": system,
         "platform_machine": architecture,
-        "python_version": policy(root)["python"],
-        "python_full_version": policy(root)["python"] + ".0",
+        "python_version": python,
+        "python_full_version": python + ".0",
     }
     result, visited = {}, set()
 
@@ -115,10 +116,10 @@ def declared(root, extras, *, architecture="x86_64", system="Linux"):
     return result
 
 
-def pc_input(root, *, system="Linux", architecture="x86_64"):
+def pc_input(root, *, system="Linux", architecture="x86_64", extra_groups=()):
     config = policy(root)
     extras = ["pc-windows"] if system == "Windows" else config["pc_extras"]
-    deps = declared(root, extras, system=system, architecture=architecture)
+    deps = declared(root, [*extras, *extra_groups], system=system, architecture=architecture)
     pins = {canonicalize_name(r.name): r for r in map(Requirement, config["pins"])}
     lines = []
     for name in sorted(deps.keys() | pins.keys()):
@@ -148,6 +149,12 @@ def check(root):
     roles = [
         ("pc-linux-64", declared(root, pc_extras)),
         ("pc-linux-aarch64", declared(root, pc_extras, architecture="aarch64")),
+        (
+            "ascend-linux-aarch64",
+            declared(
+                root, ["ascend"], architecture="aarch64", python=policy(root)["ascend"]["python"]
+            ),
+        ),
     ]
     roles += [
         (f"host-{arch}", declared(root, ["host"], architecture=machine))
@@ -184,6 +191,10 @@ def check(root):
             for name in ("torch", "torchvision", "torchcodec"):
                 if not exact_version(locked[name][0]).endswith("+cpu"):
                     raise ValueError(f"{role} 需要 PyTorch 官方 CPU 包：{name}")
+        if role == "ascend-linux-aarch64":
+            for pin in map(Requirement, policy(root)["ascend"]["pins"]):
+                if exact_version(locked[canonicalize_name(pin.name)][0]) != exact_version(pin):
+                    raise ValueError(f"{role}: expected {pin}")
         if role.startswith("host-"):
             forbidden = {"torch", "transformers", "pynput", "lerobot", "datasets"}
             if locked.keys() & forbidden:
@@ -299,7 +310,15 @@ def propose(root, group, *, fetch=None):
 
 
 def compile_lock(
-    root, source, output, *, architecture="linux-64", group=None, cpu=False, constraint=None
+    root,
+    source,
+    output,
+    *,
+    architecture="linux-64",
+    group=None,
+    cpu=False,
+    constraint=None,
+    python=None,
 ):
     config = policy(root)
     command = [
@@ -310,7 +329,7 @@ def compile_lock(
         "--output-file",
         str(output),
         "--python-version",
-        config["python"],
+        python or config["python"],
         "--python-platform",
         PLATFORMS[architecture],
         "--generate-hashes",
@@ -409,6 +428,19 @@ def _refresh(root, *, group=None):
     pc = requirements(root / "env/pc-linux-64.lock")
     with tempfile.TemporaryDirectory(prefix="alohamini-host-lock-") as directory:
         directory = Path(directory)
+        ascend = policy(root)["ascend"]
+        source = directory / "ascend.in"
+        direct = declared(root, ["ascend"], architecture="aarch64", python=ascend["python"])
+        source.write_text(
+            "\n".join([*(str(r) for rows in direct.values() for r in rows), *ascend["pins"]]) + "\n"
+        )
+        output = root / "env/ascend-linux-aarch64.lock"
+        compile_lock(
+            root, source, output, architecture="linux-aarch64", cpu=True, python=ascend["python"]
+        )
+        output.write_text(
+            "--extra-index-url https://download.pytorch.org/whl/cpu\n" + output.read_text()
+        )
         hardware = None
         for arch, machine in (("linux-64", "x86_64"), ("linux-aarch64", "aarch64")):
             direct = declared(root, ["host"], architecture=machine)
@@ -555,7 +587,7 @@ def main(argv=None):
     root = args.root.resolve()
     if args.command == "check":
         check(root)
-        print("PASS: project requirements, generated inputs, hashes and PC/Host locks")
+        print("PASS: project requirements, generated inputs, hashes and deployment locks")
     elif args.command == "inputs":
         (root / "env/pc-linux-64.in").write_text(pc_input(root))
         (root / "env/pc-linux-aarch64.in").write_text(pc_input(root, architecture="aarch64"))
@@ -580,13 +612,12 @@ def main(argv=None):
         if args.output is None:
             parser.error("ci-lock requires --output")
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        compile_lock(
-            root,
-            root / "env/pc-linux-64.in",
-            args.output,
-            cpu=True,
-            constraint=root / "env/pc-linux-64.lock",
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "ci.in"
+            source.write_text(pc_input(root, extra_groups=policy(root).get("ci_extras", [])))
+            compile_lock(
+                root, source, args.output, cpu=True, constraint=root / "env/pc-linux-64.lock"
+            )
     else:
         before = requirements(root / "env/pc-linux-64.lock")
         refresh(root, group=args.group)

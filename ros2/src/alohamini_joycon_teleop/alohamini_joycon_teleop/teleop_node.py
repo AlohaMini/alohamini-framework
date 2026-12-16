@@ -16,13 +16,14 @@ from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory, GripperCommand
 from control_msgs.msg import JointJog
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from geometry_msgs.msg import Point, Twist
+from geometry_msgs.msg import Point, TransformStamped, Twist
 from moveit_msgs.srv import GetPositionFK, GetPositionIK
 from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
+from tf2_msgs.msg import TFMessage
 from trajectory_msgs.msg import JointTrajectoryPoint
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -57,11 +58,6 @@ ARM_SUFFIXES = (
     "wrist_flex",
     "wrist_yaw_joint",
     "wrist_roll",
-)
-ROOT_JOINTS = (
-    "root_x_axis_joint",
-    "root_y_axis_joint",
-    "root_z_rotation_joint",
 )
 
 
@@ -127,6 +123,7 @@ class JoyConTeleop(Node):
         super().__init__("alohamini_joycon_teleop")
         defaults = {
             "hardware_mode": False,
+            "robot_model": "alohamini2pro",
             "input_endpoint": "tcp://127.0.0.1:5568",
             "input_timeout_sec": 0.25,
             "measured_state_timeout_sec": 0.25,
@@ -170,7 +167,7 @@ class JoyConTeleop(Node):
             "button_release_grace_sec": 0.12,
             "gripper_button_debounce_sec": 0.30,
             "preview_joint_states_topic": "/alohamini_plan_only/joint_states",
-            "measured_joint_states_topic": "/alohamini_lerobot_bridge/measured_joint_states",
+            "measured_joint_states_topic": "/alohamini_bridge/measured_joint_states",
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -196,10 +193,11 @@ class JoyConTeleop(Node):
             raise ValueError("imu_latch_reference must be 'level' or 'current'")
         self.callback_group = MutuallyExclusiveCallbackGroup()
 
-        model = get_robot_model("alohamini2pro")
-        description_name = "collision" if self.hardware_mode else "planning"
-        semantic_name = "semantic" if self.hardware_mode else "semantic_planning"
-        description = model.description_tree(description_name)
+        self.robot_model = str(self.get_parameter("robot_model").value)
+        model = get_robot_model(self.robot_model)
+        if not model.descriptions:
+            model = ModelJointSpecification.from_model(model).geometry_model
+        description = model.description_tree("collision")
         self.state_joint_names = tuple(
             joint.attrib["name"]
             for joint in description.findall("joint")
@@ -211,19 +209,18 @@ class JoyConTeleop(Node):
             "left_gripper",
             "right_gripper",
             "vertical_move",
-            *(ROOT_JOINTS if not self.hardware_mode else ()),
         }
         missing = required - set(self.state_joint_names)
         if missing:
             raise ValueError(
-                f"Teleop joints absent from {description_name} model: {sorted(missing)}"
+                f"Teleop joints absent from physical model: {sorted(missing)}"
             )
         self.positions = dict.fromkeys(self.state_joint_names, 0.0)
-        semantic = ET.parse(model.description_path(semantic_name))
+        semantic = ET.parse(model.description_path("semantic"))
         initial_positions = {
             joint.attrib["name"]: float(joint.attrib["value"])
             for group in semantic.findall("group_state")
-            if group.attrib["name"] in ("home", "closed")
+            if group.attrib["name"] in ("home", "closed", "middle")
             for joint in group.findall("joint")
         }
         unknown = initial_positions.keys() - self.positions.keys()
@@ -249,11 +246,12 @@ class JoyConTeleop(Node):
         self.samples: dict[str, InputSample] = {}
         self.arms = {side: ArmControl() for side in ("left", "right")}
         self.kinematics = {
-            side: AlohaMiniArmKinematics.from_description(side) for side in ("left", "right")
+            side: AlohaMiniArmKinematics.from_description(side, robot_model=self.robot_model)
+            for side in ("left", "right")
         }
         self.model_joint_margin = 0.0
         if self.hardware_mode:
-            specification = ModelJointSpecification.from_model("alohamini2pro")
+            specification = ModelJointSpecification.from_model(self.robot_model)
             for geometry in self.kinematics.values():
                 joints = [specification.joints[name] for name in geometry.joint_names]
                 geometry.joint_limits = tuple((joint.lower, joint.upper) for joint in joints)
@@ -276,6 +274,9 @@ class JoyConTeleop(Node):
             for geometry in self.kinematics.values():
                 geometry.ik_client = self.ik_worker
         self.preview_base = [0.0, 0.0, 0.0]
+        lift_limit = description.find("joint[@name='vertical_move']/limit")
+        self.lift_min = float(lift_limit.attrib["lower"])
+        self.lift_max = float(lift_limit.attrib["upper"])
         self.lift_target = self.positions["vertical_move"]
         self.measured_lift = self.lift_target
         self.lift_active = False
@@ -314,6 +315,8 @@ class JoyConTeleop(Node):
         if self.hardware_mode:
             self.create_subscription(JointState, measured_topic, self.on_joint_state, 1)
             self.create_subscription(DiagnosticArray, "/diagnostics", self.on_bridge_status, 1)
+        if not self.hardware_mode:
+            self.preview_tf_pub = self.create_publisher(TFMessage, prefix + "/tf", 10)
         self.preview_pub = self.create_publisher(
             JointState,
             str(self.get_parameter("preview_joint_states_topic").value),
@@ -388,7 +391,7 @@ class JoyConTeleop(Node):
         for status in message.status:
             if (
                 status.name != "AlohaMini Host state bridge"
-                or status.hardware_id != "alohamini2pro"
+                or status.hardware_id != self.robot_model
             ):
                 continue
             values = {value.key: value.value for value in status.values}
@@ -881,7 +884,7 @@ class JoyConTeleop(Node):
                     side,
                     "bridge rejected the arm goal (commands disabled?); "
                     "enable with: ros2 service call "
-                    "/alohamini_lerobot_bridge/command_enable "
+                    "/alohamini_bridge/command_enable "
                     "std_srvs/srv/SetBool '{data: true}'",
                 )
                 return
@@ -1448,8 +1451,6 @@ class JoyConTeleop(Node):
                 self.cmd_vel_pub.publish(message)
             else:
                 self.preview_base = integrate_base_preview(self.preview_base, vx, vy, yaw, dt)
-                for name, value in zip(ROOT_JOINTS, self.preview_base, strict=True):
-                    self.positions[name] = value
             self.base_was_active = True
         elif self.base_was_active:
             if self.hardware_mode:
@@ -1489,8 +1490,8 @@ class JoyConTeleop(Node):
         speed = float(self.get_parameter("lift_speed_m_s").value)
         if not self.hardware_mode:
             self.lift_target = max(
-                -0.3,
-                min(0.3, self.lift_target + vertical * speed * dt),
+                self.lift_min,
+                min(self.lift_max, self.lift_target + vertical * speed * dt),
             )
             self.positions["vertical_move"] = self.lift_target
             self.lift_active = abs(vertical) > 1.0e-9
@@ -1513,6 +1514,17 @@ class JoyConTeleop(Node):
         message.name = list(self.positions)
         message.position = list(self.positions.values())
         self.preview_pub.publish(message)
+
+        x, y, yaw = self.preview_base
+        pose = TransformStamped()
+        pose.header.stamp = message.header.stamp
+        pose.header.frame_id = "preview_world"
+        pose.child_frame_id = "base_link"
+        pose.transform.translation.x = x
+        pose.transform.translation.y = y
+        pose.transform.rotation.z = math.sin(yaw / 2)
+        pose.transform.rotation.w = math.cos(yaw / 2)
+        self.preview_tf_pub.publish(TFMessage(transforms=[pose]))
 
     def publish_markers(self, side: str, pose: dict) -> None:
         marker = Marker()

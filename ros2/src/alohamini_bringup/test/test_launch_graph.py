@@ -1,7 +1,6 @@
 """Expand the real launch graph without starting ROS, HID, or Host processes."""
 
 import importlib.util
-import math
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -13,6 +12,8 @@ from launch.actions import ExecuteProcess
 from launch.utilities import normalize_to_list_of_substitutions, perform_substitutions
 from launch_ros.actions import Node
 from launch_ros.utilities import evaluate_parameters
+
+from alohamini.model.joint_spec import ModelJointSpecification
 
 SOURCE = Path(__file__).resolve().parents[2]
 
@@ -68,6 +69,23 @@ def hardware_graph(**arguments):
     return launch_graph("alohamini_bringup", "hardware.launch.py", **arguments)
 
 
+def test_joint_calibration_owns_execution_and_only_previews_validated_paths():
+    details = []
+    nodes, processes = launch_graph(
+        "alohamini_calibration", "joint_hand_eye.launch.py", details=details, host="127.0.0.1"
+    )
+    assert not processes
+    assert [name for _, name, _ in nodes] == [
+        "robot_state_publisher", "move_group", "rviz2", "joint_hand_eye"
+    ]
+    assert nodes[1][2]["allow_trajectory_execution"] is False
+    config = yaml.safe_load(Path(details[2]["arguments"][-1]).read_text())
+    displays = config["Visualization Manager"]["Displays"]
+    preview = next(d for d in displays if d["Class"] == "moveit_rviz_plugin/Trajectory")
+    assert preview["Trajectory Topic"] == "/alohamini_calibration/validated_path"
+    assert details[3]["arguments"] == ["collect", "--host", "127.0.0.1"]
+
+
 @pytest.mark.parametrize("cameras", ["false", "true"])
 @pytest.mark.parametrize("moveit", ["false", "true"])
 @pytest.mark.parametrize("joycon", ["false", "true"])
@@ -95,7 +113,7 @@ def test_hardware_mode_matrix(cameras, moveit, joycon, rviz):
         assert params["hardware_mode"] is True
         assert params["input_endpoint"] == "tcp://127.0.0.1:5567"
         assert params["measured_joint_states_topic"] == (
-            "/alohamini_lerobot_bridge/measured_joint_states"
+            "/alohamini_bridge/measured_joint_states"
         )
 
 
@@ -127,6 +145,8 @@ def test_hardware_forwards_bridge_camera_and_extrinsics_parameters():
     by_executable = {executable: params for _, executable, params in nodes}
     bridge = by_executable["bridge_node"]
     assert bridge["expected_robot_model"] == "alohamini2"
+    assert bridge["request_window"] == 3
+    assert bridge["request_timeout_sec"] == 1.0
     assert {
         name: bridge[name]
         for name in (
@@ -152,32 +172,6 @@ def test_hardware_forwards_bridge_camera_and_extrinsics_parameters():
     assert extrinsics["extrinsics_csv"] == "forward.yaml,wrist_right.yaml"
     assert extrinsics["allow_candidate"] is True
     assert camera["calibration_dir"] == extrinsics["calibration_dir"]
-
-
-@pytest.mark.parametrize("cameras", ["false", "true"])
-def test_bridge_runtime_restores_description_bridge_and_optional_cameras(cameras):
-    nodes, processes = launch_graph(
-        "alohamini_bridge",
-        "runtime.launch.py",
-        host="192.0.2.11",
-        enable_cameras=cameras,
-        camera_stream_port="6557",
-        camera_publish_raw="false",
-    )
-    assert not processes
-    packages = [package for package, _, _ in nodes]
-    assert packages == ["robot_state_publisher", "alohamini_bridge"] + (
-        ["alohamini_camera"] if cameras == "true" else []
-    )
-    bridge = next(p for _, executable, p in nodes if executable == "bridge_node")
-    assert bridge["host"] == "192.0.2.11"
-    assert bridge["request_window"] == 3
-    assert bridge["request_timeout_sec"] == 1.0
-    if cameras == "true":
-        camera = next(p for _, executable, p in nodes if executable == "camera_node")
-        assert camera["host"] == "192.0.2.11"
-        assert camera["port"] == 6557
-        assert camera["publish_raw"] is False
 
 
 @pytest.mark.parametrize("python", ["", "/opt/robot env/bin/python"])
@@ -236,6 +230,7 @@ def test_plan_only_modes_keep_execution_and_topics_isolated(preview, rviz):
                 "/alohamini_plan_only/joint_states"
             )
         if package == "joint_state_publisher":
+            assert params["zeros.vertical_move"] == 0.3
             assert params["zeros.left_wrist_flex"] == 1.435806017460960
             assert params["zeros.right_wrist_flex"] == 1.5
             assert params["zeros.left_gripper"] == params["zeros.right_gripper"] == 0.32
@@ -251,20 +246,19 @@ def test_plan_only_modes_keep_execution_and_topics_isolated(preview, rviz):
 
 
 @pytest.mark.parametrize(
-    "filename,root,virtual_base",
-    [("move_group.launch.py", "base_link", False), ("plan_only.launch.py", "root", True)],
+    "filename", ["move_group.launch.py", "plan_only.launch.py"],
 )
-def test_moveit_launch_uses_the_matching_physical_or_planning_tree(filename, root, virtual_base):
+def test_moveit_launch_uses_the_physical_joint_tree(filename):
     nodes, _ = launch_graph("alohamini_moveit_config", filename, use_rviz="false")
     params = next(params for package, _, params in nodes if package == "moveit_ros_move_group")
     robot = ET.fromstring(params["robot_description"])
     semantic = ET.fromstring(params["robot_description_semantic"])
     links = {link.attrib["name"] for link in robot.findall("link")}
     children = {joint.find("child").attrib["link"] for joint in robot.findall("joint")}
-    assert links - children == {root}
+    assert links - children == {"base_link"}
     joints = {joint.attrib["name"] for joint in robot.findall("joint")}
     virtual = {"root_x_axis_joint", "root_y_axis_joint", "root_z_rotation_joint"}
-    assert joints & virtual == (virtual if virtual_base else set())
+    assert joints.isdisjoint(virtual)
     assert {joint.attrib["name"] for joint in semantic.findall("group_state/joint")} <= joints
 
 
@@ -289,22 +283,19 @@ def test_moveit_pipeline_uses_the_installed_distributions_adapters(filename):
         assert list(params[f"ompl.{group}.planner_configs"]) == ["RRTConnect"]
 
 
-def test_hardware_planning_goals_respect_factory_travel_and_execution_margin():
-    nodes, _ = launch_graph("alohamini_moveit_config", "move_group.launch.py", use_rviz="false")
-    params = next(params for package, _, params in nodes if package == "moveit_ros_move_group")
-    for side in ("left", "right"):
-        for suffix, endpoints in (
-            ("shoulder_pan", (-123, 123)),
-            ("shoulder_lift", (-197, -2)),
-            ("elbow_flex", (2, 184)),
-            ("wrist_flex", (-93, 85)),
-            ("wrist_yaw_joint", (-80, 80)),
-            ("wrist_roll", (-178, 178)),
-        ):
-            key = f"robot_description_planning.joint_limits.{side}_{suffix}"
-            assert params[f"{key}.has_position_limits"] is True
-            assert params[f"{key}.min_position"] == pytest.approx(math.radians(endpoints[0]))
-            assert params[f"{key}.max_position"] == pytest.approx(math.radians(endpoints[1]))
+@pytest.mark.parametrize("model", ["alohamini2", "alohamini2pro", "alohamini2edu"])
+def test_hardware_planner_uses_served_geometry_and_host_command_limits(model):
+    nodes, _ = hardware_graph(robot_model=model, enable_moveit="true")
+    params = next(p for package, _, p in nodes if package == "moveit_ros_move_group")
+    assert params["allow_trajectory_execution"] is True
+    publisher = next(p for package, _, p in nodes if package == "robot_state_publisher")
+    assert params["robot_description"] == publisher["robot_description"]
+    for name, joint in ModelJointSpecification.from_model(model).joints.items():
+        key = f"robot_description_planning.joint_limits.{name}"
+        assert params[f"{key}.has_position_limits"] is True
+        assert (params[f"{key}.min_position"], params[f"{key}.max_position"]) == pytest.approx(
+            joint.command_limits
+        )
 
 
 @pytest.mark.parametrize(
@@ -312,8 +303,8 @@ def test_hardware_planning_goals_respect_factory_travel_and_execution_margin():
     [
         ("alohamini_moveit_config", "moveit.rviz", "base_link"),
         ("alohamini_joycon_teleop", "joycon_hardware.rviz", "base_link"),
-        ("alohamini_moveit_config", "plan_only.rviz", "root"),
-        ("alohamini_moveit_config", "joycon_preview.rviz", "root"),
+        ("alohamini_moveit_config", "plan_only.rviz", "base_link"),
+        ("alohamini_moveit_config", "joycon_preview.rviz", "preview_world"),
     ],
 )
 def test_rviz_fixed_frame_matches_the_selected_robot_tree(package, filename, frame):

@@ -25,6 +25,7 @@ class LeWMConfig(PolicyConfig):
     projector_hidden_dim: int = 2048
     dropout: float = 0.1
     sigreg_weight: float = 0.09
+    sadl_weight: float = 0.0
     sigreg_knots: int = 17
     sigreg_projections: int = 1024
     cem_samples: int = 300
@@ -44,6 +45,8 @@ class LeWMConfig(PolicyConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if not math.isfinite(self.sadl_weight) or self.sadl_weight < 0:
+            raise ValueError("sadl_weight must be finite and nonnegative")
         for key in (
             "history_size",
             "action_block",

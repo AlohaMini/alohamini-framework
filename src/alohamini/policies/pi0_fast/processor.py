@@ -59,13 +59,16 @@ class PI0FastProcessor(PI05BatchProcessor, FASTActionDecoder):
         )
 
     def __call__(self, batch):
-        result = self.prepare_observations(batch)
+        result = self.prepare_observations(batch, actions_on_cpu=True)
         if "action" in result:
-            codes = self.codec.encode_actions(result["action"].detach().cpu().numpy())
+            codes = self.codec.encode_actions(result["action"].detach().numpy())
             prefix = self.sp.encode("Action: ")
             end = self.sp.encode("|", add_eos=True)
             sequences = [prefix + [self.codec.offset - i for i in row] + end for row in codes]
             result["fast_tokens"], result["fast_mask"] = pad_targets(
                 sequences, self.config.fast_max_tokens, device=self.device
+            )
+            result["action"] = result["action"].to(
+                self.device, non_blocking=torch.device(self.device).type == "cuda"
             )
         return result

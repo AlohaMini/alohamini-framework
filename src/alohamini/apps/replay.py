@@ -123,10 +123,23 @@ def load_episode(root, episode=0):
         elif info.get("codebase_version") == "v3.0":
             origin = _json(root, "meta/alohamini.json")
             source = origin.get("source_info", {})
-            if origin.get("version") != 1 or source.get("format") != "alohamini-episodes":
+            imported = source.get("format") == "alohamini-coordinate-import"
+            if origin.get("version") != 1 or not (
+                imported or source.get("format") == "alohamini-episodes"
+            ):
                 raise ValueError(
                     "Replay requires the recorded AlohaMini action/calibration metadata"
                 )
+            if imported:
+                from alohamini.datasets.coordinate_import import validate_coordinate_import
+
+                validate_coordinate_import(
+                    _local_file(root, "meta/coordinate_conversion.json"), origin
+                )
+                if info.get("robot_type") != source["robot_metadata"]["robot_model"]:
+                    raise ValueError(
+                        "Imported action coordinates differ from the declared robot model"
+                    )
             meta_files = sorted((root / "meta/episodes").rglob("*.parquet"))
             data_files = sorted((root / "data").rglob("*.parquet"))
             for path in (*meta_files, *data_files):
@@ -145,9 +158,18 @@ def load_episode(root, episode=0):
             table = ds.dataset(data_files, format="parquet").to_table(
                 columns=columns, filter=selected
             )
-            requests = _request_rows(root, f"meta/safety/episode_{episode:06d}.jsonl", episode)
+            # Imports lack historical command acknowledgements. Always use strict target bounds.
+            requests = (
+                {}
+                if imported
+                else _request_rows(root, f"meta/safety/episode_{episode:06d}.jsonl", episode)
+            )
         else:
             raise ValueError("Replay supports AlohaMini datasets and their LeRobot v3 exports")
+    if "action_fields" in source:
+        from alohamini.fixed import recorded_action_names
+
+        recorded_action_names(source)
     metadata = source.get("robot_metadata", {})
     model = metadata.get("robot_model")
     expected = state_names(model)
@@ -205,15 +227,19 @@ def load_episode(root, episode=0):
 
 def check_coordinates(episode, snapshot):
     """A matching model name is insufficient when calibration or units changed."""
-    if episode.metadata.get("reference_calibration") is not None:
-        from alohamini.learning.calibration import reference_binding
-
-        reference_binding(episode.metadata, snapshot)
-    else:
-        check_calibration(episode.metadata, snapshot)
+    check_recorded_coordinates(episode.metadata, snapshot)
     TargetRanges(episode.names, snapshot).check(
         episode.actions, host_requests=episode.host_requests
     )
+
+
+def check_recorded_coordinates(metadata, snapshot):
+    if metadata.get("reference_calibration") is not None:
+        from alohamini.learning.calibration import reference_binding
+
+        reference_binding(metadata, snapshot)
+    else:
+        check_calibration(metadata, snapshot)
 
 
 def check_calibration(metadata, snapshot):
@@ -271,6 +297,10 @@ class TargetRanges:
         self.lift_index = names.index("lift_axis.height_mm")
         self.lift_min = live["lift_axis"]["soft_min_mm"]
         self.lift_max = live["lift_axis"]["soft_max_mm"]
+
+    @property
+    def arm_bounds(self):
+        return {f"{name}.pos": (low, high) for name, _, low, high, _ in self.joints}
 
     def check_policy_action(self, action):
         """Check degree axes without altering any requested coordinate.
@@ -360,7 +390,16 @@ class ReplayGuard:
             self._initial_idle = False
 
 
-def run_replay(client, episode, *, fps=None, speed=1.0, verbose_actions=False, interaction=None):
+def run_replay(
+    client,
+    episode,
+    *,
+    target_model=None,
+    fps=None,
+    speed=1.0,
+    verbose_actions=False,
+    interaction=None,
+):
     """Absolute-time playback with feedback supervision, not per-row ACK blocking.
 
     Overdue rows are skipped rather than burst or replayed for extra time.
@@ -373,7 +412,8 @@ def run_replay(client, episode, *, fps=None, speed=1.0, verbose_actions=False, i
     if base_fps <= 0 or speed <= 0 or not math.isfinite(rate) or not 0 < rate <= 50:
         raise ValueError("Effective replay rate must be in (0, 50] Hz")
     interval = 1 / rate
-    guard = ReplayGuard(client, episode.robot_model)
+    target_model = target_model or episode.robot_model
+    guard = ReplayGuard(client, target_model)
     identity = None
     try:
         snapshot = client.read()
@@ -483,7 +523,7 @@ def run_replay(client, episode, *, fps=None, speed=1.0, verbose_actions=False, i
             flush=True,
         )
     finally:
-        stop_owned_robot(client, episode.robot_model, identity)
+        stop_owned_robot(client, target_model, identity)
 
 
 def replay(
@@ -498,9 +538,13 @@ def replay(
     verbose_actions=False,
     interaction=None,
 ):
-    path = Path(root).expanduser() if root is not None else WorkspacePaths().dataset(dataset_name)
+    path = Path(root if root is not None else dataset_name).expanduser()
+    if root is None and not path.is_absolute():
+        path = WorkspacePaths().dataset(dataset_name)
     data = load_episode(path, episode)
-    if data.robot_model != robot_model:
+    from alohamini.learning.calibration import can_bind_model
+
+    if not can_bind_model(data.metadata, robot_model):
         raise ValueError("Dataset robot_model does not match --robot_model")
     if interaction is not None:
         interaction.check_cancelled()
@@ -508,4 +552,12 @@ def replay(
         host, expected_model=robot_model, timeout_s=0.2, prefetch_before_decode=True
     ) as client:
         client.connect_control()
-        run_replay(client, data, fps=fps, speed=speed, verbose_actions=verbose_actions, interaction=interaction)
+        run_replay(
+            client,
+            data,
+            target_model=robot_model,
+            fps=fps,
+            speed=speed,
+            verbose_actions=verbose_actions,
+            interaction=interaction,
+        )

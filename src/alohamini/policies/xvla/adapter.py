@@ -11,6 +11,17 @@ from .configuration_xvla import XVLAConfig
 
 
 class XVLAAlgorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        space = model.model.action_space
+        space.active_action_indices = model.config.active_action_indices
+        space.fixed_action_indices = model.config.fixed_action_indices
+
+    training_parameter_fields = {"nheads": "num_heads", "dec_layers": "depth"}
+    visual_backbone_modules = ("model.vlm.vision_tower",)
+
     processor_fields = ("assets_path",)
     asset_fields = ("assets_path",)
     config_class = XVLAConfig

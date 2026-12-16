@@ -1,0 +1,178 @@
+import hashlib
+import json
+import shutil
+import xml.etree.ElementTree as ET
+
+import numpy as np
+import pytest
+from alohamini_mujoco.assets.collision import load_bundle, merge_bundles
+from alohamini_mujoco.assets.interop import export_collision_urdf
+from alohamini_mujoco.assets.mesh_codec import msh_bytes
+from alohamini_mujoco.assets.organization import organize_collisions
+from alohamini_mujoco.runtime.audit import validate_model
+from alohamini_mujoco.runtime.model import ModelProfile, build_model
+
+from alohamini.model import get_robot_model
+from alohamini.simulation.assets.collision_geometry import ordered_convex_parts, visual_sources
+from alohamini.simulation.assets.meshes import Mesh
+from alohamini.simulation.description import Description
+
+
+def tetrahedron():
+    return Mesh(
+        np.array([[0, 0, 0], [0.01, 0, 0], [0, 0.01, 0], [0, 0, 0.01]]),
+        np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]),
+    )
+
+
+def test_recovery_preserves_all_faces_despite_a_shared_internal_face():
+    first = tetrahedron()
+    second_vertices = first.vertices * [-1, 1, 1]
+    points, inverse = np.unique(
+        np.vstack((first.vertices, second_vertices)), axis=0, return_inverse=True
+    )
+    faces = inverse[np.vstack((first.faces, first.faces[:, ::-1] + 4))]
+    source = Mesh(points, faces)
+    parts, record = ordered_convex_parts(source)
+    assert len(parts) == 2
+    assert record["face_ranges"] == [[0, 4], [4, 8]]
+    assert not record["geometry_changed"]
+    np.testing.assert_array_equal(np.concatenate([p.triangles for p in parts]), source.triangles)
+
+
+def test_recovery_refuses_incomplete_inward_and_concave_source_shells():
+    mesh = tetrahedron()
+    with pytest.raises(ValueError, match="Incomplete"):
+        ordered_convex_parts(Mesh(mesh.vertices, mesh.faces[:-1]))
+    with pytest.raises(ValueError, match="Inward"):
+        ordered_convex_parts(Mesh(mesh.vertices, mesh.faces[:, ::-1]))
+    vertices = np.vstack((mesh.vertices, [0.001, 0.001, 0.001]))
+    faces = np.vstack((mesh.faces[[0, 1, 3]], [[1, 2, 4], [2, 3, 4], [3, 1, 4]]))
+    with pytest.raises(ValueError):
+        ordered_convex_parts(Mesh(vertices, faces))
+
+
+@pytest.fixture(scope="module")
+def organized(tmp_path_factory):
+    path = tmp_path_factory.mktemp("organization") / "bundle"
+    description = Description(get_robot_model("alohamini2pro"))
+    report = organize_collisions(description, path)
+    return description, path, report
+
+
+def test_every_link_and_retained_primitive_has_explicit_provenance(organized):
+    description, path, report = organized
+    assert report["links"].keys() == description.links.keys()
+    assert report["physical_links"] + report["coordinate_links"] == 29
+    expected = len(description.tree.findall(".//collision"))
+    assert report["source_collision_shapes"] == report["organized_collision_shapes"] == expected
+    meshes, provenance = load_bundle(description, path)
+    assert meshes == {}  # Canonical convex pieces are already independent.
+    assert report["links"]["vertical_link"]["representation"] == "retained_source"
+    assert provenance["definition"]["assembly_inventory"] == report
+
+
+@pytest.mark.parametrize(
+    "mutation", ["omit_link", "retained_primitive", "replacement_coverage", "source_mesh"]
+)
+def test_loading_refuses_incomplete_inventory_or_changed_retained_geometry(
+    organized, tmp_path, mutation
+):
+    description, source, _ = organized
+    path = tmp_path / "changed"
+    shutil.copytree(source, path)
+    manifest = path / "collision.json"
+    data = json.loads(manifest.read_text())
+    if mutation == "omit_link":
+        del data["assembly_inventory"]["links"]["base_link"]
+    elif mutation == "retained_primitive":
+        data["assembly_inventory"]["links"]["wheel1"]["source_collisions"][0]["parameters"][
+            "radius"
+        ] = "1"
+    elif mutation == "replacement_coverage":
+        data["assembly_inventory"]["replaced_links"] = ["left_Upper_Arm"]
+    else:
+        pieces = data["assembly_inventory"]["links"]["left_Upper_Arm"]["source_collisions"]
+        next(
+            piece for piece in pieces
+            if piece["type"] == "mesh"
+        )["mesh"]["sha256"] = "0" * 64
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        load_bundle(description, path)
+
+
+def test_native_organized_robot_preserves_frames_inertias_limits_and_contact_policy(organized):
+    _, path, _ = organized
+    robot = build_model(
+        profile=ModelProfile(collision_bundle=path, initial_positions={"vertical_move": 0.2})
+    )
+    report = validate_model(robot, samples=4, seed=13)
+    assert report["passed"], report
+    assert report["robot_links"] == 29 and report["active_joints"] == 15
+    assert report["collision_geoms"] == len(robot.description.tree.findall(".//collision"))
+    assert report["imported_mass_kg"] == pytest.approx(11.32951, abs=1e-12)
+    assert report["max_inertia_error_kg_m2"] < 1e-14
+    assert robot.model.nexclude == 35
+    assert report["initial_contacts"] == []
+
+
+def test_composition_keeps_whole_robot_source_checks(organized, tmp_path):
+    description, source, _ = organized
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    data = msh_bytes(tetrahedron())
+    (extra / "piece.msh").write_bytes(data)
+    (extra / "collision.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "robot_model": description.robot_model.model_id,
+                "units": "m",
+                "links": {
+                    "chest_camera": {
+                        "frame": "URDF link-local",
+                        "source_visuals": visual_sources(description, "chest_camera"),
+                        "pieces": [
+                            {
+                                "path": "piece.msh",
+                                "sha256": hashlib.sha256(data).hexdigest(),
+                                "triangles": 4,
+                            }
+                        ],
+                    }
+                },
+            }
+        )
+    )
+    combined = merge_bundles(description, [source, extra], tmp_path / "combined")
+    pieces, _ = load_bundle(description, combined)
+    assert set(pieces) == {"chest_camera"}
+    manifest = combined / "collision.json"
+    metadata = json.loads(manifest.read_text())
+    inventory = metadata["source_manifests"][0]["generator"]["assembly_inventory"]
+    inventory["links"]["wheel1"]["source_collisions"][0]["parameters"]["radius"] = "1"
+    manifest.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="source changed"):
+        load_bundle(description, combined)
+
+
+def test_portable_export_keeps_primitives_and_every_recovered_shell(organized, tmp_path):
+    description, path, _ = organized
+    export = export_collision_urdf(description, path, tmp_path / "portable")
+    tree = ET.parse(export / "robot.urdf").getroot()
+    assert len(tree.findall(".//collision")) == len(description.tree.findall(".//collision"))
+    assert len(tree.find("link[@name='left_Upper_Arm']").findall("collision")) == len(
+        description.links["left_Upper_Arm"].findall("collision")
+    )
+    assert (
+        tree.find("link[@name='wheel1']/collision/geometry/cylinder").get("radius")
+        == description.links["wheel1"].find("collision/geometry/cylinder").get("radius")
+    )
+    for name, node in description.links.items():
+        source = node.find("inertial")
+        if source is not None:
+            assert (
+                ET.tostring(tree.find(f"link[@name='{name}']/inertial")).split()
+                == ET.tostring(source).split()
+            )

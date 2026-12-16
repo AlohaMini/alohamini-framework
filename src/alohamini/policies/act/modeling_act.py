@@ -149,7 +149,7 @@ class ACTPolicy(nn.Module):
         num_valid = valid_mask.sum() * abs_err.shape[-1]
         l1_loss = (abs_err * valid_mask).sum() / num_valid.clamp_min(1)
 
-        loss_dict = {"l1_loss": l1_loss.item()}
+        loss_dict = {"l1_loss": l1_loss.detach()}
         l1_loss = l1_loss * batch.get("_reconstruction_weight", 1.0)
         if self.config.use_vae and log_sigma_x2_hat is not None:
             # Calculate Dₖₗ(latent_pdf || standard_normal). Note: After computing the KL-divergence for
@@ -159,7 +159,7 @@ class ACTPolicy(nn.Module):
             mean_kld = (
                 (-0.5 * (1 + log_sigma_x2_hat - mu_hat.pow(2) - (log_sigma_x2_hat).exp())).sum(-1).mean()
             )
-            loss_dict["kld_loss"] = mean_kld.item()
+            loss_dict["kld_loss"] = mean_kld.detach()
             loss = l1_loss + mean_kld * self.config.kl_weight * batch.get("_kl_weight", 1.0)
         else:
             loss = l1_loss
@@ -455,9 +455,8 @@ class ACT(nn.Module):
         else:
             # When not using the VAE encoder, we set the latent to be all zeros.
             mu = log_sigma_x2 = None
-            # TODO(rcadene, alexander-soare): remove call to `.to` to speedup forward ; precompute and use buffer
-            latent_sample = torch.zeros([batch_size, self.config.latent_dim], dtype=torch.float32).to(
-                reference_tensor.device
+            latent_sample = reference_tensor.new_zeros(
+                (batch_size, self.config.latent_dim), dtype=self.encoder_latent_input_proj.weight.dtype
             )
 
         # Prepare transformer encoder inputs.

@@ -93,11 +93,8 @@ class G05Config(PolicyConfig):
                 raise ValueError(f"G0.5 {name} must be finite and nonnegative")
         if not self.train_flow_actions and not self.train_discrete_actions:
             raise ValueError("G0.5 needs an enabled action training head")
-        if self.dtype not in ("float32", "bfloat16") or self.action_head not in (
-            "flow",
-            "actioncodec",
-        ):
-            raise ValueError("G0.5 supports float32/bfloat16 and flow/actioncodec heads")
+        if self.action_head not in ("flow", "actioncodec"):
+            raise ValueError("G0.5 supports flow or actioncodec heads")
         for name in (
             "n_obs_steps",
             "chunk_size",

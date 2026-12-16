@@ -93,8 +93,8 @@ class LingBotVAConfig(PolicyConfig):
         ):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"LingBot-VA {name} must be a positive integer")
-        if not self.wan_pretrained_path or self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("LingBot-VA requires local frozen assets and float32/bfloat16 dtype")
+        if not self.wan_pretrained_path:
+            raise ValueError("LingBot-VA requires local frozen assets")
         if self.bootstrap_condition not in ("physical_zero", "normalized_zero"):
             raise ValueError(
                 "LingBot-VA bootstrap_condition must be physical_zero or normalized_zero"

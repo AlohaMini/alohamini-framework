@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/openvla/openvla",
+  "revision": "c8f03f48af692657d3060c19588038c7220e9af9",
+  "checkpoint": "openvla/openvla-7b",
+  "checkpoint_revision": "47a0ec7fc4ec123775a391911046cf33cf9ed83f",
+  "references": ["prismatic/extern/hf/modeling_prismatic.py", "prismatic/extern/hf/processing_prismatic.py", "prismatic/vla/action_tokenizer.py", "prismatic/vla/datasets/datasets.py", "vla-scripts/finetune.py"],
+  "license": "MIT code; the 7B weights inherit Llama 2 Community License terms (upstream README)",
+  "adaptation": "Local timm and Transformers with no remote-code execution. One action per observation, 256 vocabulary-tail tokens. Platform dataset, quantile statistics, trainer and checkpoint; reference and robot data protocols in preset.py and processor.py."
+}

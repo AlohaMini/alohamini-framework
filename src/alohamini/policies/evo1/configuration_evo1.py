@@ -77,7 +77,7 @@ class Evo1Config(PolicyConfig):
                 setattr(self, key, self.finetune_vlm)
         if self.finetune_action_head is None:
             self.finetune_action_head = True
-        if self.dtype not in ("float32", "bfloat16") or self.use_amp or self.use_flash_attn:
+        if self.use_amp or self.use_flash_attn:
             raise ValueError("EVO1 uses platform AMP and explicit sdpa/eager attention")
         if self.attention_implementation not in ("sdpa", "eager"):
             raise ValueError("EVO1 attention_implementation must be sdpa or eager")

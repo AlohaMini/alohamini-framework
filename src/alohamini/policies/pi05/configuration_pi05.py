@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from alohamini.policies.configuration import validate_model_dtype
+
 
 @dataclass(frozen=True)
 class GemmaConfig:
@@ -46,8 +48,7 @@ class PI05Config:
 
 def validate_dimensions(config):
     """Shared Pi family geometry and compute options; state encoding stays explicit."""
-    if config.dtype not in ("float32", "bfloat16"):
-        raise ValueError("dtype must be float32 or bfloat16")
+    validate_model_dtype(config.dtype)
     if min(config.action_dim, config.action_horizon, config.max_token_len) < 1:
         raise ValueError("Model dimensions must be positive")
     get_config(config.paligemma_variant)

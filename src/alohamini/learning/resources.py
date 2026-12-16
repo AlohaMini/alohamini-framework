@@ -244,6 +244,7 @@ def _prepare_training(settings, *, strict):
         cfg = resolve_pretrained(cfg)
     except Exception as error:
         checks.fail("checkpoint", error)
+        _blocked_resources(checks, cfg, component)
         return PreparedTraining(cfg, component, None, checks.report())
 
     try:

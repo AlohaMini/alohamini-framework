@@ -31,7 +31,10 @@ class WallOSS05Processor:
         ):
             raise ValueError("WALL processor vocabulary exceeds model embeddings")
         self.state_slots = NamedSlots(config.state_names, config.state_slots, 26)
-        self.action_slots = NamedSlots(config.action_names, config.action_slots, 26)
+        self.action_slots = NamedSlots(
+            config.action_names, config.action_slots, 26,
+            active=getattr(config, "active_slot_indices", None),
+        )
 
     def image(self, image):
         image = image.detach().cpu()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata as metadata
+import importlib.util
 import json
 import os
 import platform
@@ -31,20 +32,26 @@ def checkout():
 
 def lock_path(root, role):
     system, machine = platform.system(), platform.machine()
+    arch = {"x86_64": "linux-64", "aarch64": "linux-aarch64"}.get(machine)
+    if role == "ascend":
+        if system == "Linux" and arch == "linux-aarch64":
+            return root / "env/ascend-linux-aarch64.lock"
+        raise ValueError(f"No {role} deployment lock for {system}/{machine}")
+    if role not in {"pc", "host"}:
+        raise ValueError(f"No {role} deployment lock for {system}/{machine}")
     if system == "Windows" and machine.lower() in ("amd64", "x86_64") and role == "pc":
         return root / "env/pc-win-64.lock"
     if system == "Darwin":
-        arch = {"arm64": "osx-arm64", "x86_64": "osx-64"}.get(platform.machine())
+        mac_arch = {"arm64": "osx-arm64", "x86_64": "osx-64"}.get(machine)
         if role == "host":
             raise ValueError("Robot Host runs on Ubuntu; use the alohamini PC environment on macOS")
-        if role == "pc" and arch == "osx-64":
+        if role == "pc" and mac_arch == "osx-64":
             raise ValueError(
                 "The current PyTorch deployment requires Apple Silicon and native arm64 Python; "
                 "Intel Mac supports serial calibration, not the locked learning environment"
             )
-        if arch is not None:
-            return root / "env" / f"{role}-{arch}.lock"
-    arch = {"x86_64": "linux-64", "aarch64": "linux-aarch64"}.get(machine)
+        if mac_arch is not None:
+            return root / "env" / f"{role}-{mac_arch}.lock"
     if system != "Linux" or arch is None:
         raise ValueError(f"No {role} deployment lock for {system}/{machine}")
     return root / "env" / f"{role}-{arch}.lock"
@@ -90,6 +97,13 @@ def version_matches(installed, expected):
     return installed.partition("+")[0] == expected
 
 
+def _python_version(root, role):
+    import tomllib
+
+    config = tomllib.loads((root / "env/dependencies.toml").read_text())
+    return config["ascend"]["python"] if role == "ascend" else config["python"]
+
+
 def inspect_environment(root, role, names=None):
     import tomllib
 
@@ -101,7 +115,7 @@ def inspect_environment(root, role, names=None):
         for name in sorted(selected)
         if not version_matches(installed.get(name, ""), expected[name])
     ]
-    python_expected = tomllib.loads((root / "env/dependencies.toml").read_text())["python"]
+    python_expected = _python_version(root, role)
     python_actual = f"{sys.version_info.major}.{sys.version_info.minor}"
     if python_actual != python_expected:
         differences.insert(
@@ -121,13 +135,54 @@ def inspect_environment(root, role, names=None):
     }
 
 
+def _record_preview_enabled(argv):
+    enabled = False
+    for index, arg in enumerate(argv[1:], start=1):
+        option, equals, value = arg.partition("=")
+        if option in {"--display_data", "--display-data"}:
+            if not equals:
+                following = argv[index + 1] if index + 1 < len(argv) else "--"
+                value = "true" if following.startswith("-") else following
+            enabled = value.lower() == "true"
+    return enabled
+
+
 def command_packages(argv):
     """Check only packages used by this entry point; optional policies stay lazy."""
     if not argv or "--help" in argv or "-h" in argv or argv[0] in {"env", "paths", "inspect", "discover", "advertise"}:
         return set()
     command = argv[0]
+    if argv[:2] in (["train", "sac"], ["evaluate", "sac"]):
+        return {"numpy", "torch", "safetensors"}
+    if command == "collect":
+        if argv[1:2] == ["score"]:
+            return command_packages(["dataset", "export"])
+        packages = command_packages(["train"]) | {"pyzmq", "opencv-python-headless"}
+        if argv[1:2] in (["dagger"], ["rlt"]) or any(
+            arg.partition("=")[0] == "--intervention" for arg in argv
+        ):
+            packages |= {"pyserial", "feetech-servo-sdk"}
+        if argv[1:2] == ["dagger"]:
+            packages.add("pynput")
+        return packages
+    if argv[:2] == ["train", "monitor"]:
+        return set()
+    if argv[:2] == ["dataset", "select"]:
+        return command_packages(["evaluate"])
     if command == "host":
         return {"numpy", "opencv-python-headless", "pyzmq", "pyserial", "feetech-servo-sdk"}
+    if command == "detect-3d":
+        return {"numpy", "opencv-python-headless", "pyzmq", "torch", "torchvision", "pyyaml"}
+    if argv[:2] == ["perception", "depth"]:
+        return {
+            "numpy",
+            "opencv-python-headless",
+            "torch",
+            "torchvision",
+            "timm",
+            "matplotlib",
+            "mmcv",
+        }
     if command in {"train", "evaluate"} or argv[:2] == ["inference", "serve"]:
         return {
             "numpy",
@@ -143,6 +198,10 @@ def command_packages(argv):
     if argv[:2] == ["inference", "run"]:
         return {"numpy", "pyzmq", "opencv-python-headless"}
     if command == "dataset":
+        if argv[1:2] == ["view"]:
+            return {"numpy", "pyarrow", "pillow", "rerun-sdk"}
+        if argv[1:2] == ["export"] and platform.system() != "Linux":
+            return set()  # Offline exports also run outside the Linux deployment environment.
         packages = {"numpy", "pyarrow", "pandas", "opencv-python-headless", "av"}
         if argv[1:2] == ["analyze"]:
             packages |= {"rerun-sdk", "matplotlib"}
@@ -151,6 +210,10 @@ def command_packages(argv):
         packages = {"numpy", "pyzmq", "opencv-python-headless", "pynput"}
         if command == "record":
             packages |= {"pyarrow", "av"}
+            if _record_preview_enabled(argv):
+                packages.add("rerun-sdk")
+        elif command == "teleoperate" and "--no_preview" not in argv:
+            packages.add("rerun-sdk")
         return packages
     if command in {"find-port", "calibrate"}:
         return {"pyserial", "feetech-servo-sdk"}
@@ -166,7 +229,15 @@ def inspect_pc_environment():
 
 
 def inferred_role():
-    return "host" if Path(sys.prefix).name.endswith("_host") else "pc"
+    if Path(sys.prefix).name.endswith("_host"):
+        return "host"
+    if (
+        platform.system() == "Linux"
+        and platform.machine() == "aarch64"
+        and importlib.util.find_spec("torch_npu") is not None
+    ):
+        return "ascend"
+    return "pc"
 
 
 @contextmanager
@@ -209,6 +280,8 @@ def runtime_environment(argv):
             yield
         return
     role = "host" if argv[0] == "host" else inferred_role()
+    if role == "ascend" and "torch" in names:
+        names = names | {"torch-npu"}
     # Reading metadata does not import optional frameworks or contact a package index.
     with environment_lock():
         report = inspect_environment(root, role, names)
@@ -326,9 +399,9 @@ def sync_environment(root, role, *, dry_run=False):
     prefix = Path(sys.prefix)
     if not (prefix / "conda-meta").is_dir() and sys.prefix == sys.base_prefix:
         raise ValueError("请先激活 Conda 或 venv 环境，不在系统 Python 中同步。")
-    config = tomllib.loads((root / "env/dependencies.toml").read_text())
-    if f"{sys.version_info.major}.{sys.version_info.minor}" != config["python"]:
-        raise ValueError(f"需要 Python {config['python']}；请按安装文档重新创建环境。")
+    python_expected = _python_version(root, role)
+    if f"{sys.version_info.major}.{sys.version_info.minor}" != python_expected:
+        raise ValueError(f"需要 Python {python_expected}；请按安装文档重新创建环境。")
     lock = lock_path(root, role)
     from alohamini.paths import WorkspacePaths
 
@@ -427,7 +500,7 @@ def _logs_directory(paths):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="alohamini env", description="检查和同步当前代码的依赖")
     parser.add_argument("operation", choices=["check", "sync"])
-    parser.add_argument("--role", choices=["pc", "host"], default=inferred_role())
+    parser.add_argument("--role", choices=["pc", "host", "ascend"], default=inferred_role())
     from alohamini.feature_environment import FEATURES
     parser.add_argument("--feature", choices=FEATURES, help="只检查或安装指定工作阶段")
     parser.add_argument("--dry-run", action="store_true", help="仅解析同步计划，不安装")

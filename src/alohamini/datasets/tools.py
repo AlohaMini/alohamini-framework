@@ -53,6 +53,8 @@ class Issue:
 
 @contextmanager
 def _read_lock(root: Path):
+    import fcntl
+
     # Do not create files during inspection or read a changing recording.
     with (root / "recording.lock").open("rb") as lock:
         try:
@@ -155,6 +157,10 @@ class IntegrityChecker:
             raise ValueError(
                 "Feature names, order, units or dimensions do not match the robot model"
             )
+        if "action_fields" in self.info:
+            from alohamini.fixed import recorded_action_names
+
+            recorded_action_names(self.info)
         if self.info.get("image_paths_relative_to") != "episode_directory":
             raise ValueError("Unsupported image storage format")
         if self.info["version"] == 1:
@@ -358,7 +364,8 @@ class IntegrityChecker:
             (row.get("safety") or {}).get("joint_holds")
             or (row.get("safety") or {}).get("watchdog_active")
             or (row.get("safety") or {}).get("fault")
-            or (row.get("event") or {}).get("type") not in (None, "recorder_closed")
+            or (row.get("event") or {}).get("type")
+            not in (None, "recorder_closed", "keyboard_lift_endpoint")
             for row in rows
         ):
             self.warning("SAFETY_REVIEW_REQUIRED", f"{episode.name}: protection/capture events")

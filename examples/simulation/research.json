@@ -6,7 +6,7 @@
   "control_frequency_hz": 20,
   "seed": 0,
   "initial_positions": {
-    "vertical_move": 0.2,
+    "vertical_move": 0.5,
     "left_shoulder_lift": -0.21076231797459277,
     "left_elbow_flex": 0.5687535076650948,
     "left_wrist_flex": 0.3579911896905019,

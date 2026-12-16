@@ -80,14 +80,20 @@ class SpiritProcessor:
             None if targets is None else targets.detach().cpu().numpy(),
         )
         result = {k: v for k, v in batch.items() if k.startswith("_")}
+        augment = self.config.image_augmentation and self.is_training()
         for slot, source in self.config.camera_mapping.items():
-            image = batch[f"observation.images.{source}"].to(self.device)
+            image = batch[f"observation.images.{source}"]
+            # The backbone's image processor consumes PIL. Only augmentation
+            # needs the unprocessed images on the training device.
+            if augment:
+                image = image.to(self.device)
             if image.dtype == torch.uint8:
-                image = image.float() / self.image_divisor
+                if augment:
+                    image = image.float() / self.image_divisor
             elif not torch.isfinite(image).all() or image.min() < 0 or image.max() > 1:
                 raise ValueError(f"{source}: expected CHW RGB in [0,1]")
             result[f"observation.images.{slot}"] = image
-        if self.config.image_augmentation and self.is_training():
+        if augment:
             for key, image in list(result.items()):
                 if key.startswith("observation.images."):
                     result[key] = torch.stack([self.jitter(frame) for frame in image])
@@ -110,7 +116,11 @@ class SpiritProcessor:
             )
             padding = batch["action_is_pad"].to(self.device)
             result["action_is_pad"] = padding
-            result["action_mask"] = (~padding)[..., None].expand_as(result["action"])
+            mask = (~padding)[..., None].expand_as(result["action"])
+            if fixed := getattr(self.config, "fixed_action_indices", ()):
+                mask = mask.clone()
+                mask[..., fixed] = False
+            result["action_mask"] = mask
         return result
 
     def action(self, tensor, *, context=None):

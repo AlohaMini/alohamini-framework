@@ -12,6 +12,7 @@
     "Model core only; native platform training/data/checkpoint interfaces",
     "Correct official canonical semantic order, explicit named AlohaMini mapping",
     "Causal inference frames; future frames available only for teacher losses",
+    "Preserve ordered checkpoint camera slots, explicitly map dataset views, and mask missing slots as in the upstream image processor",
     "Local-only teacher weights and Qwen assets; no implicit Hub download",
     "FSDP-callable FP32 router; preserved upstream keys",
     "AdamW expert LR multiplier; Muon and RTC executor unsupported",

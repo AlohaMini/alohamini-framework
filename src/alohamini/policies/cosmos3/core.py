@@ -53,6 +53,8 @@ from transformers.models.siglip2.modeling_siglip2 import (
 from transformers.utils import ModelOutput, auto_docstring, torch_compilable_check
 from transformers.utils.generic import is_flash_attention_requested
 
+from alohamini.learning.action_fields import active_action_values, zero_fixed_actions
+
 from .backbone_configuration import (
     RESOLUTION_TIER_LIMITS,
     Nemotron3DenseVLMoTConfig,
@@ -534,6 +536,10 @@ class OmniMoTModel(nn.Module):
             :, :, None
         ]  # [B,T_act,1]
         actions = noise.actions * action_sigmas + clean.actions * (1 - action_sigmas)
+        # Preserve the optional clean state row in the shared state/action layout.
+        if getattr(self.config, "fixed_action_indices", ()):
+            start = int(self.config.use_state)
+            actions[:, start:] = zero_fixed_actions(actions[:, start:], self.config)
         actions[..., self.config.original_action_dim :] = 0.0
         return FlowState(video_latents, actions)
 
@@ -556,6 +562,7 @@ class OmniMoTModel(nn.Module):
 
         noisy_actions = ~plan.action_condition_mask[:, :, None]  # [B,T_act,1]
         action_error = (velocity.actions - target.actions)[..., : self.config.original_action_dim]
+        action_error = active_action_values(action_error, self.config)
         action_losses = (action_error**2 * noisy_actions).mean(dim=(1, 2))  # [B]
 
         if loss_mask is None:
@@ -619,6 +626,7 @@ class OmniMoTModel(nn.Module):
             plan.video_condition_mask[:, None, :, None, None], 0.0
         )
         actions = velocity.actions.masked_fill(plan.action_condition_mask[:, :, None], 0.0)
+        actions = zero_fixed_actions(actions, self.config)
         actions[..., self.config.original_action_dim :] = 0.0
         return FlowState(video_latents, actions)
 
@@ -731,6 +739,7 @@ class Cosmos3VFMNetwork(nn.Module):
         patch_dim = config.latent_patch_size**2 * self.vae.config.z_dim
         self.time_proj = SinusoidalTimesteps(config.timestep_embedding_dim)
         self.time_embedder = TimestepEmbedding(config.timestep_embedding_dim, hidden_size)
+        self.time_embedder._fsdp_keep_fp32 = True
         self.vae2llm = nn.Linear(patch_dim, hidden_size)
         self.llm2vae = nn.Linear(hidden_size, patch_dim)
         self.action2llm = DomainAwareLinear(
@@ -1175,15 +1184,20 @@ class DomainAwareLinear(nn.Module):
         Returns:
             Outputs `[batch, output_size]` or `[batch, tokens, output_size]`.
         """
+        # grouped_mm requires matching inputs and does not apply autocast to them.
+        # bmm can use AMP or the stored weight dtype for mixed inputs.
+        weight_dtype = self.fc.weight.dtype
         if x.numel() == 0:
             # Preserve the input and parameter autograd edges for an empty batch.
             weight = self.fc.weight[0].view(self.input_size, self.output_size)
-            return x @ weight + self.bias.weight[0]
+            return x.to(weight_dtype) @ weight + self.bias.weight[0]
 
         # Grouped matrix multiplication on PyTorch 2.10 and newer, bmm before.
-        if hasattr(F, "grouped_mm") and x.is_cuda and x.dtype == torch.bfloat16:
+        if hasattr(F, "grouped_mm") and x.is_cuda and x.dtype == weight_dtype == torch.bfloat16:
             return self._grouped_linear(x, domain_id)
 
+        if x.dtype != weight_dtype and not torch.is_autocast_enabled(x.device.type):
+            x = x.to(weight_dtype)
         batch_size = domain_id.shape[0]
         weight = self.fc(domain_id).view(batch_size, self.input_size, self.output_size)
         bias = self.bias(domain_id).view(batch_size, self.output_size)

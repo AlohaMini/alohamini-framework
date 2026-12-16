@@ -4,7 +4,7 @@ project(alohamini_calibration)
 find_package(ament_cmake REQUIRED)
 
 install(
-  DIRECTORY config
+  DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME}
 )
 
@@ -13,6 +13,7 @@ install(
     scripts/import_calibration
     scripts/calibrate_camera_intrinsics
     scripts/calibrate_hand_eye
+    scripts/joint_hand_eye
     scripts/capture_camera_calibration
     scripts/capture_hand_eye_samples
     scripts/generate_charuco_board
@@ -25,9 +26,16 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(
+  DIRECTORY scripts/joint_calibration
+  DESTINATION lib/${PROJECT_NAME}
+  FILES_MATCHING PATTERN "*.py"
+)
+
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_camera_board test/test_camera_board.py)
+  ament_add_pytest_test(test_joint_hand_eye test/test_joint_hand_eye.py)
   ament_add_pytest_test(test_camera_workflow test/test_camera_workflow.py)
   ament_add_pytest_test(test_profiles test/test_profiles.py)
   ament_add_pytest_test(test_hand_eye_stationary_gate test/test_hand_eye_stationary_gate.py)

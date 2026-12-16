@@ -49,8 +49,7 @@ def capture(cases, *, device, execution=None):
     import torch
 
     from alohamini.learning.checkpoint import model_directory
-    from alohamini.learning.data import AlohaMiniDataset
-    from alohamini.learning.data_fields import prepare_fields
+    from alohamini.learning.evaluate import checkpoint_dataset
     from alohamini.learning.policy import NativePolicy, make_processor
     from alohamini.learning.precision import synchronize_device
 
@@ -79,34 +78,15 @@ def capture(cases, *, device, execution=None):
             )
             model.processor = make_processor(
                 model.model, manifest["stats"], str(execution.device),
-                data_fields=manifest.get("data_fields"),
+                data_fields=manifest.get("data_fields"), action_fields=model.action_fields,
             )
             model.model.eval()
             if case.get("goal_images") is not None:
                 model.set_goal(case["goal_images"])
-        sampling = getattr(model.algorithm, "evaluation_sample_spec", model.algorithm.sample_spec)
-        spec = sampling(manifest["config"], cameras=manifest["cameras"])
-        spec["exclude_fixed_state"] = manifest.get("fixed_state_excluded", False)
-        if manifest.get("data_fields"):
-            spec["context_fields"] = ["observation.state"]
-        samples = AlohaMiniDataset(
-            case["dataset"],
-            episodes=case["episodes"],
-            **spec,
-            state=manifest["state"],
-            cameras=manifest["cameras"],
-            image_size=tuple(manifest["image_size"]),
-            image_resize_mode=manifest.get("image_resize_mode", "stretch"),
-            image_pad_value=manifest.get("image_pad_value", 0.0),
-            allow_unannotated=case.get(
-                "allow_unannotated", bool(manifest["source_info"].get("training_only"))
-            ),
-        )
-        samples = prepare_fields(
-            samples,
-            {"data": manifest.get("data_fields", {})},
-            model.algorithm,
-            options=manifest["config"],
+        fields = model.action_fields
+        samples = checkpoint_dataset(
+            model, case["dataset"], case["episodes"],
+            allow_unannotated=case.get("allow_unannotated"),
         )
         outputs, hashes, durations, peaks = [], [], [], []
         targets, masks = [], []
@@ -143,6 +123,8 @@ def capture(cases, *, device, execution=None):
                 raise ValueError(f"Non-finite output: {case['name']}")
             outputs.append(action.tolist())
             target = sample.get("_recorded_action", sample["action"])
+            if fields:
+                target = fields.project(target)
             valid = ~sample["action_is_pad"]
             offsets = samples.delta_indices.get("action")
             if offsets is not None:
@@ -161,7 +143,7 @@ def capture(cases, *, device, execution=None):
             "actions": outputs,
             "targets": targets,
             "valid_action_mask": masks,
-            "action_names": model.names,
+            "action_names": list(fields.active_names) if fields else model.names,
             "sample_locations": [
                 list(samples.locations[samples.sample_indices[index]]) for index in indices
             ],

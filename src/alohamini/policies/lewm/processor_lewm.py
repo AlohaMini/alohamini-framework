@@ -14,18 +14,14 @@ class LeWMProcessor:
         self.config = config
         self.numeric = Processor.from_config(config, stats, device)
         values = stats["action"]
-        mean = torch.tensor(values["mean"], device=device)
-        std = torch.tensor(values["std"], device=device) + 1e-8
-        self.low = (torch.tensor(values["min"], device=device) - mean) / std
-        self.high = (torch.tensor(values["max"], device=device) - mean) / std
+        bounds = torch.tensor([values["min"], values["max"]], dtype=torch.float32, device=device)
         if (
-            self.low.shape != mean.shape
-            or self.high.shape != mean.shape
-            or not torch.isfinite(self.low).all()
-            or not torch.isfinite(self.high).all()
-            or (self.low > self.high).any()
+            bounds.shape[1:] != self.numeric.stats["action"]["mean"].shape
+            or not torch.isfinite(bounds).all()
+            or (bounds[0] > bounds[1]).any()
         ):
             raise ValueError("LeWM requires finite ordered training action bounds")
+        self.low, self.high = self.numeric({"action": bounds})["action"].unbind()
 
     def __call__(self, batch):
         result = self.numeric({k: v for k, v in batch.items() if k != "task"})

@@ -20,16 +20,24 @@ from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
 from alohamini.hardware.feetech import (
     _FIELDS,
     _INPUT_VOLTAGE_HINT,
+    _IO_BUDGET_S,
     _SERIAL_WRITE_TIMEOUT_HINT,
     _START,
     FeetechFeedbackReader,
     _PacketPort,
+    decode_current_a,
 )
 from alohamini.hardware.motors_bus import MotorsBus
 from alohamini.model import ActuatorSpec
 
 _MODEL_NUMBERS = {"sts3215": 777, "sts3250": 2825, "sts3095": 2569}
-_IO_BUDGET_S = 0.008
+# Cyclic recovery is bounded per bus, regardless of the number of missing IDs.
+# Give delayed full replies 10 ms before switching to short register reads.
+_FEEDBACK_RECEIVE_GRACE_S = 0.010
+_CRITICAL_FALLBACK_S = 0.020
+# Leave time to check another ID if the first register does not respond.
+_CRITICAL_REGISTER_S = 0.015
+_FEEDBACK_FIELDS = {name: (offset + _START, width, sign) for name, offset, width, sign in _FIELDS}
 # LeRobot's Feetech PortHandler patch allows 50 ms plus packet wire time.
 # Acknowledged register transactions retain the source driver's 50 ms allowance.
 # Group writes use this bounded USB allowance too; cyclic feedback and its
@@ -55,6 +63,35 @@ class PositionMotionProfile:
             raise ValueError("Position goal velocity must be an integer in [1, 32767]")
         if type(self.acceleration) is not int or not 0 <= self.acceleration <= 254:
             raise ValueError("Position acceleration must be an integer in [0, 254]")
+
+
+@dataclass(frozen=True)
+class PositionPID:
+    """Raw STS position loop gains and optional firmware-specific integral cap."""
+
+    p: int = 16
+    i: int = 0
+    d: int = 32
+    integral_limit: int | None = None
+
+    def __post_init__(self) -> None:
+        if any(type(gain) is not int or not 0 <= gain <= 254 for gain in (self.p, self.i, self.d)):
+            raise ValueError("Position PID gains must be integers in [0, 254]")
+        if self.integral_limit is not None and (
+            type(self.integral_limit) is not int or not 0 <= self.integral_limit <= 254
+        ):
+            raise ValueError("Integral cap must be an integer in [0, 254]")
+        if self.i and not self.integral_limit:
+            raise ValueError("Position integral gain requires a nonzero integral cap")
+
+    @property
+    def registers(self) -> tuple[tuple[int, int, int], ...]:
+        if self.integral_limit is None:
+            return ((21, 1, self.p), (23, 1, self.i), (22, 1, self.d))
+        return ((25, 1, self.integral_limit), (21, 1, self.p), (22, 1, self.d), (23, 1, self.i))
+
+
+_DEFAULT_POSITION_PID = PositionPID()
 
 
 class CalibrationMismatchError(ValueError):
@@ -106,6 +143,7 @@ class FeetechBusDevice(MotorsBus):
         velocity_limits: Mapping[str, int],
         position_units: Mapping[str, HostPositionUnits] | None = None,
         position_profiles: Mapping[str, PositionMotionProfile] | None = None,
+        position_pid: Mapping[str, PositionPID] | None = None,
         hold_tolerance_rad: float = 0.0,
     ) -> None:
         if not isinstance(port, str) or not port or "\x00" in port:
@@ -168,6 +206,19 @@ class FeetechBusDevice(MotorsBus):
             ):
                 raise TypeError("Expected PositionMotionProfile values")
             self._position_profiles = dict(position_profiles)
+        self._position_pid = dict(position_pid or {})
+        if not self._position_pid.keys() <= self._positions.keys():
+            raise ValueError("PID overrides must match calibrated position motors")
+        if not all(isinstance(pid, PositionPID) for pid in self._position_pid.values()):
+            raise TypeError("Expected PositionPID values")
+        for motor in self._actuators:
+            pid = self._position_pid.get(motor.name)
+            if (
+                pid is not None
+                and pid.integral_limit is not None
+                and motor.motor_model != "sts3095"
+            ):
+                raise ValueError("Position integral cap is supported on STS3095 firmware 3.10")
         self._velocities = dict(velocity_limits)
         self._position_io_budget_s = (
             _IO_BUDGET_S if self._positions or self._velocities else _REGISTER_IO_BUDGET_S
@@ -181,7 +232,9 @@ class FeetechBusDevice(MotorsBus):
         self._ready = False
         self._prepared = False
         self._calibrating = False
+        self._calibration_touched: set[str] | None = None
         self._passive = False
+        self._passive_holds: dict[str, tuple[int, int]] = {}
         self._released_velocities: set[str] = set()
         self._output_limit_baselines: dict[str, int] = {}
         self._output_limits: dict[str, float] = {}
@@ -220,6 +273,8 @@ class FeetechBusDevice(MotorsBus):
         if self._serial is None or not self._serial.is_open:
             raise ConnectionError("Serial device is not open")
         budget = _REGISTER_IO_BUDGET_S if register else _IO_BUDGET_S
+        if deadline is not None:
+            budget = min(budget, _CRITICAL_REGISTER_S)
         limit = time.monotonic() + budget
         return _PacketPort(
             self._serial,
@@ -316,6 +371,8 @@ class FeetechBusDevice(MotorsBus):
                         reason += f"; {_INPUT_VOLTAGE_HINT}"
                 retry = not error and result in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT, COMM_TX_FAIL)
             except OSError as exc:
+                if deadline is not None and not port.write_started:
+                    raise ConnectionError(f"{context}: request not sent: {exc}") from exc
                 # Disconnected/closed ports and other OS errors are not transient
                 # packet loss; do not spend retries on them.
                 if not isinstance(exc, (TimeoutError, SerialTimeoutException)):
@@ -390,12 +447,11 @@ class FeetechBusDevice(MotorsBus):
                     continue
                 if mode == 0:
                     profile = self._position_profiles[name]
+                    pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
                     for address, width, expected in (
                         (46, 2, profile.goal_velocity),
                         (41, 1, profile.acceleration),
-                        (21, 1, 16),
-                        (23, 1, 0),
-                        (22, 1, 32),
+                        *pid.registers,
                     ):
                         if self._read_register(name, address, width) != expected:
                             profile_valid = False
@@ -406,6 +462,9 @@ class FeetechBusDevice(MotorsBus):
             }
             if len(set(versions.values())) != 1:
                 raise ConnectionError(f"{self._path}: Motor firmware versions differ: {versions}")
+            for name, pid in self._position_pid.items():
+                if pid.integral_limit is not None and versions[name] != (3, 10):
+                    raise ConnectionError(f"{name}: tuned PID requires STS3095 firmware 3.10")
             self._ready = not passive and profile_valid and self._modes == self._ids.keys()
         except BaseException:
             # HostSupervisor owns stop/disable/close sequencing, including partial open.
@@ -430,7 +489,9 @@ class FeetechBusDevice(MotorsBus):
         due = [name for name in self._ids if name in retry and now >= retry[name][0]]
         if due:
             attempted.append(min(due, key=lambda name: retry[name][0]))
-        batch = self._reader.read(attempted)
+        batch = self._reader.read(attempted, receive_grace_s=_FEEDBACK_RECEIVE_GRACE_S)
+        if not batch.failures and not retry:
+            return batch
         samples, failures = dict(batch.samples), dict(batch.failures)
         for name in attempted:
             if name in samples:  # Includes faulted packets: never mask their errors.
@@ -439,9 +500,15 @@ class FeetechBusDevice(MotorsBus):
                 delay = 0.0 if name not in retry else min(max(retry[name][1], 0.5) * 2, 30.0)
                 retry[name] = (batch.received_s + delay, delay)
         missing = [name for name in self._ids if name not in samples]
-        # One shared fallback budget, not N independent retry timeouts.
-        deadline = time.monotonic() + _IO_BUDGET_S + len(missing) * 0.001
-        fields = {name: (offset + _START, width, sign) for name, offset, width, sign in _FIELDS}
+        # Do not delay fault handling to recover other motors after an alarm.
+        if any(sample.packet_error for sample in samples.values()):
+            return batch
+        # A process resumed after a long scheduling pause must not start a new
+        # recovery window. Early failures get at most the short-read budget.
+        receive_limit = (
+            batch.request_started_s + self._reader.read_budget_s + _FEEDBACK_RECEIVE_GRACE_S
+        )
+        deadline = min(batch.received_s, receive_limit) + _CRITICAL_FALLBACK_S
         for name in missing:
             required = ["current_raw"]
             if name in self._positions or name == "lift_axis":
@@ -453,23 +520,29 @@ class FeetechBusDevice(MotorsBus):
             values = {}
             try:
                 for field in required:
-                    address, width, sign = fields[field]
+                    address, width, sign = _FEEDBACK_FIELDS[field]
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"{self._path} {name} (ID {self._ids[name]}): Read {address}: "
+                            "request not sent: shared fallback deadline exhausted"
+                        )
                     value = self._read_register(name, address, width, deadline=deadline)
                     if sign is not None:
                         value = (value & ((1 << sign) - 1)) * (-1 if value & (1 << sign) else 1)
                     values[field] = value
                 samples[name] = MotorFeedback(
                     values,
-                    current_a=values["current_raw"] * 0.0065,
+                    current_a=decode_current_a(values["current_raw"]),
                     field_errors={
                         field: "Full feedback block unavailable"
-                        for field in fields
+                        for field in _FEEDBACK_FIELDS
                         if field not in values
                     },
                 )
                 failures.pop(name, None)
             except (OSError, ValueError) as exc:
-                failures[name] = f"Critical feedback unavailable: {exc}"
+                primary = batch.failures.get(name, "full block skipped during backoff")
+                failures[name] = f"Critical feedback unavailable: {exc}; primary: {primary}"
         return replace(batch, received_s=time.monotonic(), samples=samples, failures=failures)
 
     def _write_verified(self, name: str, address: int, width: int, value: int) -> None:
@@ -556,7 +629,7 @@ class FeetechBusDevice(MotorsBus):
         selected = list(self._ids) if names is None else list(names)
         if len(set(selected)) != len(selected) or not set(selected) <= self._ids.keys():
             raise ValueError("Position selection must contain distinct configured motors")
-        passive = self._calibrating or self._passive
+        passive = self._calibrating or (self._passive and not self._passive_holds)
         # SOLeader.get_action used sync_read's 50 ms allowance and three retries.
         # Only torque-off leader/calibration reads use that policy. Host feedback
         # and position holds retain their separate, shorter cyclic budgets.
@@ -604,6 +677,118 @@ class FeetechBusDevice(MotorsBus):
             positions[name] = value
         return positions
 
+    def read_handover_positions(self) -> dict[str, int]:
+        """Strict, complete feedback for a leader that may be holding position.
+
+        Unlike torque-off sampling, no voltage or other servo alarm is tolerated.
+        Never clamp an out-of-range encoder reading into an apparent alignment.
+        """
+        self._check_thread()
+        if not self._passive or self._reader is None:
+            raise RuntimeError("Prepare a passive leader before handover")
+        batch = self._reader.read()
+        failures = dict(batch.failures)
+        positions = {}
+        for name in self._ids:
+            sample = batch.samples.get(name)
+            if sample is None:
+                failures.setdefault(name, "Missing leader feedback")
+                continue
+            values = sample.registers
+            if sample.packet_error or values.get("status_raw", -1) != 0:
+                failures[name] = "Leader voltage, temperature, current or servo alarm"
+                continue
+            raw = values.get("position_raw")
+            if type(raw) is not int or not 0 <= raw < 4096:
+                failures[name] = "Invalid leader position"
+                continue
+            try:
+                self._positions[name].validate_position(
+                    self._positions[name].position_from_tick(raw)
+                )
+            except ValueError as exc:
+                failures[name] = str(exc)
+                continue
+            if name in self._passive_holds:
+                target, _ = self._passive_holds[name]
+                if abs(raw - target) > 12:
+                    failures[name] = "Leader position hold slipped; support the arm"
+            positions[name] = raw
+        if failures:
+            raise DeviceOperationError(failures, context="Leader handover feedback")
+        return positions
+
+    def hold_passive_position(self, name: str, *, output_limit: float) -> None:
+        """Latch one leader at its measured position; change RAM only.
+
+        A small output ceiling assists manual support. It is not a calibrated
+        torque value. Firmware voltage/current/temperature protections stay intact.
+        """
+        finite_number(output_limit, "Leader hold output limit")
+        if not 0 < output_limit <= 1 or name not in self._positions:
+            raise ValueError("Leader hold requires a known joint and output limit in (0, 1]")
+        raw = self.read_handover_positions()[name]
+        if name in self._passive_holds:
+            return
+        if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
+            raise RuntimeError("Leader must be unloaded before latching a hold")
+        minimum = self._read_register(name, 15, 1)
+        maximum = self._read_register(name, 14, 1)
+        voltage = self._read_register(name, 62, 1)
+        if not 0 < minimum < maximum or not minimum <= voltage <= maximum:
+            raise RuntimeError("Leader voltage is outside its configured protection limits")
+        ceiling = self._read_register(name, _OUTPUT_LIMIT, 2)
+        persistent = self._read_register(name, 16, 2)
+        if not 0 < ceiling <= 1000 or not 0 < persistent <= 1000:
+            raise RuntimeError("Invalid leader output ceiling")
+        # Register the attempt before I/O, so even a lost torque-enable ACK is
+        # followed by explicit torque-off during cleanup.
+        self._passive_holds[name] = (raw, ceiling)
+        try:
+            cap = min(ceiling, persistent, max(1, int(output_limit * 1000)))
+            self._write_verified(name, _OUTPUT_LIMIT, 2, cap)
+            self._write_verified(name, _GOAL_POSITION, 2, raw)
+            self._write_verified(name, _TORQUE_ENABLE, 1, 1)
+        except BaseException:
+            self.release_passive_holds()
+            raise
+
+    def release_passive_holds(self) -> None:
+        """Unload every attempted hold before restoring its original RAM cap."""
+        if not self._passive_holds:
+            return
+        self._check_thread()
+        failures, interrupts = {}, []
+        for name in self._passive_holds:
+            try:
+                self._write_verified(name, _TORQUE_ENABLE, 1, 0)
+            except BaseException as exc:
+                failures[name] = str(exc)
+                if not isinstance(exc, Exception):
+                    interrupts.append(exc)
+        if not failures:
+            for name, (_, ceiling) in list(self._passive_holds.items()):
+                try:
+                    self._write_verified(name, _OUTPUT_LIMIT, 2, ceiling)
+                    del self._passive_holds[name]
+                except BaseException as exc:
+                    failures[name] = str(exc)
+                    if not isinstance(exc, Exception):
+                        interrupts.append(exc)
+        _finish_cleanup(failures, interrupts)
+
+    def has_single_turn_leader_modes(self) -> bool:
+        """Check the position mode and STS3215 Phase bit set by Home calibration."""
+        self._check_thread()
+        if self._reader is None or self._verified != self._ids.keys():
+            raise ConnectionError("Verify every motor before inspecting leader modes")
+        return all(
+            motor.motor_model == "sts3215"
+            and self._read_register(motor.name, 33, 1) == 0
+            and not self._read_register(motor.name, 18, 1) & 0x10
+            for motor in self.actuators
+        )
+
     def read_calibration(self) -> dict[str, MotorCalibration]:
         """Read verified motors' EEPROM offsets/ranges without writing registers.
 
@@ -631,9 +816,15 @@ class FeetechBusDevice(MotorsBus):
     def _calibration_write(self, name: str, settings: Sequence[tuple[int, int, int]]) -> None:
         """Changed EEPROM fields only, each acknowledged and read back, then locked."""
         primary = None
+        relock = True
         try:
             changed = [s for s in settings if self._read_register(name, s[0], s[1]) != s[2]]
+            if not changed and self._read_register(name, 55, 1) == 1:
+                relock = False
             if changed:
+                # A missing ACK can still mean that the write took effect.
+                if self._calibration_touched is not None:
+                    self._calibration_touched.add(name)
                 self._write_verified(name, 55, 1, 0)
                 for address, width, value in changed:
                     self._write_verified(name, address, width, value)
@@ -641,23 +832,26 @@ class FeetechBusDevice(MotorsBus):
             primary = exc
             raise
         finally:
-            try:
-                self._write_verified(name, 55, 1, 1)
-            except Exception as exc:
-                if primary is None:
-                    raise
-                if not isinstance(primary, Exception):
-                    primary.add_note(f"Relock failed: {exc}")
-                else:
-                    raise DeviceOperationError(
-                        {"register update": str(primary), "relock": str(exc)}
-                    ) from primary
+            if relock:
+                if self._calibration_touched is not None:
+                    self._calibration_touched.add(name)
+                try:
+                    self._write_verified(name, 55, 1, 1)
+                except Exception as exc:
+                    if primary is None:
+                        raise
+                    if not isinstance(primary, Exception):
+                        primary.add_note(f"Relock failed: {exc}")
+                    else:
+                        raise DeviceOperationError(
+                            {"register update": str(primary), "relock": str(exc)}
+                        ) from primary
 
     @contextmanager
     def calibration_session(self):
         """Explicit, torque-off calibration transaction; no Host motion configuration.
 
-        Restore the original calibration/mode on failure, attempting every motor.
+        Restore the original calibration/mode for every attempted modification.
         Torque remains disabled, including after success; callers must reconnect.
         """
         self._check_thread()
@@ -687,12 +881,16 @@ class FeetechBusDevice(MotorsBus):
             if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
                 raise ConnectionError("Disable both buses before calibration")
             original[name] = [(a, w, self._read_register(name, a, w)) for a, w in fields]
+        touched = set()
         self._calibrating = True
+        self._calibration_touched = touched
         try:
             yield self
         except BaseException as exc:
             errors = {}
             for name, settings in original.items():
+                if name not in touched:
+                    continue
                 try:
                     self._calibration_write(name, settings)
                 except BaseException as restore_error:
@@ -704,6 +902,7 @@ class FeetechBusDevice(MotorsBus):
             raise
         finally:
             self._calibrating = False
+            self._calibration_touched = None
 
     def configure_calibration(
         self, position_names: Sequence[str], *, preserve_other_motors: bool = False
@@ -768,9 +967,17 @@ class FeetechBusDevice(MotorsBus):
             settings = [(7, 0), (33, 0 if position else 1)]
             if motor.motor_model == "sts3215":
                 settings.append((18, self._read_register(name, 18, 1) & ~0x10))
+            registers = [(address, 1, value) for address, value in settings]
             if position:
-                settings.extend(((21, 16), (23, 0), (22, 32)))
-            self._calibration_write(name, [(address, 1, value) for address, value in settings])
+                pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
+                if (
+                    pid.integral_limit is not None
+                    and self._read_register(name, 25, 1) != pid.integral_limit
+                    and self._read_register(name, 23, 1) != 0
+                ):
+                    self._calibration_write(name, [(23, 1, 0)])
+                registers.extend(pid.registers)
+            self._calibration_write(name, registers)
             self._modes.add(name)
             self._write_verified(name, 85, 1, 254)
             self._write_verified(

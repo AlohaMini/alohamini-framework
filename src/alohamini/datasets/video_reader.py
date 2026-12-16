@@ -2,6 +2,7 @@
 
 import os
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 
@@ -10,16 +11,14 @@ class _Reader:
     def __init__(self, path):
         import av
 
+        from alohamini.datasets.images import indexed_video_stream
+
         self.lock = RLock()
         self.path = path
         self.container = av.open(str(path))
         try:
-            self.stream = self.container.streams.video[0]
-            # DataLoader provides process parallelism; avoid a decoder thread pool per camera.
-            self.stream.codec_context.thread_count = 1
+            self.stream = indexed_video_stream(self.container)
             self.rate = self.stream.average_rate
-            if not self.rate or not self.stream.time_base:
-                raise ValueError("Video must have a fixed frame rate and timestamps")
         except Exception:
             self.container.close()
             raise
@@ -92,6 +91,26 @@ class _TorchCodecReader:
             raise ValueError("Video frame timestamp is off the dataset timeline")
         return frame.data
 
+    def read_tensors(self, targets):
+        import torch
+
+        # A long window from a high-resolution camera may be much larger
+        # than the resized policy inputs. Consume raw RGB in bounded blocks.
+        metadata = self.decoder.metadata
+        step = max(1, (32 << 20) // (3 * metadata.width * metadata.height))
+        for start in range(0, len(targets), step):
+            indices = targets[start : start + step]
+            try:
+                frames = self.decoder.get_frames_at(indices)
+            except IndexError as exc:
+                raise ValueError(f"Missing video frame in {indices}: {self.path}") from exc
+            positions = frames.pts_seconds * self.rate
+            requested = torch.tensor(indices, device=positions.device)
+            if not torch.all((positions - requested).abs() <= 0.01):
+                raise ValueError("Video frame timestamp is off the dataset timeline")
+            yield from frames.data.unbind()
+            del frames
+
     def read(self, target):
         return self.read_tensor(target).numpy().copy()
 
@@ -157,13 +176,7 @@ class VideoFrameCache:
     def _read(self, path, target, *, tensor):
         if type(target) is not int or target < 0:
             raise ValueError("Video frame index must be a nonnegative integer")
-        if not self.max_size:
-            if self.backend == "torchcodec":
-                reader = _TorchCodecReader(path)
-                try:
-                    return reader.read_tensor(target) if tensor else reader.read(target)
-                finally:
-                    reader.close()
+        if not self.max_size and self.backend == "pyav":
             from alohamini.datasets.images import video_rgb
 
             rgb = video_rgb(path, target)
@@ -172,6 +185,30 @@ class VideoFrameCache:
 
                 return torch.from_numpy(rgb)
             return rgb
+        with self._reader(path) as reader:
+            return reader.read_tensor(target) if tensor else reader.read(target)
+
+    def map_tensors(self, path, targets, transform):
+        """Transform a window in request order while holding one checked video reader."""
+        if not targets or any(type(i) is not int or i < 0 for i in targets):
+            raise ValueError("Video frame indices must be nonempty nonnegative integers")
+        if not self.max_size and self.backend == "pyav":
+            return [transform(self.read_tensor(path, i)) for i in targets]
+        with self._reader(path) as reader:
+            if self.backend == "torchcodec":
+                return [transform(frame) for frame in reader.read_tensors(targets)]
+            return [transform(reader.read_tensor(i)) for i in targets]
+
+    @contextmanager
+    def _reader(self, path):
+        reader_class = _Reader if self.backend == "pyav" else _TorchCodecReader
+        if not self.max_size:
+            reader = reader_class(path)
+            try:
+                yield reader
+            finally:
+                reader.close()
+            return
         self.prepare_process()
         path = Path(path).resolve()
         stamp = path.stat()
@@ -188,7 +225,6 @@ class VideoFrameCache:
                     _, (_, reader) = self.entries.popitem(last=False)
                     with reader.lock:
                         reader.close()
-                reader_class = _Reader if self.backend == "pyav" else _TorchCodecReader
                 entry = (identity, reader_class(path))
             else:
                 self.hits += 1
@@ -197,8 +233,7 @@ class VideoFrameCache:
             entry[1].lock.acquire()
         try:
             try:
-                reader = entry[1]
-                return reader.read_tensor(target) if tensor else reader.read(target)
+                yield entry[1]
             finally:
                 entry[1].lock.release()
         except Exception:

@@ -27,6 +27,7 @@ WAN_DEFAULTS = dict(
 @dataclass
 class OpenWAMConfig(PolicyConfig):
     assets_path: str = ""
+    dtype: str = "bfloat16"
     wan: dict = field(default_factory=lambda: dict(WAN_DEFAULTS))
     text_encoder: dict = field(default_factory=dict)
     vae: dict = field(default_factory=dict)

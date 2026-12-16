@@ -9,7 +9,25 @@ REVISION = "ba22ee3ff455f0423fc9cfa5658a1a1cdddc6e73"
 
 
 class DiTPolicyAlgorithm(DiffusionAlgorithm):
+    training_parameter_fields = {
+        "chunk_size": "horizon",
+        "nheads": "num_heads",
+        "enc_layers": "num_layers",
+        "dec_layers": "num_layers",
+    }
+    chunk_history_offset = None
+    visual_backbone_modules = ("vision.encoders",)
+
     fsdp_classes = ("_SelfAttnEncoder", "_DiTDecoder", "BasicBlock", "Bottleneck")
+
+    @staticmethod
+    def action_offset(config):
+        # The history is visual only. Action row zero is the current target.
+        return 0
+
+    @staticmethod
+    def action_horizon(config):
+        return config.horizon
 
     @property
     def config_class(self):

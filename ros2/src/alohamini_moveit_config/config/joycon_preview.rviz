@@ -22,7 +22,7 @@ Visualization Manager:
         Value: /alohamini_plan_only/alohamini/joycon_tcp_markers
       Value: true
   Global Options:
-    Fixed Frame: root
+    Fixed Frame: preview_world
   Tools:
     - Class: rviz_default_plugins/Interact
     - Class: rviz_default_plugins/MoveCamera
@@ -37,7 +37,7 @@ Visualization Manager:
         Z: 0.4
       Name: Current View
       Pitch: 0.45
-      Target Frame: base_link
+      Target Frame: preview_world
       Yaw: -0.75
 Window Geometry:
   Height: 900

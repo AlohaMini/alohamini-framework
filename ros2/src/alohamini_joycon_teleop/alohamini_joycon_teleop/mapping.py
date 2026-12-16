@@ -238,9 +238,10 @@ def base_command(
 def integrate_base_preview(
     pose: list[float], vx: float, vy: float, yaw_rate: float, dt: float
 ) -> list[float]:
-    """Integrate a preview pose in REP-103 ``base_link`` coordinates."""
+    """Integrate body-frame velocity into the fixed preview world."""
+    c, s = math.cos(pose[2]), math.sin(pose[2])
     return [
-        float(pose[0]) + float(vx) * float(dt),
-        float(pose[1]) + float(vy) * float(dt),
+        pose[0] + (c * vx - s * vy) * dt,
+        pose[1] + (s * vx + c * vy) * dt,
         float(pose[2]) + float(yaw_rate) * float(dt),
     ]

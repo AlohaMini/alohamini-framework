@@ -10,6 +10,12 @@ from .configuration_pi0_fast import PI0FastConfig
 
 
 class PI0FastAlgorithm(PI05Algorithm):
+    action_field_mode = "native"
+    reference_features = None
+
+    training_parameter_fields = {}
+    visual_backbone_modules = ("network.paligemma.model.vision_tower",)
+
     requires_fast_tokenizer = True
     asset_fields = ("tokenizer_path", "fast_tokenizer_path")
     from alohamini.trajectory_execution import PlanCapabilities
@@ -17,7 +23,7 @@ class PI0FastAlgorithm(PI05Algorithm):
     config_class = PI0FastConfig
     plan_capabilities = PlanCapabilities()
     prediction_arguments = None
-    fsdp_classes = ("GemmaDecoderLayer", "SiglipEncoderLayer", "Embedding")
+    fsdp_classes = ("GemmaDecoderLayer", "GemmaRMSNorm", "SiglipEncoderLayer", "Embedding")
 
     @staticmethod
     def action_horizon(config):
@@ -63,8 +69,11 @@ class PI0FastAlgorithm(PI05Algorithm):
     def options(settings, device):
         result = deepcopy(settings.get("model", {}))
         for name in ("tokenizer_path", "fast_tokenizer_path"):
-            if result.get(name):
-                result[name] = str(Path(result[name]).expanduser().resolve())
+            if not result.get(name):
+                raise ValueError(f"FAST requires local {name}")
+            result[name] = str(Path(result[name]).expanduser().resolve())
+        if not settings.get("resume") and not settings.get("pretrained_path"):
+            raise ValueError("FAST requires --policy.path to a converted local PyTorch base")
         return result
 
     @staticmethod

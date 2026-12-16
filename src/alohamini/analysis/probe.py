@@ -196,6 +196,9 @@ def probe_reference(context, reference, reader, output, *, samples, device, seed
         names = list(policy.names)
         if feature_names(reference.data, "action", len(names)) != names:
             raise ValueError("示范动作字段或顺序与 checkpoint 不一致")
+        fields = getattr(policy, "action_fields", None)
+        if fields:
+            names = list(fields.active_names)
         if policy.selection:
             columns = getattr(policy.selection, "columns", [("observation.state", 0, None, None)])
             features = policy.manifest["source_info"]["features"]
@@ -254,9 +257,9 @@ def probe_reference(context, reference, reader, output, *, samples, device, seed
                 row_ids.append(target if inside else -1)
                 if inside:
                     values = np.asarray(reference.data.rows[target]["action"], dtype=np.float32)
-                    if values.shape != (len(names),):
+                    if values.shape != (len(policy.names),):
                         raise ValueError("示范动作维度与 checkpoint 不一致")
-                    truth[step] = values
+                    truth[step] = fields.project(values) if fields else values
             predictions.append(prediction)
             targets.append(truth)
             baselines.append(np.broadcast_to(_baseline(reference.data, row, names), truth.shape))

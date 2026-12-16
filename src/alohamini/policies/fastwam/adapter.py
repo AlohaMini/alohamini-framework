@@ -27,6 +27,17 @@ class FastWAMProcessor:
 
 
 class FastWAMAlgorithm(ResourceAlgorithm):
+    action_field_mode = "compact"
+
+    @staticmethod
+    def select_action_field_mode(options):
+        # An explicit motor layout pins the meanings of the original projection columns.
+        return "native" if any(
+            options.get(k) for k in ("action_dim", "action_dit_config", "video_dit_config")
+        ) else "compact"
+
+    training_parameter_fields = {"chunk_size": "action_horizon"}
+
     asset_fields = ("vae_model_id", "text_encoder_model_id", "tokenizer_model_id")
     include_task = True
     fsdp_classes = ("MoTLayer",)

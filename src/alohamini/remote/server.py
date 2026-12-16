@@ -41,6 +41,9 @@ class NativePlanPolicy:
         component = algorithm(manifest["kind"])
         if not getattr(component, "supports_remote_chunks", False):
             raise ValueError(f"{manifest['kind']} does not declare remote action-chunk support")
+        validate = getattr(component, "validate_remote_config", None)
+        if validate is not None:
+            validate(manifest["config"])
         if chunk_size is not None and (type(chunk_size) is not int or not 1 <= chunk_size <= 512):
             raise ValueError("chunk_size must be an integer in [1, 512]")
         options = dict(overrides or {})
@@ -56,6 +59,10 @@ class NativePlanPolicy:
         self.plan_capabilities = self.policy.plan_capabilities
         requested = execution or ExecutionConfig(enabled=True, continuity="auto")
         self.execution_config = self.plan_capabilities.resolve(requested)
+        if requested.continuity == "blend":
+            self.policy.validate_blend()
+            if chunk_size == 1:
+                raise ValueError("Overlap blending requires a multi-step action chunk")
         if not requested.enabled and self.plan_capabilities.kinds != ("tcp",):
             raise ValueError("Remote sync currently requires a TCP action checkpoint")
         self.execution = self.execution_config.to_dict()
@@ -72,6 +79,13 @@ class NativePlanPolicy:
         self._base_fixed = deepcopy(self.policy.fixed_dimensions)
         self._base_deployment = deepcopy(self.policy.fixed_deployment)
         self._initialized = False
+
+    @property
+    def blend_metadata(self):
+        return {
+            "generation": self.policy.blend_generation,
+            "direct": list(self.policy.blend_direct),
+        }
 
     def initialize(self, snapshot, client_id, fps, *, fixed=None):
         from alohamini.apps.teleoperation import ready_units
@@ -123,7 +137,7 @@ class NativePlanPolicy:
         plan = self.policy.predict_plan(
             snapshot,
             prefix=prefix,
-            continuity=self.execution_config.continuity,
+            continuity=self.execution_config.model_continuity,
         )
         count = self.chunk_size
         if not self.execution_config.enabled:
@@ -314,7 +328,11 @@ class _Service:
             if delay < 0:
                 raise ProtocolError("Inference delay must be nonnegative")
             prefix = None
-            if plan_id is not None:
+            continuity = self.backend.execution.get("continuity", "none")
+            if continuity == "blend":
+                if plan_id is not None:
+                    raise ProtocolError("Receiver-side blending does not take model prefixes")
+            elif plan_id is not None:
                 if type(plan_id) is not int or plan_id not in self.plans:
                     raise ProtocolError("Prefix refers to an unknown accepted trajectory plan")
                 previous_time, previous = self.plans[plan_id]
@@ -322,7 +340,7 @@ class _Service:
                 if offset <= 0 or offset + delay >= previous.end_s:
                     raise ProtocolError("Inference delay exceeds the remaining trajectory overlap")
                 prefix = committed_prefix(previous, offset, fps, delay)
-            elif self.plans and self.backend.execution.get("continuity", "none") != "none":
+            elif self.plans and continuity != "none":
                 raise ProtocolError("Continuity requires the accepted previous trajectory plan")
             plan = self.backend.predict_plan(snapshot, prefix)
             plan = plan_from_dict(plan.to_dict(), names=self.backend.names)
@@ -340,7 +358,7 @@ class _Service:
         self.plans[request_id] = (snapshot.request_started_s, plan)
         while len(self.plans) > 16:
             del self.plans[next(iter(self.plans))]
-        return "plan", {
+        response = {
             "session": token,
             "id": request_id,
             "tick": tick,
@@ -350,6 +368,9 @@ class _Service:
             "plan": plan.to_dict(),
             "inference_s": inference_s,
         }
+        if continuity == "blend":
+            response["blend"] = self.backend.blend_metadata
+        return "plan", response
 
 
 class _FatalMultipartError(Exception):

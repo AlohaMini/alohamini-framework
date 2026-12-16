@@ -40,8 +40,6 @@ class PI0FastConfig(PolicyConfig):
         get_config(self.paligemma_variant)
         if not isinstance(self.base_weights_prefix, str):
             raise ValueError("FAST base_weights_prefix must be a string")
-        if self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("FAST dtype must be float32 or bfloat16")
         for key in (
             "chunk_size",
             "n_action_steps",

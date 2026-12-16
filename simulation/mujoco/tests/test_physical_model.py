@@ -5,10 +5,10 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import pytest
-from alohamini_mujoco.compilation import load_xml
-from alohamini_mujoco.model import ModelProfile, build_model
-from alohamini_mujoco.scene import ResearchScene
-from alohamini_mujoco.viewer import DynamicPlayback, JointControls
+from alohamini_mujoco.runtime.compilation import load_xml
+from alohamini_mujoco.runtime.model import ModelProfile, build_model
+from alohamini_mujoco.runtime.viewer import DynamicPlayback, JointControls
+from alohamini_mujoco.scenes.research import ResearchScene
 
 from alohamini.model import get_robot_model
 from alohamini.schema import BodyVelocity
@@ -44,13 +44,13 @@ def test_compiled_lift_limit_stops_persistent_force(physical_robot):
     model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
     joint = model.joint("vertical_move")
     q, v = int(joint.qposadr[0]), int(joint.dofadr[0])
-    for position, force in [(0.3, 100), (-0.3, -100)]:
+    for position, force in [(0.6, 100), (0.0, -100)]:
         data = mujoco.MjData(model)
         data.qpos[q] = position
         data.qfrc_applied[v] = force
         for _ in range(1000):
             mujoco.mj_step(model, data)
-            assert abs(data.qpos[q]) < 0.302
+            assert -0.002 < data.qpos[q] < 0.602
 
 
 def test_lift_internal_contact_is_excluded_while_external_contact_remains_active(physical_robot):
@@ -63,7 +63,7 @@ def test_lift_internal_contact_is_excluded_while_external_contact_remains_active
     assert not model.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
     housing, sphere = model.geom("vertical_link__collision_0").id, model.geom("external_probe").id
     internal_bodies = {model.body("base_cad_link").id, model.body("vertical_link").id}
-    for height in (-0.3, 0.0, 0.3):
+    for height in (0.0, 0.3, 0.6):
         data = mujoco.MjData(model)
         data.qpos[:] = physical_robot.data({"vertical_move": height}).qpos
         mujoco.mj_forward(model, data)
@@ -89,14 +89,14 @@ def test_joint_ui_changes_targets_without_teleporting_or_widening_effort(physica
     controls = JointControls(playback, display_model, display)
     index = playback.follower.names.index("vertical_move")
     initial = playback.data.qpos.copy()
-    display.ctrl[index] = 0.3
+    display.ctrl[index] = 0.6
     controls.read(display)
-    assert playback.manual_target[index] == 0.3
+    assert playback.manual_target[index] == 0.6
     np.testing.assert_array_equal(playback.data.qpos, initial)
     assert physical_robot.model.actuator_ctrlrange[index, 1] == pytest.approx(74.2)
     for _ in range(20):
         playback.step(single=True)
-    assert playback.follower.target[index] <= 0.05 * playback.data.time + 1e-12
+    assert 0 < playback.follower.target[index] - 0.3 <= 0.05 * playback.data.time + 1e-12
     with pytest.raises(ValueError, match="outside URDF limits"):
         target = playback.manual_target.copy()
         target[index] = 0.8

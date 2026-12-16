@@ -18,7 +18,17 @@ from .configuration_gr00t_n17 import GR00TN17Config
 from .preset import apply_preset
 
 
+def _vl_uses_absolute_positions(network):
+    stack = network.get("vl_self_attention_cfg") or {}
+    return stack.get("num_layers", 0) > 0 and bool(
+        stack.get("positional_embeddings", "sinusoidal")
+    )
+
+
 class GR00TN17Algorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
+    visual_backbone_modules = ("backbone.model.model.visual",)
+
     processor_kwargs = {"use_fast": False}
     processor_fields = ("assets_path",)
     asset_fields = ("assets_path",)
@@ -27,17 +37,33 @@ class GR00TN17Algorithm(ChunkAlgorithm):
     supports_field_transforms = True
     fsdp_classes = (
         "Qwen3VLTextDecoderLayer",
-        "Qwen3VLVisionModel",
         "Qwen3VLVisionBlock",
+        "Qwen3VLVisionPatchMerger",
         "BasicTransformerBlock",
         "CategorySpecificLinear",
         "Embedding",
     )
 
+    @staticmethod
+    def finetuning_options(options, saved, overrides):
+        inherited = saved.get("network", {}).get("strict_vl_padding_mask")
+        requested = overrides.get("network", {}).get("strict_vl_padding_mask")
+        if requested is not None or inherited is None:
+            return options
+        # A legacy positional checkpoint can inherit strict masking for its DiT.
+        # Keep that True out of explicit overrides across repeated preflights;
+        # options() restores the same effective True after validating requests.
+        if inherited and _vl_uses_absolute_positions(options["network"]):
+            options["network"].pop("strict_vl_padding_mask", None)
+        else:
+            options["network"]["strict_vl_padding_mask"] = inherited
+        return options
+
     def options(self, settings, device):
         options = deepcopy(settings.get("model", {}))
         if settings.get("resume"):
             return options
+        requested_strict_vl = options.get("network", {}).get("strict_vl_padding_mask")
         base = Path(
             settings.get("pretrained_path") or WorkspacePaths().pretrained / "gr00t_n17"
         ).expanduser()
@@ -49,6 +75,8 @@ class GR00TN17Algorithm(ChunkAlgorithm):
             if network.get("model_type") != "Gr00tN1d7":
                 raise ValueError("Expected an official Gr00tN1d7 base config")
             for key, value in options.get("network", {}).items():
+                if key == "strict_vl_padding_mask" and value is None:
+                    continue
                 network[key] = (
                     {**network[key], **value}
                     if isinstance(network.get(key), dict) and isinstance(value, dict)
@@ -57,6 +85,11 @@ class GR00TN17Algorithm(ChunkAlgorithm):
             options["network"] = network
         elif not options.get("network"):
             raise FileNotFoundError(source)
+        if requested_strict_vl is True and _vl_uses_absolute_positions(options["network"]):
+            raise ValueError(
+                "strict_vl_padding_mask requires vl_self_attention_cfg.positional_embeddings=None "
+                "because left padding shifts absolute token positions"
+            )
         for name in (
             "crop_fraction",
             "shortest_image_edge",
@@ -145,7 +178,9 @@ class GR00TN17Algorithm(ChunkAlgorithm):
                 "flow_loss",
                 "flow_loss",
                 "valid_action_coordinates",
-                loss_count("_loss_weight", config.action_feature.shape[0]),
+                loss_count(
+                    "_loss_weight", len(getattr(config, "active_slot_indices", config.action_names))
+                ),
                 console="flow",
             )
         ]

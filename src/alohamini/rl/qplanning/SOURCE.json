@@ -1,0 +1,8 @@
+{
+  "source": "https://github.com/varungiridhar/qplanning-code",
+  "revision": "4b955b42308e42bc0187b0a3c529c15b10f98447",
+  "critic_source": "https://github.com/varungiridhar/lerobot/tree/2e3a6287f90a5787ec2ecf4f3d0102b3adea368e/src/lerobot/policies/q_function",
+  "reference_config": "configs/libero_10/train_q.yaml",
+  "reference": "DINOv2-Large, T5 text, h=32, HL-Gauss, on-data TD, top-16 softmax over 64 candidates",
+  "implementation": "Single-process scored v3 critic training. Sparse terminal reward or explicit successful demonstrations. Public critic weights require access and are not imported."
+}

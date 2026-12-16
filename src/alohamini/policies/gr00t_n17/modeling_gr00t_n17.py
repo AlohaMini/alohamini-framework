@@ -106,7 +106,9 @@ class GR00TN17Policy(ChunkPolicy):
         padded = state.new_zeros(len(state), 1, head.max_state_dim)
         padded[:, 0, self.state_slots] = state
         mask = state.new_zeros(len(state), cfg.chunk_size, head.max_action_dim)
-        mask[:, :, self.action_slots] = 1
+        active = getattr(cfg, "active_slot_indices", None)
+        slots = self.action_slots if active is None else self.action_slots[list(active)]
+        mask[:, :, slots] = 1
         values = dict(
             state=padded,
             embodiment_id=torch.full(
@@ -116,7 +118,8 @@ class GR00TN17Policy(ChunkPolicy):
         )
         if "action" in batch:
             action = state.new_zeros(mask.shape)
-            action[:, :, self.action_slots] = batch["action"]
+            labels = batch["action"]
+            action[:, :, slots] = labels if active is None else labels[..., active]
             values["action"] = action
             values["action_mask"] = mask * (~batch["action_is_pad"])[..., None]
         return BatchFeature(values)

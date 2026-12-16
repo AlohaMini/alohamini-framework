@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 from alohamini._validation import finite_number, identifier
 from alohamini.errors import ModelMismatchError, ProtocolError
 from alohamini.model import get_robot_model
+from alohamini.perception.rgbd import Calibration, DepthFrame, LiftSample
 from alohamini.schema import CommandIdentity
 
 MAX_JSON_BYTES = 1024 * 1024
@@ -23,6 +25,7 @@ MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 MAX_MESSAGE_FRAMES = 34  # token, JSON, and at most 16 camera/name pairs
 
 CAMERA_STREAM_SCHEMA_VERSION = 1
+IDLE_LEASE = "control.idle"
 
 
 @dataclass(frozen=True)
@@ -39,13 +42,17 @@ class CameraFrame:
 
 def parse_camera_message(parts: list[bytes]) -> CameraFrame:
     """Validate one Host ``[topic, metadata, JPEG]`` message."""
+    return _parse_color(parts, "camera")[0]
+
+
+def _parse_color(parts: list[bytes], prefix: str) -> tuple[CameraFrame, dict]:
     if len(parts) != 3:
         raise ValueError("camera stream message must have exactly three parts")
     topic, metadata_bytes, jpeg = parts
     if (
         not all(isinstance(part, bytes) for part in parts)
         or len(topic) > 256
-        or len(metadata_bytes) > 8192
+        or len(metadata_bytes) > (32768 if prefix == "rgbd" else 8192)
         or len(jpeg) > 8 * 1024 * 1024
     ):
         raise ValueError("camera stream message has invalid types or exceeds size limits")
@@ -63,7 +70,7 @@ def parse_camera_message(parts: list[bytes]) -> CameraFrame:
     camera_name = metadata.get("camera_name")
     if not isinstance(camera_name, str) or not camera_name.strip() or len(camera_name) > 64:
         raise ValueError("camera_name must be a non-empty string")
-    if topic != f"camera/{camera_name}".encode():
+    if topic != f"{prefix}/{camera_name}".encode():
         raise ValueError("camera topic does not match metadata camera_name")
     if metadata.get("encoding") != "jpeg" or not jpeg.startswith(b"\xff\xd8"):
         raise ValueError("camera payload must be a JPEG image")
@@ -96,6 +103,38 @@ def parse_camera_message(parts: list[bytes]) -> CameraFrame:
         capture_unix_ns=capture_unix_ns,
         jpeg=jpeg,
         host_session_id=session,
+    ), metadata
+
+
+def parse_rgbd_message(parts: list[bytes]) -> tuple[CameraFrame, DepthFrame]:
+    """Validate a single synchronized color / unregistered depth message."""
+    if len(parts) != 4:
+        raise ValueError("RGB-D message must have four parts")
+    frame, metadata = _parse_color(parts[:3], "rgbd")
+    depth = metadata.get("depth")
+    if (
+        not frame.host_session_id
+        or not isinstance(depth, dict)
+        or depth.get("encoding") != "raw_z16le_zlib"
+        or not isinstance(parts[3], bytes)
+        or len(parts[3]) > MAX_FRAME_BYTES
+    ):
+        raise ValueError("Invalid raw depth metadata or size")
+    calibration = Calibration.from_dict(depth.get("calibration"))
+    if (frame.width, frame.height) != (calibration.color.width, calibration.color.height):
+        raise ValueError("Color dimensions differ from RGB-D calibration")
+    expected = calibration.depth.width * calibration.depth.height * 2
+    decoder = zlib.decompressobj()
+    try:
+        pixels = decoder.decompress(parts[3], expected + 1)
+        imu = tuple(tuple(sample) for sample in depth.get("imu", ()))
+    except (TypeError, zlib.error) as exc:
+        raise ValueError("Invalid RGB-D payload") from exc
+    if len(pixels) != expected or not decoder.eof or decoder.unused_data:
+        raise ValueError("Invalid depth length or trailing data")
+    return frame, DepthFrame(
+        calibration, pixels, depth.get("clock"), depth.get("color_ms"), depth.get("depth_ms"), imu,
+        LiftSample.from_dict(depth["lift"]) if "lift" in depth else None,
     )
 
 
@@ -162,6 +201,8 @@ def encode_command(
         if name == "_command" or name not in allowed_targets:
             raise ValueError(f"Unknown deployed Host target: {name}")
         finite_number(value, name)
+    if IDLE_LEASE in payload and (len(payload) != 1 or payload[IDLE_LEASE] != 1):
+        raise ValueError("control.idle requires 1 and no motion targets")
     if "lift_axis.stop" in payload:
         if payload["lift_axis.stop"] != 1 or "lift_axis.height_mm" in payload:
             raise ValueError("lift_axis.stop requires 1 and no lift height target")

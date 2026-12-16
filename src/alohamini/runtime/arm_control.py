@@ -10,6 +10,8 @@ from alohamini.hardware.feedback import FeedbackBatch
 from alohamini.model import ActuatorSpec
 from alohamini.runtime.arm_contact import ArmContactGuard, ArmJointSpec, GripperContactCalibration
 
+PositionFeedforward = Callable[[Mapping[str, float], Mapping[str, float]], dict[str, float]]
+
 
 class ArmDevice(Protocol):
     @property
@@ -42,6 +44,7 @@ class ArmController:
         joints: Sequence[ArmJointSpec],
         *,
         command_insets_rad: Mapping[str, float] | None = None,
+        position_feedforward: PositionFeedforward | None = None,
     ) -> None:
         joints = tuple(joints)
         if not all(isinstance(spec, ArmJointSpec) for spec in joints):
@@ -59,6 +62,7 @@ class ArmController:
                 raise ValueError(f"Arm calibration does not match device: {name}")
             self._groups.setdefault(source, {})[name] = spec
         self._guard = ArmContactGuard(self._joints)
+        self._position_feedforward = position_feedforward
         insets = dict(command_insets_rad or {})
         if not insets.keys() <= self._joints.keys():
             raise ValueError("Command inset names must match installed arm joints")
@@ -222,6 +226,13 @@ class ArmController:
         for name, (lower, upper) in self._command_bounds.items():
             if name in goals:
                 goals[name] = max(lower, min(upper, goals[name]))
+        if self._position_feedforward is not None:
+            for name, position in self._position_feedforward(goals, self._positions).items():
+                calibration = self._joints[name].calibration
+                lower, upper = self._command_bounds.get(
+                    name, (calibration.position_min_rad, calibration.position_max_rad)
+                )
+                goals[name] = max(lower, min(upper, position))
         limited = self._guard.limit(
             goals,
             self._positions,

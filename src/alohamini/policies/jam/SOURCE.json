@@ -1,0 +1,10 @@
+{
+  "source": "https://github.com/Mengmouxu/JAM",
+  "revision": "51ba68d11edb48f40a08577c36f744f8428e9742",
+  "weights": {
+    "Mengmouxu/JAM-LIBERO-Small": "4f010e9ddb90f8f21d98bc25672b813e46c214ec",
+    "Mengmouxu/JAM-RoboTwin-Base": "13f909956482b14c825222def90254dd67093477"
+  },
+  "license": "MIT (code); see model cards and DINOv3 terms for weights",
+  "implementation": "Original causal predictor, regularizers, velocity and action objectives; recorded-coordinate head and native windows"
+}

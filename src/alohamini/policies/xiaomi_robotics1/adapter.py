@@ -14,6 +14,17 @@ from .semantic import XiaomiFields
 
 
 class XiaomiAlgorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        slots = processor.fields.active_slots(fields.pose_indices(processor.fields.geometry))
+        processor.action_slots = slots
+        model.config.active_action_slots = slots
+
+    training_parameter_fields = {"dec_layers": "num_layers"}
+    visual_backbone_modules = ("network.vlm.model.visual",)
+
     processor_fields = ("assets_path",)
     asset_fields = ("assets_path",)
     config_class = XiaomiConfig
@@ -179,7 +190,8 @@ class XiaomiAlgorithm(ChunkAlgorithm):
         }
 
     def metric_specs(self, config):
-        count = len(XiaomiFields(config.kinematic_fields).action_slots)
+        slots = getattr(config, "active_action_slots", None)
+        count = len(slots or XiaomiFields(config.kinematic_fields).action_slots)
         return [
             MetricSpec(
                 "loss_mse",

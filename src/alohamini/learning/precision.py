@@ -21,6 +21,46 @@ def synchronize_device(device):
         torch.mps.synchronize()
 
 
+def resolve_fsdp_gather_config(cfg, *, saved=False):
+    """Resolve the FSDP gather mode for new runs and restore historical checkpoint semantics."""
+    adaptations = (cfg.get("paper_preset") or {}).get("adaptations", {})
+    legacy_suffix = (
+        "; FSDP2 gathers at requested compute precision with FP32 gradient reduction"
+        " and original-dtype optimizer shards"
+    )
+    note = adaptations.get("execution") if isinstance(adaptations, dict) else None
+    if isinstance(note, str) and note.endswith(legacy_suffix):
+        adaptations["execution"] = note.removesuffix(legacy_suffix)
+        if cfg.get("distributed_backend") == "fsdp2":
+            cfg.setdefault("fsdp_gather_dtype", "compute")
+    # Checkpoints predating the explicit mode gathered at storage dtype.
+    if cfg.get("distributed_backend") == "fsdp2":
+        cfg.setdefault("fsdp_gather_dtype", "preserve" if saved or cfg.get("resume") else "compute")
+    mode = cfg.get("fsdp_gather_dtype", "preserve")
+    if mode not in ("compute", "preserve"):
+        raise ValueError("fsdp_gather_dtype must be preserve or compute")
+    if mode == "compute" and cfg.get("distributed_backend") != "fsdp2":
+        raise ValueError("fsdp_gather_dtype=compute requires distributed_backend=fsdp2")
+    sharded = cfg.get("distributed_backend") == "fsdp2"
+    reduce_mode = cfg.get("fsdp_reduce_dtype", "float32")
+    if reduce_mode not in ("float32", "compute"):
+        raise ValueError("fsdp_reduce_dtype must be float32 or compute")
+    if reduce_mode == "compute" and not sharded:
+        raise ValueError("fsdp_reduce_dtype=compute requires distributed_backend=fsdp2")
+    if sharded:
+        cfg.setdefault("fsdp_reduce_dtype", "float32")
+    reshard = cfg.get("fsdp_reshard_after_forward", True)
+    if type(reshard) is not bool:
+        raise ValueError("fsdp_reshard_after_forward must be a boolean")
+    if not reshard and not sharded:
+        raise ValueError("fsdp_reshard_after_forward=false requires distributed_backend=fsdp2")
+    grad_sync = cfg.get("fsdp_grad_sync", "microbatch")
+    if grad_sync not in ("microbatch", "step"):
+        raise ValueError("fsdp_grad_sync must be microbatch or step")
+    if grad_sync == "step" and not sharded:
+        raise ValueError("fsdp_grad_sync=step requires distributed_backend=fsdp2")
+
+
 def resolve_tf32(settings):
     """Keep legacy defaults while making the matmul/convolution policy explicit."""
     value = settings.get("tf32", not settings.get("cudnn_deterministic", False))

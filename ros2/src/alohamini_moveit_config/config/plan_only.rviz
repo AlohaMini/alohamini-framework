@@ -4,7 +4,7 @@ Panels:
 Visualization Manager:
   Class: ""
   Global Options:
-    Fixed Frame: root
+    Fixed Frame: base_link
     Frame Rate: 30
   Displays:
     - Class: rviz_default_plugins/Grid
@@ -14,7 +14,7 @@ Visualization Manager:
       Name: MotionPlanning
       Enabled: true
       Move Group Namespace: /alohamini_plan_only
-      Robot Description: /alohamini_plan_only/robot_description
+      Robot Description: robot_description
       Planning Scene Topic: /alohamini_plan_only/monitored_planning_scene
       Planned Path:
         Trajectory Topic: /alohamini_plan_only/display_planned_path

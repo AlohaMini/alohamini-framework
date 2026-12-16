@@ -27,8 +27,10 @@ from alohamini.datasets.images import (
     image_type,
     prepare_recording_image,
 )
+from alohamini.datasets.lift_labels import RELEASE_ENDPOINT, keyboard_lift_sample
 from alohamini.filesystem import lock_file
 from alohamini.model import get_robot_model
+from alohamini.model.reference_signature import canonical_arm_signature
 
 # Per-frame action is a submitted request, including values saturated by Host.
 # It does not claim acceptance or execution of issued_command.
@@ -171,6 +173,12 @@ def _recording_contract(info):
     if isinstance(metadata, dict):
         metadata = dict(metadata)
         metadata.pop("arm_profile", None)
+        reference = metadata.get("reference_calibration")
+        if isinstance(reference, dict) and "specification_sha256" in reference:
+            metadata["reference_calibration"] = {
+                **reference,
+                "specification_sha256": canonical_arm_signature(reference["specification_sha256"]),
+            }
         motors = metadata.get("motors")
         if isinstance(motors, dict):
             metadata["motors"] = {
@@ -189,18 +197,24 @@ class StateSelection:
     DEFAULT = "joint_position,base_velocity,lift_height"
     GROUPS = ("joint_position", "joint_velocity", "joint_current", "base_velocity", "lift_height")
 
-    def __init__(self, info: dict, selection: str = DEFAULT, *, exclude_fixed=False):
+    def __init__(
+        self, info: dict, selection: str = DEFAULT, *, exclude_fixed=False, extra_fixed=()
+    ):
         from alohamini.calibration.encoder import HostPositionUnits
+        from alohamini.fixed import dimensions, validate
 
+        model = info["robot_metadata"]["robot_model"]
         self.groups = tuple(part.strip() for part in selection.split(","))
+        physical = {"arm_left", "arm_right", "base", "lift_axis"}
         if (
             not self.groups
             or len(set(self.groups)) != len(self.groups)
-            or any(part not in self.GROUPS for part in self.groups)
+            or any(part not in self.GROUPS and part not in physical for part in self.groups)
         ):
-            raise ValueError(f"State groups must be unique members of {self.GROUPS}")
+            supported = self.GROUPS + tuple(sorted(physical))
+            raise ValueError(f"State groups must be unique members of {supported}")
         if "observation.state" not in info["features"] and any(
-            group in self.groups for group in ("joint_position", "base_velocity", "lift_height")
+            group not in ("joint_velocity", "joint_current") for group in self.groups
         ):
             raise ValueError("Selected state groups require the removed observation.state field")
         self.source_names = info["features"].get(
@@ -208,12 +222,19 @@ class StateSelection:
             dataset_features(info["robot_metadata"]["robot_model"])["observation.state"],
         )["names"]
         joints = [name.removesuffix(".pos") for name in self.source_names if name.endswith(".pos")]
-        from alohamini.fixed import validate
-
-        fixed = validate(info.get("fixed_dimensions"), info["robot_metadata"]["robot_model"])
+        fixed = set(validate(info.get("fixed_dimensions"), model))
+        fixed.update(extra_fixed)
         self.columns = []
         names, units = [], []
         for group in self.groups:
+            # Explicit physical groups observe the entire group, including held axes.
+            exclude = exclude_fixed and group not in physical
+            selected_joints = joints
+            if group in ("arm_left", "arm_right"):
+                selected_joints = [name.removesuffix(".pos") for name in dimensions([group], model)]
+                group = "joint_position"
+            elif group in ("base", "lift_axis"):
+                group = "base_velocity" if group == "base" else "lift_height"
             if group in ("base_velocity", "lift_height"):
                 keys = (
                     ("x.vel", "y.vel", "theta.vel")
@@ -222,7 +243,7 @@ class StateSelection:
                 )
                 unit = ("m/s", "m/s", "deg/s") if group == "base_velocity" else ("mm",)
                 for key, quantity in zip(keys, unit, strict=True):
-                    if exclude_fixed and key in fixed:
+                    if exclude and key in fixed:
                         continue
                     self.columns.append(
                         ("observation.state", self.source_names.index(key), 1, None)
@@ -230,8 +251,8 @@ class StateSelection:
                     names.append(key)
                     units.append(quantity)
                 continue
-            for joint in joints:
-                if exclude_fixed and f"{joint}.pos" in fixed:
+            for joint in selected_joints:
+                if exclude and f"{joint}.pos" in fixed:
                     continue
                 motor = info["robot_metadata"]["motors"][joint]
                 norm = motor["normalization"]
@@ -277,6 +298,8 @@ class StateSelection:
                 self.columns.append((key, index, scale, mask))
                 names.append(name)
                 units.append(unit)
+        if len(set(names)) != len(names):
+            raise ValueError("Overlapping state groups select the same field twice")
         if not names:
             raise ValueError("All selected state fields are fixed; use state=none")
         self.feature = {"dtype": "float32", "shape": [len(names)], "names": names}
@@ -351,6 +374,8 @@ class _EpisodeWriter:
         robot_metadata: dict,
         resume=False,
         fixed_dimensions=None,
+        action_fields=None,
+        label_keyboard_lift=False,
         video_encoding_workers=None,
         video_encoder="cpu",
         background_video_encoding=False,
@@ -434,6 +459,23 @@ class _EpisodeWriter:
         self.fixed_dimensions = deepcopy(fixed_dimensions)
         if fixed_dimensions is not None:
             info["fixed_dimensions"] = deepcopy(fixed_dimensions)
+        if _source_info is not None:
+            # Preserve the exact recording contract, including older sidecars.
+            saved = _source_info.get("action_fields")
+            if saved is not None and action_fields is not None and action_fields != saved:
+                raise ValueError("Resume must retain the recorded action fields")
+            action_fields = saved
+        if action_fields is not None:
+            from alohamini.fixed import recorded_action_names
+
+            info["action_fields"] = deepcopy(action_fields)
+            recorded_action_names(info)
+        if label_keyboard_lift and (_source_info is None or "keyboard_lift_labels" in _source_info):
+            info["keyboard_lift_labels"] = (
+                RELEASE_ENDPOINT if _source_info is None else _source_info["keyboard_lift_labels"]
+            )
+        self.keyboard_lift_method = info.get("keyboard_lift_labels")
+        self.label_keyboard_lift = "keyboard_lift_labels" in info
         if _source_info is not None:
             if _recording_contract(_source_info) != _recording_contract(info):
                 raise ValueError(
@@ -597,7 +639,7 @@ class _EpisodeWriter:
     def event(self, event: dict, safety: dict | None = None):
         self.check_writer()
         if self._pending is None or self._closing.is_set():
-            return
+            return False
         row = _json(
             {
                 "episode_index": self.num_episodes,
@@ -611,9 +653,10 @@ class _EpisodeWriter:
         with self._mutex:
             if self._queued_bytes + size > self.QUEUE_BYTES or self._queue.full():
                 self.queue_overflows += 1
-                return
+                return False
             self._queued_bytes += size
             self._queue.put_nowait((None, None, None, row, size))
+            return True
 
     def _write_loop(self):
         shapes = self._image_shapes
@@ -633,7 +676,11 @@ class _EpisodeWriter:
                         invalid = []
                         frame_shapes = {}
                         encoded_images = {}
-                        for name, jpeg in images.items():
+                        # New datasets inherit the declared camera order, never
+                        # first-arrival order. Existing shape order is retained
+                        # when resuming older recordings.
+                        for name in self.cameras:
+                            jpeg = images[name]
                             try:
                                 encoded, shape = prepare_recording_image(jpeg)
                                 shape = list(shape)
@@ -746,6 +793,7 @@ class _EpisodeWriter:
             import pyarrow.parquet as pq
 
             started = time.perf_counter()
+            lift_samples = [] if self.label_keyboard_lift else None
             with (
                 (self._pending / "journal.jsonl").open() as journal,
                 (self._pending / "safety.jsonl").open("x", encoding="utf-8") as safety,
@@ -761,6 +809,10 @@ class _EpisodeWriter:
                     safety.write(_json(item["record"]))
                     if "frame" in item:
                         rows.append(item["frame"])
+                    if lift_samples is not None:
+                        sample = keyboard_lift_sample(item["record"])
+                        if sample is not None:
+                            lift_samples.append(sample)
                     if len(rows) >= 128:
                         writer.write_table(pa.Table.from_pylist(rows, schema=writer.schema))
                         rows.clear()
@@ -838,6 +890,7 @@ class _EpisodeWriter:
             except OSError:
                 logging.warning("Temporary images retained at %s", destination)
             self.last_save_timings["temporary_cleanup"] = time.perf_counter() - started
+            return lift_samples
         except BaseException:
             self._stop_video_encoder()
             self.save_failed = True
@@ -885,6 +938,8 @@ class LocalDataset:
         robot_metadata: dict,
         resume=False,
         fixed_dimensions=None,
+        action_fields=None,
+        label_keyboard_lift=False,
         video_encoding_workers=None,
         video_encoder="cpu",
         background_video_encoding=False,
@@ -945,6 +1000,8 @@ class LocalDataset:
                 robot_metadata=robot_metadata,
                 resume=staging.exists(),
                 fixed_dimensions=fixed_dimensions,
+                action_fields=action_fields,
+                label_keyboard_lift=label_keyboard_lift,
                 video_encoding_workers=video_encoding_workers,
                 video_encoder=video_encoder,
                 background_video_encoding=background_video_encoding,
@@ -987,7 +1044,7 @@ class LocalDataset:
         previous = self._writer.num_episodes
         started = time.perf_counter()
         try:
-            self._writer.save_episode()
+            lift_samples = self._writer.save_episode()
             if self._writer.num_episodes == previous:
                 self.discard_episode()
                 return
@@ -1012,6 +1069,7 @@ class LocalDataset:
                 total_frames=self.total_frames - self.saved,
                 saved=self.saved,
                 save_timings=self._writer.last_save_timings,
+                keyboard_lift_samples=lift_samples,
             )
             publish_recorded_episode(transaction)
             self._v3_stats = transaction._v3_stats

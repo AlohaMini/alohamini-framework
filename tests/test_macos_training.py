@@ -2,8 +2,8 @@
 
 import pytest
 import torch
-from test_native_learning import recording as recording
-from test_training import test_periodic_checkpoint_resume_exact_and_no_data_mutation as resume_case
+from tests.training.test_native_learning import recording as recording
+from tests.training.test_training import test_periodic_checkpoint_resume_exact_and_no_data_mutation as resume_case
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Requires a Mac with MPS access")

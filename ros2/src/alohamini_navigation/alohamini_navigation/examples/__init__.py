@@ -1,0 +1,1 @@
+"""Optional navigation acceptance scenarios."""

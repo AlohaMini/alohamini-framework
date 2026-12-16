@@ -1,0 +1,11 @@
+{
+  "source": "https://github.com/dreamzero0/dreamzero",
+  "revision": "ab790c198fbce33503358efbbd4187ce9a89adf3",
+  "paper": "https://arxiv.org/abs/2602.15922",
+  "weights": {
+    "GEAR-Dreams/DreamZero-AgiBot": "a8e108456e537ab30e7e84523d41d12a7e739ca5"
+  },
+  "reference_config": "scripts/train/agibot_training.sh",
+  "implementation": "AgiBot I2V backbone, original Wan VAE, image/text encoders and blockwise teacher forcing. Robot adaptation uses one block, normalized recorded targets, fresh motor projections, raw task text and conditional Euler sampling. KV context is rebuilt at each replan. No DROID layout, cross-replan cache, CFG or TensorRT.",
+  "license": "Apache-2.0"
+}

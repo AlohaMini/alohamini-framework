@@ -1,0 +1,5 @@
+{
+  "footprint_m": [[0.30, 0.30], [-0.30, 0.30], [-0.30, -0.30], [0.30, -0.30]],
+  "limit_caps": {"accel_m_s2": 0.15, "yaw_accel_rad_s2": 0.6, "brake_m_s2": 0.2, "yaw_brake_rad_s2": 0.8},
+  "provenance": {"chassis": "AlohaMini2 EDU config/navigation/nav2.yaml stowed footprint and lower planar acceleration/deceleration limits."}
+}

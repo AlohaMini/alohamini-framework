@@ -27,6 +27,14 @@ class BSplineProcessor(Processor):
 
 
 class BSplineAlgorithm(DiffusionAlgorithm):
+    action_field_mode = "compact"
+    training_parameter_fields = {"chunk_size": "horizon"}
+    chunk_history_offset = None
+    visual_backbone_modules = (
+        "generator.diffusion.rgb_encoder.backbone",
+        "generator.diffusion.rgb_encoder.*.backbone",
+    )
+
     config_class = BSplineConfig
     supports_remote_chunks = True
     plan_capabilities = PlanCapabilities(
@@ -118,9 +126,11 @@ class BSplineAlgorithm(DiffusionAlgorithm):
         basic = {k: v for k, v in stats.items() if k != "trajectory"}
         DiffusionAlgorithm.validate_statistics(basic, expected, names, manifest=manifest)
         values = stats.get("trajectory", {})
+        fields = (manifest or {}).get("action_fields") or {}
+        width = len(fields["active"]) if fields.get("mode") == "compact" else len(names)
         for key in ("mean", "std", "min", "max"):
             x = np.asarray(values.get(key))
-            if x.shape != (len(names) + 1,) or not np.isfinite(x).all():
+            if x.shape != (width + 1,) or not np.isfinite(x).all():
                 raise ValueError("Missing or invalid BSP parameter statistics")
         if (np.asarray(values["max"]) < np.asarray(values["min"])).any():
             raise ValueError("Invalid BSP parameter limits")
@@ -161,7 +171,7 @@ class BSplineAlgorithm(DiffusionAlgorithm):
 
         parameters = processor.parameters(model.predict_parameters(batch)).detach().float().cpu()
         names = tuple(str(i) for i in range(model.config.action_feature.shape[0]))
-        count = batch["action"].shape[1]
+        count = batch["action"].shape[1] if "action" in batch else 1
         actions = []
         for values in parameters.numpy():
             plan = parameter_plan(
@@ -176,14 +186,11 @@ class BSplineAlgorithm(DiffusionAlgorithm):
         if continuity not in ("none", "phase"):
             raise ValueError("BSP has not enabled a parameter-space continuity strategy")
         params = policy.processor.parameters(policy.model.predict_parameters(batch))[0]
-        params = params.detach().float().cpu().numpy()
-        # Deployment scaling and constant Host targets act linearly on coefficients.
-        scale = getattr(policy.config, "inference_action_scale", 1.0)
-        dims = getattr(policy.config, "inference_action_scale_dims", ())
-        if dims:
-            params[:, np.asarray(dims) + 1] *= scale
-        for name, value in (policy.fixed_dimensions or {}).get("targets", {}).items():
-            params[:, 1 + policy.names.index(name)] = value
+        import torch
+
+        # The first coefficient is time. Only the spatial coefficients are Host commands.
+        commands = policy.command_from_prediction(params[:, 1:])
+        params = torch.cat((params[:, :1], commands), -1).detach().float().cpu().numpy()
         plan = parameter_plan(
             params,
             policy.names,

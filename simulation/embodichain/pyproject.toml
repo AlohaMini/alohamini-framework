@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alohamini-embodichain"
+version = "0.1.0.dev0"
+description = "Tabletop simulation and trajectory validation for AlohaMini"
+requires-python = ">=3.12"
+dependencies = [
+    "alohamini-platform[simulation]",
+    "embodichain==0.3.3+alohamini.32bb13b",
+    "trimesh>=4.12.2,<5",
+    "lxml>=4",
+    "networkx>=3",
+]
+
+[tool.setuptools.packages.find]
+include = ["alohamini_embodichain*"]
+
+[tool.setuptools.package-data]
+alohamini_embodichain = ["materials/*.png", "assets/black_studio_booth/**/*"]

@@ -6,6 +6,7 @@ import logging
 import math
 import shlex
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from alohamini.calibration.procedure import ensure_calibration
@@ -26,6 +27,7 @@ from alohamini.runtime.arm_contact import (
 )
 from alohamini.runtime.host import NativeHost
 from alohamini.runtime.lift_control import LiftAxisSpec
+from alohamini.runtime.right_arm import TUNED_RIGHT_PID, right_arm_feedforward
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +42,10 @@ def open_host(
     left_port: str = "/dev/am_arm_follower_left",
     right_port: str = "/dev/am_arm_follower_right",
     cameras: Mapping[str, CameraConfig] | None = None,
+    camera_mjpeg: bool = True,
     use_degrees: bool = False,
+    right_arm_pid: str = "default",
+    right_arm_gravity: bool = False,
     bind_host: str = "0.0.0.0",
     command_port: int = 5555,
     state_port: int = 5556,
@@ -58,6 +63,12 @@ def open_host(
     file. A mismatch requires interactive confirmation before restoring EEPROM
     from that file. cameras={} explicitly selects camera-free operation.
     """
+    if right_arm_pid not in ("default", "tuned") or type(right_arm_gravity) is not bool:
+        raise ValueError("Select default or tuned right-arm PID and a boolean gravity setting")
+    if type(camera_mjpeg) is not bool:
+        raise ValueError("camera_mjpeg must be a boolean")
+    if (right_arm_pid == "tuned" or right_arm_gravity) and robot_model != "alohamini2pro":
+        raise ValueError("Right-arm tuning is available for AlohaMini2Pro")
     for _ in range(2):
         host = _open_host(
             robot_model,
@@ -65,7 +76,10 @@ def open_host(
             left_port=left_port,
             right_port=right_port,
             cameras=cameras,
+            camera_mjpeg=camera_mjpeg,
             use_degrees=use_degrees,
+            right_arm_pid=right_arm_pid,
+            right_arm_gravity=right_arm_gravity,
             bind_host=bind_host,
             command_port=command_port,
             state_port=state_port,
@@ -84,7 +98,10 @@ def _open_host(
     left_port,
     right_port,
     cameras,
+    camera_mjpeg,
     use_degrees,
+    right_arm_pid,
+    right_arm_gravity,
     bind_host,
     command_port,
     state_port,
@@ -136,6 +153,11 @@ def _open_host(
         units[motor.name] = wire
     positions = {joint.actuator.name: joint.calibration for joint in joints}
     reference_profile = load_reference_profile(path, robot_model)
+    pid = TUNED_RIGHT_PID if right_arm_pid == "tuned" else {}
+    feedforward = (
+        right_arm_feedforward(model, reference_profile, positions, pid)
+        if right_arm_gravity else None
+    )
     hold_tolerance = (
         math.radians(reference_profile["boundary_policy"]["feedback_tolerance_deg"])
         if reference_profile is not None else 0.0
@@ -150,6 +172,7 @@ def _open_host(
                 m.name: positions[m.name] for m in motors if m.name in positions
             },
             position_units={m.name: units[m.name] for m in motors if m.name in units},
+            position_pid={m.name: pid[m.name] for m in motors if m.name in pid},
             hold_tolerance_rad=hold_tolerance,
             position_profiles={
                 m.name: (
@@ -168,10 +191,16 @@ def _open_host(
         )
     if cameras is None:
         cameras = {
-            name: CameraConfig(f"/dev/am_camera_{name}") for name in ("forward", "wrist_right")
+            name: CameraConfig(f"/dev/am_camera_{name}") for name in model.default_cameras
         }
     if not all(isinstance(config, CameraConfig) for config in cameras.values()):
         raise TypeError("Expected named CameraConfig values")
+    if "forward_d435i" in cameras and cameras["forward_d435i"].realsense_serial is None:
+        raise ValueError("forward_d435i requires a RealSense serial number")
+    cameras = {
+        name: replace(config, mjpeg=camera_mjpeg and config.realsense_serial is None)
+        for name, config in cameras.items()
+    }
     lift = next(m for m in model.actuators if m.name == "lift_axis")
     host = NativeHost(
         model,
@@ -186,6 +215,8 @@ def _open_host(
         device_id=device_id,
         motor_calibrations=calibrations,
         reference_calibration=reference_profile,
+        right_arm_pid=right_arm_pid,
+        right_arm_feedforward=feedforward,
     )
     logger.info("Connecting AlohaMini")
     try:

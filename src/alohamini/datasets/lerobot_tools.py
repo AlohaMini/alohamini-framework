@@ -371,7 +371,8 @@ class IntegrityChecker:
                 if any(
                     (row.get("safety") or {}).get("joint_holds")
                     or (row.get("safety") or {}).get("watchdog_active")
-                    or ((row.get("event") or {}).get("type") not in (None, "recorder_closed"))
+                    or (row.get("event") or {}).get("type")
+                    not in (None, "recorder_closed", "keyboard_lift_endpoint")
                     for row in rows
                 ):
                     self.warning(
@@ -431,6 +432,15 @@ class IntegrityChecker:
             self.error("INFO_INVALID", f"Cannot parse meta/info.json: {exc}")
             return False
 
+        annotation = self.root / "meta/alohamini.json"
+        if annotation.is_file():
+            source = json.loads(annotation.read_text(encoding="utf-8")).get("source_info", {})
+            if "action_fields" in source:
+                from alohamini.fixed import recorded_action_names
+
+                if source["features"]["action"] != self.info["features"].get("action"):
+                    raise ValueError("Recorded action_fields differ from v3 action coordinates")
+                recorded_action_names(source)
         required_info = {
             "fps",
             "features",

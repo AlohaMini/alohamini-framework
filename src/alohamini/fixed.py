@@ -8,8 +8,7 @@ from pathlib import Path
 
 from alohamini._validation import finite_number
 from alohamini.client import control_feedback_valid
-
-VELOCITIES = ("x.vel", "y.vel", "theta.vel")
+from alohamini.runtime.handover import VELOCITIES, measured_hold_targets
 
 
 def dimensions(selection, robot_model):
@@ -35,6 +34,71 @@ def dimensions(selection, robot_model):
     if not result:
         raise ValueError("Select at least one fixed dimension")
     return [n for n in names if n in result]
+
+
+def select_action_names(selection, names, *, robot_model=None):
+    """Resolve a positive selection in recorded order. Only a known robot defines groups."""
+    if selection is None or selection == "auto":
+        return None
+    if (
+        not isinstance(names, (list, tuple))
+        or not names
+        or not all(isinstance(n, str) and n for n in names)
+        or len(set(names)) != len(names)
+    ):
+        raise ValueError("Selecting actions requires unique recorded action names")
+    if selection == "all":
+        return tuple(names)
+    parts = selection.split(",") if isinstance(selection, str) else selection
+    if (
+        not isinstance(parts, (list, tuple))
+        or not parts
+        or not all(isinstance(n, str) for n in parts)
+    ):
+        raise ValueError("Select at least one named action")
+    active = set()
+    for part in parts:
+        key = part.strip()
+        if robot_model and key in ("arm_left", "arm_right", "base", "lift_axis"):
+            group = dimensions([key], robot_model)
+        else:
+            group = [key]
+        if not group or not set(group).issubset(names):
+            raise ValueError(f"Unknown or incomplete action field: {key}")
+        if active.intersection(group):
+            raise ValueError(f"Overlapping action field: {key}")
+        active.update(group)
+    return tuple(name for name in names if name in active)
+
+
+def recorded_action_names(info):
+    """Validate the recording's partition of physical commands, including old recordings."""
+    feature = info["features"]["action"]
+    names = feature.get("names")
+    ordered = select_action_names("all", names)
+    if feature.get("shape", [len(ordered)]) != [len(ordered)]:
+        raise ValueError("Recorded action names must match the action width")
+    model = (info.get("robot_metadata") or {}).get("robot_model")
+    targets = validate(info.get("fixed_dimensions"), model)
+    if not targets.keys() <= set(ordered):
+        raise ValueError("Fixed targets are absent from recorded actions")
+    if "action_fields" not in info:
+        active = tuple(n for n in ordered if n not in targets)
+    else:
+        declared = info["action_fields"]
+        if (
+            not isinstance(declared, dict)
+            or type(declared.get("version")) is not int
+            or declared["version"] != 1
+            or not isinstance(declared.get("active"), list)
+        ):
+            raise ValueError("Invalid recorded action_fields")
+        active = tuple(declared["active"])
+        if active != tuple(n for n in ordered if n not in targets):
+            raise ValueError("Recorded action_fields conflict with action order or fixed targets")
+    if not active:
+        raise ValueError("Training requires at least one non-fixed action field")
+    return active
 
 
 def validate(config, robot_model):
@@ -66,14 +130,46 @@ def dataset_info(root):
     return info
 
 
-def recording_config(root, selection, robot_model, *, resume):
-    selected = dimensions(selection, robot_model)
-    if not resume:
+def recording_config(root, selection, robot_model, *, resume, reference_info=None, action=None):
+    from alohamini.datasets.record import state_names
+
+    names = state_names(robot_model)
+    active = select_action_names(action, names, robot_model=robot_model)
+    if active is not None and selection is not None:
+        raise ValueError("Choose either --action or --fixed-dimensions")
+    selected = (
+        dimensions(selection, robot_model)
+        if active is None
+        else [n for n in names if n not in active]
+    )
+    if len(selected) == len(names):
+        raise ValueError("Recording requires at least one active action field")
+    if not resume and reference_info is None:
         return None, selected
-    saved = dataset_info(root).get("fixed_dimensions")
+    reference = None
+    if reference_info is not None:
+        from alohamini.learning.calibration import can_bind_model
+
+        metadata = reference_info.get("robot_metadata")
+        if not isinstance(metadata, dict) or not can_bind_model(metadata, robot_model):
+            raise ValueError("Fixed reference dataset does not match the requested robot model")
+        reference = reference_info.get("fixed_dimensions")
+        if not validate(reference, robot_model):
+            raise ValueError("Fixed reference dataset has no saved fixed targets")
+        if "action_fields" in reference_info:
+            recorded_action_names(reference_info)
+    if resume:
+        source = dataset_info(root)
+        if "action_fields" in source:
+            recorded_action_names(source)
+        saved = source.get("fixed_dimensions")
+    else:
+        saved = reference
     targets = validate(saved, robot_model)
-    if selection is not None and set(selected) != set(targets):
-        raise ValueError("Resume must retain the dataset's fixed dimensions; use a new dataset")
+    if resume and reference is not None and targets != reference["targets"]:
+        raise ValueError("Resume must retain the destination dataset's fixed targets")
+    if (active is not None or selection is not None) and set(selected) != set(targets):
+        raise ValueError("Recording must retain the dataset's fixed dimensions")
     return saved, list(targets)
 
 
@@ -181,7 +277,7 @@ def restore(
                     raise RuntimeError("Host context changed before fixed-target preparation")
                 initial = deepcopy(snapshot)
                 metadata = initial.payload["_robot_metadata"]
-                baseline = {n: 0.0 if n in VELOCITIES else float(initial.payload[n]) for n in names}
+                baseline = measured_hold_targets(initial, names)
                 final = {**baseline, **targets}
                 check_target_ranges(np.asarray([[final[n] for n in names]]), names, snapshot)
                 started_motion = time.monotonic()

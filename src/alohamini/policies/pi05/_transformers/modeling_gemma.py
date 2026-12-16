@@ -471,6 +471,8 @@ class GemmaModel(GemmaPreTrainedModel):
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> BaseModelOutputWithPast:
         """
+        cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
+            Positions of the current input tokens in the key/value cache.
         adarms_cond (`torch.Tensor` of shape `(batch_size, cond_dim)`, *optional*):
             Condition for ADARMS.
         """
@@ -628,6 +630,8 @@ class GemmaForCausalLM(GemmaPreTrainedModel, GenerationMixin):
             config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
             (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
 
+        cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
+            Positions of the current input tokens in the key/value cache.
         adarms_cond (`torch.Tensor` of shape `(batch_size, cond_dim)`, *optional*):
             Condition for ADARMS.
 

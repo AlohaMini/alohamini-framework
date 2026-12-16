@@ -15,10 +15,19 @@ from .configuration_g05 import G05Config
 
 
 class G05Algorithm(ChunkAlgorithm):
+    action_field_mode = "slots"
+    visual_backbone_modules = ("backend.model.vision_tower",)
+
     asset_fields = ("assets_path",)
     config_class = G05Config
     supports_field_transforms = True
-    fsdp_classes = ("Qwen3_5DecoderLayer", "G05ActionDecoderLayer", "Qwen3_5VisionBlock")
+    fsdp_classes = (
+        "G05TextDecoderLayer",
+        "G05ActionDecoderLayer",
+        "Qwen3_5VisionBlock",
+        "G05VisionBlock",
+        "G05CausalConv1d",
+    )
 
     @staticmethod
     def apply_preset(settings):
@@ -183,6 +192,12 @@ class G05Algorithm(ChunkAlgorithm):
     def processor(model, stats, device):
         from .processor import G05Processor
 
+        config = model.config
+        if hasattr(config, "active_slot_indices"):
+            model.backend.fixed_action_slots = tuple(
+                config.action_slots[name] for i, name in enumerate(config.action_names)
+                if i not in config.active_slot_indices
+            )
         return G05Processor(model, stats, device)
 
     @staticmethod

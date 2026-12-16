@@ -8,6 +8,8 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
+from alohamini.policies.registry import native_model_options
+
 
 def _asset_fields(component):
     """Resource names belong to the registered adapter, not the checkpoint engine."""
@@ -93,6 +95,7 @@ def read_checkpoint(path):
         for filename, expected in checkpoint_sidecars(manifest).items():
             if json.loads((path / filename).read_text()) != expected:
                 raise ValueError(f"Checkpoint {filename} disagrees with policy.json")
+    manifest["config"] = native_model_options(manifest["kind"], manifest["config"])
     return path, manifest
 
 
@@ -111,7 +114,8 @@ def checkpoint_sidecars(manifest):
     }
     for key in (
         "field_transforms", "statistics_features", "data_fields", "recorded_state_stats",
-        "image_resize_mode", "image_pad_value", "annotations",
+        "action_fields",
+        "image_resize_mode", "image_pad_value", "annotations", "temporal_sampling",
     ):
         if key in manifest:
             processor[key] = manifest[key]
@@ -119,21 +123,46 @@ def checkpoint_sidecars(manifest):
 
 
 def write_checkpoint_metadata(path, manifest):
+    from alohamini.policies.configuration import model_dtype_options
     from alohamini.policies.registry import algorithm
 
+    component = algorithm(manifest["kind"])
+    manifest["config"] = model_dtype_options(
+        getattr(component, "config_class", None), manifest["config"], public=True
+    )
     manifest["layout_version"] = 2
     manifest["assets"] = {
         key: {
             "path": manifest["config"][key],
             "storage": "external" if Path(manifest["config"][key]).is_absolute() else "bundled",
         }
-        for key in _asset_fields(algorithm(manifest["kind"]))
+        for key in _asset_fields(component)
         if manifest["config"].get(key)
     }
     for filename, content in {"policy.json": manifest, **checkpoint_sidecars(manifest)}.items():
         (path / filename).write_text(
             json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         )
+
+
+def rebind_checkpoint_assets(model, path):
+    """Keep exporter resources on the published checkpoint before pruning its source.
+
+    Resolve the adapter's bundled files/directories after the outer training
+    checkpoint rename. External resources retain their original configuration.
+    """
+    path = Path(path).resolve()
+    manifest = json.loads((path / "policy.json").read_text())
+    updates = {}
+    for key, asset in manifest.get("assets", {}).items():
+        if asset["storage"] != "bundled":
+            continue
+        resource = (path / asset["path"]).resolve()
+        if not resource.is_relative_to(path) or not resource.exists():
+            raise ValueError(f"Checkpoint bundled resource {key} is missing or outside {path}")
+        updates[key] = str(resource)
+    for key, resource in updates.items():
+        setattr(model.config, key, resource)
 
 
 def _merge(base, overrides):
@@ -147,30 +176,40 @@ def _merge(base, overrides):
     return result
 
 
-def resolve_pretrained(settings, *, expected_kind=None):
+def resolve_pretrained(settings, *, expected_kind=None, cli_keys=()):
     """Resolve native configs before policy presets, without depending on old sources on resume."""
+    from alohamini.learning.common_parameters import resolve_common_parameters
+    from alohamini.learning.precision import resolve_fsdp_gather_config
+
     cfg = deepcopy(settings)
+    resolve_fsdp_gather_config(cfg)
+    kind = cfg.get("policy", expected_kind or "act")
     mode = cfg.get("normalization", "dataset")
     if mode not in ("dataset", "checkpoint"):
         raise ValueError("normalization must be dataset or checkpoint")
     if cfg.get("resume"):
-        return cfg
+        return resolve_common_parameters(cfg, kind, cli_keys=cli_keys)
     if mode == "checkpoint" and cfg.get("stats"):
         raise ValueError("Choose --normalization=checkpoint or --stats, not both")
     path = model_directory(cfg["pretrained_path"]) if cfg.get("pretrained_path") else None
     if path is None or not (path / "policy.json").is_file():
         if mode == "checkpoint":
             raise ValueError("--normalization=checkpoint requires a native --policy.path")
-        return cfg  # External base: the algorithm's existing importer applies.
+        return resolve_common_parameters(cfg, kind, cli_keys=cli_keys)
     path, manifest = read_checkpoint(path)
     kind = cfg.get("policy", expected_kind)
     if kind is not None and kind != manifest["kind"]:
         raise ValueError(f"--policy.path contains {manifest['kind']}, not a {kind} checkpoint")
+    resolve_common_parameters(
+        cfg, manifest["kind"], base_model=manifest["config"], cli_keys=cli_keys
+    )
     cfg["policy"] = manifest["kind"]
     cfg["pretrained_path"] = str(path)
     cfg.setdefault(
         "trainable_dtype", manifest.get("training", {}).get("trainable_dtype", "preserve")
     )
+    for key, value in manifest.get("temporal_sampling", {}).items():
+        cfg.setdefault(key, value)
     overrides = cfg.get("model", {})
     options = _merge(manifest["config"], overrides)
     from alohamini.policies.registry import algorithm
@@ -219,6 +258,8 @@ def resolve_pretrained(settings, *, expected_kind=None):
     if manifest["kind"] == "gr00t_n17":
         # Legacy native policies without field transforms predicted recorded targets.
         cfg.setdefault("data", {}).setdefault("action_representation", "recorded")
+    if extra := manifest.get("action_fields", {}).get("extra_fixed"):
+        cfg.setdefault("fixed_dimensions", extra)
     if cfg.get("state", "auto") == "auto":
         cfg["state"] = manifest["state"]
     for key in ("cameras", "image_size"):

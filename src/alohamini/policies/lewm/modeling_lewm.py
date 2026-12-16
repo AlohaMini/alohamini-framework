@@ -6,6 +6,7 @@ from torch import nn
 from transformers import ViTConfig, ViTModel
 
 from alohamini.policies.chunk import ChunkPolicy
+from alohamini.policies.sadl.regularizer import SharedBatchNorm1d, supply_loss
 
 from ._vendor.jepa import JEPA
 from ._vendor.module import MLP, ARPredictor, Embedder, SIGReg
@@ -52,6 +53,7 @@ class LeWMPolicy(ChunkPolicy):
             encoder.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False}
             )
+        norm = SharedBatchNorm1d if config.sadl_weight else nn.BatchNorm1d
         self.world = JEPA(
             encoder=encoder,
             predictor=ARPredictor(
@@ -73,13 +75,13 @@ class LeWMPolicy(ChunkPolicy):
                 config.embed_dim,
                 config.projector_hidden_dim,
                 config.embed_dim,
-                norm_fn=nn.BatchNorm1d,
+                norm_fn=norm,
             ),
             pred_proj=MLP(
                 config.embed_dim,
                 config.projector_hidden_dim,
                 config.embed_dim,
-                norm_fn=nn.BatchNorm1d,
+                norm_fn=norm,
             ),
         )
         self.sigreg = GlobalSIGReg(config.sigreg_knots, config.sigreg_projections)
@@ -87,7 +89,7 @@ class LeWMPolicy(ChunkPolicy):
         self._goal = None
         self.reset()
 
-    def _encode(self, batch):
+    def _encode(self, batch, *, return_encoder=False):
         images = []
         for key in self.config.image_features:
             value = batch[key]
@@ -97,11 +99,14 @@ class LeWMPolicy(ChunkPolicy):
         features = self.world.encoder(
             images.flatten(0, 2), interpolate_pos_encoding=True
         ).last_hidden_state[:, 0]
-        return self.world.projector(features).reshape(b, t, cameras, -1).mean(2)
+        projected = self.world.projector(features).reshape(b, t, cameras, -1).mean(2)
+        if return_encoder:
+            return features.reshape(b, t, cameras, -1).mean(2), projected
+        return projected
 
     def forward(self, batch):
         cfg = self.config
-        embeddings = self._encode(batch)
+        features, embeddings = self._encode(batch, return_encoder=True)
         if embeddings.shape[1] != cfg.history_size + 1:
             raise ValueError("LeWM training needs history_size + 1 image observations")
         actions = batch["action"][:, :-1].reshape(len(embeddings), cfg.history_size, -1)
@@ -115,10 +120,18 @@ class LeWMPolicy(ChunkPolicy):
         loss = prediction_loss * batch.get(
             "_prediction_weight", 1.0
         ) + cfg.sigreg_weight * regularizer * batch.get("_sigreg_weight", 1.0)
-        return loss, {
+        metrics = {
             "prediction_loss": prediction_loss.detach(),
             "sigreg_loss": regularizer.detach(),
         }
+
+        if cfg.sadl_weight:
+            bridge = supply_loss(
+                features, embeddings, regularizer, self.sigreg, global_batch=self.training
+            )
+            loss = loss + cfg.sadl_weight * bridge * batch.get("_sigreg_weight", 1.0)
+            metrics["sadl_loss"] = bridge.detach()
+        return loss, metrics
 
     def set_goal(self, images):
         if set(images) != set(self.config.image_features):

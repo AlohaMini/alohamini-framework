@@ -120,12 +120,16 @@ class VLAJEPAProcessor:
             raise ValueError("VLA-JEPA prompt readouts differ from saved token geometry")
         result["action_token_mask"], result["embodied_token_mask"] = action_mask, embodied_mask
         if cfg.enable_world_model and "action" in batch:
-            clips = torch.stack([result[key] for key in cfg.world_model_cameras], dim=1)
-            if clips.ndim != 6 or clips.shape[2] != cfg.num_video_frames:
+            windows = [result[key] for key in cfg.world_model_cameras]
+            shape = windows[0].shape
+            if (
+                len(shape) != 5
+                or shape[1] != cfg.num_video_frames
+                or any(window.shape != shape for window in windows)
+            ):
                 raise ValueError("VLA-JEPA training requires complete configured video windows")
-            b, v, t, c, h, w = clips.shape
             encoded_video = self.video(
-                videos=list(clips.reshape(b * v, t, c, h, w)),
+                videos=[window[i] for i in range(shape[0]) for window in windows],
                 return_tensors="pt",
                 do_rescale=False,
                 do_sample_frames=False,

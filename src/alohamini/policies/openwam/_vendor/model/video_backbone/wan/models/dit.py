@@ -8,6 +8,7 @@ from einops import rearrange
 
 from alohamini.policies.openwam._vendor.model.video_backbone.wan.camera_controller import SimpleAdapter
 from alohamini.policies.openwam._vendor.model.video_backbone.wan.shared.core.gradient import gradient_checkpoint_forward
+from alohamini.policies.wan_patch_embedding import WanPatchEmbedding
 
 try:
     import flash_attn_interface
@@ -349,7 +350,7 @@ class WanModel(torch.nn.Module):
         self.require_clip_embedding = require_clip_embedding
         self.fuse_vae_embedding_in_latents = fuse_vae_embedding_in_latents
 
-        self.patch_embedding = nn.Conv3d(in_dim, dim, kernel_size=patch_size, stride=patch_size)
+        self.patch_embedding = WanPatchEmbedding(in_dim, dim, patch_size)
         self.text_embedding = nn.Sequential(nn.Linear(text_dim, dim), nn.GELU(approximate="tanh"), nn.Linear(dim, dim))
         self.time_embedding = nn.Sequential(nn.Linear(freq_dim, dim), nn.SiLU(), nn.Linear(dim, dim))
         self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim * 6))

@@ -68,9 +68,19 @@ class LeRobotSource:
                 "This LeRobot v3 dataset has no Host calibration/safety metadata; "
                 "to use its recorded coordinates, set --dataset.allow_unannotated=true"
             )
-        source_info = (
-            deepcopy(info) if self.unannotated else json.loads(path.read_text())["source_info"]
-        )
+        annotation = {} if self.unannotated else json.loads(path.read_text())
+        source_info = deepcopy(info) if self.unannotated else annotation["source_info"]
+        self.has_safety_metadata = not self.unannotated
+        conversion_path = None
+        capture = annotation.get("capture_metadata")
+        if source_info.get("format") == "alohamini-coordinate-import" or (
+            isinstance(capture, dict) and capture.get("available") is False
+        ):
+            from alohamini.datasets.coordinate_import import validate_coordinate_import
+
+            conversion_path = root / "meta/coordinate_conversion.json"
+            validate_coordinate_import(conversion_path, annotation)
+            self.has_safety_metadata = False
         if self.unannotated:
             source_info["training_only"] = {
                 "source": "original_lerobot_v3",
@@ -98,12 +108,18 @@ class LeRobotSource:
             for c in self.cameras
         ):
             raise ValueError("LeRobot v3 training requires image or video cameras")
+        from alohamini.datasets.v3_extensions import action_validity_fields
+
         self.info = deepcopy(source_info)
+        if validity := action_validity_fields(info):
+            self.info["action_validity_fields"] = validity
         self.info.update(features=deepcopy(info["features"]), cameras=self.cameras)
         self.episodes = {}
         self.metadata_paths = [root / "meta/info.json"]
         if not self.unannotated:
             self.metadata_paths.append(path)
+        if conversion_path is not None:
+            self.metadata_paths.append(conversion_path)
         for path in sorted((root / "meta/episodes").rglob("*.parquet")):
             self.metadata_paths.append(path)
             for row in pq.read_table(path).to_pylist():
@@ -175,7 +191,7 @@ class LeRobotSource:
             for episode in episodes:
                 path = paths[episode]
                 safety = self.root / "meta/safety" / f"episode_{episode:06d}.jsonl"
-                if self.unannotated:
+                if not self.has_safety_metadata:
                     safety = None
                 elif not safety.is_file():
                     raise ValueError(f"Episode {episode}: missing original safety/timing sidecar")
@@ -227,7 +243,7 @@ class LeRobotSource:
         for episode in episodes:
             path = paths[episode]
             safety = self.root / "meta/safety" / f"episode_{episode:06d}.jsonl"
-            if self.unannotated:
+            if not self.has_safety_metadata:
                 safety = None
             elif not safety.is_file():
                 raise ValueError(f"Episode {episode}: missing original safety/timing sidecar")

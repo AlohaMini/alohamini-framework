@@ -21,12 +21,14 @@ import socket
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
 
 import numpy as np
 
 from alohamini._validation import finite_number
+from alohamini.apps.preview_config import preview_config_path, read_vulkan_driver
 from alohamini.protocol import HostSnapshot, parse_camera_message
 
 # Wire/view names and depth-unit inference retained from the source constants/config.
@@ -42,8 +44,13 @@ _viewer_process: subprocess.Popen | None = None
 
 
 def _viewer_executable() -> str:
-    override = os.environ.get("RERUN_CLI_PATH")
-    executable = override or str(files("rerun_cli").joinpath("rerun"))
+    executable = os.environ.get("RERUN_CLI_PATH")
+    if not executable:
+        package = files("rerun_cli")
+        bundle = package.joinpath("Rerun.app", "Contents", "MacOS", "Rerun")
+        if bundle.is_file():
+            return str(bundle)
+        executable = str(package.joinpath("rerun"))
     if os.name == "nt" and not executable.endswith(".exe"):
         executable += ".exe"
     if not Path(executable).is_file():
@@ -76,13 +83,25 @@ def _wait_for_viewer(process: subprocess.Popen, port: int) -> None:
             time.sleep(min(0.02, remaining))
 
 
+def _viewer_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    environment["RERUN_APP_ONLY"] = "true"
+    environment.setdefault("RUST_LOG", "warn")
+    # GPU preferences belong to this workstation and to the Viewer child only.
+    # Honor explicit Vulkan loader settings for diagnostics and custom launchers.
+    if {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"} & environment.keys():
+        return environment
+    driver = read_vulkan_driver(preview_config_path())
+    if driver is not None:
+        environment["VK_DRIVER_FILES"] = str(driver)
+        environment.setdefault("WGPU_BACKEND", "vulkan")
+    return environment
+
+
 def _start_local_viewer(memory_limit: str) -> str:
     global _viewer_process
     executable = _viewer_executable()
     port = _unused_local_port()
-    environment = os.environ.copy()
-    environment["RERUN_APP_ONLY"] = "true"
-    environment.setdefault("RUST_LOG", "warn")
     # Launch the native binary directly: the rerun_cli Python entry point creates
     # another child, which would survive termination of its wrapper process.
     _viewer_process = subprocess.Popen(
@@ -95,7 +114,7 @@ def _start_local_viewer(memory_limit: str) -> str:
             "--expect-data-soon",
         ],
         stdin=subprocess.DEVNULL,
-        env=environment,
+        env=_viewer_environment(),
         start_new_session=True,
     )
     _wait_for_viewer(_viewer_process, port)
@@ -162,6 +181,9 @@ def init_rerun(
         if ip and port:
             url = f"rerun+http://{ip}:{port}/proxy"
         else:
+            # Queue the active layout with the opening messages so a layout
+            # saved by an earlier session is replaced before new frames arrive.
+            rr.send_blueprint(_build_blueprint(set(), set(), set()))
             memory_limit = os.getenv("ALOHAMINI_RERUN_MEMORY_LIMIT", "10%")
             url = _start_local_viewer(memory_limit)
         rr.connect_grpc(url=url)
@@ -220,7 +242,7 @@ def _build_blueprint(observation_paths: set[str], action_paths: set[str], image_
     if action_paths:
         views.append(rrb.TimeSeriesView(name="action", contents=sorted(action_paths)))
 
-    return rrb.Blueprint(rrb.Grid(*views))
+    return rrb.Blueprint(rrb.Grid(*views), auto_layout=False, auto_views=False)
 
 
 def _ensure_blueprint(
@@ -324,6 +346,23 @@ def log_rerun_data(
     _ensure_blueprint(observation_paths, action_paths, image_paths)
 
 
+def _log_camera_jpegs(images: dict[str, bytes]) -> None:
+    """Replace each live camera's image with its latest standard 5557 JPEG.
+
+    Legacy 5556 snapshot JPEGs have different channel semantics and continue
+    through log_snapshot. The Viewer decodes the JPEG, while static logging
+    replaces the previous image instead of appending it to a timeline.
+    """
+    import rerun as rr
+
+    image_paths = set()
+    for name, jpeg in images.items():
+        key = f"{OBS_PREFIX}{name}"
+        rr.log(key, rr.EncodedImage(contents=jpeg, media_type="image/jpeg"), static=True)
+        image_paths.add(key)
+    _ensure_blueprint(set(), set(), image_paths)
+
+
 def _decode_images(images: dict) -> dict:
     import cv2
 
@@ -403,7 +442,15 @@ class TeleopPreview:
                     snapshot, action = pending
                     if snapshot is not None and snapshot.robot_model != self._model:
                         raise ValueError("Preview robot_model does not match control state")
-                    log_snapshot(snapshot, action)
+                    # Recorded 5556 JPEGs belong to the dataset. Online preview
+                    # uses standard 5557 JPEGs, without decoding the legacy copy
+                    # or changing the snapshot retained by the recorder.
+                    state = (
+                        replace(snapshot, images={})
+                        if socket is not None and snapshot is not None and snapshot.images
+                        else snapshot
+                    )
+                    log_snapshot(state, action)
                     if socket is not None and snapshot is not None:
                         expected_session = snapshot.payload["_safety"]["host_session_id"]
                         if session != expected_session:
@@ -438,12 +485,7 @@ class TeleopPreview:
                             sequences[frame.camera_name] = frame.sequence
                             latest[frame.camera_name] = frame.jpeg
                         if latest and not self._stop.is_set():
-                            # 5557 uses standard JPEG (unlike the legacy 5556 wire).
-                            rgb = {
-                                name: pixels[:, :, ::-1]
-                                for name, pixels in _decode_images(latest).items()
-                            }
-                            log_rerun_data(rgb)
+                            _log_camera_jpegs(latest)
                 self._stop.wait(max(0, self._interval - (time.monotonic() - started)))
         except Exception:
             logging.exception("遥操预览已停止；控制连接不受影响。")

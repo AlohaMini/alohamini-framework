@@ -1,70 +1,165 @@
-# 仿真
+# Simulation
 
-先完成[仿真环境安装](install.md#4-仿真)。以下命令在仓库根目录、对应环境中执行。
+**English** | [简体中文](zh-CN/simulation.md)
+
+Run these commands from the repository root. Follow the [simulation installation guide](install.md#4-simulation) to set up the default EmbodiChain backend or another simulator.
+
+## EmbodiChain tabletop tasks
+
+`alohamini sim` uses EmbodiChain and the platform's AlohaMini2Pro model. From the `alohamini` environment, run a task in the viewer or collect successful demonstrations headlessly.
+
+```bash
+conda activate alohamini
+alohamini sim demo reach
+alohamini sim demo push
+alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_push
+```
+
+In `reach` the right gripper holds its starting opening and moves its tool center to a target 7 cm above the blue block. The episode fails if the block moves over 6 mm from its start. In `push` the whole block must finish inside the orange square. Use `--headless` to run a demo without a window.
+
+**Printed tasks.** Prepare the task pieces once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the left arm inserts three pieces on the worktable in the built-in BlackStudioBooth. The default print-kit directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another kit directory.
+
+Find the required 3MF files on [MakerWorld](https://makerworld.com.cn/zh) using the titles and designers below. Pass the paths to your downloads.
+
+| Option | Model and designer | Print profile |
+| --- | --- | --- |
+| `--tangram` | *蒙特梭利宝宝形状配对盒*, Invent Daily | `Shape_shorter_Coloured.3mf`, 235 mm three-slot board |
+| `--blocks` | *早教益智积木*, 缪佳波 | 12-block set (12 款积木) |
+| `--basket` | *可堆叠 收纳框*, 比个赞 | Large (大号), 230 × 150 × 85 mm |
+
+```bash
+alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
+  --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
+alohamini sim demo color-sort
+alohamini sim demo tangram
+alohamini sim collect tangram --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_tangram
+alohamini sim collect color-sort --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_color_sort
+```
+
+`alohamini sim generate tangram --seed 42 --episodes 2` prints the starting layouts for two physics episodes. Use the same `--seed` and `--ordinal` to reproduce a layout in a demo or collection. The demonstration controller reads simulated object poses to guide grasping and placement. Both printed tasks finish when the pieces have settled and the arms and grippers have returned to the model's folded calibration posture.
+
+In the demo window, drag with the left or middle mouse button to orbit, drag with the right button to pan, and scroll to zoom. The final scene stays open until you close the window. The dataset camera stays fixed.
+
+**Recorded replay.** `alohamini sim demo color-sort --replay` plays the joint and object tracks from the bundle in `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/`. Use `--recording DIR` for another bundle of the same task. Replay follows recorded poses and does not evaluate grasp success.
+
+Collection writes a new LeRobot v3 directory. Each 20 Hz frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Images are 640×480 for the printed tasks and 320×240 for `reach` and `push`. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=auto`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
+
+**Generated scenes.** With the upstream GenSim model services and Blender worker configured, generate a scene from a tabletop photo and inspect it beside AlohaMini. The scene viewer accepts USD, USDZ and GenSim scene packages. Use `--translate X Y Z` (metres) and `--yaw-deg` for alignment.
+
+```bash
+alohamini sim gensim services validate
+alohamini sim gensim scene generate --image table.png --output generated
+alohamini sim scene generated/scene_package.zip
+```
+
+To include an object from an aligned scene in physics demonstrations or collection, add `--visual-usd generated/scene_usd/scene.usda --visual-prim /World/cup` to the physics demo or collection command. Replace the prim with the actual object path. The prop uses its authored pose and appearance. The built-in table and block supply task contacts.
+
+**Sim-to-real comparison.** Replay a measured joint-command trace offline and report simulation versus real feedback error in degrees.
+
+```bash
+alohamini sim compare-trace samples.csv --phase pulse_12 --output comparison.json
+```
+
+Select one contiguous phase with valid feedback. The CSV needs `phase`, `elapsed_s`, `frame_fault` and a `<URDF joint>.target_rad` / `<URDF joint>.actual_rad` pair per recorded joint. Replay starts at the measured pose and holds each target until the next sample. The fixed base and default simulated drives limit the comparison to the recorded joint motion.
+
+## Video reconstruction
+
+Use `alohamini-video2sim` to reconstruct a static scene from video with LingBot-Map 2.0. The [video reconstruction guide](../simulation/video2sim/README.md) covers installation, collision mesh generation and optional NuRec visualization in Isaac Sim.
 
 ## MuJoCo
 
-打开整机并使用 EGL 设备 0 渲染：
+Open the full robot with EGL device 0 for rendering:
 
 ```bash
 conda activate alohamini
 alohamini-mujoco view --window-egl-device 0
 ```
 
-省略 `--window-egl-device 0` 使用桌面默认 OpenGL 设备。机器人资产随平台安装，默认固定底盘。
+Omit `--window-egl-device 0` to use the desktop's default OpenGL device. Robot assets are installed with the platform; the base is fixed by default.
 
-指定升降初值并暂停启动：
+Set the initial lift position and start paused:
 
 ```bash
 alohamini-mujoco view --window-egl-device 0 \
-  --initial-positions '{"vertical_move":0.2}' --paused
+  --initial-positions '{"vertical_move":0.5}' --paused
 ```
 
-`--initial-positions` 使用 URDF 关节名；旋转关节单位 rad，升降单位 m，范围为 `[-0.3, 0.3]`。
+`--initial-positions` takes URDF joint names. Use radians for revolute joints and 0–0.6 m for the lift.
 
-打开黑色桌面与方块场景；修改 JSON 可调整物体和机器人初态：
+Open the black-table-and-cube scene; edit the JSON to adjust object and robot initial states:
 
 ```bash
 alohamini-mujoco view --window-egl-device 0 \
   --scene-config examples/simulation/research.json --paused
 ```
 
-## 窗口操作
+## Window controls
 
-展开右侧 `Control`，拖动滑块设置关节目标。暂停时保存目标，按空格播放后模型开始跟随。`Joint` 显示当前关节位置；拖动它也会设置对应目标。运动受关节限位、速度和电机力限制。
+Expand `Control` on the right and drag sliders to set joint targets. Targets are stored while paused; press Space to play and let the model follow. `Joint` shows current joint positions; dragging it also sets the corresponding target. Motion respects joint, velocity, and motor-force limits.
 
-| 操作 | 效果 |
+| Input | Effect |
 | --- | --- |
-| 空格 | 开始或暂停仿真 |
-| 右方向键 | 暂停时推进一个物理步 |
-| F9 | 复位并暂停 |
-| F8 | 切换视觉模型与碰撞几何 |
-| T | 切换半透明显示 |
-| F6 | 切换坐标系显示 |
-| Tab／Shift + Tab | 显示或隐藏左／右面板 |
-| 左键拖动 | 旋转视角 |
-| 右键拖动／Shift + 右键拖动 | 在竖直面／水平面平移视角 |
-| 滚轮 | 缩放视角 |
-| 右键双击 | 将观察中心移到点击位置 |
+| Space | Start or pause simulation |
+| Right arrow | Advance one physics step while paused |
+| F9 | Reset and pause |
+| F8 | Toggle visual models and collision geometry |
+| T | Toggle transparency |
+| F6 | Toggle frame display |
+| Tab / Shift + Tab | Show or hide the left/right panel |
+| Left drag | Rotate the view |
+| Right drag / Shift + right drag | Pan in the vertical/horizontal plane |
+| Scroll wheel | Zoom |
+| Right double-click | Move the view center to the clicked point |
 
-普通 `view` 中，左键双击选中连杆，Ctrl + 右键拖动施加平移外力，Ctrl + 左键拖动施加转矩；Ctrl + Shift + 右键拖动在水平面施力。
+In standard `view`, left double-click selects a link; Ctrl + right drag applies translational force, Ctrl + left drag applies torque, and Ctrl + Shift + right drag applies force in the horizontal plane.
 
-`alohamini-mujoco` 窗口的 `Print data`、模型导出和截图默认保存到 `~/Alohamini_workspace/simulation/viewer/`；自定义工作区使用 `ALOHAMINI_WORKSPACE`。命令中的相对路径按启动目录解析。
+The `alohamini-mujoco` window saves `Print data`, model exports, and screenshots under `~/Alohamini_workspace/simulation/viewer/` by default, respecting `ALOHAMINI_WORKSPACE`. Relative command paths resolve from the launch directory.
 
-## ManiSkill 与 RoboTwin
+## Servo models and compensation
 
-在 ManiSkill 环境查看同一场景：
+Load the bundled AlohaMini2Pro dual-arm profile:
+
+```bash
+alohamini-mujoco view --paused \
+  --actuator-profile models/alohamini2pro/config/actuators/arm_stock.json
+```
+
+Both arms share the right arm's response fitted from low-speed, small-angle tests with an empty gripper. Reference motion uses the default Host speed and acceleration settings, `2400` and `120` for arm joints and `2000` and `100` for grippers. Joint travel follows the URDF. For other setups, `--actuator-profile` accepts a custom JSON file.
+
+The `alohamini-actuators-v1` format includes `robot_model`, `joints` keyed by URDF joint name, and `provenance` documenting measurement conditions and applicability. Revolute-joint parameters are listed below.
+
+| Field | Unit |
+| --- | --- |
+| `kp_Nm_per_rad`, `kd_Nm_s_per_rad` | N·m/rad, N·m·s/rad |
+| `friction_Nm`, `peak_effort_Nm` | N·m |
+| `velocity_rad_s`, `acceleration_rad_s2` | rad/s, rad/s² |
+| `delay_s` (default 0) | s |
+| `reference_velocity_gain_Nm_s_per_rad` (default 0) | N·m·s/rad |
+| `gravity_position_gain_rad_per_Nm` (optional) | rad/(N·m) |
+| `ki_Nm_per_rad_s` (default 0) | N·m/(rad·s) |
+| `integral_effort_limit_Nm`, `integral_deadband_rad` | N·m, rad |
+| `integral_period_s` (default: update every physics step) | s |
+
+With I enabled, integral torque limits must be positive and no greater than peak torque.
+
+`--feedforward auto` is the default: measured joints use the file's servo response, while others use simulated PD with gravity/Coriolis feedforward. `--feedforward gravity` compensates gravity only; measured joints use calibrated position-feedforward gain, falling back to `1/kp_Nm_per_rad` when omitted. Position feedforward respects joint travel, velocity, acceleration, and peak-torque limits. `none` disables all external feedforward; `bias` compensates the full dynamics bias. Action JSON `controller.feedforward` accepts the same values.
+
+`peak_effort_Nm` limits instantaneous torque; URDF `effort` is used for continuous-load checks. Parameters must match actual servos, PID, power supply, and installation conditions. Validate compensation with hardware measurements before deployment.
+
+## ManiSkill and RoboTwin
+
+View the same scene in the ManiSkill environment:
 
 ```bash
 conda activate alohamini
 alohamini-maniskill view --scene-config examples/simulation/research.json
 ```
 
-窗口目标刷新率为 60 FPS，使用 `--render-fps 30` 可调整。控制频率由场景的 `control_frequency_hz` 设置，物理步长由 `timestep_s` 设置。
+The window targets 60 FPS; adjust with `--render-fps 30`. Scene `control_frequency_hz` sets control frequency, and `timestep_s` sets the physics step.
 
-Linux X11 混合显卡默认使用隔离窗口，保留原生查看器。`--window-mode native` 使用直接窗口，`--window-mode isolated` 强制隔离窗口。
+Linux X11 systems with hybrid graphics default to an isolated window, preserving the native viewer. Use `--window-mode native` for a direct window or `--window-mode isolated` to force isolation.
 
-在 RoboTwin 环境查看，`--source` 指向其源码目录：
+View in the RoboTwin environment, with `--source` pointing to its source directory:
 
 ```bash
 conda activate alohamini_robotwin
@@ -72,11 +167,57 @@ alohamini-robotwin view --source /path/to/RoboTwin \
   --scene-config examples/simulation/research.json
 ```
 
-添加 `--headless --steps 1000` 可关闭渲染并推进 1000 个物理步；默认步长为 1 ms。两者当前支持单个 CPU 物理环境。
+Add `--headless --steps 1000` to disable rendering and advance 1000 physics steps; the default step is 1 ms. Both currently support one CPU physics environment.
 
-## LIBERO 场景与回放
+## Custom tabletop scene
 
-按[安装文档](install.md#libero-场景与参考数据)解压配套资产包后，在当前终端设置路径：
+The example defines a scene, a task, and a matching joint trajectory in separate JSON files.
+
+```bash
+SCENE=examples/simulation/pick_place
+EPISODE="$HOME/Alohamini_workspace/simulation/collections/tabletop_01"
+alohamini-mujoco view --scene-config "$SCENE/tabletop.json" \
+  --task-config "$SCENE/task.json" --trajectory "$SCENE/motion.json" --paused
+MUJOCO_GL=egl alohamini-mujoco collect "$SCENE/motion.json" \
+  --scene-config "$SCENE/tabletop.json" --task-config "$SCENE/task.json" --output "$EPISODE"
+alohamini-mujoco replay "$EPISODE" --view --paused
+```
+
+Use a new episode directory. The collector saves RGB frames, joint states and commands, and the model for replay. To try the raised table and alternate object positions, use `tabletop_raised.json` with `motion_raised.json` and a new output directory.
+
+Set object poses with `T_world_object` and the chassis pose with `T_world_base`. Use metres for positions and object dimensions, and kilograms for mass. The `pick_place` task uses a movable `source` and an upright fixed box `target`, with a fixed robot base and 20 Hz control. Update the matching trajectory when moving the objects or the robot. The supplied workspace and wrist cameras are virtual views. Custom scene cameras and `mujoco_contact_time_constant_s` use the MuJoCo backend.
+
+### Place objects and capture a camera
+
+```bash
+alohamini-mujoco edit --scene-config examples/simulation/pick_place/tabletop.json \
+  --task-config examples/simulation/pick_place/task.json \
+  --output "$HOME/Alohamini_workspace/simulation/tabletop_custom.json"
+```
+
+- Double-click a scene object. Ctrl + right-drag moves it, with Shift for the horizontal plane. Ctrl + left-drag rotates it. F12 cycles between free movement and the world X, Y, and Z axes.
+- Frame the scene in `Rendering → Camera → Free` and press F11 to capture `workspace`. Use `--camera-name` for a different name.
+- Press F10 to validate and save to a new JSON file. With `--task-config`, validation includes the task reset. Pass the new JSON to `view` or `collect`. Use a trajectory that matches the layout when collecting.
+
+### Asset references and headless preview
+
+Scene objects can reference an [asset catalog](../examples/simulation/pick_place/assets/catalog.json) entry with `"asset": {"id": "blue_cube", "version": 1}`. Set the instance pose with `T_world_object`. The catalog declares triangulated OBJ visuals, optional UV-mapped PNG textures, explicit colliders, and file SHA-256 hashes. Colliders can be boxes, spheres, cylinders, or convex OBJ meshes. For dynamic assets, supply mass, centre of mass, and central inertia in kg, m, and kg·m². Omitting mass properties defines a fixed asset.
+
+Resource paths are relative to the catalog JSON. OBJ coordinates default to metres; use `"scale": 0.001` for millimetres. To pin the asset definition, set the optional instance field `asset.sha256` to the corresponding `object_assets` entry's `sha256` from inspection.
+
+```bash
+SCENE=examples/simulation/pick_place
+MUJOCO_GL=egl alohamini-mujoco inspect-scene \
+  --scene-config "$SCENE/tabletop_asset.json" --asset-catalog "$SCENE/assets/catalog.json" \
+  --task-config "$SCENE/task.json" --camera workspace \
+  --preview "$HOME/Alohamini_workspace/simulation/workspace.png"
+```
+
+The command prints JSON and returns exit status 1 on validation failure. Omit `--preview` to validate alone or add `--collisions` to render collision geometry. Use the same `--scene-config` and `--asset-catalog` with `view`, `edit`, or `collect`. Replay reads the model and resources from the episode directory. Catalog object instances use the MuJoCo backend.
+
+## LIBERO scenes and replay
+
+After extracting the asset archive according to [Installation](install.md#libero-scenes-and-reference-data), set its path in the current terminal:
 
 ```bash
 export SIM_ASSETS="$HOME/Alohamini_workspace/simulation/alohamini-mujoco-assets-v1"
@@ -86,7 +227,7 @@ export COLLISION_BUNDLE="$SIM_ASSETS/robot/collision"
 export INERTIAL_BUNDLE="$SIM_ASSETS/robot/inertia.json"
 ```
 
-打开 LIBERO Spatial 任务，`--task-index` 为 0–9，`--reset-index` 为 0–49：
+Open a LIBERO Spatial task with `--task-index` 0–9 and `--reset-index` 0–49:
 
 ```bash
 alohamini-mujoco view --window-egl-device 0 \
@@ -95,18 +236,18 @@ alohamini-mujoco view --window-egl-device 0 \
   --task-index 8 --reset-index 0 --paused
 ```
 
-回放参考回合，或将路径替换为自己的回合目录：
+Replay a reference episode, or replace the path with your own episode directory:
 
 ```bash
 alohamini-mujoco replay "$REFERENCE_DATASET" \
   --view --window-egl-device 0 --paused
 ```
 
-回放使用该回合保存的模型与初态，动作结束自动暂停；省略 `--view` 只验证回放。
+Replay uses the episode's saved model and initial state and pauses automatically when actions end. Omit `--view` to validate replay only.
 
-## 采集数据
+## Collect data
 
-使用参考轨迹与配套机器人资产采集一个回合：
+Collect one episode using a reference trajectory and matching robot assets:
 
 ```bash
 DATASET="$HOME/Alohamini_workspace/simulation/collections/task8_demo_01"
@@ -117,9 +258,9 @@ MUJOCO_GL=egl alohamini-mujoco collect "$REFERENCE_DATASET/trajectory.json" \
   --task-index 8 --reset-index 0 --output "$DATASET"
 ```
 
-输出目录须为新目录。`--cameras` 选择相机，`--image-size 480 640` 设置图像高和宽；默认使用三路 128×128 图像、20 Hz 控制。更换布局或初态后需生成匹配轨迹。
+The output directory must be new. `--cameras` selects cameras; `--image-size 480 640` specifies image height and width. Defaults are three 128×128 streams and 20 Hz control. Changed layouts or initial states require matching trajectories.
 
-从参考回合批量采集：
+Collect a batch from reference episodes:
 
 ```bash
 DATASET="$HOME/Alohamini_workspace/simulation/collections/task8_batch_01"
@@ -133,4 +274,4 @@ MUJOCO_GL=egl alohamini-mujoco collect \
   --output "$DATASET"
 ```
 
-中断后用原命令加 `--resume`。初态 0–39 用于训练，40–49 用于评估；更换参考回合须使用匹配配方。批次结果写入 `index.json`，训练只读取已收录的训练组回合。训练参数见[训练手册](training.md)。
+After interruption, rerun the same command with `--resume`. Initial states 0–39 are for training and 40–49 for evaluation; changing reference episodes requires a matching recipe. Batch results go to `index.json`; training reads only indexed training-group episodes. See the [training guide](training.md) for parameters.

@@ -39,7 +39,11 @@ class DM05Policy(ChunkPolicy):
         mask = torch.zeros(
             (len(batch["input_ids"]), width), dtype=torch.bool, device=batch["input_ids"].device
         )
-        mask[:, : self.config.action_feature.shape[0]] = True
+        indices = getattr(self.config, "active_slot_indices", None)
+        if indices is None:
+            mask[:, : self.config.action_feature.shape[0]] = True
+        else:
+            mask[:, indices] = True
         inputs["action_dim_mask"] = mask
         return inputs
 

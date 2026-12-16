@@ -3,6 +3,7 @@ import json
 import math
 import os
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -19,7 +20,9 @@ import yaml
 import zmq
 from alohamini_bridge.bridge_node import AlohaMiniBridge, StateReceiver
 from alohamini_bridge.commands import RobotCommands
+from alohamini_bridge.instance import claim_joint_state_topic
 from alohamini_bridge.mapping import ARM_JOINTS, JointMapper
+from alohamini_bridge.trajectory import TerminalState, TrajectorySample
 from ament_index_python.packages import get_package_share_directory
 from diagnostic_msgs.msg import DiagnosticStatus
 from geometry_msgs.msg import Twist
@@ -177,7 +180,8 @@ def test_mapping_and_units_match_existing_host_and_ros_names(bridge):
     assert len(joints.name) == 15
     assert "left_wrist_yaw_joint" in joints.name
     assert "right_gripper" in joints.name
-    assert joints.position == pytest.approx([0.0] * 15, abs=0.002)
+    expected = [0.3 if name == "vertical_move" else 0.0 for name in joints.name]
+    assert joints.position == pytest.approx(expected, abs=0.002)
     assert not joints.effort  # Current is not joint torque.
     velocity = bridge.base_velocity_pub.publish.call_args.args[0]
     assert velocity.twist.angular.z == pytest.approx(math.pi / 2)
@@ -193,7 +197,7 @@ def test_mapping_and_units_match_existing_host_and_ros_names(bridge):
     assert derived.header.stamp == joints.header.stamp
 
 
-@pytest.mark.parametrize("event", ["joint_hold_events", "watchdog_events", "control_epoch"])
+@pytest.mark.parametrize("event", ["joint_hold_events"])
 def test_diagnostics_report_protection_even_with_fresh_joint_state(bridge, event):
     client = Mock(client_id="ros-test")
     first = observation()
@@ -348,7 +352,8 @@ def test_single_discarded_feedback_preserves_publication_freshness(bridge, kind)
     assert bridge.measured_joint_pub.publish.call_count == 1
     bridge.last_observation_monotonic -= 1
     bridge.on_timer()
-    bridge.commands.fail.assert_called_once()
+    bridge.commands.fail.assert_not_called()
+    bridge.commands.discard_feedback.assert_called_once()
     assert bridge.last_observation_monotonic is None
 
 
@@ -360,7 +365,8 @@ def test_request_timeout_does_not_immediately_invalidate_published_state(bridge)
     bridge.commands.fail.assert_not_called()
     bridge.last_observation_monotonic -= 1
     bridge.on_timer()
-    bridge.commands.fail.assert_called_once()
+    bridge.commands.fail.assert_not_called()
+    bridge.commands.discard_feedback.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -386,6 +392,19 @@ def test_invalid_observations_clear_freshness_and_never_publish(bridge, change):
     assert not bridge.mapper.decoder._previous
 
 
+def test_missing_host_feedback_validity_is_reported_as_incompatible(bridge):
+    bridge.handle_observation(observation())
+    bridge.commands = Mock()
+    snapshot = observation(sample=10.02)
+    snapshot.payload["_safety"].pop("feedback_valid")
+    bridge.receiver.take.return_value = snapshot, 0, ""
+    bridge.on_timer()
+    assert bridge.last_observation_monotonic is None
+    assert bridge.measured_joint_pub.publish.call_count == 1
+    assert "Incompatible Host response" in bridge.last_observation_error
+    bridge.commands.fail.assert_called_once_with(bridge.last_observation_error)
+
+
 def test_delayed_response_and_calibration_changes_are_rejected(bridge):
     old = observation()
     old.request_started_s -= 1
@@ -404,7 +423,7 @@ def test_lift_overrun_is_not_hidden_by_display_clamping(bridge):
     snapshot.payload["lift_axis.height_mm"] = 610.0
     bridge.handle_observation(snapshot)
     message = bridge.measured_joint_pub.publish.call_args.args[0]
-    assert message.position[message.name.index("vertical_move")] == pytest.approx(0.31)
+    assert message.position[message.name.index("vertical_move")] == pytest.approx(0.61)
 
 
 def test_explicit_host_wall_stamp_does_not_fall_back_to_receipt(bridge):
@@ -445,7 +464,8 @@ def test_new_robot_uses_its_own_host_binding_without_pc_files(raw, robot_model):
         snapshot.payload, snapshot.payload["_robot_metadata"]
     )
     assert len(positions) == 15
-    assert tuple(positions.values()) == pytest.approx([0] * 15, abs=0.002)
+    assert positions["vertical_move"] == pytest.approx(0.3)
+    assert all(abs(q) <= 0.002 for name, q in positions.items() if name != "vertical_move")
     for name, target in (
         ("left_shoulder_pan", 0.2),
         ("right_shoulder_lift", -0.2),
@@ -480,8 +500,8 @@ def test_host_lift_soft_limits_do_not_rescale_the_model_coordinate():
     snapshot.payload["lift_axis.height_mm"] = 200.0
     mapper = JointMapper()
     positions = mapper.observation_to_joint_positions(snapshot.payload, metadata)
-    assert positions["vertical_move"] == pytest.approx(-0.1)
-    assert mapper.lift_urdf_to_height(-0.1) == pytest.approx(200.0)
+    assert positions["vertical_move"] == pytest.approx(0.2)
+    assert mapper.lift_urdf_to_height(0.2) == pytest.approx(200.0)
 
 
 def test_raw_encoder_overrun_is_not_hidden_by_normalized_feedback(bridge):
@@ -619,7 +639,7 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
     receiver._lock = threading.Lock()
     receiver._result = None
     receiver.commands = Mock()
-    receiver.commands.status.return_value = True, False, "enabled"
+    receiver.commands.status.return_value = False, False, ""
     snapshot = observation()
     calls = 0
 
@@ -627,6 +647,10 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
         nonlocal calls
         calls += 1
         if calls == 1:
+            client.connect_control.assert_not_called()
+            receiver.commands.status.return_value = True, False, "enabled"
+            return snapshot
+        if calls == 2:
             raise ResponseTimeoutError("request timed out")
         receiver._stop.set()
         return snapshot
@@ -638,10 +662,126 @@ def test_worker_timeout_preserves_control_handshake_and_uses_feedback_expiry():
         receiver._run("localhost", 5556, "alohamini2pro", 0.05, 50, 5555)
         assert factory.call_args.kwargs["request_window"] == 3
         client.connect_control.assert_called_once()
-        assert client.read.call_count == 2
-    receiver.commands.discard_feedback.assert_called_once_with("request timed out")
+        assert client.read.call_count == 3
+    receiver.commands.step.assert_any_call(client, None)
     receiver.commands.fail.assert_not_called()
     assert receiver.take()[1] == 0
+
+
+def test_embedded_bridge_measures_without_public_command_inputs(ros, host):
+    port, state = host
+    node = AlohaMiniBridge(
+        local_controller=True,
+        parameter_overrides=[
+            Parameter("observation_port", value=port),
+            Parameter("command_port", value=state["command_port"]),
+        ],
+    )
+    try:
+        deadline = time.monotonic() + 3.0
+        while not node.measurement and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.02)
+        snapshot, positions = node.measurement
+        assert positions["vertical_move"] == snapshot.payload["lift_axis.height_mm"] / 1000
+        assert not any(s.srv_name.endswith("/command_enable") for s in node.services)
+        assert node.actions is None and node.cmd_subscription is None
+        assert not state["commands"]
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize("existing", ["local_reservation", "legacy_publisher"])
+def test_conflicting_bringup_exits_before_reading_host(ros, host, existing):
+    port, state = host
+    owner = Node("alohamini_lerobot_bridge")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as reservation:
+        try:
+            if existing == "local_reservation":
+                claim_joint_state_topic(owner, "/joint_states", reservation, ("other",))
+                expected = "already owns /joint_states"
+            else:
+                owner.create_publisher(JointState, "/joint_states", 10)
+                expected = "already publishes /joint_states"
+            process = subprocess.Popen(
+                [
+                    "ros2", "launch", "alohamini_bringup", "hardware.launch.py",
+                    "host:=127.0.0.1", f"observation_port:={port}",
+                    "enable_cameras:=false", "enable_moveit:=true", "use_rviz:=false",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                output, _ = process.communicate(timeout=15)
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            assert expected in output, output
+            assert not state["tokens"] and not state["commands"]
+        finally:
+            owner.destroy_node()
+
+
+def test_only_idle_same_host_bridge_yields_to_new_launch(ros, host, tmp_path):
+    port, state = host
+    operator = Node("handover_observer")
+    client = operator.create_client(SetBool, "/alohamini_bridge/command_enable")
+    processes = []
+
+    def launch(label, observation_port=port):
+        path = tmp_path / (label + ".log")
+        with path.open("w") as stream:
+            process = subprocess.Popen(
+                ["ros2", "launch", "alohamini_bringup", "hardware.launch.py",
+                 f"observation_port:={observation_port}", f"command_port:={state['command_port']}",
+                 "enable_cameras:=false"],
+                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        processes.append(process)
+        return process, path
+
+    def set_enabled(value):
+        future = client.call_async(SetBool.Request(data=value))
+        rclpy.spin_until_future_complete(operator, future, timeout_sec=3)
+        assert future.done() and future.result().success, future.result()
+
+    try:
+        original, original_log = launch("original")
+        deadline = time.monotonic() + 10
+        while not state["tokens"] or not client.service_is_ready():
+            assert original.poll() is None and time.monotonic() < deadline, original_log.read_text()
+            rclpy.spin_once(operator, timeout_sec=0.05)
+        # Another Host in the same ROS graph must not evict this robot.
+        different, log = launch("different", port + 1)
+        different.wait(timeout=12)
+        assert "different Host or robot configuration" in log.read_text()
+        set_enabled(True)
+        busy, log = launch("busy")
+        busy.wait(timeout=12)
+        assert "commands enabled or stop pending" in log.read_text()
+        assert original.poll() is None
+        set_enabled(False)
+        replacement, log = launch("replacement")
+        assert original.wait(timeout=15) == 0, original_log.read_text()
+        deadline = time.monotonic() + 10
+        count = state["count"]
+        while state["count"] <= count or "Host bridge; commands disabled" not in log.read_text():
+            assert replacement.poll() is None and time.monotonic() < deadline, log.read_text()
+            rclpy.spin_once(operator, timeout_sec=0.05)
+        assert "Idle Bridge yielding" in original_log.read_text()
+    finally:
+        operator.destroy_node()
+        for process in processes:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGINT)
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
 
 
 def test_hardware_launch_publishes_state_and_tf_without_commands(ros, host, tmp_path):
@@ -770,17 +910,35 @@ def test_command_enable_requires_new_input_and_preserves_wire_units(command_chan
     assert not channel.enable()[0]  # Re-enable must not replay an active setpoint.
 
 
-def test_response_age_and_observation_gap_have_independent_limits(command_channel):
+@pytest.mark.parametrize("budget", [1.0, 2.0])
+def test_control_uses_host_budget_independently_of_publication_age(command_channel, budget):
     channel, client = command_channel
     start_command(channel, client)
-    channel._sample_received -= 0.3  # > 250 ms response limit, < 500 ms feedback timeout.
-    channel.step(client, command_reply(channel, sample=10.04, command={}))
+    received, sample = channel._sample_received, channel._sample
+    channel._snapshot.payload["_safety"]["command_watchdog_timeout_s"] = budget
+    channel._snapshot.request_started_s -= budget * 0.6
+    channel.step(client, None)
     assert channel.status()[0]
     assert client.send_command.call_count == 2
-    channel._sample_received -= 0.6
-    channel.step(client, command_reply(channel, sample=10.06, command={}))
-    assert not channel.status()[0]
-    assert set(client.send_command.call_args.args[0].values()) == {0.0}
+    assert channel._sample_received == received and channel._sample == sample
+    channel._snapshot.request_started_s -= budget * 0.6
+    channel.step(client, None)
+    assert channel.status()[0]
+    assert channel._feedback_paused
+    assert client.send_command.call_count == 2
+
+
+def test_command_enable_uses_host_feedback_not_publication_freshness(bridge):
+    client = Mock(client_id="ros-test")
+    snapshot = observation()
+    snapshot.request_started_s -= 0.4
+    bridge.commands.step(client, snapshot)
+    bridge.handle_observation(snapshot)
+    assert bridge.last_observation_monotonic is None
+    response = bridge.on_command_enable(SetBool.Request(data=True), SetBool.Response())
+    assert response.success
+    assert bridge.commands.status()[0]
+    client.send_command.assert_not_called()
 
 
 def test_configured_bridge_parameters_reach_consumers(ros, tmp_path):
@@ -855,7 +1013,7 @@ def test_configured_bridge_parameters_reach_consumers(ros, tmp_path):
 
 def test_packaged_bridge_yaml_matches_declared_defaults(bridge):
     path = Path(get_package_share_directory("alohamini_bridge")) / "config/bridge.yaml"
-    config = yaml.safe_load(path.read_text())["alohamini_lerobot_bridge"]["ros__parameters"]
+    config = yaml.safe_load(path.read_text())["alohamini_bridge"]["ros__parameters"]
     for name, value in config.items():
         assert bridge.has_parameter(name), name
         assert bridge.get_parameter(name).value == value, name
@@ -874,9 +1032,7 @@ def test_latest_commands_do_not_wait_for_individual_host_ack(command_channel):
     assert client.send_command.call_args.args[0]["x.vel"] == 0.04
 
 
-@pytest.mark.parametrize(
-    "event", ["disable", "joint_hold_events", "watchdog_events", "calibration"]
-)
+@pytest.mark.parametrize("event", ["disable", "joint_hold_events", "calibration"])
 def test_disable_and_protection_send_one_owned_stop(command_channel, event):
     channel, client = command_channel
     start_command(channel, client)
@@ -902,11 +1058,8 @@ def test_disable_and_protection_send_one_owned_stop(command_channel, event):
     "changes",
     [
         {"host_session_id": "host-b"},
-        {"control_epoch": 1},
         {"control_owner": "other-client"},
-        {"feedback_valid": False},
         {"phase": "fault"},
-        {"lift_reference_valid": False},
     ],
 )
 def test_no_stop_or_motion_into_invalid_or_foreign_lease(command_channel, changes):
@@ -917,46 +1070,108 @@ def test_no_stop_or_motion_into_invalid_or_foreign_lease(command_channel, change
     assert client.send_command.call_count == 1
 
 
-def test_repeated_or_old_feedback_cannot_renew_motion(command_channel):
+@pytest.mark.parametrize("changes", [{"feedback_valid": False}, {"lift_reference_valid": False}])
+def test_temporarily_unready_host_waits_without_disabling(command_channel, changes):
     channel, client = command_channel
     start_command(channel, client)
-    channel._sample_received -= 1
-    channel.step(client, command_reply(channel))
+    channel.step(client, command_reply(channel, sample=10.04, **changes))
+    assert channel.status()[0]
+    assert channel._feedback_paused
+    channel.step(client, None)
+    assert client.send_command.call_count == 1
+    channel.step(client, command_reply(channel, sample=10.06))
+    assert channel.status()[0]
+    assert not channel._feedback_paused
+    assert set(client.send_command.call_args.args[0].values()) == {0.0}
+
+
+@pytest.mark.parametrize("epoch", [1, 4])
+def test_same_host_watchdog_recovery_discards_old_motion_without_reenabling(command_channel, epoch):
+    channel, client = command_channel
+    start_command(channel, client)
+    channel._snapshot.request_started_s -= 3
+    channel.step(client, None)
+    recovered = dict(control_epoch=epoch, watchdog_events=2, control_owner=None, command={})
+    channel.step(client, command_reply(channel, sample=10.04, **recovered))
+    assert channel.status()[0]
+    assert channel._identity is None
+    assert channel._command is None
+    assert not channel.status()[1]
+    assert client.send_command.call_count == 1  # Do not claim an idle lease just to stop it.
+    channel.accept(BodyVelocity(0.2, 0, 0), channel.input_epoch)
+    channel.step(client, command_reply(channel, sample=10.06, **recovered))
+    assert client.send_command.call_args.args[0]["x.vel"] == 0.2
+    assert channel._identity.control_epoch == epoch
+
+
+def test_lift_reference_change_cannot_resume_the_old_control_session(command_channel):
+    channel, client = command_channel
+    start_command(channel, client)
+    changed = command_reply(channel, sample=10.04, control_epoch=1, watchdog_events=1)
+    changed.payload["lift_axis.reference_sequence"] = 1
+    channel.step(client, changed)
     assert not channel.status()[0]
     assert client.send_command.call_count == 1
 
 
-@pytest.mark.parametrize("kind", ["duplicate", "rollback", "delayed", "aged"])
+def test_watchdog_status_before_new_measurement_does_not_revalidate_the_old_lease(command_channel):
+    channel, client = command_channel
+    start_command(channel, client)
+    changed = dict(control_epoch=1, watchdog_events=1, control_owner=None, command={})
+    channel.step(client, command_reply(channel, **changed))  # Same motor sample; new safety status.
+    assert channel.status()[0] and channel._feedback_paused
+    channel.step(client, None)
+    assert channel.status()[0]
+    assert client.send_command.call_count == 1
+    channel.step(client, command_reply(channel, sample=10.04, **changed))
+    assert channel.status()[0] and not channel._feedback_paused
+    channel.accept(BodyVelocity(0.2, 0, 0), channel.input_epoch)
+    channel.step(client, command_reply(channel, sample=10.06, **changed))
+    assert channel._identity.control_epoch == 1
+
+
+def test_repeated_or_old_feedback_cannot_renew_motion(command_channel):
+    channel, client = command_channel
+    start_command(channel, client)
+    channel._snapshot.request_started_s -= 3
+    channel.step(client, command_reply(channel))
+    assert channel.status()[0]
+    assert channel._feedback_paused
+    assert client.send_command.call_count == 1
+
+
+@pytest.mark.parametrize("kind", ["duplicate", "rollback", "delayed"])
 def test_single_discarded_feedback_does_not_cancel_commands(command_channel, kind):
     channel, client = command_channel
     start_command(channel, client)
     previous, received, sample = channel._snapshot, channel._sample_received, channel._sample
+    channel.accept(BodyVelocity(0.2, 0, 0), channel.input_epoch)
     snapshot = command_reply(channel, sample=10.04)
     if kind in ("duplicate", "rollback"):
         snapshot = command_reply(channel, sample=10.02 if kind == "duplicate" else 9.0)
     elif kind == "delayed":
-        snapshot.request_started_s -= 1
-    else:
-        snapshot.payload["_safety"]["sampled_at_monotonic_s"] += 1
+        snapshot.request_started_s -= 3
     channel.step(client, snapshot)
     assert channel.status()[0]
     assert channel._snapshot is previous
     assert channel._sample_received == received
     assert channel._sample == sample
-    assert client.send_command.call_count == 1
+    assert client.send_command.call_count == 2
+    assert client.send_command.call_args.args[0]["x.vel"] == 0.2
     channel.step(client, command_reply(channel, sample=10.06))
     assert channel.status()[0]
-    assert client.send_command.call_count == 2
-    channel._sample_received -= 1
+    assert client.send_command.call_count == 3
+    channel._snapshot.request_started_s -= 3
     channel.step(client, snapshot)
-    assert not channel.status()[0]
-    assert client.send_command.call_count == 2
+    assert channel.status()[0]
+    assert channel._feedback_paused
+    assert client.send_command.call_count == 3
     channel.step(client, command_reply(channel, sample=10.08))
-    assert not channel.status()[0]
+    assert channel.status()[0]
     assert set(client.send_command.call_args.args[0].values()) == {0.0}
 
 
-def test_request_timeout_keeps_commands_only_until_last_valid_feedback_expires(command_channel):
+def test_request_timeout_pauses_only_after_last_valid_feedback_expires(command_channel):
     channel, client = command_channel
     start_command(channel, client)
     received = channel._sample_received
@@ -964,20 +1179,174 @@ def test_request_timeout_keeps_commands_only_until_last_valid_feedback_expires(c
     assert channel.status()[0]
     assert channel._sample_received == received
     assert client.send_command.call_count == 1
-    channel._sample_received -= 1
+    channel._snapshot.request_started_s -= 3
     channel.discard_feedback("request timed out")
-    assert not channel.status()[0]
+    assert channel.status()[0]
+    assert channel._feedback_paused
+    assert not channel.diagnostics()["command_fault"]
     assert client.send_command.call_count == 1
+
+
+def test_feedback_recovery_accepts_new_input_without_replaying_expired_motion(command_channel):
+    channel, client = command_channel
+    start_command(channel, client)
+    epoch = channel.input_epoch
+    channel._snapshot.request_started_s -= 3
+    channel.discard_feedback("request timed out")
+    assert channel.status()[0]
+    assert channel._command is None
+    assert client.send_command.call_count == 1
+    channel.step(client, command_reply(channel, sample=10.04))
+    assert channel.status()[0]
+    assert channel.input_epoch == epoch
+    assert set(client.send_command.call_args.args[0].values()) == {0.0}
+    channel.step(client, command_reply(channel, sample=10.06))
+    assert client.send_command.call_count == 2
+    assert channel.accept(BodyVelocity(0.2, 0, 0), epoch)
+    channel.step(client, command_reply(channel, sample=10.08))
+    assert client.send_command.call_args.args[0]["x.vel"] == 0.2
+
+
+def test_fresh_reply_after_unobserved_gap_also_discards_old_input(command_channel):
+    channel, client = command_channel
+    start_command(channel, client)
+    channel._snapshot.request_started_s -= 3
+    channel.step(client, command_reply(channel, sample=10.04))
+    assert channel.status()[0]
+    assert channel._command is None
+    assert set(client.send_command.call_args.args[0].values()) == {0.0}
+
+
+def test_repeated_timeouts_keep_new_input_received_while_feedback_is_paused(command_channel):
+    channel, client = command_channel
+    start_command(channel, client)
+    channel._snapshot.request_started_s -= 3
+    channel.discard_feedback("request timed out")
+    assert channel.accept(BodyVelocity(0.2, 0, 0), channel.input_epoch)
+    channel.discard_feedback("request timed out")
+    channel.step(client, command_reply(channel, sample=10.04))
+    assert set(client.send_command.call_args.args[0].values()) == {0.0}
+    channel.step(client, command_reply(channel, sample=10.06))
+    assert channel.status()[0]
+    assert client.send_command.call_args.args[0]["x.vel"] == 0.2
+
+
+def test_feedback_gap_never_claims_control_when_no_motion_was_sent(command_channel):
+    channel, client = command_channel
+    assert channel.enable()[0]
+    channel._snapshot.request_started_s -= 3
+    channel.discard_feedback("request timed out")
+    channel.step(client, command_reply(channel, sample=10.04))
+    assert channel.status()[0]
+    client.send_command.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "changes",
     [
-        {"feedback_valid": False},
-        {"control_owner": "other"},
-        {"control_epoch": 1},
+        {"phase": "fault"},
         {"joint_hold_events": 1},
-        {"watchdog_events": 1},
+        {"control_owner": "other"},
+        {"fault": "motor bus disconnected"},
+    ],
+)
+def test_protection_after_feedback_gap_still_requires_explicit_enable(command_channel, changes):
+    channel, client = command_channel
+    start_command(channel, client)
+    channel._snapshot.request_started_s -= 3
+    channel.discard_feedback("request timed out")
+    channel.step(client, command_reply(channel, sample=10.04, **changes))
+    assert not channel.status()[0]
+    channel.step(client, command_reply(channel, sample=10.06, **changes))
+    assert not channel.status()[0]
+
+
+def test_feedback_timeout_aborts_trajectory_without_disabling_future_goals(command_channel):
+    _, client = command_channel
+    channel = RobotCommands(0.25, mapper=JointMapper())
+    channel.step(client, observation())
+    assert channel.enable()[0]
+    resource = channel.resources["left_arm"]
+    positions = {joint: channel.positions[joint] for joint in resource.joints}
+    points = (TrajectorySample(0, positions), TrajectorySample(10, positions))
+    goal = channel.start_goal("left_arm", resource.joints, points, channel.input_epoch)
+    channel.step(client, command_reply(channel))
+    channel._snapshot.request_started_s -= 3
+    channel.discard_feedback("request timed out")
+    assert channel.status()[0]
+    assert resource.terminal(goal).state is TerminalState.STALE
+    assert not resource.active
+    with pytest.raises(ValueError, match="feedback is unavailable"):
+        channel.start_goal("left_arm", resource.joints, points, channel.input_epoch)
+    channel.step(client, command_reply(channel, sample=10.04))
+    channel.step(client, command_reply(channel, sample=10.06))
+    assert not resource.active
+    new_goal = channel.start_goal("left_arm", resource.joints, points, channel.input_epoch)
+    assert new_goal > goal
+
+
+def test_publication_gap_does_not_pause_worker_with_fresh_feedback(bridge):
+    client = Mock(client_id="ros-test")
+    initial = observation()
+    bridge.commands.step(client, initial)
+    bridge.handle_observation(initial)
+    assert bridge.commands.enable()[0]
+    latest = observation(sample=10.02)
+    bridge.commands.step(client, latest)
+    bridge.last_observation_monotonic -= 1
+    bridge.on_timer()
+    assert bridge.last_observation_monotonic is None
+    assert bridge.commands.status()[0]
+    assert bridge.commands._snapshot is latest
+
+
+def test_cached_feedback_cannot_complete_a_trajectory(command_channel):
+    _, client = command_channel
+    channel = RobotCommands(0.25, mapper=JointMapper())
+    channel.step(client, observation())
+    channel.enable()
+    resource = channel.resources["left_arm"]
+    positions = {joint: channel.positions[joint] for joint in resource.joints}
+    goal = channel.start_goal(
+        "left_arm", resource.joints, (TrajectorySample(0, positions),), channel.input_epoch
+    )
+    channel.step(client, command_reply(channel))
+    received, sample = channel._sample_received, channel._sample
+    channel.step(client, None)
+    assert resource.active_goal_id == goal
+    assert channel._sample_received == received and channel._sample == sample
+    channel.step(client, command_reply(channel, sample=10.04))
+    assert resource.terminal(goal).state is TerminalState.SUCCEEDED
+
+
+def test_delayed_measurement_within_host_budget_cannot_complete_a_trajectory(command_channel):
+    _, client = command_channel
+    channel = RobotCommands(0.25, mapper=JointMapper())
+    channel.step(client, observation())
+    channel.enable()
+    resource = channel.resources["left_arm"]
+    positions = {joint: channel.positions[joint] for joint in resource.joints}
+    goal = channel.start_goal(
+        "left_arm", resource.joints, (TrajectorySample(0, positions),), channel.input_epoch
+    )
+    channel.step(client, command_reply(channel))
+    delayed = command_reply(channel, sample=10.04)
+    delayed.request_started_s -= 0.4  # Too old for measurement, within the Host control budget.
+    channel.step(client, delayed)
+    assert resource.active_goal_id == goal
+    assert channel.status()[0] and not channel._feedback_paused
+    assert channel.goal_status("left_arm", goal)[2] == {}
+    channel.step(client, command_reply(channel, sample=10.06))
+    assert resource.terminal(goal).state is TerminalState.SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"phase": "fault"},
+        {"control_owner": "other"},
+        {"joint_hold_events": 1},
+        {"fault": "motor bus disconnected"},
     ],
 )
 def test_delayed_feedback_still_invalidates_changed_safety_context(command_channel, changes):
@@ -1081,7 +1450,7 @@ def test_ros_service_and_cmd_vel_use_native_client_and_stop_on_shutdown(ros, hos
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     executor.add_node(operator)
-    service = operator.create_client(SetBool, "/alohamini_lerobot_bridge/command_enable")
+    service = operator.create_client(SetBool, "/alohamini_bridge/command_enable")
     publisher = operator.create_publisher(Twist, "/cmd_vel", 1)
 
     def until(predicate):
@@ -1157,7 +1526,7 @@ def test_old_ros_callback_cannot_affect_a_new_enable_epoch(bridge):
     bridge.commands.accept.assert_not_called()
 
 
-def test_network_recovery_stops_old_motion_without_automatically_reenabling(host):
+def test_network_recovery_stops_old_motion_and_accepts_new_commands(host):
     port, state = host
     commands = RobotCommands(0.1)
     receiver = StateReceiver(
@@ -1175,11 +1544,97 @@ def test_network_recovery_stops_old_motion_without_automatically_reenabling(host
         assert commands.accept(BodyVelocity(0.1, 0, 0), commands.input_epoch)
         wait_result(receiver, lambda result: bool(state["commands"]))
         state["respond"] = False
-        wait_result(receiver, lambda result: bool(result[2]) and not commands.status()[0])
-        assert not commands.status()[0]
+        wait_result(receiver, lambda result: bool(result[2]) and commands._feedback_paused)
+        assert commands.status()[0]
+        assert commands._command is None
         state["respond"] = True
         wait_result(receiver, lambda result: result[0] is not None and not commands.status()[1])
         assert state["commands"][-1]["x.vel"] == 0
-        assert not commands.status()[0]
+        assert commands.status()[0]
+        assert commands.accept(BodyVelocity(0.15, 0, 0), commands.input_epoch)
+        wait_result(receiver, lambda result: state["commands"][-1]["x.vel"] == 0.15)
     finally:
         receiver.close()
+
+
+def test_worker_resamples_new_ros_input_during_a_bounded_response_gap(host):
+    port, state = host
+    commands = RobotCommands(0.1)
+    receiver = StateReceiver(
+        "127.0.0.1",
+        port,
+        "alohamini2pro",
+        0.05,
+        50,
+        commands=commands,
+        command_port=state["command_port"],
+    )
+    try:
+        wait_result(receiver, lambda result: result[0] is not None)
+        assert commands.enable()[0]
+        commands.accept(BodyVelocity(0.1, 0, 0), commands.input_epoch)
+        wait_result(receiver, lambda result: bool(state["commands"]))
+        state["respond"] = False
+        wait_result(receiver, lambda result: isinstance(result[2], ResponseTimeoutError))
+        previous, received, sample = commands._snapshot, commands._sample_received, commands._sample
+        commands.accept(BodyVelocity(0.2, 0, 0), commands.input_epoch)
+        wait_result(receiver, lambda result: state["commands"][-1]["x.vel"] == 0.2)
+        assert commands._snapshot is previous
+        assert commands._sample_received == received and commands._sample == sample
+        assert commands.status()[0] and not commands._feedback_paused
+        state["respond"] = True
+        wait_result(receiver, lambda result: result[0] is not None)
+        assert commands.status()[0]
+    finally:
+        state["respond"] = True
+        receiver.close()
+
+
+def test_edu_base_only_bridge_needs_no_arm_mapping_and_publishes_measured_twist(ros, tmp_path):
+    with (
+        patch("alohamini_bridge.bridge_node.StateReceiver"),
+        patch(
+            "alohamini_bridge.bridge_node.JointMapper",
+            side_effect=AssertionError("arm mapping loaded"),
+        ),
+    ):
+        node = AlohaMiniBridge(
+            parameter_overrides=[
+                Parameter("expected_robot_model", value="alohamini2edu"),
+                Parameter("base_only", value=True),
+            ]
+        )
+    try:
+        assert node.mapper is None and node.actions is None
+        assert node.commands.resources == {}
+        for name in (
+            "joint_pub",
+            "measured_joint_pub",
+            "derived_wheel_pub",
+            "base_velocity_pub",
+            "wheel_twist_pub",
+            "raw_pub",
+        ):
+            setattr(node, name, Mock())
+        snapshot = observation()
+        snapshot.payload["_robot_metadata"]["robot_model"] = "alohamini2edu"
+        for key in list(snapshot.payload):
+            if key.startswith("arm_") or key == "lift_axis.height_mm":
+                del snapshot.payload[key]
+        node.handle_observation(snapshot)
+        twist = node.wheel_twist_pub.publish.call_args.args[0]
+        assert twist.header.frame_id == "base_link"
+        assert twist.twist.twist.linear.x == 0.1
+        assert twist.twist.twist.angular.z == pytest.approx(math.pi / 2)
+        assert twist.twist.covariance[0] > 0 and twist.twist.covariance[35] > 0
+        node.measured_joint_pub.publish.assert_not_called()
+        assert node.joint_pub.publish.call_args.args[0].name == [
+            "wheel1_joint",
+            "wheel2_joint",
+            "wheel3_joint",
+        ]
+        # A duplicate response cannot refresh the ROS measurement timestamp.
+        node.handle_observation(snapshot)
+        assert node.wheel_twist_pub.publish.call_count == 1
+    finally:
+        node.destroy_node()

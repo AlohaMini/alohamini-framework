@@ -1,0 +1,8 @@
+{
+  "source": "https://github.com/danijar/dreamerv3",
+  "revision": "e01491fad6434b2245a3b8ca201dd7faedcc458c",
+  "paper": "https://doi.org/10.1038/s41586-025-08744-2",
+  "reference_config": "dreamerv3/configs.yaml: size12m",
+  "implementation": "Native PyTorch state-vector continuous-control variant. Grouped recurrent dynamics, categorical stochastic state, KL balancing and free bits, symexp two-hot reward/value, imagined policy/value and replay-value losses. Tanh-normal actor, Adam and global gradient clipping; one environment and one update per eligible transition. Independent initialization; no JAX checkpoint interchange or image encoder.",
+  "license": "MIT (upstream)"
+}

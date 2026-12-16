@@ -8,6 +8,7 @@ from torch.nn import functional as F
 from transformers import AutoTokenizer
 
 from alohamini.datasets.recipe import TrainingRecipe
+from alohamini.learning.action_fields import zero_fixed_actions
 from alohamini.learning.processor import Processor
 from alohamini.policies.pi05.fast_tokenizer import FASTTokenizer, pad_targets
 from alohamini.policies.pi05.image_tools import resize_with_pad_torch
@@ -165,10 +166,15 @@ class FineARTProcessor:
         }
         numeric = self.numeric(batch)
         images = {}
+        range_checks = []
         for key in cfg.image_features:
             value = numeric[key]
-            if not torch.isfinite(value).all() or value.min() < 0 or value.max() > 1:
+            low, high = torch.aminmax(value.detach())
+            range_checks.append((low >= 0) & (high <= 1))
+        for key, valid in zip(cfg.image_features, torch.stack(range_checks).tolist(), strict=True):
+            if not valid:
                 raise ValueError(f"{key}: expected RGB in [0,1]")
+            value = numeric[key]
             images[key] = resize_with_pad_torch(value * 2 - 1, 224, 224)
         state = numeric["observation.state"]
         result = {
@@ -198,7 +204,7 @@ class FineARTProcessor:
                 self.codec.offset + 1,
             )
         if "action" in numeric:
-            action = numeric["action"]
+            action = zero_fixed_actions(numeric["action"], cfg)
             result["action"] = F.pad(action, (0, cfg.network["action_dim"] - action.shape[-1]))
             if self.codec is not None:
                 tokenizer = self.text.tokenizer

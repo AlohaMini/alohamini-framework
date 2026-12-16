@@ -87,7 +87,7 @@ def test_native_reset_rebuilds_shared_model_and_command_state(robot):
     assert robot.get_left_arm_jointState()[-1] == 1
     assert robot.get_left_arm_real_jointState()[-1] == pytest.approx(1, abs=1e-6)
     with pytest.raises(ValueError, match="outside URDF limits"):
-        robot.shared.set_targets({"vertical_move": 0.4})
+        robot.shared.set_targets({"vertical_move": 0.7})
 
 
 def test_base_motion_matches_body_twist_and_motor_caps(robot):
@@ -106,7 +106,7 @@ def test_base_motion_matches_body_twist_and_motor_caps(robot):
 
 
 def test_cooked_gripper_geometry_matches_shared_assets(robot):
-    from simulation.asset_assertions import (
+    from simulation.testing.asset_assertions import (
         assert_cooked_gripper_shapes,
         assert_structural_primitives,
     )

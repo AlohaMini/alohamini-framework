@@ -164,11 +164,21 @@ def configure(policy, selection=None, dataset=None, current=None):
     model = policy.robot_metadata["robot_model"]
     inherited = manifest["source_info"].get("fixed_dimensions")
     targets = validate(inherited, model)
+    fields = getattr(policy, "action_fields", None)
+    if fields is not None:
+        targets.update(fields.targets)
     chosen = dimensions(selection, model)
     policy.fixed_current = dimensions(current, model)
     policy._fixed_current_bound = False
     if set(chosen) & set(policy.fixed_current):
         raise ValueError("A dimension cannot use both --fixed-dimensions and --fixed-current")
+    if fields is not None and not getattr(policy, "offline", False):
+        missing = [n for n in fields.unbound if n not in chosen and n not in policy.fixed_current]
+        if missing:
+            raise ValueError(
+                "Uncontrolled action fields require --fixed-current or --fixed-dimensions: "
+                + ", ".join(missing)
+            )
     # Explicit current-position selection overrides inherited targets, without
     # exposing the old target while waiting for the first controllable snapshot.
     targets = {n: v for n, v in targets.items() if n not in policy.fixed_current}
@@ -198,7 +208,8 @@ def configure(policy, selection=None, dataset=None, current=None):
     policy.fixed_dimensions = config
     policy.fixed_state_references = {}
     fixed_names = set(targets) | set(policy.fixed_current)
-    if fixed_names and policy.selection:
+    # Positive action selection leaves observed state independent of the control targets.
+    if fixed_names and policy.selection and (fields is None or fields.selected is None):
         component = getattr(policy, "algorithm", None)
         state_key = getattr(component, "state_stats_key", "observation.state")
         stats = manifest["stats"].get(state_key, {})

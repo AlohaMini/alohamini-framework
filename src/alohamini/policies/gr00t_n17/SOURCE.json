@@ -3,6 +3,9 @@
   "revision": "c56f54128d92f743889b7e4cecfc1ceafd88739e",
   "references": [
     "https://huggingface.co/nvidia/GR00T-N1.7-3B",
+    "https://github.com/NVIDIA/Isaac-GR00T/commit/bc5d21a2ea1d41306318486faac3c8992440b499",
+    "https://github.com/NVIDIA/Isaac-GR00T/commit/8af93e5f793cc4601bef4cd956255167496b61c0",
+    "https://github.com/NVIDIA/Isaac-GR00T/commit/7540b530844412bc2b6973abbaece2b42f8a1867",
     "https://github.com/NVIDIA/Isaac-GR00T/blob/c56f54128d92f743889b7e4cecfc1ceafd88739e/getting_started/finetune_new_embodiment.md",
     "https://arxiv.org/abs/2503.14734"
   ],

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from alohamini._validation import finite_number
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
-from alohamini.client import HostClient, control_feedback_valid
+from alohamini.client import HostClient, control_feedback_valid, wait_for_cameras
 from alohamini.errors import ProtocolError
 from alohamini.fixed import FixedGuard, capture, dimensions
 from alohamini.protocol import command_target_keys
@@ -39,6 +39,7 @@ class PlanBuffer:
         *,
         synchronous=False,
         wait_timeout_s=15.0,
+        blend=False,
     ):
         self.session, self.context = session, context
         self.names, self.fps = tuple(names), fps
@@ -47,6 +48,9 @@ class PlanBuffer:
         self.plan = self.sampled_s = None
         self.started_s = self.sync_wait_since = None
         self.synchronous, self.wait_timeout_s = synchronous, wait_timeout_s
+        self.blend, self.blend_generation = blend, None
+        if blend and (synchronous or self.plan_kinds != ("dense",)):
+            raise ProtocolError("Remote blending requires asynchronous dense action chunks")
         self.staged = None
         self.last_response_id = 0
         self.last_pop_tick = -1
@@ -69,7 +73,10 @@ class PlanBuffer:
     def accept(self, body, *, now, tick):
         from alohamini.trajectory import plan_from_dict
 
-        if set(body) != {"id", "session", "context", "tick", "fps", "names", "plan", "inference_s"}:
+        fields = {"id", "session", "context", "tick", "fps", "names", "plan", "inference_s"}
+        if self.blend:
+            fields.add("blend")
+        if set(body) != fields:
             raise ProtocolError("Invalid remote trajectory response fields")
         request_id = body.get("id")
         if type(request_id) is not int or request_id <= self.last_response_id:
@@ -93,6 +100,18 @@ class PlanBuffer:
             raise ProtocolError(f"Invalid remote trajectory: {exc}") from exc
         if plan.to_dict()["kind"] not in self.plan_kinds:
             raise ProtocolError("Remote trajectory kind was not negotiated")
+        if self.blend:
+            meta = body["blend"]
+            if (
+                not isinstance(meta, dict)
+                or set(meta) != {"generation", "direct"}
+                or type(meta["generation"]) is not int
+                or meta["generation"] < 0
+                or not isinstance(meta["direct"], list)
+                or any(name not in self.names for name in meta["direct"])
+                or plan.start_s != 0 or len(plan.actions) < 2
+            ):
+                raise ProtocolError("Invalid dense blending contract")
         inference_s = body.get("inference_s")
         finite_number(inference_s, "remote inference time")
         if inference_s < 0:
@@ -115,6 +134,13 @@ class PlanBuffer:
             return 0
         if not self.synchronous:
             self.skipped += max(0, tick - record.tick)
+        if self.blend:
+            if self.plan is not None and meta["generation"] == self.blend_generation:
+                plan = plan.blend_from(
+                    self.plan, previous_age_s=now - self.sampled_s, age_s=age,
+                    direct=meta["direct"], max_age_s=self.max_age_s,
+                )
+            self.blend_generation = meta["generation"]
         if not self.synchronous and age < plan.start_s:
             self.staged = (plan, record.sampled_s, request_id)
         else:
@@ -218,7 +244,7 @@ def _healthy(client, snapshot, robot_model, expected_context=None):
     return context
 
 
-def _check_ready(body, session, request_id, context, fps, robot_model, images, fixed_names):
+def _check_ready(body, session, request_id, context, fps, robot_model, host_cameras, fixed_names):
     names, cameras, plan_kinds = body.get("names"), body.get("cameras"), body.get("plan_kinds")
     expected_names = command_target_keys(robot_model) - {"lift_axis.stop"}
     if (
@@ -235,13 +261,15 @@ def _check_ready(body, session, request_id, context, fps, robot_model, images, f
         or not isinstance(cameras, list)
         or any(not isinstance(name, str) for name in cameras)
         or len(cameras) != len(set(cameras))
-        or not set(cameras) <= set(images)
         or not isinstance(plan_kinds, list)
         or not plan_kinds
         or not set(plan_kinds) <= {"dense", "bspline", "tcp"}
         or body.get("fixed_current", []) != fixed_names
     ):
         raise ProtocolError("Remote server returned an incompatible policy contract")
+    missing = sorted(set(cameras) - set(host_cameras))
+    if missing:
+        raise ProtocolError("Host has not enabled policy cameras: " + ", ".join(missing))
     return names, cameras, plan_kinds
 
 
@@ -326,8 +354,10 @@ def run_session(
             sleep(0.005)
         if ready is None:
             raise RuntimeError("Remote policy startup timed out; no motion was commanded")
+        # The first request can wake the encoder without returning any images.
+        host_cameras = initial.payload["_robot_metadata"].get("cameras", ())
         names, cameras, plan_kinds = _check_ready(
-            ready, session, request_id, context, fps, robot_model, initial.images, fixed_names
+            ready, session, request_id, context, fps, robot_model, host_cameras, fixed_names
         )
         from alohamini.trajectory_execution import ExecutionConfig, prediction_timing
 
@@ -348,10 +378,20 @@ def run_session(
             tcp_settings=execution.tcp_tracking,
             synchronous=not execution.enabled,
             wait_timeout_s=execution.startup_timeout_s,
+            blend=execution.continuity == "blend",
+        )
+
+        def validate(snapshot):
+            _healthy(client, snapshot, robot_model, context)
+            if fixed_guard is not None:
+                fixed_guard.check(snapshot)
+
+        first = wait_for_cameras(
+            client, cameras, fps=fps, validate=validate, clock=clock, sleep=sleep
         )
         pending = False
         last_request_tick = -1
-        origin = clock()
+        origin = first.request_started_s
         first_action_deadline = origin + rpc_timeout_s
         last_tick = -1
         next_tick_time = origin
@@ -362,10 +402,11 @@ def run_session(
             delay = next_tick_time - clock()
             if delay > 0:
                 sleep(delay)
-            snapshot = client.refresh(include_images=True)
-            _healthy(client, snapshot, robot_model, context)
-            if fixed_guard is not None:
-                fixed_guard.check(snapshot)
+            if first is not None:
+                snapshot, first = first, None
+            else:
+                snapshot = client.refresh(include_images=True)
+                validate(snapshot)
             now = clock()
             if now - origin >= duration_s:
                 break
@@ -416,7 +457,9 @@ def run_session(
                     client_id=client.client_id,
                     context=context,
                     snapshot=snapshot_body(snapshot),
-                    plan_id=buffer.accepted_plan_id if execution.continuity != "none" else None,
+                    plan_id=(
+                        buffer.accepted_plan_id if execution.model_continuity != "none" else None
+                    ),
                     inference_delay_s=delay_s,
                 )
                 pending = True

@@ -228,7 +228,7 @@ class LiftPickPlaceDemo(Node):
             # around x=-7 mm and the fixed fingertip blocked the pick descent.
             self._drive_to(PICK_BASE_TARGET, "lift_pick")
         elif self._phase == "lift_pick":
-            self._start_trajectory(self._lift, ["vertical_move"], [-0.1], 8.0, "pick_pre")
+            self._start_trajectory(self._lift, ["vertical_move"], [0.2], 8.0, "pick_pre")
         elif self._phase == "pick_pre":
             self._start_trajectory(self._arm, RIGHT_JOINTS, PICK_PRE, 5.0, "pick")
         elif self._phase == "pick":
@@ -248,7 +248,7 @@ class LiftPickPlaceDemo(Node):
         elif self._phase == "drive_place":
             self._drive_to((0.25, 0.72, 0.0), "lift_place")
         elif self._phase == "lift_place":
-            self._start_trajectory(self._lift, ["vertical_move"], [-0.3], 8.0, "place_pre")
+            self._start_trajectory(self._lift, ["vertical_move"], [0.0], 8.0, "place_pre")
         elif self._phase == "place_pre":
             self._start_trajectory(self._arm, RIGHT_JOINTS, PLACE_PRE, 6.0, "place")
         elif self._phase == "place":

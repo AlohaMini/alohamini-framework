@@ -9,6 +9,11 @@ import torch
 from alohamini.learning.precision import reduction_device
 
 
+def accumulation_dtype(device):
+    """Ascend 910B reductions use FP32; retain FP64 on CPU and CUDA."""
+    return torch.float32 if torch.device(device).type == "npu" else torch.float64
+
+
 def loss_count(key, width=1):
     """Reuse the algorithm's already computed loss denominator."""
     return lambda batch, counts: counts[key] * width
@@ -28,13 +33,14 @@ class MetricSpec:
     reduction: str = "mean"
     count_source: str | None = None
     macro_group: str | None = None
+    optional: bool = False  # Some models change objectives at an optimizer-step boundary.
 
     def __post_init__(self):
         if self.reduction not in {"mean", "sum"} or not math.isfinite(self.scale):
             raise ValueError("Metrics require mean or sum reduction and a finite scale")
 
     def schema(self):
-        return {
+        spec = {
             key: getattr(self, key)
             for key in (
                 "name",
@@ -48,6 +54,9 @@ class MetricSpec:
                 "macro_group",
             )
         }
+        if self.optional:
+            spec["optional"] = True
+        return spec
 
 
 class MetricAccumulator:
@@ -64,12 +73,14 @@ class MetricAccumulator:
         if len({s.name for s in self.specs}) != len(self.specs):
             raise ValueError("Metric names must be unique")
         self.totals = torch.zeros(
-            (len(self.specs), 2), device=reduction_device(device), dtype=torch.float64
+            (len(self.specs), 2), device=reduction_device(device), dtype=accumulation_dtype(device)
         )
 
     def add(self, outputs, batch, counts):
         with torch.no_grad():
             for index, spec in enumerate(self.specs):
+                if spec.optional and spec.source not in outputs:
+                    continue
                 count = (
                     outputs[spec.count_source]
                     if spec.count_source
@@ -79,9 +90,9 @@ class MetricAccumulator:
                     raise ValueError(f"{spec.name}: invalid metric denominator {count}")
                 value = outputs[spec.source]
                 value = (
-                    value.detach().to(self.totals.device).double()
+                    value.detach().to(self.totals.device, dtype=self.totals.dtype)
                     if isinstance(value, torch.Tensor)
-                    else torch.as_tensor(value, device=self.totals.device, dtype=torch.float64)
+                    else torch.as_tensor(value, device=self.totals.device, dtype=self.totals.dtype)
                 )
                 if value.numel() != 1:
                     raise ValueError(f"{spec.name}: expected a scalar policy metric")
@@ -94,17 +105,22 @@ class MetricAccumulator:
                         torch.where(count > 0, value.reshape(()) * count * spec.scale, 0)
                     )
                 elif count:
-                    self.totals[index, 0].add_(value.double().reshape(()) * (count * spec.scale))
+                    self.totals[index, 0].add_(value.reshape(()) * (count * spec.scale))
                 self.totals[index, 1].add_(count)
 
     def result(self, reduce=None):
         totals = self.totals
         if reduce is not None and self.specs:
             totals = reduce(totals, reduction="sum")
+        return self.summarize(totals.tolist())
+
+    def summarize(self, rows):
         values, statistics = {}, {}
-        for spec, (numerator, count) in zip(self.specs, totals.tolist(), strict=True):
+        for spec, (numerator, count) in zip(self.specs, rows, strict=True):
             if not math.isfinite(numerator) or not math.isfinite(count) or count < 0:
                 raise RuntimeError(f"{spec.name}: non-finite diagnostic metric")
+            if spec.count_source and (count or not spec.optional):
+                values[spec.count_source] = count
             if count:
                 values[spec.name] = numerator if spec.reduction == "sum" else numerator / count
                 statistics[spec.name] = {"sum": numerator, "count": count}

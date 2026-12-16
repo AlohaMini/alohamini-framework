@@ -389,7 +389,21 @@ def _install_rules(role, prepared, matched, aliases, backup_dir):
             raise RuntimeError(f"USB alias was not created correctly: {alias}; rules: {prepared}")
 
 
-def ensure_arm_ports(role, *, workspace=None, device_dir=Path("/dev"), interaction=None):
+def _replacement_candidates(saved, available):
+    """Recognize a whole new pair, never a missing arm or unrelated USB serial device."""
+    models = sorted((board.vid, board.pid) for board in saved.values())
+    candidates = [port for port in available.values() if (port.vid, port.pid) in models]
+    if sorted((port.vid, port.pid) for port in candidates) != models:
+        return set()
+    if not all(port.serial_number for port in candidates):
+        return set()
+    boards = {USBController(port.serial_number, port.vid, port.pid) for port in candidates}
+    return boards if len(boards) == 2 and boards.isdisjoint(saved.values()) else set()
+
+
+def ensure_arm_ports(
+    role, *, workspace=None, device_dir=Path("/dev"), calibration_file=None, interaction=None
+):
     """Reuse installed aliases, or capture, persist and install missing USB identities."""
     if role not in ("leader", "follower"):
         raise ValueError("USB role must be leader or follower")
@@ -401,38 +415,73 @@ def ensure_arm_ports(role, *, workspace=None, device_dir=Path("/dev"), interacti
     aliases = {side: device_dir / f"am_arm_{role}_{side}" for side in ("left", "right")}
     if role == "leader":
         return _ensure_leader_ports(workspace or WorkspacePaths(), aliases)
-    directory = (workspace or WorkspacePaths()).calibration / "devices"
+    workspace = workspace or WorkspacePaths()
+    directory = workspace.calibration / "devices"
     path = directory / f"{role}.json"
-    if all(alias.exists() for alias in aliases.values()):
-        if aliases["left"].resolve() == aliases["right"].resolve():
-            raise ValueError("Left and right USB aliases point to the same controller")
-        if path.exists():
-            bindings = _load_bindings(path, role)
-            matched = _matched_ports(bindings, usb_ports())
-            if any(aliases[side].resolve() != Path(matched[side]).resolve() for side in aliases):
-                raise ValueError("USB aliases differ from saved left/right identities")
-        return tuple(str(aliases[side]) for side in ("left", "right"))
+    available = usb_ports()
+    replacing = False
     if path.exists():
         bindings = _load_bindings(path, role)
+        candidates = _replacement_candidates(bindings, available)
+        if candidates:
+            print(
+                "New follower USB pair detected. Register left and right to replace the saved "
+                "binding. Old calibration will be backed up; a new Home calibration is required."
+            )
+            bindings = capture_bindings(role)
+            if set(bindings.values()) != candidates:
+                raise ValueError(
+                    "Inserted controllers differ from the detected pair; binding unchanged"
+                )
+            available = usb_ports()
+            replacing = True
+    elif all(alias.exists() for alias in aliases.values()):
+        if aliases["left"].resolve() == aliases["right"].resolve():
+            raise ValueError("Left and right USB aliases point to the same controller")
+        selected = {side: available.get(str(alias.resolve())) for side, alias in aliases.items()}
+        if any(port is None for port in selected.values()):
+            raise ValueError("USB aliases must identify USB controllers; specify both serial ports")
+        bindings = {
+            side: USBController(port.serial_number, port.vid, port.pid)
+            for side, port in selected.items()
+        }
     else:
         bindings = capture_bindings(role)
+        available = usb_ports()
     rules = render_rules(role, bindings)
-    matched = _matched_ports(bindings, usb_ports())
+    matched = _matched_ports(bindings, available)
+    if replacing:
+        # Retire the old files before publishing the new binding. A cancelled Home
+        # prompt or failed sudo must not offer the old machine's offsets on retry.
+        default = workspace.calibration_file("robots", "AlohaMiniRobot")
+        stamp = time.time_ns()
+        for motor_file in dict.fromkeys((default, calibration_file or default)):
+            for old in (motor_file, motor_file.with_suffix(".reference.json")):
+                if old.exists():
+                    old.rename(old.with_name(f"{old.stem}.{stamp}.backup.json"))
     prepared = directory / f"{role}.rules"
-    save_bundle(
-        {
-            path: json_bytes(
-                dict(
-                    schema_version=1,
-                    role=role,
-                    sides={side: asdict(board) for side, board in bindings.items()},
-                )
-            ),
-            prepared: rules,
-        },
-        {},
-    )
-    _install_rules(role, prepared, matched, aliases, directory)
+    payloads = {
+        path: json_bytes(
+            dict(
+                schema_version=1,
+                role=role,
+                sides={side: asdict(board) for side, board in bindings.items()},
+            )
+        ),
+        prepared: rules,
+    }
+    changed = {
+        file: content
+        for file, content in payloads.items()
+        if not file.exists() or file.read_bytes() != content
+    }
+    if changed:
+        save_bundle(changed, {})
+    if not _rules_installed(role, rules) or any(
+        not alias.exists() or alias.resolve() != Path(matched[side]).resolve()
+        for side, alias in aliases.items()
+    ):
+        _install_rules(role, prepared, matched, aliases, directory)
     return tuple(str(aliases[side]) for side in ("left", "right"))
 
 

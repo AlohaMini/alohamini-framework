@@ -85,8 +85,8 @@ class Cosmos3Config(PolicyConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.variant not in ("nano", "edge") or self.dtype not in ("float32", "bfloat16"):
-            raise ValueError("Cosmos3 requires nano/edge and float32/bfloat16")
+        if self.variant not in ("nano", "edge"):
+            raise ValueError("Cosmos3 requires nano or edge")
         if not self.tokenizer_path:
             raise ValueError("Cosmos3 requires a local tokenizer_path")
         if not self.mot_backbone:

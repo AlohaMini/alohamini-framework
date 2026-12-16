@@ -3,6 +3,52 @@
 from dataclasses import dataclass, field
 from enum import Enum
 
+MODEL_DTYPES = ("float32", "bfloat16")
+ALL_MODEL_DTYPES = (*MODEL_DTYPES, "float16")
+
+
+def validate_model_dtype(value, allowed=MODEL_DTYPES):
+    if value not in allowed:
+        raise ValueError(f"policy.dtype must be one of {', '.join(allowed)}")
+
+
+def model_dtype_options(config_class, options, *, public=False, cli_keys=()):
+    """Translate the public dtype to/from the field actually consumed by the model."""
+    path = getattr(config_class, "model_dtype_field", "dtype")
+    parent, _, key = path.rpartition(".")
+    native = options.get(parent, {}) if parent else options
+    if key not in native and "dtype" not in options:
+        return options
+    if path == "dtype" and not hasattr(config_class, "dtype"):
+        name = getattr(config_class, "__name__", "This policy")
+        raise ValueError(f"{name} does not support --policy.dtype")
+    allowed = getattr(config_class, "model_dtypes", MODEL_DTYPES)
+    if path == "dtype":
+        validate_model_dtype(options["dtype"], allowed)
+        return options
+    value = options["dtype"] if "dtype" in options else native[key]
+    if key in native and native[key] != value:
+        public_cli = "policy.dtype" in cli_keys
+        native_cli = f"policy.{parent or key}" in cli_keys
+        if public_cli == native_cli:
+            raise ValueError(f"Conflicting policy.dtype and {path}")
+        if native_cli:
+            value = native[key]
+    validate_model_dtype(value, allowed)
+    result = dict(options)
+    if parent:
+        native = dict(native)
+        result[parent] = native
+    else:
+        native = result
+    if public:
+        native.pop(key, None)
+        result["dtype"] = value
+    else:
+        result.pop("dtype", None)
+        native[key] = value
+    return result
+
 
 class NormalizationMode(str, Enum):
     IDENTITY = "IDENTITY"
@@ -26,10 +72,15 @@ class PolicyFeature:
 
 @dataclass
 class PolicyConfig:
+    model_dtype_field = "dtype"
+    model_dtypes = MODEL_DTYPES
+
     input_features: dict[str, PolicyFeature] = field(default_factory=dict)
     output_features: dict[str, PolicyFeature] = field(default_factory=dict)
 
     def __post_init__(self):
+        if hasattr(self, self.model_dtype_field):
+            validate_model_dtype(getattr(self, self.model_dtype_field), self.model_dtypes)
         for features in (self.input_features, self.output_features):
             for key, value in features.items():
                 if isinstance(value, dict):

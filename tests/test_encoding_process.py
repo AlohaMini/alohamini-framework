@@ -106,8 +106,8 @@ time.sleep(300)
 def test_encoder_monitor_failure_preserves_frames_and_falls_back(tmp_path, monkeypatch, caplog):
     import contextlib
 
-    from test_recording_background_video import submit, wait_until
-    from test_recording_storage import metadata
+    from tests.recording.test_recording_background_video import submit, wait_until
+    from tests.recording.test_recording_storage import metadata
 
     from alohamini.datasets import recording_video
     from alohamini.datasets.record import _EpisodeWriter
@@ -137,8 +137,8 @@ def test_encoder_monitor_failure_preserves_frames_and_falls_back(tmp_path, monke
 def test_videotoolbox_encoding_or_cpu_fallback_preserves_frames(tmp_path, background):
     import contextlib
 
-    from test_recording_background_video import submit
-    from test_recording_storage import metadata
+    from tests.recording.test_recording_background_video import submit
+    from tests.recording.test_recording_storage import metadata
 
     from alohamini.datasets.record import _EpisodeWriter
     from alohamini.datasets.video import inspect_video

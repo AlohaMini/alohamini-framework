@@ -41,8 +41,9 @@ def prefix_weights(length, delay, overlap, *, device, schedule="linear"):
 
 
 class RTCGuidance:
-    def __init__(self, config):
+    def __init__(self, config, *, fixed_indices=()):
         self.config = config
+        self.fixed_indices = tuple(fixed_indices)
 
     @staticmethod
     def is_debug_enabled():
@@ -61,6 +62,8 @@ class RTCGuidance:
             or type(inference_delay) is not int or inference_delay < 0
         ):
             raise ValueError("Invalid RTC prefix dimensions or inference delay")
+        if len(self.fixed_indices) == previous.shape[-1]:
+            return original_denoise_step_partial(x_t)
         count = min(previous.shape[1], x_t.shape[1])
         if execution_horizon is not None:
             count = min(count, execution_horizon)
@@ -75,9 +78,12 @@ class RTCGuidance:
             latent = x_t.detach().clone().requires_grad_(True)
             velocity = original_denoise_step_partial(latent)
             clean = latent - time * velocity
-            error = (previous[:, :count].to(clean) - clean[:, :count, :width]) * weights
+            error = ((previous[:, :count].to(clean) - clean[:, :count, :width]) * weights).detach()
+            # Give fixed output coordinates no contribution to the denoiser VJP.
+            if self.fixed_indices:
+                error[..., self.fixed_indices] = 0
             correction = torch.autograd.grad(
-                clean[:, :count, :width], latent, grad_outputs=error.detach(),
+                clean[:, :count, :width], latent, grad_outputs=error,
             )[0]
         denominator = time * (1 - time)
         strength = self.config.max_guidance_weight if denominator <= 0 else min(

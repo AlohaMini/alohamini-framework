@@ -19,13 +19,15 @@ from alohamini._validation import finite_number
 from alohamini.apps.teleoperation import (
     KeyboardInput,
     KeyboardTargets,
+    LiftHeightEntry,
     _same_control_session,
     ready_units,
     stop_owned_robot,
 )
 from alohamini.client import HostClient, control_feedback_valid
+from alohamini.datasets.lift_labels import RELEASE_ENDPOINT
 from alohamini.errors import ResponseTimeoutError
-from alohamini.hardware.leader import BimanualLeader
+from alohamini.hardware.leader import BimanualLeader, leader_sides
 from alohamini.paths import WorkspacePaths
 
 
@@ -148,8 +150,8 @@ def _advance_deadline(deadline: float, interval: float, now: float) -> float:
 class RecordingKeyboard(KeyboardInput):
     """Existing held-key teleoperation plus original episode controls."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, lift_entry=None):
+        super().__init__(lift_entry)
         self.events = dict(exit_early=False, rerecord_episode=False, stop_recording=False)
 
     def update(self, name, pressed):
@@ -193,6 +195,7 @@ def record_loop(
     fixed_dimensions=None,
     on_progress=None,
     on_preview=None,
+    lift_entry=None,
 ):
     """Source observe -> fresh input -> send -> image/state pair -> save sequence.
 
@@ -208,13 +211,20 @@ def record_loop(
 
     fixed_targets = validate(fixed_dimensions, robot_model)
     fixed_guard = FixedGuard(fixed_dimensions, metadata)
+    label_lift = (
+        getattr(dataset, "label_keyboard_lift", False)
+        and "lift_axis.height_mm" not in fixed_targets
+    )
+    track_release = (
+        label_lift and getattr(dataset, "keyboard_lift_method", None) == RELEASE_ENDPOINT
+    )
+    last_release = None
     start_episode_t = time.perf_counter()
     deadline = start_episode_t + duration_s
     control_interval, dataset_interval = 1 / 50, 1 / fps
     next_camera_request_t = next_state_only_sample_t = start_episode_t
-    expected_cameras = (
-        dataset.cameras if dataset is not None else tuple(metadata["cameras"]) if on_frame else ()
-    )
+    # Preview owns its 5557 subscription; reset-only control needs no 5556 JPEGs.
+    expected_cameras = dataset.cameras if dataset is not None else ()
     sample_buffer = StateSampleBuffer(50)
     camera_gate = (
         FreshCameraGate(
@@ -224,7 +234,7 @@ def record_loop(
         else None
     )
     names = state_names(robot_model)
-    mapper = KeyboardTargets()
+    mapper = KeyboardTargets(lift_entry if "lift_axis.height_mm" not in fixed_targets else None)
     identity = context = previous = last_recovery_reason = None
     feedback_warning = False
     waiting_response = False
@@ -384,6 +394,14 @@ def record_loop(
             identity = submitted
             context = current_context
             command_sent_t = time.monotonic()
+            if track_release and new_response and mapper.lift_segment_start is not None:
+                if ("u" in keys) == ("j" in keys):
+                    height = action["lift_axis.height_mm"]
+                    release = (mapper.lift_segment_start, height)
+                    if release != last_release and dataset.event(
+                        {"type": "keyboard_lift_endpoint", "start": release[0], "height_mm": height}
+                    ):
+                        last_release = release
             send_action_done_t = time.perf_counter()
             if send_action_done_t >= deadline:
                 break
@@ -452,6 +470,13 @@ def record_loop(
                     "action": [action[name] for name in names],
                     **feedback_frame,
                 }
+                lift_marker = {}
+                if label_lift and mapper.lift_segment_start is not None:
+                    lift_marker["keyboard_lift"] = {
+                        "start": mapper.lift_segment_start,
+                        "measured_mm": payload["lift_axis.height_mm"],
+                        "direction": int("u" in keys) - int("j" in keys),
+                    }
                 accepted = dataset.add_frame(
                     frame,
                     {name: snapshot.images[name] for name in expected_cameras},
@@ -460,6 +485,7 @@ def record_loop(
                         "motor_feedback": selected_sample.motor_feedback,
                         "robot_metadata": metadata,
                         "requested_action": action,
+                        **lift_marker,
                         "issued_command": asdict(identity),
                         "alignment_error_s": alignment_error_s,
                         "client_timing": {
@@ -522,6 +548,7 @@ def record_loop(
                 report_started = loop_done_t
     finally:
         primary = sys.exc_info()[1]
+        mapper.reset()
         try:
             client.set_recording_cameras(False)
         except Exception as exc:
@@ -553,6 +580,8 @@ def record(
     display_data=False,
     profile_timing=False,
     fixed_dimensions=None,
+    fixed_dataset=None,
+    action=None,
     video_encoding_workers=None,
     video_encoder="cpu",
     background_video_encoding=True,
@@ -590,21 +619,22 @@ def record(
         raise ValueError("Dataset root must be absolute")
     if path.exists() and not resume:
         raise FileExistsError(f"Dataset already exists: {path}; use --resume or another name")
-    from alohamini.fixed import capture, recording_config
+    from alohamini.fixed import capture, dataset_info, recording_config
 
+    reference_info = None
+    if fixed_dataset is not None:
+        reference_path = Path(fixed_dataset).expanduser()
+        if not reference_path.is_absolute():
+            reference_path = WorkspacePaths().dataset(str(fixed_dataset))
+        reference_info = dataset_info(reference_path)
     fixed_config, selected_fixed = recording_config(
-        path, fixed_dimensions, robot_model, resume=resume
+        path, fixed_dimensions, robot_model,
+        resume=resume, reference_info=reference_info, action=action,
     )
     from alohamini.datasets.record import state_names
 
-    active_sides = tuple(
-        side
-        for side in ("left", "right")
-        if any(
-            n.startswith(f"arm_{side}_") and n not in selected_fixed
-            for n in state_names(robot_model)
-        )
-    )
+    active = [n for n in state_names(robot_model) if n not in selected_fixed]
+    active_sides = leader_sides(active)
     leader = BimanualLeader(
         robot_model,
         leader_id=leader_id,
@@ -628,14 +658,21 @@ def record(
         initial = client.connect_control()
         if ready_units(initial, robot_model, client.client_id) is None:
             raise RuntimeError("Host not ready after Leader setup; recording has not started")
+        lift_entry = None if "lift_axis.height_mm" in selected_fixed else LiftHeightEntry()
         if interaction is None:
-            keyboard = cleanup.enter_context(RecordingKeyboard())
-        if interaction is not None:
+            keyboard = cleanup.enter_context(RecordingKeyboard(lift_entry))
+        else:
             from alohamini.apps.recording_interaction import RecordingControls
 
-            keyboard = cleanup.enter_context(RecordingControls(interaction, keyboard_enabled=keyboard_enabled))
+            keyboard = cleanup.enter_context(
+                RecordingControls(interaction, keyboard_enabled=keyboard_enabled)
+            )
         metadata = initial.payload["_robot_metadata"]
-        if selected_fixed and not resume:
+        if reference_info is not None:
+            from alohamini.apps.replay import check_recorded_coordinates
+
+            check_recorded_coordinates(reference_info["robot_metadata"], initial)
+        if selected_fixed and fixed_config is None:
             fixed_config = capture(initial, selected_fixed)
         dataset = LocalDataset(
             path,
@@ -648,6 +685,8 @@ def record(
             background_video_encoding=background_video_encoding,
             video_encoding_memory_mib=video_encoding_memory_mib,
             profile_timing=profile_timing,
+            label_keyboard_lift="lift_axis.height_mm" not in selected_fixed,
+            action_fields={"version": 1, "active": active},
             **({"fixed_dimensions": fixed_config} if fixed_config else {}),
         )
         dataset_cleanup.enter_context(preserve_dataset(dataset))
@@ -661,11 +700,12 @@ def record(
         dataset_cleanup.callback(discard_rerecord_on_exit)
         on_frame = None
         if display_data:
-            from alohamini.apps.visualization import init_rerun, log_snapshot, shutdown_rerun
+            from alohamini.apps.visualization import TeleopPreview, init_rerun, shutdown_rerun
 
             cleanup.push(shutdown_rerun)
             init_rerun("alohamini_record")
-            on_frame = log_snapshot
+            preview = cleanup.enter_context(TeleopPreview(host, robot_model, fps=fps))
+            on_frame = preview.submit
         recorded_episodes = 0
         target_episodes = dataset.num_episodes + num_episodes if interaction is not None else num_episodes
         events = keyboard.events
@@ -696,6 +736,7 @@ def record(
                 dataset=dataset,
                 episode_number=episode_number,
                 profile_timing=profile_timing,
+                lift_entry=lift_entry,
                 on_frame=on_frame,
                 **({"fixed_dimensions": fixed_config} if fixed_config else {}),
                 **({"on_progress": keyboard.countdown} if interaction is not None else {}),
@@ -722,6 +763,7 @@ def record(
                     keyboard,
                     fps=fps,
                     duration_s=reset_time_s,
+                    lift_entry=lift_entry,
                     metadata=metadata,
                     episode_number=episode_number,
                     on_frame=on_frame,

@@ -31,7 +31,7 @@ from alohamini.schema import BodyVelocity
 @pytest.fixture
 def control(command_channel, tmp_path):
     _, client = command_channel
-    commands = RobotCommands(0.25, mapper=JointMapper())
+    commands = RobotCommands(0.25, mapper=JointMapper(), retain_idle_lease=True)
     commands.step(client, observation())
     assert commands.enable()[0]
     return commands, client
@@ -54,7 +54,7 @@ def test_partial_goals_latch_other_joints_and_compose_once(control):
     for name, joint, target in (
         ("left_arm", "left_shoulder_pan", 0.1),
         ("right_arm", "right_elbow_flex", 0.1),
-        ("lift", "vertical_move", 0.01),
+        ("lift", "vertical_move", 0.31),
     ):
         samples = (TrajectorySample(0.0, {joint: target}),)
         epoch = commands.validate_goal(name, [joint], samples)
@@ -76,7 +76,8 @@ def test_disable_stops_touched_arm_and_lift_without_zeroing_other_joints(control
     commands, client = control
     for name, joint in (("left_arm", "left_shoulder_pan"), ("lift", "vertical_move")):
         commands.start_goal(
-            name, [joint], (TrajectorySample(0.2, {joint: 0.01}),), commands.input_epoch
+            name, [joint], (TrajectorySample(0.2, {joint: commands.positions[joint] + 0.01}),),
+            commands.input_epoch,
         )
     commands.step(client, command_reply(commands))
     commands.disable()
@@ -101,6 +102,81 @@ def test_success_requires_submission_and_fresh_measured_goal(control):
     assert commands.goal_status("left_arm", goal)[0] is None
     commands.step(client, command_reply(commands, sample=10.04, command={}))
     assert commands.goal_status("left_arm", goal)[0].state is TerminalState.SUCCEEDED
+
+
+def test_canceled_arms_then_idle_watchdog_accepts_new_lift_and_arm_goals(control):
+    commands, client = control
+    arms = {"left_arm": "left_shoulder_pan", "right_arm": "right_shoulder_pan"}
+
+    def start(resource, joint):
+        samples = (TrajectorySample(1.0, {joint: commands.positions[joint] + 0.01}),)
+        return commands.start_goal(resource, [joint], samples, commands.input_epoch)
+
+    goals = {name: start(name, joint) for name, joint in arms.items()}
+    commands.step(client, command_reply(commands))
+    for name, goal in goals.items():
+        assert commands.cancel_goal(name, goal)
+    commands.step(client, command_reply(commands, sample=10.04))
+    for name, goal in goals.items():
+        assert commands.goal_status(name, goal)[0].state is TerminalState.CANCELED
+
+    client.send_command.reset_mock()
+    idle = dict(control_epoch=1, watchdog_events=1, control_owner=None, command={})
+    commands.step(client, command_reply(commands, sample=13.0, **idle))
+    assert commands.status()[0]
+    client.send_command.assert_not_called()
+
+    start("lift", "vertical_move")
+    commands.step(client, command_reply(commands, sample=13.02, **idle))
+    targets = client.send_command.call_args.args[0]
+    assert "lift_axis.height_mm" in targets
+    assert not any(key.startswith("arm_") for key in targets)
+    for name, joint in arms.items():
+        start(name, joint)
+    commands.step(client, command_reply(commands, sample=13.04, control_epoch=1, watchdog_events=1))
+    targets = client.send_command.call_args.args[0]
+    assert "arm_left_shoulder_pan.pos" in targets and "arm_right_shoulder_pan.pos" in targets
+    assert targets["x.vel"] == targets["y.vel"] == targets["theta.vel"] == 0
+
+
+def test_rviz_cancel_enters_idle_only_after_all_motion_finishes(control):
+    commands, client = control
+    goals = {}
+    for resource in ("left_arm", "right_arm"):
+        joint = resource.replace("_arm", "_shoulder_pan")
+        goals[resource] = commands.start_goal(
+            resource, [joint], (TrajectorySample(1, {joint: 0.1}),), commands.input_epoch
+        )
+
+    def step(sample, phase="active"):
+        commands.step(
+            client, command_reply(commands, sample, supports_idle_lease=True, phase=phase)
+        )
+
+    step(10.02)
+    assert commands.cancel_goal("left_arm", goals["left_arm"])
+    step(10.04)
+    assert "arm_right_shoulder_pan.pos" in client.send_command.call_args.args[0]
+    assert commands.cancel_goal("right_arm", goals["right_arm"])
+    step(10.06)
+    for name in goals:
+        commands.resources[name].hold_until = time.monotonic() - 1
+    step(10.08)
+    assert client.send_command.call_args.args[0] == {"control.idle": 1}
+    epoch = commands.input_epoch
+    client.send_command.reset_mock()
+    step(10.10, "ready")
+    client.send_command.assert_not_called()
+    commands._sent_at -= 1
+    step(10.12, "ready")
+    assert client.send_command.call_args.args[0] == {"control.idle": 1}
+
+    commands.start_goal(
+        "lift", ["vertical_move"], (TrajectorySample(1, {"vertical_move": 0.31}),), epoch
+    )
+    step(15.14, "ready")
+    assert "lift_axis.height_mm" in client.send_command.call_args.args[0]
+    assert client.send_command.call_args.args[0]["x.vel"] == 0
 
 
 @pytest.mark.parametrize(
@@ -134,6 +210,26 @@ def test_action_feedback_does_not_retimestamp_stale_pose(control, resource, join
     handle.abort.assert_called_once()
     assert future.done()
     assert not actions._active
+
+
+def test_cached_measurement_does_not_trigger_tracking_failure_or_goal_success():
+    resource = TrajectoryResource("arm", ["joint"], 0.05, 0.01, 0.2, 0.25)
+    goal = resource.activate(["joint"], [TrajectorySample(1, {"joint": 1})], {"joint": 0}, 0)
+    assert resource.update({"joint": 0}, True, 0.5, measured_fresh=False) == {"joint": 0.5}
+    assert resource.active_goal_id == goal
+    assert resource.update({"joint": 0.5}, True, 0.5) == {"joint": 0.5}
+    assert resource.update({"joint": 0.5}, True, 1, measured_fresh=False) == {"joint": 1}
+    assert resource.active_goal_id == goal
+    resource.update({"joint": 1}, True, 1.01)
+    assert resource.terminal(goal).state is TerminalState.SUCCEEDED
+
+
+def test_goal_deadline_without_measurement_does_not_hold_an_old_pose():
+    resource = TrajectoryResource("arm", ["joint"], 0.05, 0.01, 0.2, 0.25)
+    goal = resource.activate(["joint"], [TrajectorySample(0.1, {"joint": 1})], {"joint": 0}, 0)
+    assert resource.update({"joint": 0}, True, 0.4, measured_fresh=False) is None
+    assert resource.terminal(goal).state is TerminalState.STALE
+    assert resource.hold_positions is None
 
 
 def test_gripper_contact_is_not_reported_as_reached(control):
@@ -187,7 +283,8 @@ def test_base_timeout_preserves_arm_lift_and_accepts_new_base_input(control):
     goals = {}
     for name, joint in (("left_arm", "left_shoulder_pan"), ("lift", "vertical_move")):
         goals[name] = commands.start_goal(
-            name, [joint], (TrajectorySample(5, {joint: 0.01}),), commands.input_epoch
+            name, [joint], (TrajectorySample(5, {joint: commands.positions[joint] + 0.01}),),
+            commands.input_epoch,
         )
     epoch = commands.input_epoch
     commands.accept(BodyVelocity(0.1), epoch)
@@ -208,7 +305,8 @@ def test_base_timeout_preserves_arm_lift_and_accepts_new_base_input(control):
 def test_cancel_supersedes_unacknowledged_motion_with_fresh_stop(control, resource, joint):
     commands, client = control
     goal = commands.start_goal(
-        resource, [joint], (TrajectorySample(1.0, {joint: 0.01}),), commands.input_epoch
+        resource, [joint], (TrajectorySample(1.0, {joint: commands.positions[joint] + 0.01}),),
+        commands.input_epoch,
     )
     commands.step(client, command_reply(commands))
     motion = commands._identity
@@ -286,7 +384,7 @@ def test_cancel_stop_cannot_cross_control_lease(control, change):
     commands.cancel_goal("left_arm", goal)
     commands.step(client, command_reply(commands, sample=10.04, command={}, **change))
     assert client.send_command.call_count == 1
-    assert not commands.status()[0]
+    assert commands.status()[0] == ("control_owner" not in change)
 
 
 def test_new_goal_replaces_queued_cancel_hold_without_waiting_for_ack(control):
@@ -395,7 +493,7 @@ def test_new_lift_goal_supersedes_queued_jog_stop(control):
     commands.start_goal(
         "lift",
         ["vertical_move"],
-        (TrajectorySample(1, {"vertical_move": 0.01}),),
+        (TrajectorySample(1, {"vertical_move": 0.31}),),
         commands.input_epoch,
     )
     commands.step(client, command_reply(commands, sample=10.04))
@@ -408,7 +506,7 @@ def test_cancel_lift_trajectory_uses_native_stop(control):
     goal = commands.start_goal(
         "lift",
         ["vertical_move"],
-        (TrajectorySample(1, {"vertical_move": 0.01}),),
+        (TrajectorySample(1, {"vertical_move": 0.31}),),
         commands.input_epoch,
     )
     commands.step(client, command_reply(commands))
@@ -457,7 +555,7 @@ def robot(ros, host, tmp_path):
             GripperCommand if gripper else FollowJointTrajectory,
             f"/{name}_controller/" + ("gripper_cmd" if gripper else "follow_joint_trajectory"),
         )
-    service = operator.create_client(SetBool, "/alohamini_lerobot_bridge/command_enable")
+    service = operator.create_client(SetBool, "/alohamini_bridge/command_enable")
     try:
         until(
             lambda: (
@@ -494,7 +592,7 @@ def test_two_arms_and_lift_run_concurrently_on_one_host_client(robot):
     for resource, joint, target in (
         ("left_arm", "left_shoulder_pan", 0.1),
         ("right_arm", "right_elbow_flex", 0.1),
-        ("lift", "vertical_move", 0.01),
+        ("lift", "vertical_move", 0.31),
     ):
         _, result = send(clients[resource], trajectory(joint, target, 0.3), until)
         results.append(result)
@@ -502,7 +600,7 @@ def test_two_arms_and_lift_run_concurrently_on_one_host_client(robot):
     assert all(result.result().status == GoalStatus.STATUS_SUCCEEDED for result in results)
     assert len({command["_command"]["client_id"] for command in state["commands"]}) == 1
     assert node.observation_count > 5
-    assert node.commands.positions["vertical_move"] == pytest.approx(0.01, abs=0.003)
+    assert node.commands.positions["vertical_move"] == pytest.approx(0.31, abs=0.003)
 
 
 def test_cancel_and_preemption_do_not_block_state_or_other_goals(robot):

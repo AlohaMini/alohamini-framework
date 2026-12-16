@@ -4,6 +4,8 @@ import math
 import torch
 import torch.nn as nn
 
+from alohamini.policies.wan_patch_embedding import WanPatchEmbedding
+
 
 def sinusoidal_embedding_1d(dim, position):
     # preprocess
@@ -253,7 +255,7 @@ class WanModel(nn.Module):
         self.eps = eps
 
         # embeddings
-        self.patch_embedding = nn.Conv3d(in_dim, dim, kernel_size=patch_size, stride=patch_size)
+        self.patch_embedding = WanPatchEmbedding(in_dim, dim, patch_size)
         self.text_embedding = nn.Sequential(
             nn.Linear(text_dim, dim), nn.GELU(approximate="tanh"), nn.Linear(dim, dim)
         )

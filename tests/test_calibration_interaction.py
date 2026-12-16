@@ -45,7 +45,7 @@ def test_gui_cli_success_exits_cleanly_while_desktop_keeps_input_open(tmp_path):
 import sys
 from pathlib import Path
 from unittest.mock import patch
-from test_calibration_procedure import CalibrationProcedureTests
+from tests.robots.test_calibration_procedure import CalibrationProcedureTests
 from alohamini.cli import main
 case = CalibrationProcedureTests()
 case.setUp()
@@ -62,7 +62,7 @@ sys.exit(code)
     with subprocess.Popen(
         [sys.executable, "-c", script, str(tmp_path)],
         env={**os.environ, "PYTHONPATH": os.pathsep.join([
-            str(Path("src").resolve()), str(Path("tests").resolve())
+            str(Path("src").resolve()), str(Path(__file__).resolve().parents[1])
         ]), "ALOHAMINI_WORKSPACE": str(tmp_path)},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8",

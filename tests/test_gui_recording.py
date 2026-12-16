@@ -11,9 +11,9 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow.parquet as pq
 import pytest
-from test_dataset import frame, jpeg
-from test_recording_storage import metadata
-from test_teleoperation import snapshot
+from tests.datasets.test_dataset import frame, jpeg
+from tests.recording.test_recording_storage import metadata
+from tests.robots.test_teleoperation import snapshot
 
 from alohamini.apps import recording
 from alohamini.apps.recording_interaction import RecordingControls, check_recorded_dataset
@@ -147,7 +147,7 @@ import time,sys
 from unittest.mock import patch
 from alohamini.cli import main
 from alohamini.apps import recording_interaction
-from test_gui_recording import recording_hardware,add_frames
+from tests.test_gui_recording import recording_hardware,add_frames
 original_check=recording_interaction.check_recorded_dataset
 def check(path,**options):
     if sys.argv[2] == 'true': next(path.glob('videos/**/*.mp4')).unlink()
@@ -168,7 +168,7 @@ sys.exit(code)
 """
     root = tmp_path / "task"
     with subprocess.Popen([sys.executable, "-u", "-c", script, str(root), str(corrupt).lower(), str(natural).lower()],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(Path("src").resolve()), str(Path("tests").resolve())])},
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(Path("src").resolve()), str(Path(__file__).resolve().parents[1])])},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8") as child:
         events = []

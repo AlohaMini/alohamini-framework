@@ -33,6 +33,7 @@ from alohamini.datasets.images import (
     image_bytes,
     image_rgb,
 )
+from alohamini.datasets.lift_labels import RELEASE_ENDPOINT
 from alohamini.datasets.record import StateSelection, _write_json, dataset_schema
 from alohamini.datasets.statistics import ExactQuantileStats, RunningQuantileStats
 from alohamini.datasets.tools import IntegrityChecker, _read_lock
@@ -48,6 +49,21 @@ DATA_PATH = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
 EPISODE_PATH = "meta/episodes/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
 VIDEO_PATH = "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
 DATA_FILE_BYTES = 100 * 1024**2
+
+
+def episode_metadata(index, task, length, offset, *, data_location, meta_location):
+    """Locate one episode in the v3 frame table and metadata shards."""
+    return {
+        "episode_index": index,
+        "tasks": [task],
+        "length": length,
+        "data/chunk_index": data_location[0],
+        "data/file_index": data_location[1],
+        "dataset_from_index": offset,
+        "dataset_to_index": offset + length,
+        "meta/episodes/chunk_index": meta_location[0],
+        "meta/episodes/file_index": meta_location[1],
+    }
 
 
 class _Stats:
@@ -165,7 +181,24 @@ def _arrow_schema(features):
     )
 
 
-def _selected_rows(episode, info, selection, *, batch_size=8):
+def _selected_rows(episode, info, selection, *, batch_size=8, lift_samples=None):
+    lift_labels = {}
+    method = info.get("keyboard_lift_labels")
+    if method in (RELEASE_ENDPOINT, "settled_endpoint_v1"):
+        from alohamini.datasets.lift_labels import (
+            keyboard_lift_labels,
+            read_keyboard_lift_samples,
+            settled_keyboard_lift_labels,
+        )
+
+        if lift_samples is None:
+            lift_samples = read_keyboard_lift_samples(episode / "safety.jsonl")
+        lift_labels = (
+            keyboard_lift_labels(lift_samples)
+            if method == RELEASE_ENDPOINT
+            else settled_keyboard_lift_labels(lift_samples, info["fps"])
+        )
+        lift_index = info["features"]["action"]["names"].index("lift_axis.height_mm")
     for batch in pq.ParquetFile(episode / "frames.parquet").iter_batches(batch_size=batch_size):
         for row in batch.to_pylist():
             try:
@@ -173,6 +206,9 @@ def _selected_rows(episode, info, selection, *, batch_size=8):
             except ValueError as exc:
                 raise ValueError(f"{episode.name} frame {row['frame_index']}: {exc}") from exc
             result = {key: row[key] for key in info["features"]}
+            if row["frame_index"] in lift_labels:
+                result["action"] = list(row["action"])
+                result["action"][lift_index] = float(np.float32(lift_labels[row["frame_index"]]))
             if selection.feature != info["features"]["observation.state"]:
                 result["observation.source_state"] = row["observation.state"]
             result["observation.state"] = (
@@ -337,7 +373,11 @@ def _write_dataset(
                             else iter(container.decode(video=0))
                         )
                 for original, row in _selected_rows(
-                    episode, checker.info, selection, batch_size=batch_size
+                    episode,
+                    checker.info,
+                    selection,
+                    batch_size=batch_size,
+                    lift_samples=getattr(checker, "keyboard_lift_samples", None),
                 ):
                     for camera in () if image_summary is not None else checker.cameras:
                         key = f"observation.images.{camera}"
@@ -381,20 +421,19 @@ def _write_dataset(
             if timings is not None:
                 timings["episode_statistics"] = time.perf_counter() - stats_started
             episode_row = {
-                "episode_index": index,
-                "tasks": [summary.get("task", checker.info["task"])],
-                "length": length,
+                **episode_metadata(
+                    index,
+                    summary.get("task", checker.info["task"]),
+                    length,
+                    offset,
+                    data_location=(chunk, file),
+                    meta_location=(meta_chunk, meta_file),
+                ),
                 **(
                     {"image_statistics": json.dumps(episode_stats.image_statistics.payload())}
                     if recording
                     else {}
                 ),
-                "data/chunk_index": chunk,
-                "data/file_index": file,
-                "dataset_from_index": offset,
-                "dataset_to_index": offset + length,
-                "meta/episodes/chunk_index": meta_chunk,
-                "meta/episodes/file_index": meta_file,
                 **video_metadata,
                 **{
                     f"stats/{key}/{stat}": value.tolist()
@@ -460,7 +499,11 @@ def _write_dataset(
             "source_info": getattr(checker, "source_info", checker.info),
             "state_groups": selection.groups,
             "state_units": selection.units,
-            "action": "unchanged submitted Host targets, not measured motion",
+            "action": (
+                "Host targets with keyboard lift labels bounded by recorded release heights (mm)"
+                if checker.info.get("keyboard_lift_labels")
+                else "unchanged submitted Host targets, not measured motion"
+            ),
             "joint_velocity": (
                 "signed feedback ticks/s scaled to the recorded Host position coordinate per second"
             ),
@@ -565,6 +608,7 @@ def publish_recorded_episode(dataset):
         total_frames=dataset.total_frames + dataset.saved,
         episode_paths={dataset.num_episodes: episode},
         recording=True,
+        keyboard_lift_samples=getattr(dataset, "keyboard_lift_samples", None),
         save_timings=getattr(dataset, "save_timings", None),
         report=lambda: {"training_review": "required"},
     )
@@ -874,11 +918,34 @@ def _validate_export(source, output, checker, selection):
 
 
 def export_lerobot(root, output, *, state=StateSelection.DEFAULT, vision_only=False):
+    source = Path(root).expanduser().resolve()
+    if (source / "run-contract.json").is_file():
+        from alohamini.datasets.experience.v3 import export_v3
+
+        published = source / "lerobot_v3"
+        destination = Path(output).expanduser().resolve()
+        if destination == published:
+            if vision_only or state != StateSelection.DEFAULT:
+                raise ValueError("Project fields into a separate --output")
+        elif (
+            destination.exists()
+            or destination.is_relative_to(source)
+            or source.is_relative_to(destination)
+        ):
+            raise ValueError("Choose a new output outside the scored collection")
+        info = export_v3(source)
+        if destination == published:
+            return {
+                "dataset_root": str(published),
+                "published_episodes": info["total_episodes"] if info else 0,
+            }
+        if info is None:
+            raise ValueError("No committed scored episodes to export")
+        source = published
     if vision_only:
         if state != StateSelection.DEFAULT:
             raise ValueError("--vision-only cannot be combined with a custom --state")
-        return export_visual_lerobot(root, output)
-    source = Path(root).expanduser().resolve()
+        return export_visual_lerobot(source, output)
     if json.loads((source / "meta/info.json").read_text()).get("codebase_version") == "v3.0":
         return export_visual_lerobot(source, output, vision_only=False, state=state)
     output = Path(output).expanduser().absolute()

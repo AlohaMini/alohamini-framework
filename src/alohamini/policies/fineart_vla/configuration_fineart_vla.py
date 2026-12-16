@@ -41,6 +41,8 @@ def default_recipe():
 
 @dataclass
 class FineARTVLAConfig(PolicyConfig):
+    model_dtype_field = "network.dtype"
+
     network: dict = field(default_factory=dict)
     assets_path: str = ""
     fast_tokenizer_path: str = ""

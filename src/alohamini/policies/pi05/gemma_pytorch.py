@@ -10,7 +10,7 @@ from ._transformers.configuration_gemma import GemmaConfig
 
 
 def joint_attention(attention, query, key, value, mask, scaling, *, fp32=False):
-    """Optional stable FP32 math attention without changing the process compute policy."""
+    """Use OpenPI eager attention or the requested FP32 math path."""
     if not fp32:
         return modeling_gemma.eager_attention_forward(attention, query, key, value, mask, scaling)
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -163,8 +163,14 @@ class PaliGemmaWithExpertModel(nn.Module):
                 and self.training
             ) or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
 
+            # Keep a shared FP32 table so a projected Q can round directly to
+            # its actual dtype, including FP16 autocast with BF16 embeddings.
+            reference = inputs_embeds[0].new_empty((0,), dtype=torch.float32)
+            rotary_emb = self.paligemma.model.language_model.rotary_emb
+            rotary_tables = {torch.float32: rotary_emb(reference, position_ids)}
+
             # Define the complete layer computation function for gradient checkpointing
-            def compute_layer_complete(layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond):
+            def compute_layer_complete(layer_idx, inputs_embeds, attention_mask, adarms_cond):
                 models = [self.paligemma.language_model, self.gemma_expert.model]
 
                 query_states = []
@@ -191,14 +197,12 @@ class PaliGemmaWithExpertModel(nn.Module):
                 key_states = torch.cat(key_states, dim=2)
                 value_states = torch.cat(value_states, dim=2)
 
-                dummy_tensor = torch.zeros(
-                    query_states.shape[0],
-                    query_states.shape[2],
-                    query_states.shape[-1],
-                    device=query_states.device,
-                    dtype=query_states.dtype,
-                )
-                cos, sin = self.paligemma.model.language_model.rotary_emb(dummy_tensor, position_ids)
+                dtype = query_states.dtype
+                if dtype not in rotary_tables:
+                    rotary_tables[dtype] = tuple(
+                        table.to(dtype) for table in rotary_tables[torch.float32]
+                    )
+                cos, sin = rotary_tables[dtype]
                 query_states, key_states = modeling_gemma.apply_rotary_pos_emb(
                     query_states, key_states, cos, sin, unsqueeze_dim=1
                 )
@@ -269,14 +273,13 @@ class PaliGemmaWithExpertModel(nn.Module):
                         layer_idx,
                         inputs_embeds,
                         attention_mask,
-                        position_ids,
                         adarms_cond,
                         use_reentrant=False,
                         preserve_rng_state=False,
                     )
                 else:
                     inputs_embeds = compute_layer_complete(
-                        layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond
+                        layer_idx, inputs_embeds, attention_mask, adarms_cond
                     )
 
                 # Old code removed - now using compute_layer_complete function above

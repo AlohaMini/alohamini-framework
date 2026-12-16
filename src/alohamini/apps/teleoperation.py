@@ -14,20 +14,82 @@ from contextlib import ExitStack, redirect_stdout
 from alohamini._validation import finite_number
 from alohamini.apps.teleop_monitor import TeleopMonitor
 from alohamini.client import HostClient, control_feedback_valid
+from alohamini.client import control_session_compatible as _same_control_session
 from alohamini.errors import ResponseTimeoutError
 from alohamini.hardware.leader import BimanualLeader
+from alohamini.inputs.keyboard import BASE_SPEED_LEVELS
 from alohamini.interaction import DesktopInteraction
 from alohamini.model import get_robot_model
 from alohamini.protocol import HostSnapshot, decode_command_context
+from alohamini.runtime.handover import measured_hold_targets
 
 logger = logging.getLogger(__name__)
+
+
+class LiftHeightEntry:
+    """Numeric keyboard entry shared by the input listener and control loop."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self._limits = self._text = self._target = None
+
+    def target(self, lower, upper, *, manual):
+        with self._lock:
+            if self._limits != (lower, upper) or manual:
+                self._target = self._text = None
+            self._limits = (lower, upper)
+            return self._target
+
+    def press(self, name):
+        message = None
+        end = "\n"
+        with self._lock:
+            if self._limits is None:
+                return
+            lower, upper = self._limits
+            if name in ("space", " ", "u", "j"):
+                if self._target is not None or self._text is not None:
+                    message = "Lift height target canceled."
+                self._target = self._text = None
+            elif name == "h" and self._text is None:
+                self._target = None
+                self._text = ""
+                message = f"Lift height ({lower:g}–{upper:g} mm), then Enter:"
+            elif self._text is not None:
+                if name == "enter":
+                    try:
+                        value = float(self._text)
+                    except ValueError:
+                        value = math.nan
+                    if lower <= value <= upper:
+                        self._target, self._text = value, None
+                        message = f"Lift target: {value:g} mm"
+                    else:
+                        self._text = ""
+                        message = f"Enter a height from {lower:g} to {upper:g} mm:"
+                elif name == "backspace":
+                    self._text = self._text[:-1]
+                elif isinstance(name, str) and len(name) == 1 and name not in "wszxadtghq":
+                    self._text += name
+                else:
+                    return
+                if message is None:
+                    message = f"Lift height (mm): {self._text}"
+                    end = ""
+        if message is not None:
+            print(f"\r\033[K{message}", end=end, flush=True)
 
 
 class KeyboardInput:
     """Held-key input; terminal key-down bytes cannot substitute for releases."""
 
-    def __init__(self):
+    def __init__(self, lift_entry=None):
         self._listener = None
+        self._lift_entry = lift_entry
         self._pressed = set()
         self._quit = False
         self._lock = threading.Lock()
@@ -58,6 +120,8 @@ class KeyboardInput:
         self.close()
 
     def update(self, name, pressed):
+        if pressed and self._lift_entry is not None:
+            self._lift_entry.press(name)
         with self._lock:
             if name in ("esc", "q") and pressed:
                 self._quit = True
@@ -109,21 +173,24 @@ class DesktopKeyboard:
 class KeyboardTargets:
     """Original key map, speed levels and feedback-latched absolute lift target."""
 
-    def __init__(self):
-        self.speed_index = 0
-        self._height = self._last_time = None
-        self._direction = 0
+    def __init__(self, lift_entry=None):
+        self.speed_index = 1
+        self.lift_entry = lift_entry
+        self.reset()
 
     def reset(self):
+        if self.lift_entry is not None:
+            self.lift_entry.reset()
+        self.lift_segment_start = None
         self._height = self._last_time = None
         self._direction = 0
 
     def base_targets(self, keys) -> dict[str, float]:
         if "t" in keys:
-            self.speed_index = min(self.speed_index + 1, 2)
+            self.speed_index = min(self.speed_index + 1, len(BASE_SPEED_LEVELS) - 1)
         if "g" in keys:
             self.speed_index = max(self.speed_index - 1, 0)
-        xy, theta = ((0.15, 45), (0.2, 60), (0.25, 75))[self.speed_index]
+        xy, theta = BASE_SPEED_LEVELS[self.speed_index]
         return {
             "x.vel": (int("w" in keys) - int("s" in keys)) * xy,
             "y.vel": (int("z" in keys) - int("x" in keys)) * xy,
@@ -140,11 +207,20 @@ class KeyboardTargets:
         if lower >= upper:
             raise ValueError("Invalid Host lift limits")
         direction = int("u" in keys) - int("j" in keys)
-        if direction == 0:
+        absolute = (
+            self.lift_entry.target(lower, upper, manual="u" in keys or "j" in keys)
+            if self.lift_entry is not None
+            else None
+        )
+        if absolute is not None:
+            self.lift_segment_start = None
+            self._height = absolute
+        elif direction == 0:
             self._height = h_now
         else:
             relatch = self._height is None or direction != self._direction
             if relatch:
+                self.lift_segment_start = now
                 self._height = h_now
             dt = (
                 1 / 50
@@ -207,20 +283,18 @@ def stop_owned_robot(client, robot_model, identity, *, arms_only=False):
             safety.get("control_owner") not in (None, client.client_id)
             or safety.get("host_session_id") != identity.host_session_id
             or safety.get("control_epoch") != identity.control_epoch
-            or ready_units(snapshot, robot_model, client.client_id) is None
         ):
             return False
         # A prefetched reply can precede our first command's ownership claim.
         # A newer sequence on the same lease also supersedes that in-flight command.
         units = ready_units(snapshot, robot_model, client.client_id)
-        targets = {key: snapshot.payload[key] for key in units}
-        if not arms_only:
-            targets.update({
-                "x.vel": 0.0,
-                "y.vel": 0.0,
-                "theta.vel": 0.0,
-                "lift_axis.height_mm": snapshot.payload["lift_axis.height_mm"],
-            })
+        if units is None:
+            return False
+        targets = (
+            {key: snapshot.payload[key] for key in units}
+            if arms_only
+            else measured_hold_targets(snapshot, [*units, "lift_axis.height_mm"])
+        )
         stopped = client.send_command(targets, based_on=snapshot)
         if stopped is None:
             logger.warning("停止目标未发送；Host watchdog 将在命令超时后停止运动。")
@@ -240,22 +314,6 @@ def stop_owned_robot(client, robot_model, identity, *, arms_only=False):
     return False
 
 
-def _same_control_session(previous, snapshot, client_id):
-    """Allow an available lease on the same calibrated Host, independent of epoch jumps."""
-    if previous is None:
-        return False
-    before, after = previous.payload["_safety"], snapshot.payload["_safety"]
-    return (
-        before.get("control_owner") in (None, client_id)
-        and before.get("host_session_id") == after.get("host_session_id")
-        and after.get("control_owner") in (None, client_id)
-        and after.get("phase") in ("ready", "active")
-        and snapshot.payload["_robot_metadata"] == previous.payload["_robot_metadata"]
-        and snapshot.payload.get("lift_axis.reference_sequence")
-        == previous.payload.get("lift_axis.reference_sequence")
-    )
-
-
 def run_loop(
     client,
     robot_model,
@@ -268,6 +326,7 @@ def run_loop(
     stop_event=None,
     tracking=None,
     verification=None,
+    lift_entry=None,
 ):
     """Observe -> input -> send -> monitor -> submit the latest preview state.
 
@@ -283,7 +342,7 @@ def run_loop(
     if leader is None and keyboard is None:
         raise ValueError("Teleoperation needs a leader or keyboard")
     stop = stop_event if stop_event is not None else threading.Event()
-    mapper = KeyboardTargets()
+    mapper = KeyboardTargets(lift_entry)
     monitor = TeleopMonitor()
     identity = context = previous = None
     debug_report_t = -math.inf
@@ -417,6 +476,7 @@ def run_loop(
             stop.wait(max(1.0 / fps - (time.perf_counter() - t0), 0.0))
     finally:
         stop_confirmed = True
+        mapper.reset()
         if client is not None:
             if verification is None:
                 stop_owned_robot(client, robot_model, identity)
@@ -475,12 +535,13 @@ def teleoperate(
                 right_port=right_port,
             )
         )
+        lift_entry = None if no_keyboard or no_robot else LiftHeightEntry()
         if no_keyboard:
             keyboard = None
         elif interaction is not None:
             keyboard = cleanup.enter_context(DesktopKeyboard(interaction))
         else:
-            keyboard = cleanup.enter_context(KeyboardInput())
+            keyboard = cleanup.enter_context(KeyboardInput(lift_entry))
         client = None
         if no_robot:
             print("🧪 NO_ROBOT mode enabled: robot will not connect, only print actions.")
@@ -530,6 +591,7 @@ def teleoperate(
             tracking=tracking_log,
             stop_event=(verification or interaction).cancelled if verification or interaction else None,
             verification=verification,
+            lift_entry=lift_entry,
         )
 
 

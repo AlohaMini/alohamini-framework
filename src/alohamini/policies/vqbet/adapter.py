@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 
+from alohamini.learning.metrics import MetricSpec, loss_count
 from alohamini.learning.processor import Processor, limits_statistics, validate_statistics
 from alohamini.policies.diffusion.adapter import DiffusionAlgorithm
 
@@ -9,11 +10,19 @@ from .configuration_vqbet import VQBeTConfig
 
 
 class VQBeTAlgorithm(DiffusionAlgorithm):
+    training_parameter_fields = {
+        "chunk_size": "action_chunk_size",
+        "nheads": "gpt_n_head",
+        "dec_layers": "gpt_n_layer",
+    }
+    chunk_history_offset = None
+    visual_backbone_modules = ("vqbet.rgb_encoder.backbone",)
+
     config_class = VQBeTConfig
     include_task = False
     queues_online_observations = True
     supports_remote_chunks = False
-    fsdp_classes = ("Block",)
+    fsdp_classes = ("Block", "BasicBlock", "Bottleneck")
     validate_statistics = staticmethod(validate_statistics)
 
     def apply_preset(self, settings):
@@ -90,9 +99,38 @@ class VQBeTAlgorithm(DiffusionAlgorithm):
 
     @staticmethod
     def metric_specs(config):
-        # The available diagnostics change at the stage boundary. The total
-        # objective is always logged by the shared trainer; do not fill missing terms.
-        return []
+        # Windows and chunk sizes are fixed within a run. Sample weighting
+        # therefore preserves the model's coordinate and action-token means.
+        per_sample = loss_count("_loss_weight")
+        specs = [
+            MetricSpec(name, source, "samples", per_sample, console=console, optional=True)
+            for name, source, console in (
+                ("loss_vq_reconstruction", "recon_l1_error", "recon"),
+                ("loss_vq_commitment", "vq_loss", None),
+                ("loss_code_classification", "classification_loss", "code"),
+                ("loss_primary_code", "primary_code_loss", None),
+                ("loss_secondary_code", "secondary_code_loss", None),
+                ("loss_offset", "offset_loss", "offset"),
+                ("equal_primary_code_rate", "equal_primary_code_rate", None),
+                ("equal_secondary_code_rate", "equal_secondary_code_rate", None),
+                ("vq_action_error", "vq_action_error", None),
+                ("offset_action_error", "offset_action_error", None),
+                ("action_mse_error", "action_mse_error", None),
+            )
+        ]
+        # Rank-local distinct counts and maxima cannot be summed into a global
+        # unique count or averaged by sample. Report a mean across microbatches.
+        for name, source in (
+            ("mean_batch_distinct_codes", "n_different_codes"),
+            ("mean_batch_distinct_combinations", "n_different_combinations"),
+            ("mean_batch_max_action_error", "action_error_max"),
+        ):
+            specs.append(
+                MetricSpec(
+                    name, source, "rank_microbatches", lambda batch, counts: 1, optional=True
+                )
+            )
+        return specs
 
     @staticmethod
     def statistics(samples, options=None):
@@ -112,14 +150,10 @@ class VQBeTAlgorithm(DiffusionAlgorithm):
         return VQBeTPolicy(self.config_class(**deepcopy(options)))
 
     @staticmethod
-    def predict_action_samples(model, processor, batch, *, fps):
-        import torch
-
-        windows = model.predict_action_chunk(batch, all_windows=True)
-        # Each query supplies its aligned first action; the final query supplies
-        # the remaining tail. Every value is predicted without future observations.
-        result = torch.cat((windows[:, :, 0], windows[:, -1, 1:]), dim=1)
-        return processor.action(result, context=batch.get("_action_context"))
+    def evaluation_action_slice(config):
+        # Training uses overlapping windows. Deployment queues only the current query.
+        start = config.n_obs_steps - 1
+        return slice(start, start + config.action_chunk_size)
 
     @staticmethod
     def checkpoint_options(path, options, device, n_action_steps, temporal_ensemble_coeff):

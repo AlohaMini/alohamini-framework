@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from alohamini.policies.configuration import NormalizationMode, PolicyConfig
+from alohamini.policies.configuration import ALL_MODEL_DTYPES, NormalizationMode, PolicyConfig
 
 ACTION = "action"
 OBS_STATE = "observation.state"
@@ -94,6 +94,9 @@ class FastWAMConfig(PolicyConfig):
             pretrained weights. (If enabled, also set `loss.lambda_video=0` to skip the
             now-gradient-free video loss compute.)
     """
+
+    model_dtype_field = "torch_dtype"
+    model_dtypes = ALL_MODEL_DTYPES
 
     n_obs_steps: int = 1
     action_dim: int | None = None

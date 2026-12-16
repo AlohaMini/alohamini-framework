@@ -9,7 +9,7 @@ import sys
 
 import pytest
 import torch
-from test_native_learning import model_options, recording
+from tests.training.test_native_learning import model_options, recording
 
 from alohamini.learning.desktop import TrainingInteraction, training_runs
 from alohamini.learning.train import train
@@ -21,10 +21,10 @@ def test_pause_saves_real_checkpoint_and_resume_lists_only_complete_runs(recordi
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("当前机器没有可用的 Apple MPS")
     result = subprocess.run([sys.executable, '-c',
-        'from test_desktop_training import check_pause_resume;from pathlib import Path;import sys;'
+        'from tests.test_desktop_training import check_pause_resume;from pathlib import Path;import sys;'
         'check_pause_resume(Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3])',
         str(recording), str(tmp_path), device], capture_output=True, text=True, timeout=90,
-        env={**os.environ, 'PYTHONPATH': os.pathsep.join([str(Path(__file__).parent), str(Path(__file__).parents[1] / 'src')])})
+        env={**os.environ, 'PYTHONPATH': os.pathsep.join([str(Path(__file__).parents[1]), str(Path(__file__).parents[1] / 'src')])})
     assert result.returncode == 0, result.stdout + result.stderr
 
 

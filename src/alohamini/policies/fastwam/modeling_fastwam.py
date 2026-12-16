@@ -155,6 +155,23 @@ class FastWAMPolicy(torch.nn.Module):
         return action.to(device=batch_device(batch), dtype=torch.float32)
 
     @torch.no_grad()
+    def sample_action_candidates(self, batch, count, *, steps=3):
+        """Draw independent candidates while sharing a single observation's video KV cache."""
+        args = _batch_to_infer_kwargs(batch, self.config)
+        size = _infer_kwargs_batch_size(args)
+        chunks = []
+        for index in range(size):
+            item = (
+                _slice_infer_kwargs(args, index=index, batch_size=size) if size > 1 else dict(args)
+            )
+            item.update(seed=None, num_inference_steps=steps, candidates=count)
+            draws = self.model.infer_action(**item)["action"].reshape(
+                count, self.config.action_horizon, -1
+            )
+            chunks.append(draws.to(batch[next(iter(self.config.image_features))].device))
+        return torch.stack(chunks)
+
+    @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
         self.eval()
         if len(self._action_queue) == 0:
@@ -168,7 +185,7 @@ class FastWAMPolicy(torch.nn.Module):
         The algorithm adapter loads trainable weights from model.safetensors.
         Frozen assets are excluded from checkpoints and must remain available.
         """
-        dtype = _dtype_from_name(config.torch_dtype)
+        dtype = getattr(torch, config.torch_dtype)
         device = config.device
         video_expert = WanVideoDiT(**config.video_dit_config).to(device=device, dtype=dtype)
         action_expert = ActionDiT(**config.action_dit_config).to(device=device, dtype=dtype)
@@ -183,7 +200,7 @@ class FastWAMPolicy(torch.nn.Module):
             if config.load_text_encoder
             else None
         )
-        return FastWAM(
+        return getattr(self, "core_type", FastWAM)(
             video_expert=video_expert,
             action_expert=action_expert,
             mot=mot,
@@ -282,13 +299,6 @@ def _slice_infer_value(value: Any, *, index: int, batch_size: int) -> Any:
     if isinstance(value, (list, tuple)) and len(value) == batch_size:
         return value[index]
     return value
-
-
-def _dtype_from_name(name: str) -> torch.dtype:
-    dtype_map = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
-    if name not in dtype_map:
-        raise ValueError(f"Unsupported torch dtype `{name}`.")
-    return dtype_map[name]
 
 
 def batch_device(batch: dict[str, Any]) -> torch.device:

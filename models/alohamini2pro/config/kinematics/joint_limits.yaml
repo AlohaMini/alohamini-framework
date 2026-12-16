@@ -12,7 +12,7 @@ units:
 # An entry marked calibrated: false must not be treated as a physical safety
 # limit.
 joints:
-  vertical_move: {type: prismatic, lower: -0.3, upper: 0.3, velocity: 0.05, effort: 74.2, calibrated: accepted_lift_endpoint_mapping, effort_source: nominal_sts3095_rating_and_lead}
+  vertical_move: {type: prismatic, lower: 0.0, upper: 0.6, velocity: 0.05, effort: 74.2, calibrated: accepted_lift_endpoint_mapping, effort_source: nominal_sts3095_rating_and_lead}
 
   wheel1_joint: {type: continuous, velocity: 4.2, effort: 1.57, calibrated: nominal_sts3250_rating}
   wheel2_joint: {type: continuous, velocity: 4.2, effort: 1.57, calibrated: nominal_sts3250_rating}

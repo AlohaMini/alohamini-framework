@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import sys
 
 from alohamini.client import HostClient
 from alohamini.errors import AlohaMiniError
+from alohamini.model import robot_models
+from alohamini.model.cameras import CAMERA_NAMES
 from alohamini.paths import WorkspacePaths
+
+_HOST_ADDRESS_HELP = "Host 的 IPv4 地址或主机名。有线直连时填写树莓派的有线地址"
 
 
 def parse_bool(value: str | bool) -> bool:
@@ -38,10 +43,10 @@ def _ensemble_coefficient(value: str) -> float | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     from alohamini.environment import main as manage_environment
     from alohamini.environment import runtime_environment
 
-    argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["env"]:
         return manage_environment(argv[1:])
     try:
@@ -54,6 +59,46 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["agent"]:
+        from alohamini.agents.cli import main as run_agent
+
+        return run_agent(argv[1:])
+    if argv[:1] == ["perception"]:
+        from alohamini.perception.cli import main as perception
+
+        return perception(argv[1:])
+    if argv[:1] == ["sim"]:
+        from alohamini.simulation.cli import main as simulate
+
+        return simulate(argv[1:])
+    if argv[:1] == ["collect"]:
+        from alohamini.apps.collection.cli import main as collect_main
+
+        return collect_main(argv[1:])
+    if argv[:2] in (["train", "fast_rua"], ["evaluate", "fast_rua"]):
+        from alohamini.rl.fast_rua.cli import main as fast_rua_main
+
+        return fast_rua_main(argv[2:], evaluate=argv[0] == "evaluate")
+    if argv[:2] in (["train", "dreamerv3"], ["evaluate", "dreamerv3"]):
+        from alohamini.rl.dreamerv3.cli import main as dreamer_main
+
+        return dreamer_main(argv[2:], evaluate=argv[0] == "evaluate")
+    if argv[:2] == ["train", "qplanning"]:
+        from alohamini.rl.qplanning.cli import main as train_qplanning
+
+        return train_qplanning(argv[2:])
+    if argv[:2] in (["train", "sac"], ["evaluate", "sac"]):
+        from alohamini.rl.sac.cli import main as sac_main
+
+        return sac_main(argv[2:], evaluate=argv[0] == "evaluate")
+    if argv[:2] == ["train", "rlt"]:
+        from alohamini.rl.rlt.cli import main as rlt_main
+
+        return rlt_main(argv[2:])
+    if argv[:2] == ["train", "monitor"]:
+        from alohamini.monitor.server import main as monitor_training
+
+        return monitor_training(argv[2:])
     if argv[:2] == ["train", "check"]:
         from alohamini.learning.resource_cli import main as check_training
 
@@ -62,15 +107,24 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.learning.train import main as train_policy
 
         return train_policy(argv[1:])
+    if argv[:1] == ["navigate"]:
+        from alohamini.apps.navigation import main as navigate
+
+        return navigate(argv[1:])
     if argv[:1] == ["inference"]:
         from alohamini.remote.cli import main as remote_inference
 
         return remote_inference(argv[1:])
-    if argv[:2] == ["dataset", "analyze"]:
-        try:
-            from alohamini.analysis.cli import main as analyze_dataset
+    if argv[:2] == ["dataset", "select"]:
+        from alohamini.learning.comp_selection import main as select_episodes
 
-            analyze_dataset(argv[2:])
+        return select_episodes(argv[2:])
+    if argv[:2] in (["dataset", "analyze"], ["dataset", "view"]):
+        try:
+            from alohamini.analysis import cli as dataset_analysis
+
+            command = dataset_analysis.view if argv[1] == "view" else dataset_analysis.main
+            command(argv[2:])
             return 0
         except (OSError, ValueError, RuntimeError, ImportError) as exc:
             print(f"alohamini: {exc}", file=sys.stderr)
@@ -86,10 +140,39 @@ def _main(argv: list[str] | None = None) -> int:
             return 1
     parser = argparse.ArgumentParser(prog="alohamini", description="AlohaMini 机器人接口")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("agent", help="机器人智能体、工具调用和回合采集")
+    commands.add_parser("perception", help="视觉感知与单目深度服务")
+    commands.add_parser("sim", help="EmbodiChain 仿真任务、示范数据生成与真机轨迹对照")
+    commands.add_parser("collect", help="策略交互采集、人工纠错和回合评分")
     commands.add_parser("env", help="检查或同步当前代码要求的环境依赖")
-    commands.add_parser("train", help="训练策略；train check --config FILE 输出资源检查 JSON")
+    commands.add_parser(
+        "train",
+        help=(
+            "训练策略、在线 RL（sac、dreamerv3）、Q-Planning（qplanning）、"
+            "RLT（rlt）、Fast-RUA（fast_rua）、资源检查（check）和实时日志（monitor）"
+        ),
+    )
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
+    commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")
     commands.add_parser("paths", help="显示工作文件保存路径，不创建目录或移动文件")
+
+    from alohamini.apps.network import DEFAULT_SUBNET, ROLE_OFFSETS, configure_wired
+
+    network = commands.add_parser("network", help="配置 Linux 直连网络")
+    network_commands = network.add_subparsers(dest="operation", required=True)
+    wired = network_commands.add_parser("wired", help="设置 PC 或树莓派的有线直连地址")
+    wired.add_argument("--role", choices=("pc", "pi"), required=True, help="本机是 PC 或树莓派")
+    wired.add_argument("--interface", help="有线网卡名，有多张网卡时可指定")
+    wired.add_argument(
+        "--subnet",
+        type=ipaddress.IPv4Network,
+        default=DEFAULT_SUBNET,
+        help=(
+            f"两端使用同一 IPv4 网段，默认 {DEFAULT_SUBNET}。"
+            f"PC 和树莓派分别使用网段内偏移 {ROLE_OFFSETS['pc']} 和 {ROLE_OFFSETS['pi']} 的地址"
+        ),
+    )
+    wired.add_argument("--dry-run", action="store_true", help="显示网卡和地址，无需 sudo")
     commands.add_parser(
         "find-port", help="拔下单个控制板 USB 前后对比串口；先停止遥操、数采或 Host"
     )
@@ -99,6 +182,8 @@ def _main(argv: list[str] | None = None) -> int:
     cameras.add_argument("--record-time-s", type=float, default=6.0, help="采样时长；0 表示仅列出")
     datasets = commands.add_parser("dataset", help="本地数据检查、修复、视频预览和导出")
     dataset_commands = datasets.add_subparsers(dest="operation", required=True)
+    dataset_commands.add_parser("select", help="拟合策略不确定性、评分与抽取微调示范")
+    dataset_commands.add_parser("view", help="在 Rerun 同步回放一条录制的画面和关节曲线")
     dataset_commands.add_parser("analyze", help="Rerun 同步查看评估数据，导出图表和报告")
     dataset_commands.add_parser(
         "edit", help="本地数据集编辑：删除、拆分、合并、任务、字段、统计和视频"
@@ -125,7 +210,11 @@ def _main(argv: list[str] | None = None) -> int:
         elif operation == "stats":
             command.add_argument("--output", required=True, help="数据集目录外的新 JSON 文件")
         else:
-            command.add_argument("--output", required=True, help="尚不存在的新目录")
+            command.add_argument(
+                "--output", required=True,
+                help="输出到新目录；评分回合可指定原采集目录下的 lerobot_v3 以追加导出"
+                if operation == "export" else "尚不存在的新目录",
+            )
         if operation == "stats":
             command.add_argument("--config", help="训练 JSON 配置；省略时仅统计原始数值字段")
         if operation == "export":
@@ -147,98 +236,29 @@ def _main(argv: list[str] | None = None) -> int:
     replayer.add_argument("--gui", action="store_true", help="通过桌面协议接收停止并输出进度")
     replayer.add_argument("--dataset", "--dataset.repo_id", dest="dataset_name", required=True)
     replayer.add_argument("--root", "--dataset.root", dest="root", help="本地数据集自定义目录")
-    replayer.add_argument("--host", "--robot.remote_ip", dest="host", required=True)
+    replayer.add_argument(
+        "--host", "--robot.remote_ip", dest="host", required=True, help=_HOST_ADDRESS_HELP
+    )
     replayer.add_argument(
         "--robot_model",
         "--robot.robot_model",
         dest="robot_model",
         required=True,
-        choices=("alohamini1", "alohamini2", "alohamini2pro"),
+        choices=robot_models(),
     )
     replayer.add_argument("--episode", "--dataset.episode", dest="episode", type=int, default=0)
     replayer.add_argument("--fps", "--replay.fps", dest="fps", type=float)
     replayer.add_argument("--speed", "--replay.speed", dest="speed", type=float, default=1.0)
     replayer.add_argument("--verbose-actions", action="store_true")
-    evaluator = commands.add_parser("evaluate", help="运行本地策略并可选录制评估数据")
+    evaluator = commands.add_parser(
+        "evaluate",
+        help="运行本地策略并可选录制评估数据",
+        epilog="仿真评估见 alohamini evaluate sac --help 或 alohamini evaluate fast_rua --help",
+    )
     evaluator.add_argument("--gui", action="store_true", help="通过桌面协议接收停止并输出进度")
-    evaluator.add_argument("--host", "--robot.remote_ip", dest="host", required=True)
-    evaluator.add_argument(
-        "--robot_model",
-        "--robot.robot_model",
-        dest="robot_model",
-        required=True,
-        choices=("alohamini1", "alohamini2", "alohamini2pro"),
-    )
-    policy_source = evaluator.add_mutually_exclusive_group(required=True)
-    policy_source.add_argument(
-        "--policy",
-        dest="policy_factory",
-        help="可导入的 module:factory，工厂函数返回策略对象",
-    )
-    policy_source.add_argument(
-        "--policy.path", dest="checkpoint", help="本地 AlohaMini 策略 checkpoint"
-    )
-    evaluator.add_argument("--device", help="checkpoint 推理设备，默认 cuda")
-    evaluator.add_argument(
-        "--language-replan-interval-s", dest="language_replan_interval_s", type=float,
-        default=argparse.SUPPRESS, help="支持语言规划的策略按观测时间周期更新子任务",
-    )
-    evaluator.add_argument(
-        "--goal-images", dest="goal_images", type=json.loads, default=argparse.SUPPRESS,
-        help='目标图像映射，例如 {"forward":"/path/goal.png"}；仅用于支持视觉目标的策略',
-    )
-    from alohamini.trajectory_execution import add_inference_arguments
+    from alohamini.apps.policy_cli import add_policy_arguments
 
-    add_inference_arguments(evaluator)
-    evaluator.add_argument("--policy.time_scale", dest="time_scale", type=float,
-                           default=argparse.SUPPRESS)
-    evaluator.add_argument(
-        "--policy.n_action_steps",
-        dest="n_action_steps",
-        type=int,
-        default=argparse.SUPPRESS,
-        help="执行多少个动作后重新预测，省略时沿用 checkpoint",
-    )
-    evaluator.add_argument(
-        "--policy.temporal_ensemble_coeff",
-        dest="temporal_ensemble_coeff",
-        type=_ensemble_coefficient,
-        default=argparse.SUPPRESS,
-        help="ACT 融合系数；none 关闭，0 等权融合，省略时沿用 checkpoint",
-    )
-    evaluator.add_argument(
-        "--fixed-dimensions",
-        nargs="+",
-        default=argparse.SUPPRESS,
-        help="固定维度或 arm_left/arm_right/lift_axis/base；新增维度使用训练动作均值",
-    )
-    evaluator.add_argument(
-        "--fixed-current",
-        nargs="+",
-        default=argparse.SUPPRESS,
-        help=(
-            "固定所选维度在推理启动时的实测位置，无需训练数据集；"
-            "可选 arm_left/arm_right/lift_axis/base"
-        ),
-    )
-    evaluator.add_argument(
-        "--fixed-dataset",
-        default=argparse.SUPPRESS,
-        help="旧 checkpoint 计算固定均值所用的原训练数据集",
-    )
-    evaluator.add_argument("--fps", type=int, default=30)
-    evaluator.add_argument(
-        "--calibration-mode",
-        choices=("strict", "normalized", "legacy_normalized"),
-        default=argparse.SUPPRESS,
-        help="strict 要求训练标定一致；normalized 迁移已知标定；legacy_normalized 声明旧数据为"
-        "关节[-100,100]/夹爪[0,100]、底盘m/s及deg/s、升降mm，并绑定当前Host标定",
-    )
-    evaluator.add_argument("--episode_time", dest="episode_time_s", type=float, default=60)
-    evaluator.add_argument("--num_episodes", type=int, default=1)
-    evaluator.add_argument("--reset_time", dest="reset_time_s", type=float, default=10)
-    evaluator.add_argument("--dataset", dest="dataset_name", help="可选，本地评估数据集名称")
-    evaluator.add_argument("--task", default="robot task")
+    add_policy_arguments(evaluator)
     recorder = commands.add_parser("record", help="双主臂多频率数采，本地保存，不上传")
     recorder.add_argument("--gui", action="store_true", help="通过逐行 JSON 控制采集并在结束后检查数据")
     recorder.add_argument("--keyboard", dest="keyboard_enabled", action=argparse.BooleanOptionalAction,
@@ -251,13 +271,15 @@ def _main(argv: list[str] | None = None) -> int:
         help="本地数据集名称；用 --root 指定自定义目录",
     )
     recorder.add_argument("--root", "--dataset.root", dest="root")
-    recorder.add_argument("--host", "--robot.remote_ip", dest="host", required=True)
+    recorder.add_argument(
+        "--host", "--robot.remote_ip", dest="host", required=True, help=_HOST_ADDRESS_HELP
+    )
     recorder.add_argument(
         "--robot_model",
         "--robot.robot_model",
         dest="robot_model",
         required=True,
-        choices=("alohamini1", "alohamini2", "alohamini2pro"),
+        choices=robot_models(),
     )
     recorder.add_argument("--task", "--dataset.single_task", dest="task", required=True)
     recorder.add_argument("--fps", "--dataset.fps", dest="fps", type=int, default=30)
@@ -306,6 +328,14 @@ def _main(argv: list[str] | None = None) -> int:
     recorder.add_argument("--right_port", default="/dev/am_arm_leader_right")
     recorder.add_argument("--resume", action="store_true")
     recorder.add_argument(
+        "--fixed-dataset",
+        help="从参考数据集恢复全部固定目标，填写工作区数据集名称或绝对路径",
+    )
+    recorder.add_argument(
+        "--action",
+        help="控制的动作组或字段，逗号分隔，如 arm_left,lift_axis。新录制默认 all",
+    )
+    recorder.add_argument(
         "--fixed-dimensions",
         nargs="+",
         help="固定具名维度或 arm_left/arm_right/lift_axis/base；首次保存当前位置，续录继承",
@@ -328,7 +358,7 @@ def _main(argv: list[str] | None = None) -> int:
     calibration.add_argument("target", choices=("leader", "robot"))
     calibration.add_argument("--gui", action="store_true", help="通过逐行 JSON 处理桌面标定交互")
     calibration.add_argument(
-        "--robot_model", required=True, choices=("alohamini2", "alohamini2pro")
+        "--robot_model", required=True, choices=("alohamini2", "alohamini2pro", "alohamini2edu")
     )
     calibration.add_argument(
         "--id", "--teleop.id", dest="device_id", help="Calibration ID used by teleoperation or Host"
@@ -354,14 +384,18 @@ def _main(argv: list[str] | None = None) -> int:
         "host", help="启动硬件 Host：使能并回零；启动前支撑双臂、清空升降下降路径"
     )
     host.add_argument(
-        "--robot_model", required=True, choices=("alohamini1", "alohamini2", "alohamini2pro")
+        "--robot_model", required=True, choices=robot_models()
     )
     host.add_argument(
         "--calibration", help="本机标定 JSON；默认取工作目录 calibration/robots/AlohaMiniRobot.json"
     )
     host.add_argument("--left_port", default="/dev/am_arm_follower_left")
     host.add_argument("--right_port", default="/dev/am_arm_follower_right")
-    host.add_argument("--bind_host", default="0.0.0.0", help="仅在可信机器人网络监听")
+    host.add_argument(
+        "--bind_host",
+        default="0.0.0.0",
+        help="Host 本机的监听地址，默认 0.0.0.0。请在可信的机器人网络中使用",
+    )
     host.add_argument(
         "--profile_timing",
         "--profile-timing",
@@ -375,24 +409,63 @@ def _main(argv: list[str] | None = None) -> int:
         "--use_degrees", action="store_true", help="关节使用旧角度模式，夹爪仍为 0–100"
     )
     host.add_argument(
+        "--right-arm-pid", choices=("default", "tuned"), default="default",
+        help="AlohaMini2Pro 右肩和右肘 PID，可选空载台架实测配置",
+    )
+    host.add_argument(
+        "--right-arm-gravity", action="store_true",
+        help="AlohaMini2Pro 右臂空载重力补偿，要求 Home 参考标定",
+    )
+    host.add_argument(
+        "--camera-mjpeg", action=argparse.BooleanOptionalAction, default=True,
+        help="默认使用 MJPG 全速采集，5557 预览直传最高 15 fps；关闭 MJPG 可兼容旧相机",
+    )
+    host.add_argument(
         "--cameras",
         nargs="*",
-        default=["forward", "wrist_right"],
-        choices=("forward", "backward", "chest", "wrist_left", "wrist_right"),
-        help="启用的相机名，设备为 /dev/am_camera_<名称>；不填名称则不启用相机",
+        default=None,
+        choices=CAMERA_NAMES,
+        help="默认使用机型配置；仅传 --cameras 则不启用相机",
+    )
+    host.add_argument("--realsense-serial", help="forward_d435i 的 RealSense 设备序列号")
+    host.add_argument(
+        "--realsense-depth", action="store_true", help="启用 D435i 深度采集，供 detect-3d 按需订阅",
+    )
+    host.add_argument(
+        "--rgbd-fps", type=int, choices=(5, 10), help="RGB-D 发布频率，默认 5 Hz",
+    )
+    host.add_argument(
+        "--realsense-imu", action="store_true", help="随 D435i RGB-D 流附带原始加速度和角速度",
+    )
+    detect = commands.add_parser("detect-3d", help="从 Host 的 D435i 彩色和深度流定位目标")
+    detect.add_argument("--host", required=True, help=_HOST_ADDRESS_HELP)
+    detect.add_argument("--port", type=int, default=5557, help="Host 相机端口")
+    detect.add_argument("--weights", required=True, help="本地 YOLO 检测权重文件")
+    detect.add_argument("--device", help="YOLO 推理设备，例如 cpu 或 0")
+    detect.add_argument("--confidence", type=float, default=0.5, help="最低检测置信度")
+    detect.add_argument("--class-id", type=int, help="仅输出指定类别编号")
+    detect.add_argument("--extrinsic", help="已验收的 forward_d435i 外参 YAML")
+    detect.add_argument("--target-frame", help="外参的目标坐标系，固定前视相机使用 base_link")
+    detect.add_argument(
+        "--publish", action="store_true", help="将标定后的目标发布到本机 127.0.0.1:5558",
     )
     teleop = commands.add_parser("teleoperate", help="双主臂与键盘遥操；使用已有标定")
     teleop.add_argument("--gui", action="store_true", help="通过桌面协议接收停止并输出进度")
     teleop.add_argument("--verify", action="store_true", help="通过桌面工作流验证双臂跟随")
     teleop.add_argument(
-        "--host", "--robot.remote_ip", "--remote_ip", dest="host", default="127.0.0.1"
+        "--host",
+        "--robot.remote_ip",
+        "--remote_ip",
+        dest="host",
+        default="127.0.0.1",
+        help=_HOST_ADDRESS_HELP,
     )
     teleop.add_argument(
         "--robot_model",
         "--robot.robot_model",
         dest="robot_model",
         required=True,
-        choices=("alohamini1", "alohamini2", "alohamini2pro"),
+        choices=robot_models(),
     )
     teleop.add_argument(
         "--leader_id",
@@ -419,8 +492,15 @@ def _main(argv: list[str] | None = None) -> int:
         choices=("so-arm-5dof", "am-leader-6dof"),
         help="可省略，按整机型号选择；显式指定时核对是否匹配",
     )
+    preview = commands.add_parser("preview", help="查看或配置本机 Rerun 预览驱动")
+    preview_options = preview.add_mutually_exclusive_group()
+    preview_options.add_argument(
+        "--intel", action="store_true", help="在 Linux 查找并使用 Intel Vulkan"
+    )
+    preview_options.add_argument("--vulkan-driver-file", help="保存 Vulkan 驱动清单的绝对路径")
+    preview_options.add_argument("--reset", action="store_true", help="恢复自动选择驱动")
     inspect = commands.add_parser("inspect", help="只读查询现有 Host 状态，不发送运动命令")
-    inspect.add_argument("--host", required=True, help="Host 的 IPv4 地址或主机名")
+    inspect.add_argument("--host", required=True, help=_HOST_ADDRESS_HELP)
     inspect.add_argument("--port", type=int, default=5556, help="状态端口，默认 5556")
     inspect.add_argument("--model", help="预期型号，不匹配时报告错误")
     inspect.add_argument("--timeout", type=float, default=1.0, help="请求超时秒数，默认 1")
@@ -437,10 +517,13 @@ def _main(argv: list[str] | None = None) -> int:
             from alohamini.discovery import advertise_device
 
             logging.basicConfig(level=logging.INFO, format="%(message)s")
-            advertise_device(WorkspacePaths(), args.robot_model, name=args.name, bind_host=args.bind_host)
+            advertise_device(
+                WorkspacePaths(), args.robot_model, name=args.name, bind_host=args.bind_host
+            )
             return 0
         if args.command == "discover":
             from dataclasses import asdict
+
             from alohamini.discovery import discover_robots
 
             robots = discover_robots(args.timeout_s)
@@ -454,6 +537,16 @@ def _main(argv: list[str] | None = None) -> int:
                 )
             if not robots:
                 print("未发现设备，请确认设备发现服务已启动且在同一局域网")
+            return 0
+        if args.command == "detect-3d":
+            from alohamini.apps.detect_3d import detect_3d
+
+            detect_3d(args)
+            return 0
+        if args.command == "network":
+            configure_wired(
+                role=args.role, interface=args.interface, subnet=args.subnet, dry_run=args.dry_run,
+            )
             return 0
         if args.command == "find-port":
             from alohamini.hardware.find_port import find_port
@@ -519,6 +612,11 @@ def _main(argv: list[str] | None = None) -> int:
                 if getattr(args, "state", None) is not None or getattr(args, "vision_only", False):
                     raise ValueError("--state/--vision-only require --format lerobot-v3")
                 report = export_dataset(args.root, args.output, recover=args.operation == "recover")
+            if "published_episodes" in report:
+                print(
+                    f"已导出 {report['published_episodes']} 个已评分回合到 {report['dataset_root']}"
+                )
+                return 0
             print_report(report, summarize_warnings=args.operation == "export")
             if args.operation == "export" and report["valid"]:
                 print("Export completed; recorded timestamps were not resampled.")
@@ -527,68 +625,9 @@ def _main(argv: list[str] | None = None) -> int:
                 or (getattr(args, "fail_on_warnings", False) and report["warnings"] > 0)
             )
         if args.command == "evaluate":
-            from alohamini.apps.evaluation import evaluate
+            from alohamini.apps.policy_cli import run_policy
 
-            logging.basicConfig(level=logging.WARNING, format="%(message)s")
-            options = vars(args).copy()
-            options.pop("command")
-            desktop = options.pop("gui")
-            checkpoint = options.pop("checkpoint")
-            device = options.pop("device")
-            from alohamini.trajectory_execution import pop_inference_options
-
-            execution = pop_inference_options(options)
-            overrides = {
-                key: options.pop(key)
-                for key in (
-                    "n_action_steps",
-                    "temporal_ensemble_coeff",
-                    "fixed_dimensions",
-                    "fixed_dataset",
-                    "fixed_current",
-                    "calibration_mode",
-                    "goal_images",
-                    "time_scale",
-                    "language_replan_interval_s",
-                )
-                if key in options
-            }
-            if checkpoint is not None:
-                from pathlib import Path
-
-                if not (Path(checkpoint).expanduser() / "policy.json").is_file():
-                    raise ValueError(
-                        "Expected an AlohaMini checkpoint; "
-                        "use the LeRobot fork for LeRobot checkpoints"
-                    )
-
-                def load_checkpoint():
-                    from alohamini.learning.policy import NativePolicy
-
-                    policy = NativePolicy(
-                        checkpoint,
-                        device=device or "cuda",
-                        task=options["task"],
-                        **(
-                            {"robot_model": options["robot_model"]}
-                            if overrides.get("calibration_mode") == "legacy_normalized"
-                            else {}
-                        ),
-                        **overrides,
-                    )
-                    from alohamini.learning.trajectory_execution import prepare_execution
-
-                    return prepare_execution(policy, execution, control_fps=options["fps"])
-
-                options["policy_factory"] = load_checkpoint
-            elif device is not None or overrides or execution != type(execution)():
-                raise ValueError("Checkpoint options require --policy.path, not --policy")
-            if desktop:
-                from alohamini.interaction import run_desktop_operation
-
-                return run_desktop_operation("evaluating", evaluate, **options)
-            evaluate(**options)
-            return 0
+            return run_policy(vars(args).copy())
         if args.command == "replay":
             from alohamini.apps.replay import replay
 
@@ -652,8 +691,16 @@ def _main(argv: list[str] | None = None) -> int:
             from alohamini.runtime.startup import open_host
 
             logging.basicConfig(level=logging.INFO, format="%(message)s")
-            if len(set(args.cameras)) != len(args.cameras):
+            if args.cameras is not None and len(set(args.cameras)) != len(args.cameras):
                 raise ValueError("Camera names must be unique")
+            if ("forward_d435i" in (args.cameras or ())) != (args.realsense_serial is not None):
+                raise ValueError("Select forward_d435i and --realsense-serial together")
+            if args.realsense_depth and not args.realsense_serial:
+                raise ValueError("--realsense-depth requires forward_d435i and --realsense-serial")
+            if args.rgbd_fps is not None and not args.realsense_depth:
+                raise ValueError("--rgbd-fps requires --realsense-depth")
+            if args.realsense_imu and not args.realsense_depth:
+                raise ValueError("--realsense-imu requires --realsense-depth")
             from alohamini.discovery import load_identity
 
             identity = load_identity(WorkspacePaths())
@@ -665,7 +712,25 @@ def _main(argv: list[str] | None = None) -> int:
                 bind_host=args.bind_host,
                 device_id=identity.device_id,
                 use_degrees=args.use_degrees,
-                cameras={name: CameraConfig(f"/dev/am_camera_{name}") for name in args.cameras},
+                camera_mjpeg=args.camera_mjpeg,
+                right_arm_pid=args.right_arm_pid,
+                right_arm_gravity=args.right_arm_gravity,
+                cameras=(
+                    None if args.cameras is None else
+                    {
+                        name: (
+                            CameraConfig(
+                                None, realsense_serial=args.realsense_serial,
+                                realsense_depth=args.realsense_depth,
+                                realsense_imu=args.realsense_imu,
+                                rgbd_fps=args.rgbd_fps or 5,
+                            )
+                            if name == "forward_d435i"
+                            else CameraConfig(f"/dev/am_camera_{name}")
+                        )
+                        for name in args.cameras
+                    }
+                ),
             )
             robot.run(profile_timing=args.profile_timing)
             return 0
@@ -684,6 +749,26 @@ def _main(argv: list[str] | None = None) -> int:
 
                 return run_desktop_operation("teleoperating", teleoperate, host, model, **options)
             teleoperate(host, model, **options)
+            return 0
+        if args.command == "preview":
+            from alohamini.apps.preview_config import (
+                find_intel_vulkan_driver,
+                preview_config_path,
+                read_vulkan_driver,
+                save_vulkan_driver,
+            )
+
+            config = preview_config_path()
+            if args.reset:
+                config.unlink(missing_ok=True)
+                driver = None
+            elif args.intel:
+                driver = save_vulkan_driver(config, find_intel_vulkan_driver())
+            elif args.vulkan_driver_file is not None:
+                driver = save_vulkan_driver(config, args.vulkan_driver_file)
+            else:
+                driver = read_vulkan_driver(config)
+            print(f"Rerun Viewer Vulkan driver: {driver or 'automatic'} ({config})")
             return 0
         with HostClient(
             args.host, port=args.port, expected_model=args.model, timeout_s=args.timeout

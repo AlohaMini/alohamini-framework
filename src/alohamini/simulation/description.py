@@ -212,7 +212,7 @@ class Description:
             self.exclusions.append((a, b, node.get("reason", "unspecified")))
         self.home = {}
         for state in semantic.findall("group_state"):
-            if state.get("name") not in ("home", "open"):
+            if state.get("name") not in ("home", "open", "middle"):
                 continue
             for joint in state.findall("joint"):
                 name, value = joint.get("name"), float(joint.get("value"))

@@ -17,11 +17,19 @@ from alohamini.policies.configuration import PolicyConfig
 
 from .configuration_pi05 import PI05Config
 from .finetuning import FINETUNING_MODES, configure_finetuning, load_base_weights
-from .processor_pi05 import ARM_DELTA_DIMS, PI05Processor, fit_statistics, validate_camera_names
+from .processor_pi05 import (
+    ARM_DELTA_DIMS,
+    PI05Processor,
+    fit_statistics,
+    normalize_image,
+    validate_camera_names,
+)
 
 
 @dataclass
 class PI05TrainingConfig(PolicyConfig):
+    model_dtype_field = "network.dtype"
+
     network: dict = field(default_factory=dict)
     camera_order: tuple[str, ...] | None = None
     tokenizer_path: str = ""
@@ -140,55 +148,76 @@ class PI05BatchProcessor:
             cameras=config.camera_order,
         )
 
-    def prepare_observations(self, batch):
+    def prepare_observations(self, batch, *, actions_on_cpu=False):
         states = batch["observation.state"]
         tasks = batch.get("task")
         if not isinstance(tasks, (list, tuple)) or len(tasks) != len(states):
             raise ValueError("PI0.5 requires one task prompt per observation")
         observations, targets = [], []
-        for i, state in enumerate(states):
-            images = {}
-            for key in self.config.image_features:
-                rgb = batch[key][i].detach().cpu()
-                if rgb.dtype != torch.uint8:
-                    if not torch.isfinite(rgb).all() or rgb.min() < 0 or rgb.max() > 1:
-                        raise ValueError(f"{key}: expected CHW RGB in [0, 1]")
-                    rgb = rgb.mul(255).round().byte()
-                # OpenPI owns resize/padding and [-1, 1] scaling; raw bytes need
-                # neither a float round trip nor ImageNet normalization.
-                images[key.removeprefix("observation.images.")] = rgb.permute(1, 2, 0).numpy()
+        states_cpu = states.detach().cpu().numpy()
+        actions_cpu = batch["action"].detach().cpu().numpy() if "action" in batch else None
+        images_cpu = {}
+        for key in self.config.image_features:
+            rgb = batch[key].detach().cpu()
+            if rgb.dtype != torch.uint8:
+                if not torch.isfinite(rgb).all() or rgb.min() < 0 or rgb.max() > 1:
+                    raise ValueError(f"{key}: expected CHW RGB in [0, 1]")
+                rgb = rgb.mul(255).round().byte()
+            # OpenPI owns resize/padding and [-1, 1] scaling; raw bytes need
+            # neither a float round trip nor ImageNet normalization.
+            images_cpu[key.removeprefix("observation.images.")] = rgb.permute(0, 2, 3, 1).numpy()
+        for i in range(len(states)):
+            images = {name: arr[i] for name, arr in images_cpu.items()}
             observation, target = self.transform.prepare(
-                state.detach().cpu().numpy(),
+                states_cpu[i],
                 images,
                 tasks[i],
-                batch["action"][i].detach().cpu().numpy() if "action" in batch else None,
-                device=self.device,
+                actions_cpu[i] if actions_cpu is not None else None,
+                normalize_images=False,
             )
             observations.append(observation)
             if target is not None:
                 targets.append(target)
         first = observations[0]
+        target_device = torch.device(self.device)
+        non_blocking = target_device.type == "cuda"
+
+        def move(tensor):
+            return tensor.to(target_device, non_blocking=non_blocking)
+
         values = {}
         for key, value in vars(first).items():
             if isinstance(value, dict):
                 values[key] = {
-                    name: torch.cat([getattr(o, key)[name] for o in observations]) for name in value
+                    name: move(torch.cat([getattr(o, key)[name] for o in observations]))
+                    for name in value
                 }
             else:
                 values[key] = (
-                    None if value is None else torch.cat([getattr(o, key) for o in observations])
+                    None
+                    if value is None
+                    else move(torch.cat([getattr(o, key) for o in observations]))
                 )
+        # Keep one byte per pixel through assembly and transfer. Normalize on
+        # the destination to match the standalone transform on that device.
+        values["images"] = {
+            name: normalize_image(image) for name, image in values["images"].items()
+        }
         result = {
             "observation": SimpleNamespace(**values),
-            "_action_context": states.to(self.device),
+            "_action_context": states.to(target_device, non_blocking=non_blocking),
         }
         if targets:
-            result["action"] = torch.cat(targets)
+            actions = torch.cat(targets)
+            result["action"] = actions if actions_on_cpu else move(actions)
         return result
 
     def __call__(self, batch):
-        result = self.prepare_observations(batch)
-        if "action" in result and self.config.training_recipe == "ki":
+        ki = self.config.training_recipe == "ki"
+        result = self.prepare_observations(batch, actions_on_cpu=ki)
+        if "action" in result and (fixed := getattr(self, "fixed_action_indices", ())):
+            result["action"][..., fixed] = 0
+        if "action" in result and ki:
             from .fast_tokenizer import FASTTokenizer
 
             if self._fast is None:
@@ -198,8 +227,11 @@ class PI05BatchProcessor:
                     self.config.fast_max_tokens,
                 )
             result["fast_tokens"], result["fast_mask"] = self._fast.targets(
-                result["action"][..., :18].detach().cpu().numpy(),
+                result["action"][..., :18].detach().numpy(),
                 device=self.device,
+            )
+            result["action"] = result["action"].to(
+                self.device, non_blocking=torch.device(self.device).type == "cuda"
             )
             if self.config.vlm_data_path and self.is_training():
                 from .vlm_data import VLMCoTrainingData
@@ -218,8 +250,8 @@ class PI05BatchProcessor:
         result = self.transform.restore_actions(tensor[:, None] if single else tensor, context)
         return result[:, 0] if single else result
 
-    def action_prefix(self, actions, *, context):
-        return self.transform.encode_actions(actions, context)
+    def action_prefix(self, actions, *, context, fixed_indices=()):
+        return self.transform.encode_actions(actions, context, fixed_indices=fixed_indices)
 
 
 class PI05TrainModel(torch.nn.Module):
@@ -250,9 +282,14 @@ class PI05TrainModel(torch.nn.Module):
         return (param for param in self.parameters() if param.requires_grad)
 
     def forward(self, batch):
-        # Author's mean includes padded coordinates and repeated tail targets.
+        def flow_mean(losses):
+            # Unmodified recipes include padded coordinates and repeated tail targets.
+            if active := getattr(self, "active_action_indices", ()):
+                losses = losses[..., active]
+            return losses.mean()
+
         if self.config.training_recipe == "flow":
-            flow = self.network(batch["observation"], batch["action"]).mean()
+            flow = flow_mean(self.network(batch["observation"], batch["action"]))
             loss, outputs = self.config.flow_loss_weight * flow, {"flow_loss": flow.detach()}
         else:
             flow, fast = self.network(
@@ -263,7 +300,7 @@ class PI05TrainModel(torch.nn.Module):
                 knowledge_insulation=True,
                 ce_chunk_size=self.config.ce_chunk_size,
             )
-            flow, fast = flow.mean(), fast.mean()
+            flow, fast = flow_mean(flow), fast.mean()
             loss = self.config.flow_loss_weight * flow + self.config.fast_loss_weight * fast
             outputs = {
                 "flow_loss": flow.detach(),
@@ -306,6 +343,21 @@ class PI05TrainModel(torch.nn.Module):
 
 
 class PI05Algorithm(ResourceAlgorithm):
+    action_field_mode = "mask"
+
+    @staticmethod
+    def bind_action_fields(model, processor, fields):
+        from alohamini.learning.action_fields import mask_flow_inputs
+
+        mask_flow_inputs(model.network.action_in_proj, fields.fixed)
+        model.active_action_indices = fields.active
+        processor.fixed_action_indices = fields.fixed
+
+    from .reference import PI05ReferenceFeatures as reference_features
+
+    training_parameter_fields = {"chunk_size": "network.action_horizon"}
+    visual_backbone_modules = ("network.paligemma_with_expert.paligemma.model.vision_tower",)
+
     requires_fast_tokenizer = False
 
     def training_asset_checks(self, settings, options):
@@ -345,7 +397,7 @@ class PI05Algorithm(ResourceAlgorithm):
     config_class = PI05TrainingConfig
     state_stats_key = "state"
     include_task = True
-    fsdp_classes = ("GemmaRMSNorm", "Embedding")
+    fsdp_classes = ("SiglipEncoderLayer", "GemmaMLP", "GemmaRMSNorm", "Embedding")
 
     @staticmethod
     def metric_specs(config):
@@ -391,7 +443,7 @@ class PI05Algorithm(ResourceAlgorithm):
             batch_size=32,
             save_freq=1000,
             log_freq=100,
-            state="joint_position,base_velocity,lift_height",
+            state="auto",
             # OpenPI casts selected model weights to BF16 and retains FP32
             # projections/norms; its trainer does not wrap forward in autocast.
             mixed_precision="none",
@@ -479,6 +531,8 @@ class PI05Algorithm(ResourceAlgorithm):
             if options.get("vlm_data_sha256") and options["vlm_data_sha256"] != digest:
                 raise ValueError("VLM co-training manifest changed")
             options["vlm_data_sha256"] = digest
+        if not settings.get("resume") and not settings.get("pretrained_path"):
+            raise ValueError("PI0.5 requires --policy.path to local converted PyTorch base weights")
         return options
 
     def sample_spec(self, options, *, cameras=()):

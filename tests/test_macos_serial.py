@@ -10,7 +10,7 @@ from alohamini.paths import WorkspacePaths
 
 
 def test_mac_leader_registration_reuses_serials_after_port_renumbering(tmp_path, monkeypatch):
-    from test_usb_setup import pair, port
+    from tests.robots.test_usb_setup import pair, port
 
     workspace = WorkspacePaths(tmp_path)
     bindings = pair("MAC")
@@ -55,7 +55,7 @@ def test_mac_leader_teleoperation_resolves_registered_pair(tmp_path, monkeypatch
 
 
 def test_mac_single_leader_respects_fixed_arm_and_rejects_ambiguous_pairs(tmp_path, monkeypatch):
-    from test_usb_setup import pair, port, save_pair
+    from tests.robots.test_usb_setup import pair, port, save_pair
 
     workspace = WorkspacePaths(tmp_path)
     first = pair("A")

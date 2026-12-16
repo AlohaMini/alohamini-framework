@@ -35,6 +35,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb
 from .model_core.align_heads import TaskTokenDepthHead
 from .model_core.depth_teachers import MoGe2, MoRGBDEncoder, load_depth_teacher
 from .model_core.modeling_lingbot_vla_v2_base import (
+    FP32ActionLinear,
     FlowMatching as FlowMatchingV1,
     replace_lnorm_with_adanorm,
 )
@@ -585,11 +586,12 @@ class FlowMatchingV2(FlowMatchingV1):
         self.qwenvl_with_expert = QwenvlWithExpertV2Model(qwenvl_with_export_config, vlm_config)
         self.proj_width = width = config.expert_hidden_size
 
-        self.state_proj = nn.Linear(config.max_state_dim, width)
-        self.action_in_proj = nn.Linear(config.max_action_dim, width)
-        self.action_out_proj = nn.Linear(width, config.max_action_dim)
-        self.action_time_mlp_in = nn.Linear(width * 2, width)
-        self.action_time_mlp_out = nn.Linear(width, width)
+        linear = FP32ActionLinear if config.action_fp32 else nn.Linear
+        self.state_proj = linear(config.max_state_dim, width)
+        self.action_in_proj = linear(config.max_action_dim, width)
+        self.action_out_proj = linear(width, config.max_action_dim)
+        self.action_time_mlp_in = linear(width * 2, width)
+        self.action_time_mlp_out = linear(width, width)
 
         self._init_align(config.align_params, vlm_config.text_config.hidden_size)
         self.set_requires_grad()
@@ -1030,12 +1032,9 @@ class FlowMatchingV2(FlowMatchingV1):
             deepstack_visual_embeds=deepstack_visual_embeds,
         )
         suffix_out = suffix_out[:, -self.config.chunk_size :]
-        if self.config.action_fp32:
-            v_t = self._fp32_linear(self.action_out_proj, suffix_out)
-        else:
-            if suffix_out.dtype != self.action_out_proj.weight.dtype:
-                suffix_out = suffix_out.to(self.action_out_proj.weight.dtype)
-            v_t = self.action_out_proj(suffix_out)
+        if not self.config.action_fp32:
+            suffix_out = suffix_out.to(self.action_out_proj.weight.dtype)
+        v_t = self.action_out_proj(suffix_out)
 
         if self.config.loss_type == "fm":
             losses = F.mse_loss(u_t, v_t, reduction="none")
@@ -1860,12 +1859,9 @@ class FlowMatchingV2(FlowMatchingV1):
         )
         suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.chunk_size :]
-        if self.config.action_fp32:
-            v_t = self._fp32_linear(self.action_out_proj, suffix_out)
-        else:
-            if suffix_out.dtype != self.action_out_proj.weight.dtype:
-                suffix_out = suffix_out.to(self.action_out_proj.weight.dtype)
-            v_t = self.action_out_proj(suffix_out)
+        if not self.config.action_fp32:
+            suffix_out = suffix_out.to(self.action_out_proj.weight.dtype)
+        v_t = self.action_out_proj(suffix_out)
         return v_t
 
     def _moe_losses_and_metrics(self, router_logits_list, losses, collect_metrics=True):

@@ -12,6 +12,7 @@ from types import MappingProxyType
 from alohamini._validation import finite_number
 from alohamini.model import RobotModel, get_robot_model
 from alohamini.model.loader import _read_json
+from alohamini.model.reference_signature import arm_signature, canonical_arm_signature
 
 _ARM_SUFFIXES = (
     "shoulder_pan",
@@ -251,10 +252,10 @@ class ModelJointSpecification:
     def from_signature(cls, model, signature):
         """Resolve a recorded contract without reinterpreting its encoder ranges."""
         current = cls.from_model(model)
-        if current.signature == signature:
+        if current.matches_arm_signature(signature):
             return current
         previous = cls.from_model(model, version=1)
-        if previous.signature == signature:
+        if previous.matches_arm_signature(signature):
             return previous
         raise ValueError("Reference profile differs from any supported model specification")
 
@@ -266,6 +267,29 @@ class ModelJointSpecification:
     def signature(self):
         value = json.dumps(self._descriptor, sort_keys=True, allow_nan=False).encode()
         return hashlib.sha256(value).hexdigest()
+
+    @property
+    def arm_signature(self):
+        return arm_signature(self._descriptor)
+
+    def matches_arm_signature(self, signature):
+        return (
+            canonical_arm_signature(signature) == self.arm_signature
+            or signature == self.signature
+        )
+
+    def shares_arm_coordinates(self, other):
+        """A leader can be shared across models with the same arm coordinates."""
+
+        def coordinates(spec):
+            return {name: row for name, row in spec.joints.items() if row.unit == "rad"}
+
+        return (
+            coordinates(self) == coordinates(other)
+            and self.capture_positions == other.capture_positions
+            and self._descriptor["calibration_pose"] == other._descriptor["calibration_pose"]
+            and self._descriptor["boundary_policy"] == other._descriptor["boundary_policy"]
+        )
 
     def validate(self):
         """Check source bounds, named poses and directions; never claim hardware testing."""

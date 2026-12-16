@@ -3,6 +3,7 @@
 import torch
 from torchvision.transforms.v2.functional import resize
 
+from alohamini.learning.processor import normalize_mean_std
 from alohamini.policies.chunk import local_bpe_assets
 
 from .semantic import validate_layout
@@ -34,10 +35,11 @@ class LingBotProcessor:
         }
         self.active = [i for i, slot in enumerate(config.layout["slots"]) if slot is not None]
         self.slots = [config.layout["slots"][i] for i in self.active]
+        self.action_slots = self.slots
 
     def _normalize(self, key, value):
         s = self.stats[key]
-        return (value - s["mean"]) / (s["std"] + 1e-8)
+        return normalize_mean_std(value, s["mean"], s["std"])
 
     def _pack(self, value):
         result = value.new_zeros((*value.shape[:-1], 55))
@@ -64,34 +66,57 @@ class LingBotProcessor:
                 )
         mask = torch.zeros(len(state), 55, dtype=torch.bool, device=self.device)
         mask[:, self.slots] = True
-        result["state_joint_mask"] = result["action_joint_mask"] = mask
+        result["state_joint_mask"] = mask
+        mask = torch.zeros_like(mask)
+        mask[:, self.action_slots] = True
+        result["action_joint_mask"] = mask
         if "action" in batch:
             action = batch["action"].to(self.device).clone()
             dims = self.config.layout["relative"]
             action[..., dims] -= state[:, None, dims]
-            result["action"] = self._pack(self._normalize("action", action))
+            result["action"] = self._pack(self._normalize("action", action)).masked_fill(
+                ~mask[:, None], 0
+            )
             result["joint_mask"] = mask[:, None] & ~result["action_is_pad"][..., None]
         frames = []
-        for index, key in enumerate(self.config.image_features):
+        present = {}
+        slots = self.config.camera_slots
+        for slot in slots:
+            camera = self.config.camera_mapping.get(slot)
+            key = f"observation.images.{camera}"
+            if camera is None or key not in batch:
+                continue
             value = batch[key].to(self.device)
             value = value.float() / 255 if value.dtype == torch.uint8 else value.float()
             value = resize(value, list(self.config.resize_imgs_with_padding), antialias=True)
             if value.ndim == 5:
-                if index == 0:
+                if slot == slots[0]:
                     result["teacher_images"] = (value[:, [0, -1]] * 255).round().clamp(0, 255) / 255
                 value = value[:, 0]
+            present[slot] = len(frames)
             frames.append(value)
+        if not frames:
+            raise ValueError("LingBot observation contains none of the configured cameras")
+        if self.config.align_params and "action" in batch and slots[0] not in present:
+            raise ValueError("LingBot teacher supervision requires the first camera")
         values = torch.stack(frames, 1)
         processed = self.images(list((values * 255).flatten(0, 1)), return_tensors="pt")
-        result["images"] = (
+        pixels = (
             processed["pixel_values"].to(self.device).unflatten(0, (len(state), len(frames), -1))
         )
-        result["image_grid_thw"] = (
-            processed["image_grid_thw"].to(self.device).view(len(state), len(frames), 3)
-        )
-        result["img_masks"] = torch.ones(
-            len(state), len(frames), dtype=torch.bool, device=self.device
-        )
+        grids = processed["image_grid_thw"].to(self.device).view(len(state), len(frames), 3)
+        if len(present) != len(slots):
+            # The vision tower also needs a correctly shaped grid for masked slots.
+            empty = torch.full_like(pixels[:, 0], -1)
+            pixels = torch.stack(
+                [pixels[:, present[s]] if s in present else empty for s in slots], 1
+            )
+            grids = torch.stack([grids[:, present.get(s, 0)] for s in slots], 1)
+        result["images"] = pixels
+        result["image_grid_thw"] = grids
+        result["img_masks"] = torch.tensor(
+            [s in present for s in slots], device=self.device, dtype=torch.bool
+        ).expand(len(state), -1)
         prompts = [
             self.tokenizer.apply_chat_template(
                 [{"role": "user", "content": t}], tokenize=False, add_generation_prompt=False
@@ -115,7 +140,8 @@ class LingBotProcessor:
         if context is None:
             raise ValueError("LingBot decoding requires the observation anchor")
         single = tensor.ndim == 2
-        value = tensor[:, None] if single else tensor
+        # Decode physical actions in FP32, including the anchor for held coordinates.
+        value = (tensor[:, None] if single else tensor).float()
         result = context[:, None].expand(-1, value.shape[1], -1).clone().to(value)
         s = self.stats["action"]
         decoded = value[..., self.slots] * s["std"][self.active] + s["mean"][self.active]

@@ -704,22 +704,17 @@ class SpiritVLAPolicy(nn.Module):
         if ref_key is None:
             raise ValueError("No images found in batch.")
         bz = batch[ref_key].shape[0]
-        device = batch[ref_key].device
-        ref_shape = batch[ref_key].shape
+        _, channels, height, width = batch[ref_key].shape
         all_images = []
         for key in image_keys:
             if key in batch:
-                all_images.append(batch[key])
+                rgb = batch[key]
+                if rgb.dtype != torch.uint8:
+                    rgb = (rgb * 255).to(torch.uint8)
+                all_images.append(rgb.permute(0, 2, 3, 1).contiguous().cpu().numpy())
             else:
-                placeholder = torch.zeros(
-                    ref_shape[0],
-                    ref_shape[1],
-                    ref_shape[2],
-                    ref_shape[3],
-                    device=device,
-                    dtype=batch[ref_key].dtype,
-                )
-                all_images.append(placeholder)
+                empty = np.zeros((height, width, channels), dtype=np.uint8)
+                all_images.append(np.broadcast_to(empty, (bz, *empty.shape)))
         pixel_values_list = []
         image_grid_thw_list = []
         input_ids_list = []
@@ -729,12 +724,10 @@ class SpiritVLAPolicy(nn.Module):
             sample_pixel_values = []
             sample_grid_thws = []
             for img_batch in all_images:
-                img_torch = img_batch[i]
-                img_np = (img_torch.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
-                img_pil = Image.fromarray(img_np)
+                img_pil = Image.fromarray(img_batch[i])
                 processed_result = self.image_processor.preprocess(img_pil, return_tensors="pt")
-                sample_pixel_values.append(processed_result["pixel_values"].to(device).contiguous())
-                sample_grid_thws.append(processed_result["image_grid_thw"][0].to(device))
+                sample_pixel_values.append(processed_result["pixel_values"])
+                sample_grid_thws.append(processed_result["image_grid_thw"][0])
             sample_pixel_values_cat = torch.cat(sample_pixel_values, dim=0)
             pixel_values_list.append(sample_pixel_values_cat)
             sample_grid_thw_stacked = torch.stack(sample_grid_thws, dim=0)

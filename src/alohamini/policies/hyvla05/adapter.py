@@ -6,6 +6,7 @@ from dataclasses import fields
 
 import torch
 
+from alohamini.learning.action_fields import active_action_values
 from alohamini.paths import WorkspacePaths
 from alohamini.policies.chunk import ChunkAlgorithm, ChunkPolicy, local_assets, padded_mean
 
@@ -54,7 +55,8 @@ class HyVLA05Policy(ChunkPolicy):
             net.prepare_state(batch),
             net.prepare_action(batch),
         )
-        loss = padded_mean(loss[..., : self.config.action_feature.shape[0]], batch["action_is_pad"])
+        error = active_action_values(loss[..., : self.config.action_feature.shape[0]], self.config)
+        loss = padded_mean(error, batch["action_is_pad"])
         return loss * batch.get("_loss_weight", 1.0), {"flow_loss": loss.detach()}
 
     @torch.no_grad()
@@ -66,14 +68,19 @@ class HyVLA05Policy(ChunkPolicy):
 
 
 class HyVLA05Algorithm(ChunkAlgorithm):
+    action_field_mode = "mask"
+    action_input_projection = "network.model.action_in_proj"
+
+    visual_backbone_modules = ("network.model.dual_tower.vlm.model.visual",)
+
     tokenizer_fields = ("assets_path",)
     asset_fields = ("assets_path",)
     supports_field_transforms = True
     loss_terms = ("flow_loss",)
     config_class = HyVLA05Config
     apply_preset = staticmethod(apply_preset)
-    # Decoder blocks are called functionally; only the ViT blocks have forward boundaries.
-    fsdp_classes = ("_ViTBlock", "SpaceTimeBlock", "HunYuanVLMoTRMSNorm")
+    # Dual-tower decoding invokes the per-modality MLP and norm inside each layer.
+    fsdp_classes = ("_ViTBlock", "SpaceTimeBlock", "HunYuanVLMoTRMSNorm", "HunYuanVLMoTMLP")
 
     def options(self, settings, device):
         options = deepcopy(settings.get("model", {}))

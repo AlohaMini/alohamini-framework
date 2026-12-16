@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from uuid import UUID, uuid4
 
 from alohamini.errors import (
@@ -19,6 +19,7 @@ from alohamini.errors import (
     ResponseTimeoutError,
 )
 from alohamini.protocol import (
+    IDLE_LEASE,
     MAX_FRAME_BYTES,
     MAX_MESSAGE_BYTES,
     MAX_MESSAGE_FRAMES,
@@ -74,6 +75,104 @@ def control_feedback_valid(snapshot: HostSnapshot | None) -> bool:
         return False
     timeout = snapshot.payload["_safety"].get("command_watchdog_timeout_s", 1.0)
     return time.monotonic() - snapshot.request_started_s < timeout
+
+
+def control_session_compatible(
+    previous: HostSnapshot | None, snapshot: HostSnapshot, client_id: str
+) -> bool:
+    """Allow an available lease on the same calibrated Host after a watchdog stop."""
+    if previous is None:
+        return False
+    before, after = previous.payload["_safety"], snapshot.payload["_safety"]
+    return (
+        before.get("control_owner") in (None, client_id)
+        and before.get("host_session_id") == after.get("host_session_id")
+        and after.get("control_owner") in (None, client_id)
+        and after.get("phase") in ("ready", "active")
+        and snapshot.payload["_robot_metadata"] == previous.payload["_robot_metadata"]
+        and snapshot.payload.get("lift_axis.reference_sequence")
+        == previous.payload.get("lift_axis.reference_sequence")
+    )
+
+
+class CameraReadiness:
+    """Check startup frames one snapshot at a time without blocking a control loop."""
+
+    def __init__(self, cameras: Iterable[str], *, fps: float) -> None:
+        if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
+            raise ValueError("fps must be positive and finite")
+        # Allow a second request even for low-rate policies.
+        self.retry_period_s = min(1 / fps, 0.1)
+        if isinstance(cameras, str):
+            raise ValueError("Pass a collection of camera names")
+        self.cameras = tuple(cameras)
+        if any(not isinstance(name, str) or not name for name in self.cameras):
+            raise ValueError("Camera names must be nonempty strings")
+        self._since: float | None = None
+
+    def pending(self, snapshot: HostSnapshot) -> list[str]:
+        """Return missing or pre-start cameras. Never combine frames across replies."""
+        if not self.cameras:
+            return []
+        enabled = snapshot.payload["_robot_metadata"].get("cameras", ())
+        disabled = sorted(set(self.cameras) - set(enabled))
+        if disabled:
+            raise ValueError("Host has not enabled cameras: " + ", ".join(disabled))
+        status = snapshot.payload.get("_camera_status", {})
+        if status.get("error"):
+            raise RuntimeError(f"Host camera response failed: {status['error']}")
+        errors = status.get("errors", {})
+        timing = snapshot.payload.get("_host_timing", {})
+        # Compare Host times only. A cached JPEG may predate the encoder wake-up.
+        if self._since is None:
+            self._since = timing.get("state_sample_started_monotonic_s")
+        stamps = timing.get("camera_capture_monotonic_s", {})
+        waiting = []
+        for name in self.cameras:
+            if name in errors:
+                raise RuntimeError(f"Host camera {name} failed: {errors[name]}")
+            if name not in snapshot.images or (
+                self._since is not None and stamps.get(name, -1) < self._since
+            ):
+                waiting.append(name)
+        return waiting
+
+
+def wait_for_cameras(
+    client: HostClient,
+    cameras: Iterable[str],
+    *,
+    timeout_s: float = 1.0,
+    fps: float = 30,
+    validate=None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> HostSnapshot:
+    """Return one complete realtime snapshot, validating every reply before use.
+
+    Only incomplete camera replies are retried. Transport and validation errors
+    propagate immediately. Use CameraReadiness directly inside active control loops.
+    """
+    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 60:
+        raise ValueError("timeout_s must be in (0, 60]")
+    readiness = CameraReadiness(cameras, fps=fps)
+    waiting = list(readiness.cameras)
+    deadline = clock() + timeout_s
+    while (remaining := deadline - clock()) > 0:
+        snapshot = client.refresh(include_images=True, timeout_s=remaining)
+        if validate is not None:
+            validate(snapshot)
+        waiting = readiness.pending(snapshot)
+        now = clock()
+        if not waiting and now < deadline:
+            return snapshot
+        next_read = snapshot.request_started_s + readiness.retry_period_s
+        if max(now, next_read) >= deadline:
+            break
+        if next_read > now:
+            sleep(next_read - now)
+    missing = ", ".join(waiting or readiness.cameras)
+    raise RuntimeError(f"Timed out waiting for camera frames: {missing}")
 
 
 class HostClient:
@@ -365,14 +464,20 @@ class HostClient:
                 _software_label(remote),
             )
 
-    def read(self, *, include_images: bool = False) -> HostSnapshot:
+    def read(
+        self, *, include_images: bool = False, timeout_s: float | None = None
+    ) -> HostSnapshot:
         """Return the newest matching reply in a bounded ready batch, or raise.
 
         The deadline bounds this receive call, not time spent prefetched or sensor age. Host clocks
         and telemetry validity remain explicitly available in the returned payload.
         No cached state is returned here. Recording cursors retain ordered reads.
         """
-        return self._read(include_images=include_images, timeout_s=self._timeout_s)
+        if timeout_s is None:
+            timeout_s = self._timeout_s
+        elif type(timeout_s) not in (float, int) or not 0 < timeout_s <= 60:
+            raise ValueError("timeout_s must be in (0, 60]")
+        return self._read(include_images=include_images, timeout_s=timeout_s)
 
     def read_recording(self, *, include_images: bool = False) -> HostSnapshot:
         """Consume the oldest reply and refill before decoding, as in AlohaMiniClient.
@@ -383,15 +488,23 @@ class HostClient:
         """
         return self._read(include_images=include_images, timeout_s=self._timeout_s, ordered=True)
 
-    def refresh(self, *, include_images: bool = False) -> HostSnapshot:
+    def refresh(
+        self, *, include_images: bool = False, timeout_s: float | None = None
+    ) -> HostSnapshot:
         """Discard prefetched replies, retaining bounded command context on timeout.
 
         Only a decoded response updates feedback age and ownership. A failed
         refresh does not renew either; send_command still enforces their validity.
         """
         self._check_thread()
+        if include_images and self._camera_recording_id is not None:
+            raise ValueError("Use read_recording for ordered camera requests")
+        if timeout_s is not None:
+            if type(timeout_s) not in (float, int) or not 0 < timeout_s <= 60:
+                raise ValueError("timeout_s must be in (0, 60]")
+            timeout_s = min(timeout_s, self._timeout_s)
         self._pending.clear()
-        return self.read(include_images=include_images)
+        return self.read(include_images=include_images, timeout_s=timeout_s)
 
     def _read(
         self, *, include_images: bool, timeout_s: float, ordered: bool = False
@@ -540,7 +653,10 @@ class HostClient:
         )
         if not control_feedback_valid(self._last_snapshot):
             return None
-        encoded = encode_command(targets, identity, allowed_targets=self._command_keys)
+        keys = self._command_keys
+        if IDLE_LEASE in targets and based_on.payload["_safety"].get("supports_idle_lease") is True:
+            keys = keys | {IDLE_LEASE}
+        encoded = encode_command(targets, identity, allowed_targets=keys)
         self._command_sequence = identity.sequence
         import zmq
 

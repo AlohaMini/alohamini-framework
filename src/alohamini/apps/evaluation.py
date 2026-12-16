@@ -18,7 +18,7 @@ from pathlib import Path
 from alohamini._validation import finite_number
 from alohamini.apps.replay import TargetRanges, check_calibration
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
-from alohamini.client import HostClient, control_feedback_valid
+from alohamini.client import CameraReadiness, HostClient, control_feedback_valid
 from alohamini.datasets.record import (
     HOST_REQUEST_SEMANTICS,
     LocalDataset,
@@ -28,6 +28,11 @@ from alohamini.datasets.record import (
 )
 from alohamini.errors import ResponseTimeoutError
 from alohamini.paths import WorkspacePaths
+from alohamini.protocol import IDLE_LEASE
+from alohamini.trajectory_execution import ExecutionConfig
+
+_CAMERA_WARMUP_S = 1.0
+_IDLE_ACK_TIMEOUT_S = 1.0
 
 
 def _options(fps, duration_s):
@@ -171,7 +176,56 @@ def _log_fixed_targets(policy, fixed_config):
     print(f"Fixed deployment configuration: {report}", flush=True)
 
 
-def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, dataset=None, interaction=None):
+def _idle_after_preparation(client, prepared, read, guard):
+    """Stop the preparation motion and confirm this owner's idle command before inference."""
+    deadline = time.monotonic() + _IDLE_ACK_TIMEOUT_S
+    idle = None
+    while time.monotonic() < deadline:
+        snapshot = read(fresh=True)
+        if snapshot is not None and guard.ready:
+            status = snapshot.payload["_safety"]
+            if status["control_epoch"] != prepared.control_epoch:
+                raise RuntimeError("Host control epoch changed before idle confirmation")
+            if status["control_owner"] == client.client_id:
+                if idle is None:
+                    idle = client.send_command({IDLE_LEASE: 1}, based_on=snapshot)
+                elif (
+                    status["command"] == asdict(idle)
+                    and status["phase"] == "ready"
+                    and status.get("target_source") == "idle"
+                ):
+                    return
+        time.sleep(0.02)
+    raise TimeoutError("Host did not confirm idle after fixed-target preparation")
+
+
+def _confirm_first_action(observation, current, fixed_targets, metadata):
+    """Check the pose and control lease without rebasing the prediction on newer feedback."""
+    from alohamini.fixed import limits
+
+    status = current.payload["_safety"]
+    if (
+        status["phase"] != "ready"
+        or status["control_epoch"] != observation.payload["_safety"]["control_epoch"]
+    ):
+        return False
+    for name, target in fixed_targets.items():
+        if abs(current.payload[name] - target) > limits(name, metadata)[1]:
+            raise RuntimeError(f"Fixed target no longer held: {name}")
+    return True
+
+
+def run_evaluation(
+    client,
+    policy,
+    robot_model,
+    *,
+    fps=30,
+    duration_s=60,
+    dataset=None,
+    intervention=None,
+    interaction=None,
+):
     """Run one episode. The caller owns the client, policy and optional open dataset.
 
     policy.robot_metadata must describe its trained absolute command coordinates;
@@ -185,6 +239,16 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
     """
     _options(fps, duration_s)
     from alohamini.fixed import FixedGuard, restore, validate
+
+    execution = getattr(policy, "execution", None)
+    if not isinstance(execution, Mapping):
+        execution = {}
+    budgets = ExecutionConfig(
+        startup_timeout_s=execution.get("startup_timeout_s", ExecutionConfig.startup_timeout_s),
+        max_prediction_age_s=execution.get(
+            "max_prediction_age_s", ExecutionConfig.max_prediction_age_s
+        ),
+    )
 
     fixed_config = getattr(policy, "fixed_dimensions", None)
     if not isinstance(fixed_config, Mapping):
@@ -212,12 +276,13 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
                 logging.warning("%s；暂停发送动作，等待恢复。", reason)
             wait_reason = reason
 
-    def checked_read(*, images=False):
+    def checked_read(*, images=False, fresh=False):
         nonlocal last_snapshot, last_timeout_warning
         try:
-            snapshot = client.read(include_images=images)
+            read = client.refresh if fresh else client.read
+            snapshot = read(include_images=images)
         except ResponseTimeoutError:
-            if control_feedback_valid(last_snapshot):
+            if not fresh and control_feedback_valid(last_snapshot):
                 if images and not last_snapshot.images:
                     return None  # A state-only handshake cannot supply the first policy image.
                 if time.monotonic() - last_timeout_warning >= 5.0:
@@ -266,6 +331,7 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
         cameras = tuple(live_metadata.get("cameras", ()))
         if dataset is not None and (dataset.robot_metadata != live_metadata or dataset.fps != fps):
             raise ValueError("Evaluation dataset must match the live Host metadata and FPS")
+        idle_epoch = None
         if fixed_targets:
             identity = restore(
                 client,
@@ -274,17 +340,59 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
                 expected_metadata=live_metadata,
                 expected_snapshot=initial,
             )
+            if initial.payload["_safety"].get("supports_idle_lease") is True:
+                _idle_after_preparation(client, identity, checked_read, guard)
+                # No active command to stop if the first prediction fails.
+                idle_epoch = identity.control_epoch
+                identity = None
         policy.reset()
         started = time.monotonic()
         deadline = started + duration_s
+        first_action_deadline = started + budgets.startup_timeout_s
+
+        def episode_ended():
+            now = time.monotonic()
+            if now >= deadline:
+                return True
+            if not commands and now >= first_action_deadline:
+                raise TimeoutError("Timed out waiting for the first action")
+            return False
+
         manifest = getattr(policy, "manifest", None)
         policy_cameras = tuple(manifest["cameras"]) if isinstance(manifest, Mapping) else cameras
+
+        def confirm_start(observation):
+            # One fresh status for the transition to motion. Only a sleeping encoder
+            # needs additional polls, and those cannot renew the original input.
+            waiting = None
+            until = time.monotonic() + _CAMERA_WARMUP_S
+            while not episode_ended():
+                current = checked_read(images=bool(policy_cameras), fresh=True)
+                if current is None or not guard.ready:
+                    return False
+                if not _confirm_first_action(observation, current, fixed_targets, metadata):
+                    return False
+                if waiting is None and all(name in current.images for name in policy_cameras):
+                    return True
+                if waiting is None:
+                    waiting = CameraReadiness(policy_cameras, fps=fps)
+                missing = waiting.pending(current)
+                if not missing:
+                    return True
+                if time.monotonic() + waiting.retry_period_s >= until:
+                    raise ValueError("Missing policy camera: " + ", ".join(missing))
+                time.sleep(waiting.retry_period_s)
+            return False
+
+        camera_startup_deadline = min(deadline, started + _CAMERA_WARMUP_S)
+        camera_startup = CameraReadiness(policy_cameras, fps=fps)
         print("Starting evaluation", flush=True)
         restart_pending = False
         report_started = started
         selected = submitted_count = changed = 0
         last_action = None
-        while time.monotonic() < deadline:
+        watchdog_events = initial.payload["_safety"].get("watchdog_events", 0)
+        while not episode_ended():
             if interaction is not None:
                 interaction.check_cancelled()
             loop_started = time.monotonic()
@@ -299,20 +407,57 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
                 selected = submitted_count = changed = 0
             previous_context = guard.context
             observation = checked_read(images=bool(cameras))
-            if time.monotonic() >= deadline:
+            if episode_ended():
                 break
             if observation is None or not guard.ready:
                 report_wait(guard.reason or "Host 反馈中断或过期")
+                if intervention is not None and not restart_pending:
+                    intervention.feedback_lost(last_snapshot, policy, dataset)
+                if intervention is not None:
+                    intervention.poll_disconnected()
+                    if intervention.stopped:
+                        break
                 restart_pending = True
                 time.sleep(min(1 / fps, max(0, deadline - time.monotonic())))
                 continue
             if fixed_targets:
                 fixed_guard.check(observation)
+            if not commands and idle_epoch is not None:
+                epoch = observation.payload["_safety"]["control_epoch"]
+                if epoch != idle_epoch:
+                    # An unused idle lease can expire while an async worker is running.
+                    idle_epoch = epoch
+                    restart_pending = True
             if restart_pending or guard.context != previous_context:
                 policy.reset()
+                # A gap in image requests can put the Host JPEG encoders to sleep.
+                # Re-arm once on recovery, keeping the deadline bounded across retries.
+                if policy_cameras and camera_startup is None:
+                    camera_startup = CameraReadiness(policy_cameras, fps=fps)
+                    camera_startup_deadline = min(deadline, time.monotonic() + _CAMERA_WARMUP_S)
                 restart_pending = False
-            if policy_cameras:
-                missing = [name for name in policy_cameras if name not in observation.images]
+            if intervention is not None:
+                current_watchdog = observation.payload["_safety"].get("watchdog_events", 0)
+                if current_watchdog != watchdog_events:
+                    intervention.feedback_lost(observation, policy, dataset)
+                    watchdog_events = current_watchdog
+                intervention.handle_events(observation, policy, dataset, now=time.monotonic())
+                if intervention.stopped:
+                    break
+                manual_action = intervention.action(observation, now=time.monotonic())
+            else:
+                manual_action = None
+            if policy_cameras and manual_action is None:
+                if camera_startup is not None:
+                    missing = camera_startup.pending(observation)
+                    next_tick = loop_started + camera_startup.retry_period_s
+                    now = time.monotonic()
+                    if missing and max(now, next_tick) < camera_startup_deadline:
+                        time.sleep(max(0, next_tick - now))
+                        continue
+                    camera_startup = None
+                else:
+                    missing = [name for name in policy_cameras if name not in observation.images]
                 if missing:
                     raise ValueError("Missing policy camera: " + ", ".join(missing))
                 timing = observation.payload.get("_host_timing", {})
@@ -338,20 +483,47 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
                 dataset.check_writer()
             inference_started = time.monotonic()
             # Preserve the exact input for recording even if a policy mutates its argument.
-            value = policy.select_action(deepcopy(observation))
+            value = (
+                policy.select_action(deepcopy(observation))
+                if manual_action is None
+                else manual_action
+            )
             if interaction is not None:
                 interaction.check_cancelled()
+            if intervention is not None and manual_action is None:
+                # A pause requested during synchronous inference invalidates its
+                # result before it can reach the Host.
+                intervention.handle_events(
+                    observation, policy, dataset, now=time.monotonic(), refresh=checked_read
+                )
+                if intervention.stopped:
+                    break
+                if intervention.phase != "policy":
+                    continue
             if value is None and getattr(policy, "asynchronous", False) is True:
                 time.sleep(max(0, min(loop_started + 1 / fps, deadline) - time.monotonic()))
                 continue
-            selected += 1
+            selected += int(manual_action is None)
             inference_finished = time.monotonic()
-            if time.monotonic() >= deadline:
+            if episode_ended():
                 break
-            # One observation per tick, including slow inference. Do not replace
-            # its image/state or invalidate queued requests with a second read.
-            if not control_feedback_valid(observation):
-                report_wait("Host 反馈中断或过期")
+            if not commands and idle_epoch is not None and control_feedback_valid(observation):
+                confirmed = confirm_start(observation)
+                if episode_ended():
+                    break
+                if not confirmed:
+                    report_wait("首次动作前需要重新确认整机反馈与控制权")
+                    restart_pending = True
+                    continue
+            age = time.monotonic() - observation.request_started_s
+            if not control_feedback_valid(observation) or age >= budgets.max_prediction_age_s:
+                report_wait(
+                    "动作生成结束时观测已过期，已丢弃本次动作"
+                    f"（生成耗时 {inference_finished - inference_started:.3f}s，"
+                    f"观测年龄 {age:.3f}s）"
+                )
+                if intervention is not None and not restart_pending:
+                    intervention.feedback_lost(observation, policy, dataset)
                 restart_pending = True
                 time.sleep(min(1 / fps, max(0, deadline - time.monotonic())))
                 continue
@@ -384,7 +556,10 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
             last_action = action
             # Submission is not execution acknowledgement. Later feedback carries
             # accepted targets; a slow/missing ACK must not stretch every action.
-            if dataset is not None and _recordable(observation, cameras, last_recorded):
+            record_tick = intervention is None or intervention.recording
+            if dataset is not None and record_tick and _recordable(
+                observation, cameras, last_recorded
+            ):
                 payload = observation.payload
                 feedback = deepcopy(payload.get("_motor_feedback", {}))
                 frame = {
@@ -407,7 +582,8 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
                         "requested_action": action,
                         "action_semantics": HOST_REQUEST_SEMANTICS,
                         **({"fixed_dimensions": fixed_config} if fixed_targets else {}),
-                        "policy_action": {name: float(value[name]) for name in names},
+                        **({"policy_action": {name: float(value[name]) for name in names}}
+                           if intervention is None else intervention.frame_metadata()),
                         **(
                             {"execution_timing": deepcopy(policy.execution_timing)}
                             if isinstance(getattr(policy, "execution_timing", None), dict) else {}
@@ -429,12 +605,18 @@ def run_evaluation(client, policy, robot_model, *, fps=30, duration_s=60, datase
                         "Dataset writer queue full; evaluation continues, capture gaps are counted"
                     )
             # No catch-up burst and no repeated velocity target while inference blocks.
+            if intervention is not None:
+                intervention.finish_save(dataset)
             time.sleep(max(0, min(loop_started + 1 / fps, deadline) - time.monotonic()))
         return commands
     finally:
-        stop_owned_robot(client, robot_model, identity)
-        if getattr(policy, "asynchronous", False) is True:
-            policy.reset()
+        try:
+            stop_owned_robot(client, robot_model, identity)
+        finally:
+            if intervention is not None:
+                intervention.close()
+            if getattr(policy, "asynchronous", False) is True:
+                policy.reset()
 
 
 def evaluate(
@@ -449,9 +631,15 @@ def evaluate(
     dataset_name=None,
     task="robot task",
     interaction=None,
+    dagger=None,
 ):
     """Load a developer-supplied policy factory before opening any robot connection."""
     _options(fps, episode_time_s)
+    if dagger is not None:
+        from alohamini.apps.collection.dagger import DAggerConfig
+
+        if not isinstance(dagger, DAggerConfig):
+            raise TypeError("dagger must be a DAggerConfig")
     finite_number(reset_time_s, "reset duration")
     if type(num_episodes) is not int or num_episodes <= 0 or reset_time_s < 0:
         raise ValueError("Invalid episode count or reset duration")
@@ -487,6 +675,11 @@ def evaluate(
             cleanup.callback(policy.close)
         if interaction is not None:
             interaction.check_cancelled()
+        keyboard = None
+        if dagger is not None:
+            from alohamini.apps.collection.dagger import DAggerKeyboard
+
+            keyboard = cleanup.enter_context(DAggerKeyboard())
         client = cleanup.enter_context(
             HostClient(
                 host,
@@ -505,6 +698,19 @@ def evaluate(
         if not isinstance(fixed_config, Mapping):
             fixed_config = None
         _log_fixed_targets(policy, fixed_config)
+        leader = None
+        if dagger is not None:
+            from alohamini.fixed import validate
+            from alohamini.hardware.leader import BimanualLeader
+
+            if any(name.startswith("arm_") for name in validate(fixed_config, robot_model)):
+                raise ValueError("DAgger currently requires unfixed arm dimensions")
+            leader = cleanup.enter_context(BimanualLeader(robot_model, **dagger.leader_options()))
+            units = ready_units(initial, robot_model, client.client_id)
+            if dagger.handover_mode == "aligned":
+                leader.read_handover(units)  # Torque holds require strict full feedback.
+            else:
+                leader.read(units)
         dataset = None
         if path is not None:
             dataset = LocalDataset(
@@ -521,16 +727,26 @@ def evaluate(
         for episode in range(num_episodes):
             if interaction is not None:
                 interaction.check_cancelled()
-            if dataset is not None:
+            intervention = None
+            if dagger is not None:
+                from alohamini.apps.collection.dagger import ManualHandover
+
+                intervention = ManualHandover(leader, keyboard, dagger)
+                transition = "对齐/接管" if dagger.handover_mode == "aligned" else "相对接管"
+                print(f"DAgger：Space 暂停/恢复；Tab {transition}/结束纠错；Esc 退出。", flush=True)
+            if dataset is not None and intervention is None:
                 dataset.begin_episode()
             print(f"Eval episode {episode + 1} of {num_episodes}", flush=True)
             count = run_evaluation(
                 client, policy, robot_model, fps=fps, duration_s=episode_time_s, dataset=dataset,
                 interaction=interaction,
+                **({"intervention": intervention} if intervention is not None else {}),
             )
             if dataset is not None:
                 dataset.save_episode()
             print(f"Evaluation episode ended: {count} submitted actions", flush=True)
+            if intervention is not None and intervention.stopped:
+                break
             if episode + 1 < num_episodes:
                 deadline = time.monotonic() + reset_time_s
                 while time.monotonic() < deadline:

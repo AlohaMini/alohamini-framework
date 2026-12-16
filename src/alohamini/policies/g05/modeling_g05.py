@@ -103,7 +103,7 @@ class G05Policy(ChunkPolicy):
         }
         # CoT availability is a per-sample/runtime decision made by the processor.
         inputs[G05_RUNTIME_PREDICT_COT] = batch.get(G05_RUNTIME_PREDICT_COT, False)
-        result = self.backend.predict_action(inputs)
+        result = self.backend.predict_action(inputs, sharded=self.has_sharded_peers)
         self.last_cot = result.get("cot_text")
         return result["ar_action" if self.config.action_head == "actioncodec" else "action"]
 

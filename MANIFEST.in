@@ -6,8 +6,8 @@ recursive-include env *.lock *.txt *.in *.yml *.py
 include examples/learning/act.json
 include examples/learning/am_act_cvae.json
 include examples/learning/custom_policy.py
-include examples/learning/local_act.ipynb
+include examples/notebooks/*.ipynb
 prune .local
 prune configs
 global-exclude *.local.json
-prune examples/learning/.ipynb_checkpoints
+prune examples/notebooks/.ipynb_checkpoints

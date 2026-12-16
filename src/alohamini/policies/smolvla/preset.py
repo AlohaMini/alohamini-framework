@@ -7,7 +7,7 @@ PRESET = {
     "paper": "https://arxiv.org/html/2506.01844v1#S4.SS3",
     "implementation": "lerobot==0.6.1",
     "data": {
-        "state": "joint_position,base_velocity,lift_height",
+        "state": "auto",
         "action": "absolute_joint_position+base_velocity+absolute_lift_height",
         "units": "Recorded AlohaMini coordinates; checkpoint stores field order and units",
         "language": "Per-frame task + trailing newline; right-padded tokenizer, length 48",
@@ -47,6 +47,9 @@ def apply_preset(settings):
     """Explicit user values win; persist resolved settings and departures together."""
     result = deepcopy(settings)
     if result.get("policy") != "smolvla":
+        return result
+    # A checkpoint stores resolved field groups, even when the run used auto.
+    if result.get("resume") and result.get("paper_preset"):
         return result
     defaults = {
         "steps": 200_000,

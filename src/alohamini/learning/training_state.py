@@ -29,9 +29,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from alohamini.learning.checkpoint import rebind_checkpoint_assets
 from alohamini.learning.ema import EMAConfig
 from alohamini.learning.policy import save_checkpoint
+from alohamini.learning.precision import resolve_fsdp_gather_config
 from alohamini.learning.train_config import resolve_dataset_options
+from alohamini.policies.configuration import model_dtype_options
+from alohamini.policies.registry import native_model_options
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +211,8 @@ def rng_state(device="cpu"):
     }
     if torch.device(device).type == "mps":
         state["mps"] = torch.mps.get_rng_state()
+    if hasattr(torch, "npu") and torch.npu.is_initialized():
+        state["npu"] = torch.npu.get_rng_state()
     return state
 
 
@@ -223,6 +229,8 @@ def restore_rng(state):
                 "Restoring MPS RNG requires MPS; use pretrained weights to change device"
             )
         torch.mps.set_rng_state(state["mps"])
+    if "npu" in state:
+        torch.npu.set_rng_state(state["npu"])
 
 
 def _checkpoint_pointer(path):
@@ -292,71 +300,108 @@ def save_training_checkpoint(
     name = f"{step:0{max(6, len(str(cfg['steps'])))}d}"
     checkpoint = output / "checkpoints" / name
     sharded = execution is not None and execution.sharded
-    if EMAConfig.from_dict(cfg.get("ema")).enable != (ema is not None):
-        raise ValueError("EMA configuration and checkpoint manager disagree")
-    if ema is not None and ema.num_updates != step:
-        raise ValueError("EMA checkpoint requires one EMA update per step")
-    stage = None
-    if not sharded or execution.main:
+    writer = execution is None or execution.main
+    if writer or sharded:
+        if EMAConfig.from_dict(cfg.get("ema")).enable != (ema is not None):
+            raise ValueError("EMA configuration and checkpoint manager disagree")
+        if ema is not None and ema.num_updates != step:
+            raise ValueError("EMA checkpoint requires one EMA update per step")
+
+    def on_writer(function, label):
+        if execution is None:
+            return function()
+        return execution.main_process_call(function, label=label)
+
+    def create_stage():
         if checkpoint.exists():
             raise FileExistsError(checkpoint)
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        stage = str(tempfile.mkdtemp(prefix=name + ".pending-", dir=checkpoint.parent))
+        return tempfile.mkdtemp(prefix=name + ".pending-", dir=checkpoint.parent)
+
+    stage = Path(on_writer(create_stage, "Creating checkpoint directory"))
     model_state = ema_model_state = None
     if sharded:
-        stage = execution.gather(stage)[0]
-        execution.distributed_checkpoint(Path(stage) / "distributed", model, optimizer, ema=ema)
-        model_state = execution.accelerator.get_state_dict(model)
-        if ema is not None:
-            with ema.average_parameters(model):
-                ema_model_state = execution.accelerator.get_state_dict(model)
-        if not execution.main:
-            return checkpoint
-    stage = Path(stage)
-    state = {"step": step, "rng": rng_state(cfg.get("device", "cpu"))}
-    if not sharded:
-        state["optimizer"] = optimizer.state_dict()
-    else:
-        state["distributed_backend"] = "fsdp2"
-    state.update(execution_state or {})
-    if scheduler is not None:
-        state["scheduler"] = scheduler.state_dict()
-    if ema is not None:
-        state["ema"] = (
-            {"distributed": True, "num_updates": ema.num_updates}
-            if sharded else ema.state_dict()
-        )
-    save_checkpoint(
-        stage / "pretrained_model",
-        model,
-        stats,
-        samples,
-        training={**training, "weights": "online"} if ema is not None else training,
-        model_state=model_state,
-    )
-    (stage / "pretrained_model/train_config.json").write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    )
-    if ema is not None:
-        from contextlib import nullcontext
+        from alohamini.learning.buffers import synchronize_persistent_buffers
 
-        with (nullcontext() if sharded else ema.average_parameters(model)):
-            save_checkpoint(
-                stage / "ema_pretrained_model",
-                model,
-                stats,
-                samples,
-                training={**training, "weights": "ema", "ema_updates": ema.num_updates},
-                model_state=ema_model_state,
+        if execution.world_size > 1:
+            synchronize_persistent_buffers(model, execution.device, ema=ema)
+        execution.distributed_checkpoint(stage / "distributed", model, optimizer, ema=ema)
+        model_state = execution.accelerator.get_state_dict(model)
+
+    def write_online():
+        state = {"step": step, "rng": rng_state(cfg.get("device", "cpu"))}
+        if not sharded:
+            state["optimizer"] = optimizer.state_dict()
+        else:
+            state["distributed_backend"] = "fsdp2"
+        state.update(execution_state or {})
+        if scheduler is not None:
+            state["scheduler"] = scheduler.state_dict()
+        if ema is not None:
+            state["ema"] = (
+                {"distributed": True, "num_updates": ema.num_updates}
+                if sharded else ema.state_dict()
             )
-    (stage / "training_state").mkdir()
-    torch.save(state, stage / "training_state/state.pt")
-    stage.rename(checkpoint)
-    _link(checkpoint, output / "checkpoints/last")
-    _link(checkpoint / "pretrained_model", output / "checkpoint")
-    if ema is not None:
-        _link(checkpoint / "ema_pretrained_model", output / "checkpoint-ema")
-    prune_checkpoints(output, cfg.get("keep_last_checkpoints"))
+        save_checkpoint(
+            stage / "pretrained_model",
+            model,
+            stats,
+            samples,
+            training={**training, "weights": "online"} if ema is not None else training,
+            model_state=model_state,
+        )
+        saved_config = dict(cfg)
+        if "model" in cfg:
+            saved_config["model"] = model_dtype_options(
+                type(model.config), cfg["model"], public=True
+            )
+        (stage / "pretrained_model/train_config.json").write_text(
+            json.dumps(saved_config, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        )
+        (stage / "training_state").mkdir()
+        torch.save(state, stage / "training_state/state.pt")
+
+    separate_exports = sharded and ema is not None
+    if separate_exports:
+        # The writer only needs one full CPU state at a time. All ranks wait for
+        # its write before starting the collective that gathers the EMA weights.
+        on_writer(write_online, "Writing online checkpoint weights")
+        del model_state
+        with ema.average_parameters(model):
+            ema_model_state = execution.accelerator.get_state_dict(model)
+
+    def publish():
+        if not separate_exports:
+            write_online()
+        if ema is not None:
+            from contextlib import nullcontext
+
+            with (nullcontext() if sharded else ema.average_parameters(model)):
+                save_checkpoint(
+                    stage / "ema_pretrained_model",
+                    model,
+                    stats,
+                    samples,
+                    training={**training, "weights": "ema", "ema_updates": ema.num_updates},
+                    model_state=ema_model_state,
+                )
+        stage.rename(checkpoint)
+
+    on_writer(publish, "Publishing checkpoint")
+    # Every replica can hold lazy assets from the checkpoint used for resume.
+    # Rebind all of them before retention is allowed to remove that directory.
+    rebind_checkpoint_assets(model, checkpoint / "pretrained_model")
+    if execution is not None and execution.world_size > 1:
+        execution.barrier()
+
+    def update_pointers():
+        _link(checkpoint, output / "checkpoints/last")
+        _link(checkpoint / "pretrained_model", output / "checkpoint")
+        if ema is not None:
+            _link(checkpoint / "ema_pretrained_model", output / "checkpoint-ema")
+        prune_checkpoints(output, cfg.get("keep_last_checkpoints"))
+
+    on_writer(update_pointers, "Updating checkpoint retention")
     return checkpoint
 
 
@@ -402,6 +447,10 @@ def load_training_checkpoint(path, cfg, samples, validation):
         raise ValueError("Checkpoint has no resumable training state")
     saved = json.loads((path / "pretrained_model/train_config.json").read_text())
     manifest = json.loads((path / "pretrained_model/policy.json").read_text())
+    resolve_fsdp_gather_config(saved, saved=True)
+    kind = manifest.get("kind", saved.get("policy"))
+    if "config" in manifest:
+        manifest["config"] = native_model_options(kind, manifest["config"])
     if any(boundary["frame_index"] != 0 for boundary in manifest.get("sample_boundaries", [])):
         raise ValueError(
             "Checkpoint used within-episode sample boundaries; start a new run "
@@ -431,8 +480,11 @@ def load_training_checkpoint(path, cfg, samples, validation):
     # data order; cache capacity/blocking only changes storage performance.
     saved = resolve_dataset_options(saved)
     cfg = resolve_dataset_options({"distributed_backend": "ddp", **cfg})
+    if ("num_epochs" in saved) != ("num_epochs" in cfg):
+        raise ValueError("Resume must retain the original steps or num_epochs budget mode")
     mutable = {
         "steps",
+        "num_epochs",
         "save_freq",
         "keep_last_checkpoints",
         "log_freq",
@@ -458,6 +510,8 @@ def load_training_checkpoint(path, cfg, samples, validation):
         "video_backend",
         "camera_workers",
         "return_uint8",
+        "fsdp_reshard_after_forward",
+        "fsdp_grad_sync",
     }
 
     def comparable(config, key):
@@ -466,6 +520,12 @@ def load_training_checkpoint(path, cfg, samples, validation):
             return None
         if key == "output_dir" and value is not None:
             return str(Path(value).expanduser().resolve())
+        if key == "model" and value is not None:
+            return native_model_options(kind, value)
+        if key == "fsdp_gather_dtype":
+            return config.get(key, "preserve")
+        if key == "fsdp_reduce_dtype":
+            return config.get(key, "float32")
         if key == "trainable_dtype":
             return config.get(key, "preserve")
         if key == "tf32":

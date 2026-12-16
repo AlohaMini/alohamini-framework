@@ -14,6 +14,12 @@ from alohamini.apps.replay import check_calibration
 from alohamini.datasets.field_transforms import FieldTransforms
 from alohamini.datasets.images import decode_host_image
 from alohamini.datasets.record import StateSelection, motor_feedback_frame, state_names
+from alohamini.learning.action_fields import (
+    ActionFields,
+    CompactActionProcessor,
+    bind_masked_actions,
+    physical_prediction,
+)
 from alohamini.learning.auxiliary import auxiliary_features, snapshot_auxiliary
 from alohamini.learning.checkpoint import read_checkpoint, write_checkpoint_metadata
 from alohamini.learning.data_fields import FieldProcessor, active
@@ -23,21 +29,48 @@ from alohamini.learning.precision import (
     tf32_context,
     validate_trainable_dtype,
 )
-from alohamini.learning.processor import image_tensor, scale_action
+from alohamini.learning.processor import image_tensor
+from alohamini.policies.configuration import model_dtype_options
 from alohamini.policies.registry import algorithm
 
 
 def make_policy(kind, options, stats=None, *, trainable_dtype="preserve"):
     """Instantiate the configured policy model."""
     validate_trainable_dtype(trainable_dtype)
-    return apply_trainable_dtype(algorithm(kind).build(options, stats), trainable_dtype)
+    component = algorithm(kind)
+    options = model_dtype_options(component.config_class, options)
+    return apply_trainable_dtype(component.build(options, stats), trainable_dtype)
 
 
-def make_processor(model, stats, device, *, data_fields=None):
-    processor = algorithm(model.name).processor(model, stats, device)
-    if data_fields and active(data_fields):
-        return FieldProcessor(processor, FieldTransforms(data_fields), device)
+def make_processor(model, stats, device, *, data_fields=None, action_fields=None):
+    component = algorithm(model.name)
+    transform = FieldTransforms(data_fields) if data_fields and active(data_fields) else None
+    if action_fields and action_fields.mode == "slots":
+        model.config.active_slot_indices = action_fields.model_indices(transform)
+    if action_fields and action_fields.mode == "compact" and action_fields.selected is None:
+        # Older checkpoints normalized the recorded vector before selecting coordinates.
+        stats = action_fields.compact_statistics(stats, transform)
+    processor = component.processor(model, stats, device)
+    if action_fields is not None:
+        if action_fields.mode == "compact":
+            processor = CompactActionProcessor(processor, action_fields, transform)
+        elif action_fields.mode == "mask":
+            bind_masked_actions(component, model, processor, action_fields, transform)
+    if transform is not None:
+        return FieldProcessor(processor, transform, device, action_fields=action_fields)
     return processor
+
+
+def predict_physical_batch(component, model, processor, batch, fps, fields):
+    """Shared offline prediction path for calibrated and external datasets."""
+    decode = getattr(component, "predict_action_samples", None)
+    if decode is None:
+        values = processor.action(
+            model.predict_action_chunk(batch), context=batch.get("_action_context")
+        )
+    else:
+        values = decode(model, processor, batch, fps=fps)
+    return physical_prediction(values, getattr(model, "config", None), fields)
 
 
 def save_checkpoint(path, model, stats, samples, *, training, model_state=None):
@@ -74,8 +107,15 @@ def save_checkpoint(path, model, stats, samples, *, training, model_state=None):
         "sample_boundary": "episode",
         "sample_filter": samples.sample_filter,
     }
+    if getattr(samples, "frame_ratio", 1) != 1 or getattr(samples, "downsample_rate", 1) != 1:
+        manifest["temporal_sampling"] = {
+            "fps": samples.info["fps"], "downsample_rate": samples.downsample_rate,
+        }
+        manifest["source_info"] = {**samples.info, "fps": samples.source_fps}
     from alohamini.learning.fixed import action_summary
 
+    if getattr(samples, "action_fields", None) is not None:
+        manifest["action_fields"] = samples.action_fields.manifest()
     manifest["fixed_state_excluded"] = getattr(samples, "fixed_state_excluded", True)
     if getattr(samples, "annotation_context", False) or getattr(samples, "annotation_fields", ()):
         manifest["annotations"] = {
@@ -131,6 +171,7 @@ class NativePolicy:
         goal_images=None,
         time_scale=None,
         language_replan_interval_s=None,
+        _evaluation_components=None,
     ):
         if calibration_mode not in ("strict", "normalized", "legacy_normalized"):
             raise ValueError("calibration_mode must be strict, normalized or legacy_normalized")
@@ -166,11 +207,22 @@ class NativePolicy:
             if legacy_binding
             else deepcopy(self.source.get("robot_metadata"))
         )
+        from alohamini.learning.calibration import can_bind_model
+
+        self.target_robot_model = robot_model
         if robot_model is not None and (
             self.robot_metadata is None or robot_model != self.robot_metadata["robot_model"]
         ):
-            raise ValueError("Declared robot model differs from checkpoint")
-        self.fps = self.source["fps"]
+            if not (
+                not offline
+                and calibration_mode == "strict"
+                and self.robot_metadata
+                and can_bind_model(self.robot_metadata, robot_model)
+            ):
+                raise ValueError("Declared robot model differs from checkpoint")
+        self.fps = manifest.get("temporal_sampling", {}).get("fps", self.source["fps"])
+        self.algorithm = algorithm(manifest["kind"])
+        self.action_fields = ActionFields.restore(manifest, self.algorithm)
         self.names = self.source["features"]["action"]["names"]
         if not offline and self.names != state_names(self.robot_metadata["robot_model"]):
             raise ValueError("Checkpoint action coordinates must retain all Host targets")
@@ -180,13 +232,13 @@ class NativePolicy:
             self.source,
             manifest["state"],
             exclude_fixed=manifest.get("fixed_state_excluded", False),
+            extra_fixed=self.action_fields.extra_fixed if self.action_fields else (),
         )
         if self.selection and (
             self.selection.feature != manifest["state_feature"]
             or self.selection.units != manifest["state_units"]
         ):
             raise ValueError("Checkpoint state names/units mismatch")
-        self.algorithm = algorithm(manifest["kind"])
         self._language_controller = None
         if language_replan_interval_s is not None:
             from alohamini.learning.language_control import LanguageController
@@ -207,11 +259,16 @@ class NativePolicy:
             if "time_scale" not in options:
                 raise ValueError("This policy does not declare an execution time scale")
             options["time_scale"] = time_scale
-        self.model = make_policy(
-            manifest["kind"],
-            options,
-            trainable_dtype=manifest.get("training", {}).get("trainable_dtype", "preserve"),
-        )
+        if _evaluation_components is None:
+            self.model = make_policy(
+                manifest["kind"],
+                options,
+                trainable_dtype=manifest.get("training", {}).get("trainable_dtype", "preserve"),
+            )
+        else:
+            self.model, self.processor = _evaluation_components
+            if not offline or self.model.name != manifest["kind"]:
+                raise ValueError("In-memory evaluation requires the exported offline policy type")
         self.config = self.model.config
         expected = {
             f"observation.images.{c}": ("VISUAL", (3, *manifest["image_size"]))
@@ -237,17 +294,23 @@ class NativePolicy:
                 )
             action_names = features["action"]["names"]
             action_width = len(action_names)
+        if self.action_fields and self.action_fields.mode == "compact":
+            action_width = len(self.action_fields.model_indices(self.field_transform))
+            action_names = self.action_fields.statistics_names(action_names, self.field_transform)
         actual = {k: (v.type, v.shape) for k, v in self.config.input_features.items()}
         if actual != expected or self.config.action_feature.shape != (action_width,):
             raise ValueError("Checkpoint feature dimensions/order do not match its data contract")
         self.algorithm.validate_statistics(
             manifest["stats"], expected, action_names, manifest=manifest
         )
-        self.algorithm.load(path, self.model)
-        self.model.to(device).eval()
-        self.processor = make_processor(
-            self.model, manifest["stats"], device, data_fields=manifest.get("data_fields")
-        )
+        if _evaluation_components is None:
+            self.algorithm.load(path, self.model)
+            self.model.to(device)
+            self.processor = make_processor(
+                self.model, manifest["stats"], device, data_fields=manifest.get("data_fields"),
+                action_fields=self.action_fields,
+            )
+        self.model.eval()
         from alohamini.learning.fixed import configure
 
         if offline and self.robot_metadata is None:
@@ -287,6 +350,13 @@ class NativePolicy:
         """Bind once before execution; later changes always require strict matching."""
         if getattr(self, "offline", False):
             raise ValueError("Offline policy cannot bind to a robot")
+        target = getattr(self, "target_robot_model", None)
+        if target is not None and target != snapshot.robot_model:
+            raise ValueError("Declared deployment robot model differs from Host")
+        cameras = snapshot.payload["_robot_metadata"].get("cameras", ())
+        missing = [name for name in self.manifest.get("cameras", ()) if name not in cameras]
+        if missing:
+            raise ValueError(f"Host is missing required policy cameras: {', '.join(missing)}")
         if self._robot_bound:
             self._check_calibration(snapshot)
             return None
@@ -328,6 +398,7 @@ class NativePolicy:
                 live_source,
                 self.manifest["state"],
                 exclude_fixed=self.manifest.get("fixed_state_excluded", False),
+                extra_fixed=self.manifest.get("action_fields", {}).get("extra_fixed", ()),
             )
         self.robot_metadata = metadata
         self._robot_bound = True
@@ -384,8 +455,11 @@ class NativePolicy:
     def reset(self):
         self.model.reset()
         self._observation_history = None
+        self._applied_action_history = None
         self._execution_actions = deque()
         self._synchronous_plan = None
+        self._blend_plan = None
+        self._blend_task = getattr(self, "task", None)
         if getattr(self, "_language_controller", None) is not None:
             self._language_controller.reset()
 
@@ -394,36 +468,31 @@ class NativePolicy:
         if not hasattr(self.model, "refresh_latent"):
             raise ValueError("This policy does not expose latent phase control")
         self.model.refresh_latent()
+        self._blend_plan = None
+
+    def command_from_prediction(self, values):
+        """Bind the predicted channels and explicit holds at the Host command boundary."""
+        self._require_fixed_current()
+        fields = getattr(self, "action_fields", None)
+        predicted = physical_prediction(values, self.config, fields)
+        targets = (self.fixed_dimensions or {}).get("targets", {})
+        if fields:
+            return fields.assemble(predicted, targets)
+        if targets:
+            predicted = predicted.clone()
+            for name, value in targets.items():
+                predicted[..., self.names.index(name)] = value
+        return predicted
 
     def execution_action(self, tensor, *, context=None):
-        """Restore physical outputs and apply the checkpoint's deployment scaling."""
-        self._require_fixed_current()
-        action = scale_action(
-            self.processor.action(tensor, context=context),
-            getattr(self.config, "inference_action_scale_dims", ()),
-            getattr(self.config, "inference_action_scale", 1.0),
-        )
-        if self.fixed_dimensions:
-            action = action.clone()
-            for name, value in self.fixed_dimensions["targets"].items():
-                action[..., self.names.index(name)] = value
-        return action
+        return self.command_from_prediction(self.processor.action(tensor, context=context))
 
     def predict_prepared_actions(self, batch):
-        """Batched physical commands for evaluation at dataset action offsets."""
-        decode = getattr(self.algorithm, "predict_action_samples", None)
-        if decode is None:
-            return self.execution_action(
-                self.model.predict_action_chunk(batch), context=batch.get("_action_context")
-            )
-        action = scale_action(
-            decode(self.model, self.processor, batch, fps=self.fps),
-            getattr(self.config, "inference_action_scale_dims", ()),
-            getattr(self.config, "inference_action_scale", 1.0),
+        """Physical predictions at dataset offsets, in active field order."""
+        return predict_physical_batch(
+            self.algorithm, self.model, self.processor, batch, self.fps,
+            getattr(self, "action_fields", None),
         )
-        for name, value in (self.fixed_dimensions or {}).get("targets", {}).items():
-            action[..., self.names.index(name)] = value
-        return action
 
     def fixed_input(self, sample):
         self._require_fixed_current()
@@ -463,19 +532,8 @@ class NativePolicy:
                 if k not in ("action", "action_is_pad")
             }])
         )
-        if getattr(self.algorithm, "predict_plan", None) is not None:
-            plan = self._plan_from_batch(batch)
-            start = max(0, plan.start_s)
-            times = np.arange(start, plan.end_s-1e-9, 1/self.fps)
-            return torch.tensor([plan.action_at(float(t)) for t in times])
         with self.inference_context():
-            return (
-                self.execution_action(
-                    self.model.predict_action_chunk(batch), context=batch.get("_action_context")
-                )[0]
-                .float()
-                .cpu()
-            )
+            return self.predict_prepared_actions(batch)[0].float().cpu()
 
     @torch.no_grad()
     def _query_language_batch(self, batch, *, kind, question=None, camera=None):
@@ -509,8 +567,14 @@ class NativePolicy:
             )
         return self._query_language_batch(batch, kind=kind, question=question, camera=camera)
 
+    def prepare_snapshot(self, snapshot, *, rgb_images=None):
+        """Prepare a bound Host observation, optionally using already-decoded RGB frames."""
+        if not self._robot_bound:
+            self.bind_robot(snapshot)
+        return self._observation_batch(snapshot, rgb_images=rgb_images)
+
     def _observation_batch(
-        self, snapshot, *, history=True, preprocess=True, language_control=True,
+        self, snapshot, *, history=True, preprocess=True, language_control=True, rgb_images=None,
     ):
         """Prepare one live Host snapshot with the checkpoint's original input contract."""
         self._check_calibration(snapshot)
@@ -538,11 +602,13 @@ class NativePolicy:
                         or not 0 <= now - row["motor_feedback.sample_finished_s"][index] <= 0.25
                     ):
                         raise ValueError("Selected motor feedback is stale")
+        images = snapshot.images if rgb_images is None else rgb_images
         for camera in self.manifest["cameras"]:
-            if camera not in snapshot.images:
+            if camera not in images:
                 raise ValueError(f"Missing policy camera: {camera}")
+            rgb = decode_host_image(images[camera]) if rgb_images is None else images[camera]
             observation[f"observation.images.{camera}"] = image_tensor(
-                decode_host_image(snapshot.images[camera]),
+                rgb,
                 self.manifest["image_size"],
                 resize_mode=self.manifest.get("image_resize_mode", "stretch"),
                 pad_value=self.manifest.get("image_pad_value", 0.0),
@@ -551,6 +617,17 @@ class NativePolicy:
             snapshot_auxiliary(snapshot.payload, self.config.input_features, self.source)
         )
         batch = {k: v[None] for k, v in observation.items()}
+        applied_steps = getattr(self.algorithm, "live_applied_action_steps", None)
+        if applied_steps is not None:
+            from alohamini.learning.observation_history import AppliedActionHistory
+
+            if self._applied_action_history is None:
+                fields = getattr(self, "action_fields", None)
+                self._applied_action_history = AppliedActionHistory(
+                    applied_steps(self.config), self.names,
+                    active=fields.active if fields and fields.mode == "compact" else None,
+                )
+            batch["past_action"] = self._applied_action_history.read(snapshot.payload["_safety"])
         history_spec = getattr(self.algorithm, "live_history_spec", None) if history else None
         if history_spec is not None:
             from alohamini.learning.observation_history import ObservationHistory
@@ -573,6 +650,7 @@ class NativePolicy:
                 self.model.reset()
                 self._execution_actions.clear()
                 self._synchronous_plan = None
+                self._blend_plan = None
             batch["task"] = [subtask]
         return self.processor(batch) if preprocess else batch
 
@@ -594,11 +672,48 @@ class NativePolicy:
             validate(self.config)
         return getattr(self.algorithm, "plan_capabilities", PlanCapabilities())
 
+    def validate_blend(self):
+        """Return the available horizon for independent live predictions, when declared."""
+        component = self.algorithm
+        private_history = (
+            getattr(component, "queues_online_observations", False)
+            and not callable(getattr(component, "live_history_spec", None))
+        )
+        if (
+            private_history
+            or getattr(component, "requires_sequential_rollout", False)
+            or not callable(getattr(self.model, "predict_action_chunk", None))
+        ):
+            raise ValueError("Overlap blending requires independent live action chunks")
+        validate = getattr(component, "validate_remote_config", None)
+        if validate is not None:
+            validate(self.manifest["config"])
+        horizon = getattr(component, "action_horizon", None)
+        if horizon is not None:
+            steps = horizon(self.config)
+            if steps < 2:
+                raise ValueError("Overlap blending requires a multi-step action chunk")
+            return steps
+
+    @property
+    def blend_direct(self):
+        """Physical fields whose decoded values must come from the new prediction."""
+        fields = getattr(self, "action_fields", None)
+        names = fields.active_names if fields and fields.mode == "compact" else self.names
+        discrete = [names[i] for i in getattr(self.config, "discrete_action_dims", ())]
+        return tuple(dict.fromkeys([*(self.fixed_dimensions or {}).get("targets", {}), *discrete]))
+
+    @property
+    def blend_generation(self):
+        return getattr(getattr(self, "_language_controller", None), "generation", 0)
+
     def predict_plan(self, snapshot, *, prefix=None, continuity="none"):
         """Return a named physical-time plan; model adapters own prefix guidance."""
         from alohamini.trajectory_execution import ExecutionConfig
 
-        self.plan_capabilities.validate(ExecutionConfig(continuity=continuity))
+        settings = ExecutionConfig(continuity=continuity)
+        self.plan_capabilities.validate(settings)
+        continuity = settings.model_continuity
         guided = continuity in self.plan_capabilities.gradient_methods
         with torch.inference_mode(not guided), torch.no_grad():
             controller = getattr(self, "_language_controller", None)
@@ -686,7 +801,34 @@ class NativePolicy:
         start = max(0, plan.start_s)
         return torch.tensor([plan.action_at(start+i/self.fps) for i in range(count)])
 
+    def _select_blended(self, snapshot):
+        if self._blend_task != self.task:
+            self.reset()
+        # Keep causal history current, but run the model processor only at replans.
+        with torch.inference_mode():
+            batch = self._observation_batch(snapshot, preprocess=False)
+            if self._blend_plan is None or self._blend_index == self.blend_steps:
+                plan = self._plan_from_batch(self.processor(batch))
+                if self.blend_steps >= len(plan.actions):
+                    raise ValueError(
+                        "Blending needs --policy.n_action_steps shorter than the predicted chunk"
+                    )
+                if self._blend_plan is not None:
+                    plan = plan.blend_from(
+                        self._blend_plan,
+                        previous_age_s=self._blend_index * self._blend_plan.period_s,
+                        age_s=0.0,
+                        direct=self.blend_direct,
+                    )
+                self._blend_plan = plan
+                self._blend_index = 0
+            row = self._blend_plan.actions[self._blend_index]
+            self._blend_index += 1
+            return dict(zip(self.names, row, strict=True))
+
     def select_action(self, snapshot):
+        if getattr(self, "blend_steps", None) is not None:
+            return self._select_blended(snapshot)
         if getattr(self.algorithm, "predict_plan", None) is not None:
             import time
 
@@ -769,7 +911,7 @@ def evaluate_robot(
     )
     return evaluate(
         host,
-        policy.robot_metadata["robot_model"],
+        robot_model or policy.robot_metadata["robot_model"],
         policy_factory=lambda: policy,
         fps=policy.fps,
         **kwargs,

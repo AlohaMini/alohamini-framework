@@ -37,6 +37,7 @@ from torch import Tensor, nn
 from transformers import UMT5Config, UMT5EncoderModel
 from typing_extensions import Self
 
+from alohamini.learning.action_fields import active_action_values
 from alohamini.policies.chunk import ChunkPolicy
 
 from .configuration_longwam import LongWAMConfig
@@ -68,7 +69,15 @@ class LongWAMPolicy(ChunkPolicy):
         self.text_encoder.requires_grad_(False).eval()
         self.proprio_encoder = nn.Linear(config.proprio_dim, config.video_config["text_dim"])
         self.to(dtype=config.torch_dtype)
+        self.text_encoder.register_load_state_dict_post_hook(self._reset_after_load)
+
+    def _reset_after_load(self, module, incompatible_keys):
         self.reset()
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse=recurse)
+        self.reset()
+        return result
 
     def tie_weights(self) -> None:
         """Restore backbone sharing after meta placement or assigned state loading."""
@@ -223,7 +232,10 @@ class LongWAMPolicy(ChunkPolicy):
             video_time,
         )
         loss_action = self._flow_loss(
-            action_prediction, action_noise - action, action_pad, action_time
+            active_action_values(action_prediction, cfg),
+            active_action_values(action_noise - action, cfg),
+            action_pad,
+            action_time,
         )
         loss = cfg.loss_lambda_video * loss_video + cfg.loss_lambda_action * loss_action
         if reduction == "mean":
@@ -262,7 +274,9 @@ class LongWAMPolicy(ChunkPolicy):
     def _predict(self, batch: dict[str, Tensor], *, history=None) -> Tensor:
         cfg = self.config
         clean = self._encode_video(self._history() if history is None else history)
-        context = self._context(batch, batch["observation.state"], cache=True)
+        # Only the live stream checks the instruction in _observe. A supplied
+        # history belongs to an independent batch and can have new instructions.
+        context = self._context(batch, batch["observation.state"], cache=history is None)
 
         def noise(shape):
             # Match released inference: separate, same-seeded draws per chunk.

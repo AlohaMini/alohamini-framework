@@ -11,6 +11,13 @@ from .processor_smolvla import SmolVLAProcessor, fit_statistics
 
 
 class SmolVLAAlgorithm(ResourceAlgorithm):
+    action_field_mode = "mask"
+
+    action_input_projection = "model.action_in_proj"
+
+    training_parameter_fields = {"enc_layers": "num_vlm_layers", "dec_layers": "num_expert_layers"}
+    visual_backbone_modules = ("model.vlm_with_expert.vlm.model.vision_model",)
+
     single_weight_file = True
     weights_directory_only = True
     processor_fields = ("vlm_model_name",)
@@ -25,7 +32,7 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
     def action_horizon(config):
         return config.chunk_size
 
-    fsdp_classes = ("LlamaRMSNorm",)
+    fsdp_classes = ("SmolVLMEncoderLayer", "LlamaMLP", "LlamaRMSNorm")
     include_task = True
     apply_preset = staticmethod(apply_preset)
     validate_statistics = staticmethod(validate_statistics)
@@ -33,6 +40,7 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
     @staticmethod
     def metric_specs(config):
         width = min(config.action_feature.shape[0], config.max_action_dim)
+        width = len(getattr(config, "active_action_indices", range(width)))
         specs = [
             MetricSpec(
                 "loss_flow",
@@ -101,6 +109,12 @@ class SmolVLAAlgorithm(ResourceAlgorithm):
         return SmolVLAProcessor(
             model.config, stats, model.model.vlm_with_expert.processor.tokenizer, device
         )
+
+    @staticmethod
+    def flow_observation(model, batch, *, augmented):
+        from .uncertainty import SmolVLAFlowObservation
+
+        return SmolVLAFlowObservation(model, batch, augmented=augmented)
 
     def training_asset_checks(self, settings, options):
         from pathlib import Path

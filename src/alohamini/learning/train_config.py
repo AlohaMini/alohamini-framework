@@ -11,6 +11,7 @@ from alohamini.learning.checkpoint import resolve_pretrained
 from alohamini.learning.ema import EMAConfig, validate_ema_setup
 from alohamini.learning.loading import resolve_data_pipeline
 from alohamini.learning.precision import TRAINABLE_DTYPES, resolve_tf32, validate_trainable_dtype
+from alohamini.policies.configuration import ALL_MODEL_DTYPES
 from alohamini.policies.registry import ALGORITHMS, algorithm
 
 
@@ -36,6 +37,13 @@ def resolve_dataset_options(cfg):
     for name in ("streaming_episode_pool_size", "dataset_cache_block_rows"):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"{name} must be a positive integer")
+    selection_keys = ("selection_file", "replay_episodes", "episode_pools", "episode_selection")
+    if any(key in cfg for key in selection_keys):
+        from alohamini.datasets.selection import resolve_episode_selection
+
+        if not cfg.get("dataset"):
+            raise ValueError("--dataset.root is required for episode selection")
+        resolve_episode_selection(cfg)
     return cfg
 
 
@@ -52,9 +60,21 @@ def value(text):
         return text
 
 
+def validate_training_budget(settings):
+    epochs = settings.get("num_epochs")
+    if epochs is None:
+        return
+    if type(epochs) is not int or epochs < 1:
+        raise ValueError("num_epochs must be a positive integer")
+    if settings.get("steps") is not None and not settings.get("resume"):
+        raise ValueError("Choose steps or num_epochs")
+
+
 def parse_training_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Local policy training on LeRobot v3 and AlohaMini datasets"
+        description="Local policy training on LeRobot v3 and AlohaMini datasets",
+        epilog="Online SAC: alohamini train sac. RLT: alohamini train rlt {token,ac,gate}. "
+        "Live metrics: alohamini train monitor.",
     )
     parser.add_argument("--config", "--config_path", type=Path)
     parser.add_argument("--dataset.root", dest="dataset")
@@ -90,6 +110,14 @@ def parse_training_args(argv=None):
         "--dataset.repo_id", dest="dataset_repo_id", help="Local label only; never downloads"
     )
     parser.add_argument("--dataset.episodes", dest="train_episodes", type=json.loads)
+    parser.add_argument(
+        "--dataset.selection", dest="selection_file",
+        help="Episode report produced by alohamini dataset select score",
+    )
+    parser.add_argument(
+        "--dataset.replay_episodes", dest="replay_episodes", type=json.loads,
+        help="Draw half the training windows from these episodes and half from the selection",
+    )
     parser.add_argument("--dataset.eval_episodes", dest="val_episodes", type=json.loads)
     parser.add_argument("--policy.type", dest="policy", choices=tuple(ALGORITHMS))
     parser.add_argument(
@@ -102,9 +130,20 @@ def parse_training_args(argv=None):
     parser.add_argument("--wandb.enable", type=boolean)
     parser.add_argument("--output_dir")
     parser.add_argument("--run_name")
-    parser.add_argument("--state", help="auto (default), none, recorded, or named state groups")
     parser.add_argument(
-        "--data.state_representation", choices=("recorded", "tcp"), default=argparse.SUPPRESS
+        "--action",
+        help="Actions in recorded order. Use auto, all or comma-separated groups/names.",
+    )
+    parser.add_argument(
+        "--state",
+        help="Select input fields with auto (dataset metadata), none, or comma-separated groups. "
+        "Omit to follow the policy preset.",
+    )
+    parser.add_argument(
+        "--data.state_representation",
+        choices=("recorded", "tcp"),
+        default=argparse.SUPPRESS,
+        help="Keep selected coordinates (recorded) or convert arm joint positions to TCP poses",
     )
     parser.add_argument(
         "--data.action_representation",
@@ -134,7 +173,35 @@ def parse_training_args(argv=None):
         help="Trainable storage, independent of mixed_precision (default: policy preset)",
     )
     parser.add_argument("--distributed_backend", choices=("ddp", "fsdp2"))
+    parser.add_argument(
+        "--fsdp_gather_dtype", choices=("preserve", "compute"),
+        help="Advanced FSDP2 override: follow mixed_precision (default) or preserve storage dtype",
+    )
+    parser.add_argument(
+        "--fsdp_reduce_dtype", choices=("float32", "compute"),
+        help="Advanced FSDP2 gradient reduction dtype: float32 (default) or follow mixed_precision",
+    )
+    parser.add_argument(
+        "--fsdp_reshard_after_forward", type=boolean,
+        help=(
+            "Reshard FSDP2 units after forward (default: true; "
+            "false keeps gathered weights until backward)"
+        ),
+    )
+    parser.add_argument(
+        "--fsdp_grad_sync", choices=("microbatch", "step"),
+        help="FSDP2 gradient sync cadence during accumulation: microbatch (default) or step",
+    )
+    budget = parser.add_mutually_exclusive_group()
+    budget.add_argument("--steps", type=int, help="Total optimizer updates")
+    budget.add_argument("--num_epochs", type=int, help="Complete passes over the selected samples")
+    parser.add_argument("--fps", type=int, help="Trajectory FPS (default: recorded)")
+    parser.add_argument("--downsample_rate", type=int, help="Stride between eligible window starts")
     parser.add_argument("--drop_last", type=boolean)
+    parser.add_argument(
+        "--fixed-dimensions", nargs="+",
+        help="Additional fixed action fields or groups: arm_left, arm_right, base, lift_axis",
+    )
     parser.add_argument("--cameras", type=json.loads)
     parser.add_argument("--image_size", type=json.loads)
     parser.add_argument("--image_resize_mode", choices=("stretch", "pad"))
@@ -145,7 +212,6 @@ def parse_training_args(argv=None):
         "--dataloader_multiprocessing_context", choices=("spawn", "forkserver", "fork")
     )
     for name in (
-        "steps",
         "batch_size",
         "save_freq",
         "keep_last_checkpoints",
@@ -166,9 +232,23 @@ def parse_training_args(argv=None):
         "dataset_preparation_timeout_s",
     ):
         parser.add_argument(f"--{name}", type=int)
+    for name, value_type, description in (
+        ("lr", float, "Main base learning rate"),
+        ("lr_backbone", float, "Absolute base learning rate for the trainable visual backbone"),
+        ("chunk_size", int, "Actions per predicted chunk or plan"),
+        ("backbone", str, "Visual backbone model name or path"),
+        ("nheads", int, "Attention heads in the configurable Transformer stack"),
+        ("enc_layers", int, "Encoder depth"),
+        ("dec_layers", int, "Decoder or action-expert depth"),
+        ("kl_weight", float, "KL loss coefficient for policies with a KL objective"),
+    ):
+        parser.add_argument(
+            f"--{name}", type=value_type, help=description, default=argparse.SUPPRESS
+        )
     for name in (
         "type",
         "lr",
+        "lr_backbone",
         "weight_decay",
         "betas",
         "eps",
@@ -182,6 +262,9 @@ def parse_training_args(argv=None):
         parser.add_argument(f"--scheduler.{name}", type=value, default=argparse.SUPPRESS)
     for field in fields(EMAConfig):
         parser.add_argument(f"--ema.{field.name}", type=value, default=argparse.SUPPRESS)
+    parser.add_argument("--diagnostics.modules", type=json.loads, default=argparse.SUPPRESS)
+    for name in ("update_every", "train_eval_samples"):
+        parser.add_argument(f"--diagnostics.{name}", type=int, default=argparse.SUPPRESS)
     for name in ("resume", "cudnn_deterministic", "persistent_workers", "deterministic_algorithms"):
         parser.add_argument(f"--{name}", type=boolean)
     parser.add_argument("--eval_persistent_workers", type=boolean)
@@ -199,10 +282,17 @@ def parse_training_args(argv=None):
         action="store_false",
         help="Run in the current process and display training output directly",
     )
+    parser.add_argument(
+        "--policy.dtype", choices=ALL_MODEL_DTYPES, default=argparse.SUPPRESS,
+        help="Model weight dtype (supported values and default depend on the policy)",
+    )
     model_fields = {f.name for name in ALGORITHMS for f in fields(algorithm(name).config_class)} - {
         "input_features",
         "output_features",
         "normalization_mapping",
+        "dtype",
+        "torch_dtype",
+        "backbone_dtype",
         "device",
     }
     for name in sorted(model_fields):
@@ -221,6 +311,10 @@ def parse_training_args(argv=None):
     cfg = json.loads(config_path.expanduser().read_text()) if config_path else {}
     if not isinstance(cfg, dict):
         parser.error("Training config must be a JSON object")
+    if args["num_epochs"] is not None:
+        cfg.pop("steps", None)
+    elif args["steps"] is not None:
+        cfg.pop("num_epochs", None)
     model = dict(cfg.get("model", {}))
     for name, setting in args.items():
         if name.startswith("policy."):
@@ -231,13 +325,20 @@ def parse_training_args(argv=None):
             for part in parts[:-1]:
                 section = section.setdefault(part, {})
             section[parts[-1]] = setting
-        elif name.startswith(("optimizer.", "scheduler.", "ema.")):
+        elif name.startswith(("optimizer.", "scheduler.", "ema.", "diagnostics.")):
             section, key = name.split(".", 1)
             cfg[section] = {**(cfg.get(section) or {}), key: setting}
         elif setting is not None:
             cfg[name] = setting
     cfg["model"] = model
-    cfg = resolve_pretrained(cfg)
+    try:
+        validate_training_budget(cfg)
+    except ValueError as exc:
+        parser.error(str(exc))
+    for name in ("fps", "downsample_rate"):
+        if name in cfg and (type(cfg[name]) is not int or cfg[name] < 1):
+            parser.error(f"{name} must be a positive integer")
+    cfg = resolve_pretrained(cfg, cli_keys={k for k, v in args.items() if v is not None})
     validate_trainable_dtype(cfg.get("trainable_dtype", "preserve"))
     cfg = algorithm(cfg.get("policy", "act")).apply_preset(cfg)
     validate_trainable_dtype(cfg.setdefault("trainable_dtype", "preserve"))
@@ -273,4 +374,6 @@ def parse_training_args(argv=None):
             parser.error(
                 "Resume requires --config_path=<checkpoint>/pretrained_model/train_config.json"
             )
+    if "num_epochs" in cfg:
+        cfg.pop("steps", None)
     return resolve_data_pipeline(cfg), background
