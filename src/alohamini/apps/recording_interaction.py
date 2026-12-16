@@ -30,8 +30,14 @@ class RecordingControls(RecordingKeyboard):
         self.interaction.sequence += 1
         self.token = self.interaction.sequence
         self.progress = dict(episode=episode, total_episodes=total, saved_episodes=saved,
-                             frames=0, remaining_s=0)
+                             frames=0, remaining_s=0, waiting_host=False)
         self.report("recording")
+
+    def set_waiting_host(self, waiting):
+        flag = bool(waiting)
+        if self.progress.get("waiting_host") == flag:
+            return
+        self.report(self.phase, waiting_host=flag)
 
     def report(self, phase, **values):
         self.phase = phase

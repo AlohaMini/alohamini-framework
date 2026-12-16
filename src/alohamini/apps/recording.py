@@ -294,13 +294,19 @@ def record_loop(
             except ResponseTimeoutError:
                 new_response = False
                 if not waiting_response:
+                    logging.warning("等待 Host 响应超时，请检查网络连接。")
                     if dataset is not None:
                         dataset.event({"type": "response_timeout"})
+                    if hasattr(keyboard, "set_waiting_host"):
+                        keyboard.set_waiting_host(True)
                 waiting_response = True
                 if not control_feedback_valid(previous):
                     mapper.reset()
                     if keyboard.read() is None:
                         events["stop_recording"] = True
+                        break
+                    if events["exit_early"]:
+                        events["exit_early"] = False
                         break
                     time.sleep(max(0, control_interval - (time.perf_counter() - start_loop_t)))
                     continue
@@ -344,6 +350,8 @@ def record_loop(
                 continue
             if waiting_response and new_response:
                 waiting_response = False
+                if hasattr(keyboard, "set_waiting_host"):
+                    keyboard.set_waiting_host(False)
                 logging.info("Host 响应恢复，继续采集。")
                 if dataset is not None:
                     dataset.event({"type": "response_recovered"}, safety)
@@ -733,6 +741,8 @@ def record(
                 if interaction is not None:
                     keyboard.report("saving_episode")
                 print(f"Saving episode {episode_number}; please wait...", flush=True)
+                if dataset.submitted == 0:
+                    logging.warning("本次示范未收到有效帧（通信超时），未计入已保存示范。")
                 save_started = time.perf_counter()
                 previous = dataset.num_episodes
                 dataset.save_episode()

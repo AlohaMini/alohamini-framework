@@ -254,3 +254,19 @@ def test_desktop_keys_forward_without_pynput_and_clear_on_finish(tmp_path):
             teleoperation, "HostClient", return_value=client
         ), patch.object(teleoperation, "run_loop", side_effect=fake_run_loop):
             teleoperation.teleoperate("fake", "alohamini2pro", no_preview=True, interaction=teleop_interaction)
+
+
+def test_recording_controls_emits_waiting_host_progress_once_per_change():
+    with gui_channel(lambda *_: None) as (interaction, events):
+        controls = RecordingControls(interaction)
+        controls.begin(1, 5, 0)
+        assert events[-1]["progress"]["waiting_host"] is False
+        before = len(events)
+        controls.set_waiting_host(True)
+        controls.set_waiting_host(True)
+        assert len(events) == before + 1
+        assert events[-1]["progress"]["waiting_host"] is True
+        controls.set_waiting_host(False)
+        controls.set_waiting_host(False)
+        assert len(events) == before + 2
+        assert events[-1]["progress"]["waiting_host"] is False
