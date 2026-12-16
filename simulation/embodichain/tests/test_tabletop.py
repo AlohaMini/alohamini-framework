@@ -125,6 +125,67 @@ def test_reach_rejects_a_block_lifted_then_returned_to_its_start(monkeypatch):
     assert not report["success"]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="native RGB-D capture uses CUDA")
+def test_interactive_reach_uses_optical_depth_and_measured_motion():
+    from alohamini_embodichain.agent import Backend
+
+    from alohamini.agents.vision import Vision
+
+    with Backend("reach", seed=42) as backend:
+        before = backend.state()
+        assert backend.action_contract() == {
+            "robot_model": "alohamini2pro",
+            "frame": "world",
+            "gripper_closed_rad": 0.32,
+            "gripper_open_rad": -0.75,
+            "home_moves_gripper": True,
+        }
+        assert set(before) == {"left", "right", "step"}
+        for arm in ("left", "right"):
+            tcp = backend.world.link_pose(f"{arm}_tcp")
+            np.testing.assert_allclose(before[arm]["rotation"], tcp[:3, :3])
+            np.testing.assert_allclose(before[arm]["xyz"], backend.world.tcp_xyz(arm))
+        assert not backend.verdict()["success"]
+        views = backend.cameras()
+        view = views["head"]
+        assert view.rgb.shape == (240, 320, 3) and view.depth.shape == (240, 320)
+
+        # A point on the top face must project to a blue pixel at the same optical depth.
+        vision = Vision()
+        vision.set_views(views)
+        top = backend.world.block_xyz() + [0, 0, 0.03]
+        pixel = np.rint(vision.to_pixel(top)).astype(int)
+        red, green, blue = view.rgb[pixel[1], pixel[0]].astype(float)
+        assert blue > 1.3 * max(red, green)
+        measured = np.array(vision.to_world("head", pixel)["xyz"])
+        np.testing.assert_allclose(measured, top, atol=0.005)
+        target = measured + [0, 0, 0.07]
+        pose = dict(xyz=target, pitch=0, yaw=-90, roll=180)
+        assert backend.goto("right", **pose, dry_run=True)["executed"] is False
+        refusal = backend.goto("right", target, pitch=90, yaw=0, roll=0, dry_run=True)
+        assert not refusal["reachable"] and not refusal["executed"]
+        assert backend.goto(**refusal["reachable_alternative"], dry_run=True)["reachable"]
+        with pytest.raises(ValueError, match="finite"):
+            backend.move_arms({"right": pose, "left": {"xyz": [0.1, 0.2, np.nan]}})
+        with pytest.raises(ValueError, match="opening"):
+            backend.set_grippers({"left": 1.0, "right": -1})
+        assert backend.state() == before
+        backend.goto("right", **pose)
+        backend.wait(8)
+        assert backend.verdict()["success"]
+        backend.home("right")
+        assert not backend.verdict()["success"]
+        feedback = backend.gripper("right", 1)
+        assert feedback["opening"] > before["right"]["opening"]
+        assert feedback["gripper_rad"] == pytest.approx(
+            backend.world.joints()[backend.world.names.index("right_gripper")]
+        )
+        assert backend.home("right")["reached"]
+        assert backend.state()["right"]["gripper_rad"] == pytest.approx(
+            before["right"]["gripper_rad"], abs=np.deg2rad(2)
+        )
+
+
 def test_trace_rejects_discontinuous_or_faulted_feedback(tmp_path):
     path = tmp_path / "trace.csv"
 

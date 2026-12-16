@@ -65,12 +65,14 @@ class Manipulation:
         for _ in range(round(seconds * FPS)):
             self._tick()
 
-    def _ramp(self, indices, goal, seconds):
+    def _ramp(self, indices, goal, seconds, *, dry_run=False):
         start = self.target[indices].copy()
         if np.any(np.abs(goal - start) > np.pi):
             raise ValueError(
                 "Motion would change IK branch and rotate a joint more than half a turn"
             )
+        if dry_run:
+            return
         # Smooth joint targets and cap the maximum slope of the cubic interpolant.
         steps = max(1, round(FPS * seconds), int(np.ceil(FPS * np.max(abs(goal - start)) / 2)))
         for i in range(1, steps + 1):
@@ -101,36 +103,31 @@ class Manipulation:
         indices, goal = self._solve(side, tip, rotation)
         self._ramp(indices, goal, seconds)
 
-    def move_arms(self, poses, seconds):
+    def move_arms(self, poses, seconds, *, dry_run=False):
         """Solve both poses from the current targets, then advance one shared trajectory."""
         indices, goals = [], []
         for side, (tip, rotation) in poses.items():
             arm_indices, arm_goal = self._solve(side, tip, rotation)
             indices.extend(arm_indices)
             goals.extend(arm_goal)
-        self._ramp(indices, np.asarray(goals), seconds)
+        self._ramp(indices, np.asarray(goals), seconds, dry_run=dry_run)
 
     def set_grippers(self, angles, seconds):
         indices = [self.world.names.index(side + "_gripper") for side in angles]
         self._ramp(indices, np.array(list(angles.values())), seconds)
 
-    def return_to_start(self):
-        """Drive the arms and empty grippers home together and verify the measured posture."""
+    def _home_joints(self, sides):
         names = [
             name
-            for side in ("left", "right")
+            for side in sides
             for part in ("arm", "eef")
             for name in self.world.robot.cfg.control_parts[f"{side}_{part}"]
         ]
-        indices = [self.world.names.index(name) for name in names]
-        goal = self.start[indices]
-        self._ramp(indices, goal, 1.6)
-        self.hold(0.25)
-        window = []
-        for _ in range(5):
-            self.hold(1 / FPS)
-            window.append(self.world.joints()[indices])
-        error = np.max(np.abs(np.stack(window) - goal), axis=0)
+        return names, [self.world.names.index(name) for name in names]
+
+    def home_status(self, window, sides=("left", "right")):
+        names, indices = self._home_joints(sides)
+        error = np.max(np.abs(np.stack(window)[:, indices] - self.start[indices]), axis=0)
         worst = int(np.argmax(error))
         tolerance = float(np.deg2rad(2.0))
         return {
@@ -139,6 +136,17 @@ class Manipulation:
             "max_joint_error_rad": float(error[worst]),
             "tolerance_rad": tolerance,
         }
+
+    def return_to_start(self, sides=("left", "right")):
+        """Drive the selected arms and grippers home and verify the measured posture."""
+        _, indices = self._home_joints(sides)
+        self._ramp(indices, self.start[indices], 1.6)
+        self.hold(0.25)
+        window = []
+        for _ in range(5):
+            self.hold(1 / FPS)
+            window.append(self.world.joints())
+        return self.home_status(window, sides)
 
     def _gripper(self, side, angle, seconds):
         index = self.world.names.index(side + "_gripper")

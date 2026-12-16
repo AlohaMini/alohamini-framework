@@ -1,6 +1,7 @@
 """Scripted demonstrations. Task acceptance uses measured poses after settling."""
 
 import time
+from collections import deque
 
 import numpy as np
 import torch
@@ -10,17 +11,74 @@ from .runtime import FPS, PHYSICS_HZ
 from .scene import BLOCK_HALF, GOAL_HALF, TABLE_Z
 
 
+def tabletop_goal(scene, task):
+    if task == "reach":
+        return np.array([*scene.block_xy, TABLE_Z + 2 * BLOCK_HALF + 0.07])
+    return np.array([*scene.goal_xy, TABLE_Z + BLOCK_HALF])
+
+
+class TabletopScore:
+    """Score measured motion independently of the controller producing it."""
+
+    def __init__(self, world, task, goal):
+        self.world = world
+        self.task = task
+        self.goal = goal
+        self.initial = world.block_xyz()
+        self.tail = deque(maxlen=5)
+        self.footprints = deque(maxlen=5)
+        self.max_displacement = 0.0
+
+    def observe(self):
+        if self.task == "reach":
+            travel = np.linalg.norm(self.world.block_xyz() - self.initial)
+            self.max_displacement = max(self.max_displacement, float(travel))
+            self.tail.append(self.world.tcp_xyz())
+        else:
+            pose = self.world.block.get_local_pose(to_matrix=True)[0].cpu().numpy()
+            self.tail.append(pose[:3, 3].copy())
+            self.footprints.append(BLOCK_HALF * np.abs(pose[:2, :3]).sum(axis=1))
+
+    def report(self):
+        if len(self.tail) < 5:
+            return {"success": False}
+        tail = np.asarray(self.tail)
+        error = float(np.linalg.norm(tail - self.goal, axis=1).max())
+        block = self.world.block_xyz()
+        displacement = float(np.linalg.norm(block[:2] - self.initial[:2]))
+        if self.task == "reach":
+            success = error <= 0.01 and self.max_displacement <= 0.006
+        else:
+            # The entire rotated footprint must fit over the final five ticks.
+            success = (
+                (np.abs(tail[:, :2] - self.goal[:2]) + self.footprints).max() <= GOAL_HALF
+                and np.abs(tail[:, 2] - self.goal[2]).max() <= 0.005
+                and displacement >= 0.07
+            )
+        report = {
+            "success": bool(success),
+            "goal_xyz_m": self.goal.tolist(),
+            "terminal_max_error_m": error,
+            "block_start_m": self.initial.tolist(),
+            "block_end_m": block.tolist(),
+            "block_travel_xy_m": displacement,
+            "tcp_end_m": self.world.tcp_xyz().tolist(),
+        }
+        if self.task == "reach":
+            report["max_block_displacement_m"] = self.max_displacement
+        return report
+
+
 def _trajectory(world, scene, task):
     x, y = scene.block_xy
+    goal = tabletop_goal(scene, task)
     posture = world.drive[0, world.indices].cpu().numpy().copy()
     keys, times = [posture.copy()], [0.0]
     if task == "reach":
-        goal = (x, y, TABLE_Z + 2 * BLOCK_HALF + 0.07)
         waypoints = [(1.5, goal)]
     else:
         # The fixed jaw contacts the near side of the block during the lateral sweep.
         posture[world.names.index("right_gripper")] = -0.15
-        goal = (*scene.goal_xy, TABLE_Z + BLOCK_HALF)
         start_y, end_y = y + 0.08, scene.goal_xy[1] + 0.070
         tip_x, push_z = x - 0.014, TABLE_Z + 0.029
         waypoints = [
@@ -45,7 +103,7 @@ def _trajectory(world, scene, task):
                 raise ValueError(f"{joint.name} target {value} is outside [{lo}, {hi}]")
         keys.append(current)
         times.append(t)
-    return np.array(times), np.stack(keys), np.array(goal)
+    return np.array(times), np.stack(keys), goal
 
 
 def rollout(world, scene, task, *, capture=None, viewer=False):
@@ -57,11 +115,9 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
         raise ValueError(f"Unknown tabletop task: {task}")
     substeps = PHYSICS_HZ // FPS
     world.sim.update(step=substeps, render_final_step=False)
-    initial = world.block_xyz()
     times, keys, goal = _trajectory(world, scene, task)
     frames = round((times[-1] + 0.6) * FPS)
-    tail, footprints = [], []
-    max_block_displacement = 0.0
+    score = TabletopScore(world, task, goal)
     deadline = time.monotonic()
     for k in range(frames):
         t = k / FPS
@@ -70,47 +126,16 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
             capture(world.joints(), target.copy(), world.rgb())
         world.command(target)
         world.sim.update(step=substeps, render_final_step=viewer)
-        if task == "reach":
-            max_block_displacement = np.maximum(
-                max_block_displacement, np.linalg.norm(world.block_xyz() - initial)
-            )
-            if k >= frames - 5:
-                tail.append(world.tcp_xyz())
-        elif k >= frames - 5:
-            pose = world.block.get_local_pose(to_matrix=True)[0].cpu().numpy()
-            tail.append(pose[:3, 3].copy())
-            footprints.append(BLOCK_HALF * np.abs(pose[:2, :3]).sum(axis=1))
+        score.observe()
         if viewer:
             if not world.sim.is_viewer_open:
                 raise RuntimeError("Viewer closed before the task finished")
             deadline += 1 / FPS
             world.sim.sleep(max(0, deadline - time.monotonic()))
-    error = float(np.linalg.norm(np.asarray(tail) - goal, axis=1).max())
-    block = world.block_xyz()
-    displacement = float(np.linalg.norm(block[:2] - initial[:2]))
-    if task == "reach":
-        success = error <= 0.01 and max_block_displacement <= 0.006
-    else:
-        # Check the rotated block's entire XY footprint over the final five ticks.
-        tail = np.asarray(tail)
-        success = (
-            (np.abs(tail[:, :2] - goal[:2]) + footprints).max() <= GOAL_HALF
-            and np.abs(tail[:, 2] - goal[2]).max() <= 0.005
-            and displacement >= 0.07
-        )
-    report = {
+    return {
         **scene.description(),
         "mode": "physics",
         "task": task,
-        "success": bool(success),
         "frames": frames,
-        "goal_xyz_m": goal.tolist(),
-        "terminal_max_error_m": error,
-        "block_start_m": initial.tolist(),
-        "block_end_m": block.tolist(),
-        "block_travel_xy_m": displacement,
-        "tcp_end_m": world.tcp_xyz().tolist(),
+        **score.report(),
     }
-    if task == "reach":
-        report["max_block_displacement_m"] = float(max_block_displacement)
-    return report

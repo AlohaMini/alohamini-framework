@@ -114,6 +114,7 @@ def open_world(
     scene=None,
     *,
     camera=False,
+    depth=False,
     viewer=False,
     initial=None,
     show_goal=False,
@@ -213,7 +214,7 @@ def open_world(
                         height=size[1],
                         intrinsics=intrinsics,
                         enable_color=True,
-                        enable_depth=False,
+                        enable_depth=depth,
                         enable_mask=False,
                         enable_normal=False,
                     )

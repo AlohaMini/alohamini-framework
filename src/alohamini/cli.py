@@ -59,6 +59,10 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["agent"]:
+        from alohamini.agents.cli import main as run_agent
+
+        return run_agent(argv[1:])
     if argv[:1] == ["perception"]:
         from alohamini.perception.cli import main as perception
 
@@ -137,6 +141,7 @@ def _main(argv: list[str] | None = None) -> int:
             return 1
     parser = argparse.ArgumentParser(prog="alohamini", description="AlohaMini 机器人接口")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("agent", help="机器人智能体、工具调用和回合采集")
     commands.add_parser("perception", help="视觉感知与单目深度服务")
     commands.add_parser("sim", help="EmbodiChain 仿真任务、示范数据生成与真机轨迹对照")
     commands.add_parser("collect", help="策略交互采集、人工纠错和回合评分")

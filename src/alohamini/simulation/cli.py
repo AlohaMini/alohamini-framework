@@ -5,6 +5,22 @@ import subprocess
 from importlib.util import find_spec
 from pathlib import Path
 
+EMBODICHAIN_ENV = Path("~/.venvs/embodichain-2.15")
+
+
+def simulator_python():
+    """Keep existing installations usable until the new environment is installed."""
+    configured = os.environ.get("ALOHAMINI_EMBODICHAIN_PYTHON")
+    if configured:
+        return Path(configured).expanduser().absolute()
+    current = EMBODICHAIN_ENV.expanduser() / "bin" / "python"
+    previous = Path.home() / ".venvs" / "embodichain" / "bin" / "python"
+    if previous.is_file() and not (
+        current.is_file() and (current.parent / "embodichain").is_file()
+    ):
+        return previous
+    return current
+
 
 def main(argv: list[str]) -> int:
     configured = os.environ.get("ALOHAMINI_EMBODICHAIN_PYTHON")
@@ -13,7 +29,12 @@ def main(argv: list[str]) -> int:
 
         return simulate(argv)
 
-    python = Path(configured or "~/.venvs/embodichain/bin/python").expanduser().absolute()
+    return run_in_simulator("alohamini_embodichain.cli", argv)
+
+
+def run_in_simulator(module, argv):
+    """Launch a platform operation with the configured simulator interpreter."""
+    python = simulator_python()
     if not python.is_file() or not os.access(python, os.X_OK):
         raise RuntimeError(
             f"Simulation interpreter unavailable at {python}. "
@@ -27,6 +48,4 @@ def main(argv: list[str]) -> int:
     if (python.parent.parent / "pyvenv.cfg").is_file():
         env["VIRTUAL_ENV"] = str(python.parent.parent)
     env["PATH"] = os.pathsep.join([str(python.parent), *os.get_exec_path(env)])
-    return subprocess.run(
-        [str(python), "-I", "-m", "alohamini_embodichain.cli", *argv], env=env
-    ).returncode
+    return subprocess.run([str(python), "-I", "-m", module, *argv], env=env).returncode

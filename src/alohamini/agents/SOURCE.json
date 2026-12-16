@@ -1,0 +1,22 @@
+{
+  "fast_rua": {
+    "source": "https://github.com/roboterax/Fast-RUA",
+    "revision": "ff50c03655fc18ed111396f810a199d93b56a0b9",
+    "interface": "harness/src/rua_harness/runtime/episode.py",
+    "model": "Haodong082399/Fast-RUA-4B-SFT",
+    "model_revision": "80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101",
+    "safetensors_sha256": "9df2b14eab3608b60ad6dbdf07471ec4c2b64304561edd988aeeeb713123aab2"
+  },
+  "ora": {
+    "source": "https://github.com/fast-rua/ORA",
+    "revision": "ccd1801ebec262ad5764af163519c14260c943a4",
+    "interface": "ora/agent/toolkit/tools/*/description.json",
+    "profile": "Direct tools, AlohaMini TCP in the shared frame"
+  },
+  "neso": {
+    "source": "https://github.com/molinx-ai/Neso",
+    "revision": "d0c7587bb7fcb87f35763e71c6cdf234fdb729c6",
+    "interface": "neso/environments/mcp/schemas.py",
+    "profile": "Dual-arm scene actions via chat-completions; metres, fixed-axis XYZ degrees, normalized gripper openings"
+  }
+}

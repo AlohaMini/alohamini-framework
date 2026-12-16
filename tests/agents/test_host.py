@@ -1,0 +1,390 @@
+"""In-memory Host only. No hardware or network transport."""
+
+import json
+import os
+from copy import deepcopy
+from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+
+from alohamini.agents import cli
+from alohamini.agents.backends import _cameras, host
+from alohamini.agents.skills import PolicySkills
+from alohamini.agents.tools import RobotTools
+from alohamini.agents.vision import Vision
+from alohamini.calibration.encoder import HostPositionUnits
+from alohamini.datasets.record import state_names
+from alohamini.hardware.camera import JpegSnapshot
+from alohamini.perception.rgbd import Calibration, DepthFrame, Intrinsics
+from alohamini.protocol import IDLE_LEASE, HostSnapshot
+from alohamini.runtime.camera_stream import encode_camera_stream_message
+from alohamini.schema import CommandIdentity
+from tests.inference.test_replay import Clock, replay_snapshot
+from tests.robots.test_model_coordinate_binding import standard_robot
+
+MODEL = "alohamini2pro"
+TARGET = [0.33, 0.19, 0.55]
+
+
+def jpeg(pixel):
+    return cv2.imencode(".jpg", np.full((8, 12, 3), pixel, np.uint8))[1].tobytes()
+
+
+class FakeClient:
+    client_id = "test-agent"
+    connected = closed = stuck = ignore = False
+
+    def __init__(self):
+        self.clock = Clock()
+        self.sent = []
+        self.data = standard_robot(1000).payload
+        self.status = self.data["_safety"]
+        self.status["supports_idle_lease"] = True
+        self.data["lift_axis.height_mm"] = 300.0
+        self.data["lift_axis.reference_sequence"] = 1
+        metadata = self.data["_robot_metadata"]
+        for name, tick in metadata["reference_calibration"]["reference_ticks"].items():
+            m = metadata["motors"][name]
+            units = HostPositionUnits(
+                **{k: m[k] for k in ("normalization", "range_min", "range_max", "drive_mode")}
+            )
+            self.data[f"{name}.pos"] = units.from_tick(tick)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+
+    def connect_control(self):
+        self.connected = True
+        return self.refresh()
+
+    def refresh(self, **kwargs):
+        self.clock.sleep(0.001)
+        now = self.clock.now
+        payload = deepcopy(self.data)
+        payload["_host_timing"] = {
+            "state_sample_started_monotonic_s": now,
+            "state_sample_finished_monotonic_s": now,
+            "camera_capture_monotonic_s": {"forward": now},
+        }
+        images = {"forward": jpeg([240, 25, 10])} if kwargs.get("include_images") else {}
+        return HostSnapshot(payload, images, now, now)
+
+    read = refresh
+
+    def send_command(self, targets, *, based_on):
+        assert self.connected
+        self.sent.append(dict(targets))
+        identity = CommandIdentity(
+            self.client_id, len(self.sent), "session", self.status["control_epoch"]
+        )
+        idle = targets == {IDLE_LEASE: 1}
+        if not self.ignore:
+            self.status.update(
+                control_owner=self.client_id,
+                command=asdict(identity),
+                target_source="idle" if idle else "command",
+                phase="ready" if idle else "active",
+            )
+            if not idle and not self.stuck:
+                self.data.update(targets)
+        return identity
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    client = FakeClient()
+    monkeypatch.setattr(host, "HostClient", lambda *a, **kw: client)
+    monkeypatch.setattr(host.time, "monotonic", lambda: client.clock.now)
+    monkeypatch.setattr(host.time, "sleep", client.clock.sleep)
+    return client
+
+
+@pytest.fixture
+def config(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            dict(
+                robot_model=MODEL,
+                table_z_m=0.4,
+                workspace_min_m=[0.05, -0.5, 0.42],
+                workspace_max_m=[0.7, 0.5, 1.0],
+            )
+        )
+    )
+    return path
+
+
+def backend(config=None, *, motion=False, camera="forward"):
+    return host.Backend(
+        "fake", MODEL, cameras={"head": camera}, allow_motion=motion, calibration=config
+    )
+
+
+def test_readonly_dry_run_and_state(fake):
+    args = SimpleNamespace(
+        backend="host",
+        host="fake",
+        robot_model=MODEL,
+        camera={"head": "forward"},
+        calibration=None,
+        allow_motion=False,
+    )
+    with cli._backend(args) as robot:
+        tools = RobotTools(robot, Vision(), "inspect")
+        assert "Read-only" in robot.describe()
+        assert robot.action_contract() == dict(
+            robot_model=MODEL,
+            frame="base_link",
+            gripper_closed_rad=0.32,
+            gripper_open_rad=pytest.approx(-1.8030294104),
+            home_moves_gripper=False,
+        )
+        assert robot.verdict() == {"success": None}
+        state = tools.dispatch("wait", [1], {})
+        json.dumps(state, allow_nan=False)
+        assert state["left"]["xyz"] == pytest.approx([0.51765, 0.19029, 0.7952], abs=0.002)
+        tools.refresh()
+        view = tools.view("head")
+        assert view.K is None and view.rgb[0, 0, 0] > 220
+        offset = (np.array(TARGET) - state["left"]["xyz"]).tolist()
+        plan = tools.dispatch("goto", ["left"], dict(by=offset, dry_run=True))
+        assert plan["reachable"] and not plan["executed"] and plan["duration_s"] > 1
+        with pytest.raises(PermissionError):
+            robot.goto("left", TARGET)
+        with pytest.raises(PermissionError):
+            robot.gripper("left", 0.5)
+        with pytest.raises(PermissionError):
+            robot.home()
+        with pytest.raises(PermissionError):
+            robot.run_policy(None, fps=30, duration_s=1)
+    assert fake.closed and not fake.connected and not fake.sent
+
+
+@pytest.mark.skipif(
+    not os.getenv("ALOHAMINI_FAST_RUA_SOURCE"), reason="requires the Fast-RUA harness"
+)
+def test_host_cli_records_the_action_contract(fake, tmp_path):
+    program = tmp_path / "inspect.py"
+    program.write_text("print(robot.goto('left',[.33,.19,.55],dry_run=True).executed)")
+    args = [
+        "run",
+        "--source",
+        os.environ["ALOHAMINI_FAST_RUA_SOURCE"],
+        "--backend",
+        "host",
+        "--host",
+        "fake",
+        "--robot_model",
+        MODEL,
+        "--task",
+        "inspect",
+        "--program",
+        str(program),
+        "--output-dir",
+        str(tmp_path),
+    ]
+    assert cli.main(args) == 0
+    (record,) = tmp_path.glob("*/result.json")
+    result = json.loads(record.read_text())
+    assert result["errors"] == 0 and result["success"] is None
+    assert result["action_contract"]["frame"] == "base_link"
+    assert result["action_contract"]["home_moves_gripper"] is False
+    assert not fake.connected and not fake.sent
+
+
+def test_calibration_required_and_rechecked(fake, config):
+    with pytest.raises(ValueError, match="workspace"):
+        backend(motion=True)
+    with backend(config, motion=True) as robot:
+        with pytest.raises(ValueError, match="workspace"):
+            robot.goto("left", [0.3, 0.1, 0.1])
+        with pytest.raises(ValueError):
+            robot.gripper("right", 1.2)
+        fake.data["lift_axis.reference_sequence"] += 1
+        with pytest.raises(RuntimeError, match="Lift"):
+            robot.home()
+    assert not fake.sent
+    del fake.data["_robot_metadata"]["reference_calibration"]
+    with pytest.raises(ValueError, match="reference"), backend(config, motion=True):
+        pass
+
+
+def test_readonly_without_reference_never_infers_a_tcp(fake):
+    fake.data = replay_snapshot("alohamini1").payload
+    fake.data["lift_axis.reference_sequence"] = 1
+    with host.Backend("fake", "alohamini1", cameras={"head": "forward"}) as robot:
+        assert robot.action_contract()["gripper_open_rad"] is None
+        state = robot.state()
+        assert state["left"]["xyz"] is None
+        assert (
+            state["host_positions"]["arm_right_gripper.pos"] == fake.data["arm_right_gripper.pos"]
+        )
+        assert robot.cameras()["head"].world_from_camera is None
+        with pytest.raises(ValueError, match="reference"):
+            robot.goto("left", TARGET, dry_run=True)
+    assert not fake.connected
+
+
+def test_raw_feedback_and_session_loss(fake, config):
+    ticks = fake.data["_robot_metadata"]["reference_calibration"]["reference_ticks"]
+    fake.data["_motor_feedback"] = {
+        "version": 1,
+        "motors": {k: {"position_raw": v} for k, v in ticks.items()},
+    }
+    # A saturated normalized field cannot supersede actual post-offset encoder ticks.
+    fake.data["arm_left_shoulder_pan.pos"] = 100.0
+    with backend(config, motion=True) as robot:
+        assert robot.state()["left"]["joints"][0] == 0.0
+        fake.clock.sleep(1.0)
+        fake.data["_motor_feedback"]["motors"]["arm_left_shoulder_pan"]["packet_error"] = 1
+        with pytest.raises(RuntimeError, match="raw feedback"):
+            robot.gripper("left", 0.3)
+        fake.status["host_session_id"] = "other"
+        with pytest.raises(RuntimeError):
+            robot.home()
+    assert not fake.sent
+
+
+def test_arm_tools_with_measured_feedback(fake, config):
+    with backend(config, motion=True) as robot:
+        tools = RobotTools(robot, Vision(), "pick")
+        initial = robot.state()
+        moved = tools.dispatch("goto", ["left", TARGET], {})
+        assert moved["xyz"] == pytest.approx(TARGET, abs=0.003)
+        np.testing.assert_allclose(moved["rotation"], host.tcp_rotation(90, 0, 0), atol=0.003)
+        assert robot.state()["right"] == initial["right"]
+        assert fake.sent[-1] == {IDLE_LEASE: 1}
+        assert len(fake.sent) > 30
+        fake.status.update(control_owner=None, control_epoch=1)
+        assert tools.dispatch("gripper", ["left", 0.2], {})["opening"] == pytest.approx(
+            0.2, abs=0.003
+        )
+        home = tools.dispatch("home", ["left"], {})
+        assert home["left"]["xyz"] == pytest.approx(initial["left"]["xyz"], abs=0.003)
+        assert home["left"]["opening"] == pytest.approx(0.2, abs=0.003)
+        assert all(
+            set(row) == {IDLE_LEASE} or all(k.startswith("arm_left") for k in row)
+            for row in fake.sent
+        )
+
+
+@pytest.mark.parametrize("cause,error", [("stuck", RuntimeError), ("ignore", TimeoutError)])
+def test_no_false_success_without_motion_and_ack(fake, config, cause, error):
+    setattr(fake, cause, True)
+    with backend(config, motion=True) as robot, pytest.raises(error):
+        robot.gripper("left", 0.5)
+    assert fake.sent and fake.sent[-1]["theta.vel"] == 0
+
+
+def test_policy_uses_evaluator_and_checks_commands(fake, config):
+    calls = []
+    changes = {}
+
+    def select(snapshot):
+        calls.append("select")
+        assert snapshot.images["forward"]
+        return {k: snapshot.payload[k] for k in state_names(MODEL)} | changes
+
+    policy = SimpleNamespace(
+        robot_metadata=fake.data["_robot_metadata"],
+        cameras=("forward",),
+        fps=20,
+        checkpoint_manifest_sha256="example",
+        reset=lambda: calls.append("reset"),
+        select_action=select,
+    )
+    with backend(config, motion=True) as robot:
+        path = config.parent / "skills.json"
+        path.write_text(json.dumps({"skill": dict(path=".", task="test", duration_s=0.12)}))
+        skills = PolicySkills(path, robot, robot_model=MODEL, device="cpu")
+        skills.loaded["skill"] = policy
+        tools = RobotTools(robot, Vision(), "test", skills=skills)
+        assert "skill" in tools.describe()
+        result = tools.dispatch("run_policy", ["skill"], {})
+        skills.close()
+        assert calls[0] == "reset" and result["submitted"] == calls.count("select") > 0
+        assert fake.sent[-1] == {IDLE_LEASE: 1}
+        assert all("lift_axis.height_mm" not in row for row in fake.sent)
+        for name, value in [
+            ("x.vel", 1.0),
+            ("lift_axis.height_mm", 330.0),
+            ("arm_left_gripper.pos", 105.0),
+            ("arm_left_shoulder_pan.pos", 70.0),
+        ]:
+            changes.clear()
+            changes[name] = value
+            with pytest.raises(ValueError):
+                robot.run_policy(policy, fps=20, duration_s=0.12)
+            assert all(row.get(name) != value for row in fake.sent)
+
+
+def test_camera_binding(fake, config):
+    info = dict(
+        image_width=12,
+        image_height=8,
+        camera_name="forward",
+        frame_id="forward_camera_optical",
+        distortion_model="plumb_bob",
+        distortion_coefficients=dict(data=[0.1, 0, 0, 0, 0]),
+        camera_matrix=dict(data=[12, 0, 6, 0, 12, 4, 0, 0, 1]),
+        rectification_matrix=dict(data=np.eye(3).ravel().tolist()),
+        projection_matrix=dict(data=[0] * 12),
+    )
+    ext = dict(
+        status="accepted_test",
+        camera_name="forward",
+        mount_link="base_link",
+        optical_frame=info["frame_id"],
+        T_mount_link_from_camera_optical=dict(xyz_m=[0.1, 0.2, 0.3], quaternion_xyzw=[0, 0, 0, 1]),
+    )
+    (config.parent / "info.yaml").write_text(yaml.safe_dump(info))
+    (config.parent / "ext.yaml").write_text(yaml.safe_dump(ext))
+    cfg = yaml.safe_load(config.read_text())
+    cfg["cameras"] = {"forward": {"intrinsics": "info.yaml", "extrinsics": "ext.yaml"}}
+    config.write_text(yaml.safe_dump(cfg))
+    with backend(config) as robot:
+        view = robot.cameras()["head"]
+        assert view.K[0, 0] == 12 and view.depth is None
+        np.testing.assert_allclose(view.world_from_camera[:3, 3], [0.1, 0.2, 0.3])
+    ext["status"] = "candidate"
+    (config.parent / "ext.yaml").write_text(yaml.safe_dump(ext))
+    with pytest.raises(ValueError, match="non-accepted"):
+        backend(config)
+
+
+def test_rgbd_session_and_alignment(fake, monkeypatch):
+    lens = Intrinsics(12, 8, 12, 12, 6, 4, "none", (0,) * 5)
+    calibration = Calibration("S1", 0.001, lens, lens, tuple(np.eye(3).ravel().tolist()), (0, 0, 0))
+    depth = DepthFrame(calibration, np.full((8, 12), 700, "<u2").tobytes(), "test", 1, 1)
+
+    def packet(session, age):
+        snap = JpegSnapshot(fake.clock.now - age, jpeg([10, 25, 240]), 12, 8, depth)
+        return encode_camera_stream_message(
+            "forward_d435i", snap, 1, host_session_id=session, rgbd=True
+        )
+
+    # Ignore the queued capture preceding the feedback sample before checking sequence.
+    packets = iter([("session", 0.001), ("session", 0), ("other", 0)])
+    monkeypatch.setattr(_cameras, "default_camera_transform", lambda *a, **kwargs: np.eye(4))
+    with patch("zmq.Context") as context, backend(camera="forward_d435i") as robot:
+        socket = context.return_value.__enter__.return_value.socket.return_value
+        sub = socket.__enter__.return_value
+        sub.connect.assert_called_once_with("tcp://fake:5557")
+        sub.subscribe.assert_called_once_with(b"rgbd/forward_d435i")
+        sub.recv_multipart.side_effect = lambda: packet(*next(packets))
+        view = robot.cameras()["head"]
+        assert sub.recv_multipart.call_count == 2
+        assert view.rgb[0, 0, 0] > 220 and view.K[0, 0] == 12
+        np.testing.assert_allclose(view.depth, 0.7, atol=1e-6)
+        with pytest.raises(RuntimeError, match="session"):
+            robot.cameras()
+    assert not fake.connected

@@ -1,5 +1,6 @@
 """Bimanual sorting of printed blocks into two open baskets in the native physics world."""
 
+from collections import deque
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -154,35 +155,118 @@ def _basket_result(poses, basket_pose, hull):
     }
 
 
-def rollout(world, scene, *, capture=None, viewer=False):
-    active = {b.side: b for b in scene.blocks if not b.preloaded}
-    examples = {b.side: b for b in scene.blocks if b.preloaded}
-    preset_start = {b.side: _points(_pose(world, b.uid), b.hull) for b in examples.values()}
-    preset_motion = dict.fromkeys(examples, 0.0)
-    rim_gap = {side: np.inf for side in active}
-    lowest = {side: np.inf for side in active}
-    simultaneously_raised = 0
+class SortScore:
+    """Observe contact-based sorting, including clearance and the final settling window."""
 
-    def observe():
-        nonlocal simultaneously_raised
+    def __init__(self, world, scene):
+        self.world = world
+        self.scene = scene
+        self.samples = {b.uid: deque(maxlen=7) for b in scene.blocks}
+        self.active = {b.side: b for b in scene.blocks if not b.preloaded}
+        self.examples = {b.side: b for b in scene.blocks if b.preloaded}
+        self.preset_start = {
+            b.side: _points(_pose(world, b.uid), b.hull) for b in self.examples.values()
+        }
+        self.preset_motion = dict.fromkeys(self.examples, 0.0)
+        self.rim_gap = dict.fromkeys(self.active, np.inf)
+        self.lowest = dict.fromkeys(self.active, np.inf)
+        self.simultaneously_raised = 0
+        self.carried = dict.fromkeys(self.active, False)
+        self.lifts = dict.fromkeys(self.active, 0.0)
+
+    def observe(self):
+        for uid, samples in self.samples.items():
+            samples.append(_pose(self.world, uid))
         raised = []
-        for side, b in active.items():
-            example = examples[side]
-            preset = _points(_pose(world, example.uid), example.hull)
-            drift = np.linalg.norm(preset - preset_start[side], axis=1).max()
-            preset_motion[side] = max(preset_motion[side], float(drift))
-            pts = _points(_pose(world, b.uid), b.hull)
+        for side, block in self.active.items():
+            example = self.examples[side]
+            preset = _points(self.samples[example.uid][-1], example.hull)
+            drift = np.linalg.norm(preset - self.preset_start[side], axis=1).max()
+            self.preset_motion[side] = max(self.preset_motion[side], float(drift))
+            pose = self.samples[block.uid][-1]
+            pts = _points(pose, block.hull)
             bottom = pts[:, 2].min() - TABLE_Z
             raised.append(bottom > _RIM)
-            lowest[side] = min(lowest[side], bottom)
+            self.lowest[side] = min(self.lowest[side], bottom)
+            self.lifts[side] = max(self.lifts[side], float(pose[2, 3] - TABLE_Z))
+            if bottom > _RIM:
+                self.carried[side] |= carried_toward_basket(block, block.start_xy, pose)
             xy = pts[:, :2] - _BASKETS[side]
             lo, hi = xy.min(axis=0), xy.max(axis=0)
             overlap = (lo < _OUTER_HALF_XY).all() and (hi > -_OUTER_HALF_XY).all()
             if overlap and not (np.abs(xy) < _INNER_HALF_XY).all():
-                rim_gap[side] = min(rim_gap[side], bottom - _RIM)
-        simultaneously_raised += int(all(raised))
+                self.rim_gap[side] = min(self.rim_gap[side], bottom - _RIM)
+        self.simultaneously_raised += int(all(raised))
 
-    controller = Manipulation(world, capture=capture, viewer=viewer, after_step=observe)
+    def report(self, returned, *, lifts=None, carried=None):
+        if any(len(window) < 7 for window in self.samples.values()):
+            return {"success": False}
+        lifts = self.lifts if lifts is None else lifts
+        carried = self.carried if carried is None else carried
+        checks = {}
+        for b in self.scene.blocks:
+            side = b.side
+            result = _basket_result(
+                list(self.samples[b.uid]), _pose(self.world, side + "_basket"), b.hull
+            )
+            checks[b.uid] = dict(result, arm=side, preloaded=b.preloaded)
+            if b.preloaded:
+                checks[b.uid]["max_displacement_m"] = self.preset_motion[side]
+            else:
+                example = self.examples[side]
+                new_pts = _points(self.samples[b.uid][-1], b.hull)
+                old_pts = _points(self.samples[example.uid][-1], example.hull)
+                # The example occupies the far end of the same basket.
+                gap = old_pts[:, 0].min() - new_pts[:, 0].max()
+                checks[b.uid].update(
+                    carried=carried[side],
+                    lifted_m=float(lifts[side]),
+                    table_clearance_min_m=float(self.lowest[side]),
+                    rim_crossing_clearance_m=None
+                    if np.isinf(self.rim_gap[side])
+                    else float(self.rim_gap[side]),
+                    separated_from_example_m=float(gap),
+                )
+        success = (
+            returned["reached"]
+            and self.simultaneously_raised >= 3
+            and all(
+                r["inside"]
+                and r["on_basket_floor"]
+                and r["settled"]
+                and r["inner_margin_m"] >= 0.003
+                for r in checks.values()
+            )
+            and all(
+                carried[side]
+                and lifts[side] >= _RIM
+                and self.lowest[side] >= -0.003
+                and 0.006 <= self.rim_gap[side] < np.inf
+                and self.preset_motion[side] <= 0.003
+                and checks[b.uid]["separated_from_example_m"] >= 0.003
+                for side, b in self.active.items()
+            )
+        )
+        return {
+            **self.scene.description(),
+            "task": "color-sort",
+            "success": bool(success),
+            "return_to_start": returned,
+            "simultaneous_clear_frames": self.simultaneously_raised,
+            "placements": checks,
+        }
+
+
+def carried_toward_basket(block, start_xy, pose):
+    planned = np.asarray(block.drop_xy) - start_xy
+    travelled = pose[:2, 3] - start_xy
+    return bool(np.dot(travelled, planned) > 0.6 * np.dot(planned, planned))
+
+
+def rollout(world, scene, *, capture=None, viewer=False):
+    score = SortScore(world, scene)
+    active = score.active
+    controller = Manipulation(world, capture=capture, viewer=viewer, after_step=score.observe)
     phases = {}
     controller.hold(0.55)
     starts = {side: _pose(world, b.uid) for side, b in active.items()}
@@ -229,11 +313,9 @@ def rollout(world, scene, *, capture=None, viewer=False):
     actual = {side: _pose(world, b.uid) for side, b in active.items()}
     carried = {}
     for side, b in active.items():
-        planned = np.array(b.drop_xy) - starts[side][:2, 3]
-        travelled = actual[side][:2, 3] - starts[side][:2, 3]
         carried[side] = bool(
             _points(actual[side], b.hull)[:, 2].min() > TABLE_Z + _RIM
-            and np.dot(travelled, planned) > 0.6 * np.dot(planned, planned)
+            and carried_toward_basket(b, starts[side][:2, 3], actual[side])
         )
     if all(carried.values()):
         # Remove modest offsets due to jaw compliance before descending over the opening.
@@ -258,56 +340,9 @@ def rollout(world, scene, *, capture=None, viewer=False):
     returned = controller.return_to_start()
     phases["settle"] = controller.frames
     controller.hold(0.40)
-    samples = {b.uid: [] for b in scene.blocks}
-    for _ in range(7):
-        controller.hold(1 / FPS)
-        for b in scene.blocks:
-            samples[b.uid].append(_pose(world, b.uid))
-
-    checks = {}
-    for b in scene.blocks:
-        side = b.side
-        result = _basket_result(samples[b.uid], _pose(world, side + "_basket"), b.hull)
-        checks[b.uid] = dict(result, arm=side, preloaded=b.preloaded)
-        if b.preloaded:
-            checks[b.uid]["max_displacement_m"] = preset_motion[side]
-        else:
-            example = examples[side]
-            new_pts = _points(samples[b.uid][-1], b.hull)
-            old_pts = _points(samples[example.uid][-1], example.hull)
-            # The example occupies the far end of the same basket.
-            gap = old_pts[:, 0].min() - new_pts[:, 0].max()
-            checks[b.uid].update(
-                carried=carried[side],
-                lifted_m=float(lifts[side]),
-                table_clearance_min_m=float(lowest[side]),
-                rim_crossing_clearance_m=None if np.isinf(rim_gap[side]) else float(rim_gap[side]),
-                separated_from_example_m=float(gap),
-            )
-    success = (
-        returned["reached"]
-        and simultaneously_raised >= 3
-        and all(
-            r["inside"] and r["on_basket_floor"] and r["settled"] and r["inner_margin_m"] >= 0.003
-            for r in checks.values()
-        )
-        and all(
-            carried[side]
-            and lifts[side] >= _RIM
-            and lowest[side] >= -0.003
-            and 0.006 <= rim_gap[side] < np.inf
-            and preset_motion[side] <= 0.003
-            and checks[b.uid]["separated_from_example_m"] >= 0.003
-            for side, b in active.items()
-        )
-    )
+    controller.hold(7 / FPS)
     return {
-        **scene.description(),
-        "task": "color-sort",
-        "success": bool(success),
+        **score.report(returned, lifts=lifts, carried=carried),
         "frames": controller.frames,
         "phase_frames": phases,
-        "return_to_start": returned,
-        "simultaneous_clear_frames": simultaneously_raised,
-        "placements": checks,
     }

@@ -14,6 +14,25 @@ from tests.support import state_payload
 
 
 class CliTests(unittest.TestCase):
+    def test_sim_selects_the_installed_environment(self):
+        from alohamini.simulation.cli import EMBODICHAIN_ENV, run_in_simulator, simulator_python
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+            os.environ, {"HOME": home, "ALOHAMINI_EMBODICHAIN_PYTHON": ""}
+        ):
+            current = EMBODICHAIN_ENV.expanduser() / "bin" / "python"
+            previous = Path(home) / ".venvs" / "embodichain" / "bin" / "python"
+            with self.assertRaisesRegex(RuntimeError, "ALOHAMINI_EMBODICHAIN_PYTHON"):
+                run_in_simulator("alohamini_embodichain.cli", ["demo", "reach"])
+            for entry in (previous, current):
+                entry.parent.mkdir(parents=True)
+                entry.touch()
+            self.assertEqual(simulator_python(), previous)
+            (current.parent / "embodichain").touch()
+            self.assertEqual(simulator_python(), current)
+            os.environ["ALOHAMINI_EMBODICHAIN_PYTHON"] = str(previous)
+            self.assertEqual(simulator_python(), previous)
+
     def test_sim_delegates_to_isolated_python_and_returns_its_status(self):
         with tempfile.TemporaryDirectory() as directory:
             env_root = Path(directory) / "sim env"

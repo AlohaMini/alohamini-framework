@@ -97,7 +97,10 @@ python -m pip install --no-build-isolation -e ".[${EXTRA}]"
 | 扩展名 | 用途 |
 | --- | --- |
 | `learning` | 通用训练依赖 |
+| `agents` | [机器人智能体](#机器人智能体) |
+| `fast-rua` | [Fast-RUA 本地推理](#机器人智能体) |
 | `navigation` | [AlohaMini2 系列视觉语言导航](#视觉语言导航) |
+| `depth` | [Metric3D v2 单目深度估计](#metric3d-v2) |
 | `kinematics` | TCP 表示、正逆运动学 |
 | `analysis` | 独立数据分析与评估查看 |
 | `audio-debug` | 麦克风调试，系统需安装 PortAudio |
@@ -127,6 +130,27 @@ conda activate alohamini
 python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 ```
 
+### 机器人智能体
+
+在 Linux PC 上激活 `alohamini`，进入仓库根目录。所有智能体均需 Fast-RUA 源码，执行 Python 代码还需内核支持 Landlock 和 seccomp。
+
+```bash
+python -m pip install --no-build-isolation -e '.[agents]'
+RUA="${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/tools/Fast-RUA"
+git clone https://github.com/roboterax/Fast-RUA.git "$RUA"
+git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
+```
+
+运行仿真示例还需[安装 EmbodiChain](#4-仿真)。
+
+仅在本地运行 [Fast-RUA 4B](agents.md#fast-rua-本地推理) 时，在 PC 环境安装推理扩展并下载权重。脚本示例与模型网关可跳过此步。
+
+```bash
+python -m pip install --no-build-isolation -e '.[fast-rua]'
+hf download Haodong082399/Fast-RUA-4B-SFT --revision 80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101 \
+  --local-dir ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT
+```
+
 ### 视觉语言导航
 
 在 PC 环境安装。
@@ -138,12 +162,25 @@ python -m pip install --no-build-isolation -e '.[navigation]'
 
 使用 ROS 后端时，在 PC 的 `alohamini_ros` 环境中安装 `python -m pip install "websocket-client>=1.8,<2"`。
 
-运行模型服务的 GPU 环境还需 LightNav 的 `lightnav-serve` 和 Metric3D 的 CUDA 依赖。若使用独立的 GPU 环境，在该环境中也安装 `.[navigation]`。模型文件的默认位置如下，路径相对于 `~/Alohamini_workspace/`。
+导航需要 LightNav 的 `lightnav-serve`、放在 `pretrained/LightNav-0/` 的权重和 Metric3D v2。使用独立的 GPU 环境时，也在该环境安装 `.[navigation]`。
+
+### Metric3D v2
+
+在带 NVIDIA GPU 的 PC 上安装。使用独立的模型服务环境时，在该环境中安装。
+
+```bash
+conda activate alohamini
+python -m pip install --no-build-isolation -e '.[depth]'
+```
+
+导航和[智能体单目深度工具](agents.md#单目深度估计)共用以下文件，路径相对于 `~/Alohamini_workspace/`。
 
 | 路径 | 内容 |
 |---|---|
-| `pretrained/LightNav-0/` | LightNav 权重 |
-| `pretrained/openvo/` | OpenVO 源码，含 `processor/Metric3D` 和 `weights/Metric3D/metric_depth_vit_large_800k.pth` |
+| `pretrained/openvo/processor/Metric3D/` | [Metric3D 源码](https://github.com/YvanYin/Metric3D/tree/eb5b6fac0dc155e4e52f576e304fbf11655ff339)，包含 `hubconf.py` |
+| `pretrained/openvo/weights/Metric3D/` | [metric_depth_vit_large_800k.pth](https://huggingface.co/JUGGHM/Metric3D/blob/main/metric_depth_vit_large_800k.pth) |
+
+智能体使用 `alohamini perception depth --model metric3d` 启动服务，默认端口为 `18644`。导航默认自动启动自己的深度服务，使用端口 `18642`。
 
 ## 4. 仿真
 
@@ -153,14 +190,11 @@ python -m pip install --no-build-isolation -e '.[navigation]'
 
 ```bash
 conda activate alohamini
-python -m venv ~/.venvs/embodichain
-~/.venvs/embodichain/bin/python -m pip install -e . -e ./simulation/embodichain \
-  --extra-index-url http://pyp.open3dv.site:2345/simple/ --trusted-host pyp.open3dv.site
-~/.venvs/embodichain/bin/python -c "import torch; assert torch.cuda.is_available(), 'RGB capture requires CUDA-enabled PyTorch'"
-alohamini sim demo reach
+python simulation/embodichain/install.py
+alohamini sim demo reach --headless
 ```
 
-安装时从 DexForce 索引获取原生引擎，首次启动会下载公共仿真资源。显卡驱动要求及可选的照片生成场景服务见 [EmbodiChain 安装说明](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html)。
+安装器会校验源码和 DexSim 引擎，在独立环境中安装 Torch 2.15、LeRobot 0.7.1 与智能体工具。首次启动会下载公共仿真资源。显卡驱动要求及可选的照片生成场景服务见 [EmbodiChain 安装说明](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html)。
 
 如使用其他仿真环境路径，将 `ALOHAMINI_EMBODICHAIN_PYTHON` 设为该环境的 Python 可执行文件。
 

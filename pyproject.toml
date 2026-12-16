@@ -12,6 +12,12 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
+agents = ["numpy>=1.26,<3", "pyyaml>=6", "httpx>=0.27,<1", "opencv-python-headless>=4.10,<5", "Pillow>=10", "jsonschema>=4,<5"]
+fast-rua = [
+    "alohamini-platform[agents,learning]",
+    "bitsandbytes==0.51.0",
+    "flash-linear-attention==0.6.1",
+]
 ascend = ["alohamini-platform[learning]", "torch-npu==2.9.0.post8", "av==15.1.0", "pandas>=2,<3"]
 online-rl = ["alohamini-platform[learning]", "gymnasium==1.2.3"]
 navigation = ["numpy>=2,<3", "opencv-python-headless==4.13.0.92", "pyyaml>=6", "pyzmq>=26", "websocket-client>=1.8,<2"]
@@ -107,6 +113,7 @@ host = [
 alohamini = "alohamini.cli:main"
 
 [tool.setuptools.package-data]
+"alohamini.agents" = ["README.md", "SOURCE.json"]
 "alohamini.monitor" = ["static/*.html", "static/*.css", "static/*.js"]
 "alohamini.policies.gaussian_actor" = ["README.md", "SOURCE.json"]
 "alohamini.policies.rlt" = ["README.md"]

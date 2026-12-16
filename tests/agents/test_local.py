@@ -1,0 +1,216 @@
+import base64
+import io
+import json
+import subprocess
+import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from alohamini.agents import cells, cli, runtime, session
+from alohamini.agents.fast_rua import local
+
+CALL = """<tool_call>
+<function=python>
+<parameter=code>
+x = 1
+if x < 2:
+    robot.look()
+</parameter>
+</function>
+</tool_call>"""
+
+
+def test_only_one_explicit_tool_can_produce_code():
+    assert local._decision("robot.look()").code is None
+    reply = local._decision("Inspect the scene.\n" + CALL)
+    assert reply.code == "x = 1\nif x < 2:\n    robot.look()"
+    assert reply.text == "Inspect the scene."
+    for malformed in (
+        CALL + CALL,
+        CALL.replace("python", "shell"),
+        CALL.replace("<parameter=code>", "<parameter=script>"),
+        CALL.removesuffix("</tool_call>"),
+        CALL + "robot.home()",
+    ):
+        with pytest.raises(ValueError):
+            local._decision(malformed)
+    finish = local._decision(
+        "<tool_call><function=finish><parameter=status>stuck</parameter>"
+        "<parameter=summary>Occluded</parameter></function></tool_call>"
+    )
+    assert finish.finish and finish.code is None and finish.text == "Occluded"
+    assert finish.status == "stuck"
+
+
+def test_inline_images_and_previous_calls_use_training_template():
+    image = io.BytesIO()
+    Image.new("RGB", (4, 6), "blue").save(image, "PNG")
+    data = "data:image/png;base64," + base64.b64encode(image.getvalue()).decode()
+    picture = {"type": "image_url", "image_url": {"url": data}}
+    function = {"name": "python", "arguments": '{"code":"robot.look()"}'}
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "Look"}, picture]},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": function}]},
+        {"role": "tool", "content": "ok"},
+    ]
+
+    class Processor:
+        def apply_chat_template(self, history, **options):
+            assert history[0]["content"][1] == {"type": "image"}
+            assert history[1]["tool_calls"][0]["function"]["arguments"] == {"code": "robot.look()"}
+            assert options == {
+                "tools": ["tool-schema"],
+                "enable_thinking": False,
+                "add_generation_prompt": True,
+                "tokenize": False,
+            }
+            return "template"
+
+        def __call__(self, **inputs):
+            assert inputs["text"] == ["template"]
+            return inputs["images"]
+
+    (image,) = local._inputs(Processor(), messages, ["tool-schema"])
+    assert image.size == (4, 6) and image.getpixel((0, 0)) == (0, 0, 255)
+    assert isinstance(function["arguments"], str)
+    picture["image_url"]["url"] = "https://example.invalid/image.jpg"
+    with pytest.raises(ValueError, match="inline"):
+        local._inputs(Processor(), messages, [])
+
+
+def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch):
+    entry = tmp_path / "harness/src/rua_harness/kernel/worker.py"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    monkeypatch.setitem(
+        sys.modules, "rua_harness.runtime.episode", SimpleNamespace(TOOLS=["python"])
+    )
+    monkeypatch.setattr(cli, "_backend", lambda args: nullcontext(SimpleNamespace(state=dict)))
+    monkeypatch.setattr(cells, "Cells", lambda *args: nullcontext())
+    monkeypatch.setattr(
+        session, "record_episode", lambda *args: nullcontext((SimpleNamespace(observe=None), {}))
+    )
+    popen = subprocess.Popen
+    processes = []
+
+    def start(command, **kwargs):
+        assert command[1:4] == ["-I", "-m", "alohamini.agents.fast_rua.local"]
+        assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
+        script = f"""
+import json, sys
+print(json.dumps(dict(ready=True)), flush=True)
+for line in sys.stdin:
+    assert json.loads(line) == dict(messages=['picture'], tools=['python'])
+    print(json.dumps(dict(answer={CALL!r})), flush=True)
+"""
+        worker = popen([sys.executable, "-I", "-c", script], **kwargs)
+        processes.append(worker)
+        return worker
+
+    def run(agent, *args, **kwargs):
+        response = agent.decide(SimpleNamespace(wire=lambda: ["picture"]))
+        assert response.code.endswith("robot.look()")
+        return {"success": True}
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(runtime, "run_episode", run)
+    assert (
+        cli.main(
+            ["run", "--source", str(tmp_path), "--task", "check", "--local-model", str(tmp_path)],
+            in_simulator=True,
+        )
+        == 0
+    )
+    assert len(processes) == 1 and processes[0].returncode == 0
+
+
+def test_worker_reports_load_failure(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["local", "--model", "fixture", "--device", "cpu"])
+
+    def load(*args):
+        raise ValueError("Invalid checkpoint")
+
+    monkeypatch.setattr(local, "_load", load)
+    assert local._serve() == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "ValueError: Invalid checkpoint"
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_worker_generates_only_the_new_tokens(monkeypatch, capsys, offload):
+    import torch
+
+    class Inputs(dict):
+        def to(self, device):
+            assert device.type == "cpu"
+            return self
+
+    class Processor:
+        @classmethod
+        def from_pretrained(cls, path, *, local_files_only):
+            assert local_files_only
+            return cls()
+
+        def apply_chat_template(self, messages, **kwargs):
+            return "prompt"
+
+        def __call__(self, **kwargs):
+            return Inputs(
+                input_ids=torch.tensor([[1, 2]]),
+                pixel_values=torch.tensor([5]),
+                image_grid_thw=torch.tensor([[1, 2, 2]]),
+            )
+
+        def decode(self, tokens, *, skip_special_tokens):
+            assert not skip_special_tokens and tokens.tolist() == [3, 4]
+            return CALL + "<|im_end|>"
+
+    class Model:
+        @classmethod
+        def from_pretrained(cls, path, *, local_files_only, use_safetensors, device_map, dtype):
+            assert local_files_only and use_safetensors and dtype == torch.float32
+            model = cls()
+            model.device = device_map[""]
+            model.model = SimpleNamespace(visual=torch.nn.Identity())
+            return model
+
+        def get_image_features(self, pixels, grid, *, return_dict):
+            assert pixels.device.type == "cpu" and return_dict
+            return pixels.item()
+
+        def get_input_embeddings(self):
+            return SimpleNamespace(weight=torch.empty(1))
+
+        def eval(self):
+            return self
+
+        def generate(self, *, use_cache, do_sample, **kwargs):
+            assert use_cache and not do_sample
+            if offload:
+                assert kwargs["mm_encoder_outputs"] == {"image": 5}
+                assert "pixel_values" not in kwargs
+            else:
+                assert "pixel_values" in kwargs
+            return torch.tensor([[1, 2, 3, 4]])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(
+            AutoProcessor=Processor, Qwen3_5ForConditionalGeneration=Model, BitsAndBytesConfig=None
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["local", "--model", "fixture", "--device", "cpu"]
+        + (["--vision-on-cpu"] if offload else []),
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"messages":[],"tools":[]}\n'))
+    assert local._serve() == 0
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"ready": True},
+        {"answer": CALL},
+    ]

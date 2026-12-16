@@ -97,7 +97,10 @@ Replace `EXTRA` with a name from the table below.
 | Extension | Purpose |
 | --- | --- |
 | `learning` | Common training dependencies |
+| `agents` | [Robot agents](#robot-agents) |
+| `fast-rua` | [Local Fast-RUA inference](#robot-agents) |
 | `navigation` | [AlohaMini2 series vision-language navigation](#vision-language-navigation) |
+| `depth` | [Metric3D v2 monocular depth](#metric3d-v2) |
 | `kinematics` | TCP representations and forward/inverse kinematics |
 | `analysis` | Standalone data analysis and evaluation inspection |
 | `audio-debug` | Microphone diagnostics; requires system PortAudio |
@@ -127,6 +130,27 @@ conda activate alohamini
 python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 ```
 
+### Robot agents
+
+Activate `alohamini` on a Linux PC and run from the repository root. All agents require the Fast-RUA checkout. Running Python cells also requires Landlock and seccomp.
+
+```bash
+python -m pip install --no-build-isolation -e '.[agents]'
+RUA="${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/tools/Fast-RUA"
+git clone https://github.com/roboterax/Fast-RUA.git "$RUA"
+git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
+```
+
+For simulation, [install EmbodiChain](#4-simulation).
+
+For [local Fast-RUA 4B inference](agents.md#local-fast-rua-inference), install the inference extra in the PC environment and download the weights. Skip this step for scripts and model gateways.
+
+```bash
+python -m pip install --no-build-isolation -e '.[fast-rua]'
+hf download Haodong082399/Fast-RUA-4B-SFT --revision 80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101 \
+  --local-dir ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT
+```
+
 ### Vision-language navigation
 
 Install in the PC environment.
@@ -138,12 +162,25 @@ python -m pip install --no-build-isolation -e '.[navigation]'
 
 For the ROS backend, run `python -m pip install "websocket-client>=1.8,<2"` in the PC’s `alohamini_ros` environment.
 
-The GPU environment running the model services also needs LightNav's `lightnav-serve` and the Metric3D CUDA dependencies. If you use a separate GPU environment, install `.[navigation]` there as well. Model paths below are relative to the default `~/Alohamini_workspace/` directory.
+Navigation requires LightNav's `lightnav-serve`, weights in `pretrained/LightNav-0/` and Metric3D v2. Install `.[navigation]` in the GPU environment if it is separate.
+
+### Metric3D v2
+
+Install on a PC with an NVIDIA GPU. If using a separate model service environment, install the extra there.
+
+```bash
+conda activate alohamini
+python -m pip install --no-build-isolation -e '.[depth]'
+```
+
+Navigation and the optional [agent depth tool](agents.md#monocular-depth) share the following files under `~/Alohamini_workspace/`.
 
 | Path | Contents |
 |---|---|
-| `pretrained/LightNav-0/` | LightNav weights |
-| `pretrained/openvo/` | OpenVO checkout containing `processor/Metric3D` and `weights/Metric3D/metric_depth_vit_large_800k.pth` |
+| `pretrained/openvo/processor/Metric3D/` | [Metric3D source](https://github.com/YvanYin/Metric3D/tree/eb5b6fac0dc155e4e52f576e304fbf11655ff339) containing `hubconf.py` |
+| `pretrained/openvo/weights/Metric3D/` | [metric_depth_vit_large_800k.pth](https://huggingface.co/JUGGHM/Metric3D/blob/main/metric_depth_vit_large_800k.pth) |
+
+For agents, run `alohamini perception depth --model metric3d` on the default port `18644`. Navigation starts its own depth service on port `18642` by default.
 
 ## 4. Simulation
 
@@ -153,14 +190,11 @@ On a Linux x86-64 PC with NVIDIA graphics, run the following from the repository
 
 ```bash
 conda activate alohamini
-python -m venv ~/.venvs/embodichain
-~/.venvs/embodichain/bin/python -m pip install -e . -e ./simulation/embodichain \
-  --extra-index-url http://pyp.open3dv.site:2345/simple/ --trusted-host pyp.open3dv.site
-~/.venvs/embodichain/bin/python -c "import torch; assert torch.cuda.is_available(), 'RGB capture requires CUDA-enabled PyTorch'"
-alohamini sim demo reach
+python simulation/embodichain/install.py
+alohamini sim demo reach --headless
 ```
 
-The DexForce index supplies the native engine. Allow its shared simulation resources to download on first launch. For driver requirements and optional image-to-scene services, see the [EmbodiChain installation guide](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html).
+The installer verifies the source and DexSim engine and installs Torch 2.15, LeRobot 0.7.1 and the agent tools in the simulator environment. Shared simulation resources download on first launch. For driver requirements and optional image-to-scene services, see the [EmbodiChain installation guide](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html).
 
 If the simulation environment is elsewhere, set `ALOHAMINI_EMBODICHAIN_PYTHON` to its Python executable.
 

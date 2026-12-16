@@ -56,7 +56,39 @@ def test_deployment_manifests_match_their_roles():
     }
     assert pc_packages <= pc.keys()
     for arch in ("linux-64", "linux-aarch64"):
-        assert requirements(ROOT / f"env/host-{arch}.lock").keys() == declared(ROOT, ["host"]).keys()
+        host = requirements(ROOT / f"env/host-{arch}.lock")
+        assert host.keys() == declared(ROOT, ["host"]).keys()
+
+
+def test_embodichain_install_verifies_inputs_and_preserves_physics(tmp_path):
+    import tarfile
+
+    import tomllib
+
+    from simulation.embodichain import install
+
+    root = tmp_path / f"EmbodiChain-{install.REVISION}"
+    root.mkdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\ndependencies=["lerobot[training]==0.6.1", "torch>=2.11,<2.12", '
+        '"torchvision>=0.26,<0.27", "torchcodec>=0.11.1,<0.12", "dexsim_engine==0.7.0rc1"]'
+    )
+    archive = tmp_path / "source.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(root, arcname=root.name)
+    destination = tmp_path / "cache"
+    with pytest.raises(ValueError, match="SHA-256"):
+        install._download(destination, archive.as_uri(), "0" * 64)
+    assert not destination.exists()
+    install._download(destination, archive.as_uri(), install.file_sha256(archive))
+    source = install._prepare_source(destination, tmp_path / "build")
+    dependencies = tomllib.loads((source / "pyproject.toml").read_text())["project"]["dependencies"]
+    assert "dexsim_engine==0.7.0rc1" in dependencies
+    assert "lerobot[training]==0.7.1" in dependencies
+    assert {"torch==2.15.0", "torchvision==0.29.2", "torchcodec==0.17.0"} <= set(dependencies)
+    adapter = tomllib.loads((ROOT / "simulation/embodichain/pyproject.toml").read_text())
+    version = (source / "VERSION").read_text().strip()
+    assert f"embodichain=={version}" in adapter["project"]["dependencies"]
 
 
 def test_project_pin_change_requires_lock_regeneration(manifests):
