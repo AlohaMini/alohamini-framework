@@ -114,7 +114,7 @@ def test_reach_rejects_a_block_lifted_then_returned_to_its_start(monkeypatch):
 
     world = SimpleNamespace(
         command=command,
-        sim=SimpleNamespace(update=lambda **kwargs: None),
+        sim=SimpleNamespace(update=lambda **kwargs: None, is_viewer_open=False),
         tcp_xyz=lambda: goal,
         block_xyz=lambda: start + [0, 0, 0.02 if tick == 3 else 0],
     )
@@ -123,6 +123,8 @@ def test_reach_rejects_a_block_lifted_then_returned_to_its_start(monkeypatch):
     assert report["block_end_m"] == report["block_start_m"]
     assert report["max_block_displacement_m"] == pytest.approx(0.02)
     assert not report["success"]
+    with pytest.raises(RuntimeError, match="Viewer closed"):
+        tasks.rollout(world, SimpleNamespace(description=dict), "reach", viewer=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native RGB-D capture uses CUDA")

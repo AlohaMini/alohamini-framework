@@ -45,7 +45,7 @@ def test_agent_dispatch_preserves_native_model_python(monkeypatch):
     monkeypatch.setenv("ALOHAMINI_EMBODICHAIN_PYTHON", sys.executable)
     runner = Mock(return_value=SimpleNamespace(returncode=2))
     monkeypatch.setattr("alohamini.simulation.cli.subprocess.run", runner)
-    args = ["run", "--source", "repo", "--task", "reach", "--local-model", "4B"]
+    args = ["run", "--source", "repo", "--task", "reach", "--local-model", "4B", "--viewer"]
     assert cli._main(["agent", *args]) == 2
     assert runner.call_args.args[0] == [
         sys.executable,
@@ -102,6 +102,7 @@ def test_host_roles_and_read_only_default(monkeypatch):
         allow_motion=False,
     )
     for extra in [
+        ["--viewer"],
         ["--allow-motion"],
         ["--allow-motion", "--calibration", "mock", "--metric3d-url", "http://127.0.0.1:18644"],
         ["--camera", "head=forward", "--camera", "head=chest"],

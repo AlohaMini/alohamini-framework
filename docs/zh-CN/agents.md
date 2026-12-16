@@ -14,7 +14,7 @@
 
 ## EmbodiChain 仿真
 
-先用脚本依次运行到达、推动和颜色分拣。示例使用仿真提供的 RGB 和对齐深度，无需实体相机或 SAM3。
+在仓库根目录用 Bash 依次运行到达、推动和颜色分拣。示例使用仿真提供的 RGB 和对齐深度，无需实体相机或 SAM3。
 
 ```bash
 for task in reach push color-sort; do
@@ -23,13 +23,29 @@ for task in reach push color-sort; do
 done
 ```
 
+默认无窗口运行。加 `--viewer` 可在 PC 实时查看仿真，回合结束后关闭窗口退出。观测图像保存在回合目录的 `pictures/`。
+
+```bash
+alohamini agent run --task reach --program examples/agents/reach.py --seed 42 --viewer
+```
+
 ## Fast-RUA 本地推理
 
-用 4B 模型控制右臂，将末端移到蓝色方块顶面中心上方 7 cm。
+`--local-model` 接受本地权重目录或下表中的名称。按名称选择时，从工作区的 `pretrained/` 读取[已下载的权重](install.md#机器人智能体)。
+
+| `--local-model` | 权重目录 | 用途 |
+|---|---|---|
+| `4B`、`9B`、`27B` | `Fast-RUA-4B-SFT`、`Fast-RUA-9B-SFT`、`Fast-RUA-27B-SFT` | 监督微调模型 |
+| `27B-RL` | `Fast-RUA-27B-RL` | 强化学习模型 |
+| `27B-Real` | `Fast-RUA-27B-Real` | 真机任务模型 |
+
+也可写完整版本名，如 `9B-SFT`。同名本地目录需写成 `./9B`。`27B-Real` 不会切换后端或使能真机。
+
+用 4B 模型将右臂末端移到蓝色方块顶面中心上方 7 cm。
 
 ```bash
 alohamini agent run --task reach --seed 7 \
-  --local-model ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT \
+  --local-model 4B \
   --load-in-4bit --vision-on-cpu --max-turns 5 \
   --instruction "Measure the blue block with robot.measure('blue'). Move the right TCP 7 cm above its top centre with pitch=0, yaw=-90, roll=180. Wait 8 ticks."
 ```

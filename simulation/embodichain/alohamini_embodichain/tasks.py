@@ -9,6 +9,7 @@ import torch
 from . import PRINTED_TASKS, TASKS, printed_task
 from .runtime import FPS, PHYSICS_HZ
 from .scene import BLOCK_HALF, GOAL_HALF, TABLE_Z
+from .viewer import task_viewer_open
 
 
 def tabletop_goal(scene, task):
@@ -128,7 +129,7 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
         world.sim.update(step=substeps, render_final_step=viewer)
         score.observe()
         if viewer:
-            if not world.sim.is_viewer_open:
+            if not task_viewer_open(world.sim):
                 raise RuntimeError("Viewer closed before the task finished")
             deadline += 1 / FPS
             world.sim.sleep(max(0, deadline - time.monotonic()))

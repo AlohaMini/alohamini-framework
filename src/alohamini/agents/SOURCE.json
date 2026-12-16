@@ -3,9 +3,16 @@
     "source": "https://github.com/roboterax/Fast-RUA",
     "revision": "ff50c03655fc18ed111396f810a199d93b56a0b9",
     "interface": "harness/src/rua_harness/runtime/episode.py",
-    "model": "Haodong082399/Fast-RUA-4B-SFT",
-    "model_revision": "80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101",
-    "safetensors_sha256": "9df2b14eab3608b60ad6dbdf07471ec4c2b64304561edd988aeeeb713123aab2"
+    "checkpoints": {
+      "Haodong082399/Fast-RUA-4B-SFT": {
+        "revision": "80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101",
+        "safetensors_sha256": "9df2b14eab3608b60ad6dbdf07471ec4c2b64304561edd988aeeeb713123aab2"
+      },
+      "Haodong082399/Fast-RUA-9B-SFT": {"revision": "fe3303b771c8ffac285607e38e993d57e4840f80"},
+      "Haodong082399/Fast-RUA-27B-SFT": {"revision": "00c03a17e15d7fc08feee49199fb936a84b1a177"},
+      "Haodong082399/Fast-RUA-27B-RL": {"revision": "5b1079a212feeb20c649c516d46acc64227d5a44"},
+      "Haodong082399/Fast-RUA-27B-Real": {"revision": "77f167782d73a411d4f84646ed8eca9b7bcce2b1"}
+    }
   },
   "ora": {
     "source": "https://github.com/fast-rua/ORA",

@@ -143,13 +143,16 @@ git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 
 For simulation, [install EmbodiChain](#4-simulation).
 
-For [local Fast-RUA 4B inference](agents.md#local-fast-rua-inference), install the inference extra in the PC environment and download the weights. Skip this step for scripts and model gateways.
+For [local Fast-RUA inference](agents.md#local-fast-rua-inference) on the PC, choose one of `4B-SFT`, `9B-SFT`, `27B-SFT`, `27B-RL` or `27B-Real`. Skip this step for scripts and model gateways.
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'
-hf download Haodong082399/Fast-RUA-4B-SFT --revision 80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101 \
-  --local-dir ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT
+MODEL=4B-SFT
+hf download "Haodong082399/Fast-RUA-$MODEL" \
+  --local-dir "${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/pretrained/Fast-RUA-$MODEL"
 ```
+
+Keep each model's weights, processor and tokenizer in its own directory. To pin a version, add `--revision` and the [matching commit hash](../src/alohamini/agents/SOURCE.json) to `hf download`.
 
 ### Vision-language navigation
 

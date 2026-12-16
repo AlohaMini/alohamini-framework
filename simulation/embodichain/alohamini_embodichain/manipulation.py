@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from .runtime import FPS, PHYSICS_HZ
+from .viewer import task_viewer_open
 
 _DEFAULT_GRIP_TILT = np.deg2rad(42.0)
 
@@ -46,7 +47,12 @@ class Manipulation:
         self.start = self.target.copy()
         self.deadline = time.monotonic()
 
+    def check_viewer(self):
+        if self.viewer and not task_viewer_open(self.world.sim):
+            raise RuntimeError("Viewer closed before the task finished")
+
     def _tick(self):
+        self.check_viewer()
         if self.capture is not None:
             self.capture(self.world.joints(), self.target.copy(), self.world.rgb())
         self.world.command(self.target)
@@ -55,8 +61,7 @@ class Manipulation:
         if self.after_step is not None:
             self.after_step()
         if self.viewer:
-            if not self.world.sim.is_viewer_open:
-                raise RuntimeError("Viewer closed before the task finished")
+            self.check_viewer()
             now = time.monotonic()
             self.deadline = max(self.deadline + 1 / FPS, now)
             self.world.sim.sleep(self.deadline - now)

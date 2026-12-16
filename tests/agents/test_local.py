@@ -81,14 +81,50 @@ def test_inline_images_and_previous_calls_use_training_template():
         local._inputs(Processor(), messages, [])
 
 
+def test_local_model_presets_and_explicit_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    parser = cli._parser()
+
+    def resolve(value):
+        return parser.parse_args(["run", "--task", "reach", "--local-model", value]).local_model
+
+    for size in ("4B", "9B", "27B"):
+        expected = tmp_path / "pretrained" / f"Fast-RUA-{size}-SFT"
+        assert resolve(size) == resolve(f"{size}-SFT") == expected
+    for variant in ("27B-RL", "27B-Real"):
+        assert resolve(variant) == tmp_path / "pretrained" / f"Fast-RUA-{variant}"
+    assert resolve("./9B").resolve() == tmp_path / "9B"
+    assert not (tmp_path / "pretrained").exists()
+    with pytest.raises(SystemExit):
+        cli.main(
+            ["run", "--task", "reach", "--local-model", "9B", "--device", "cpu", "--load-in-4bit"]
+        )
+
+
 def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    checkpoint = tmp_path / "pretrained" / "Fast-RUA-27B-RL"
     entry = tmp_path / "harness/src/rua_harness/kernel/worker.py"
     entry.parent.mkdir(parents=True)
     entry.touch()
     monkeypatch.setitem(
         sys.modules, "rua_harness.runtime.episode", SimpleNamespace(TOOLS=["python"])
     )
-    monkeypatch.setattr(cli, "_backend", lambda args: nullcontext(SimpleNamespace(state=dict)))
+
+    def inspect_result():
+        assert processes[0].returncode == 0
+        events.append("inspect")
+
+    events = []
+
+    def simulator(*, viewer, **kwargs):
+        assert viewer
+        return nullcontext(SimpleNamespace(state=dict, wait_for_viewer_close=inspect_result))
+
+    monkeypatch.setitem(
+        sys.modules, "alohamini_embodichain.agent", SimpleNamespace(Backend=simulator)
+    )
     monkeypatch.setattr(cells, "Cells", lambda *args: nullcontext())
     monkeypatch.setattr(
         session, "record_episode", lambda *args: nullcontext((SimpleNamespace(observe=None), {}))
@@ -98,6 +134,7 @@ def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch):
 
     def start(command, **kwargs):
         assert command[1:4] == ["-I", "-m", "alohamini.agents.fast_rua.local"]
+        assert command[command.index("--model") + 1] == str(checkpoint)
         assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
         script = f"""
 import json, sys
@@ -117,13 +154,22 @@ for line in sys.stdin:
 
     monkeypatch.setattr(subprocess, "Popen", start)
     monkeypatch.setattr(runtime, "run_episode", run)
-    assert (
-        cli.main(
-            ["run", "--source", str(tmp_path), "--task", "check", "--local-model", str(tmp_path)],
-            in_simulator=True,
-        )
-        == 0
-    )
+    args = [
+        "run",
+        "--source",
+        str(tmp_path),
+        "--task",
+        "check",
+        "--local-model",
+        "27B-RL",
+        "--viewer",
+    ]
+    with pytest.raises(FileNotFoundError, match="Fast-RUA-27B-RL"):
+        cli.main(args, in_simulator=True)
+    assert not processes
+    checkpoint.mkdir(parents=True)
+    assert cli.main(args, in_simulator=True) == 0
+    assert events == ["inspect"]
     assert len(processes) == 1 and processes[0].returncode == 0
 
 

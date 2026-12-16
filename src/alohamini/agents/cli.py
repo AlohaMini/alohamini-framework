@@ -7,7 +7,7 @@ from contextlib import ExitStack, nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 
-from alohamini.agents.fast_rua import add_source_argument
+from alohamini.agents.fast_rua import LOCAL_MODELS, add_source_argument, local_model_path
 from alohamini.agents.registry import AGENTS
 from alohamini.model import robot_models
 from alohamini.model.cameras import CAMERA_NAMES
@@ -24,6 +24,9 @@ def _parser():
     run.add_argument("--agent", choices=AGENTS, default="fast_rua")
     add_source_argument(run)
     run.add_argument("--backend", choices=("embodichain", "host"), default="embodichain")
+    run.add_argument(
+        "--viewer", action="store_true", help="Show the live EmbodiChain window until closed"
+    )
     run.add_argument("--host", help="Native Host address")
     run.add_argument("--robot_model", choices=robot_models())
     run.add_argument(
@@ -41,7 +44,15 @@ def _parser():
     run.add_argument("--instruction", help="Language instruction for the model")
     mode = run.add_mutually_exclusive_group(required=True)
     mode.add_argument("--model", help="Model served by the gateway")
-    mode.add_argument("--local-model", type=Path, help="Load a local Fast-RUA checkpoint")
+    mode.add_argument(
+        "--local-model",
+        type=local_model_path,
+        metavar="NAME_OR_PATH",
+        help=(
+            f"Local Fast-RUA directory or workspace preset ({', '.join(LOCAL_MODELS)}). "
+            "4B, 9B and 27B select SFT. Download weights before running."
+        ),
+    )
     run.add_argument("--model-python", type=Path, default=Path(sys.executable))
     run.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     run.add_argument("--load-in-4bit", action="store_true")
@@ -75,7 +86,7 @@ def _backend(args):
         )
     from alohamini_embodichain.agent import Backend
 
-    return Backend(task=args.task, seed=args.seed, asset_dir=args.asset_dir)
+    return Backend(task=args.task, seed=args.seed, asset_dir=args.asset_dir, viewer=args.viewer)
 
 
 def _run(args):
@@ -106,7 +117,7 @@ def _run(args):
         metadata.update(
             robot_model=args.robot_model, cameras=args.camera, allow_motion=args.allow_motion
         )
-    with ExitStack() as stack:
+    with ExitStack() as display, ExitStack() as stack:
         sys.path.insert(0, str(harness))
         stack.callback(sys.path.remove, str(harness))
         if args.program:
@@ -134,7 +145,9 @@ def _run(args):
         vision = Vision(args.sam3_url, estimator=estimator)
         stack.callback(vision.close)
         with record_episode(root, metadata) as (session, result):
-            with _backend(args) as backend:
+            with ExitStack() as episode:
+                # Keep only the displayed world alive after recording and model teardown.
+                backend = (display if args.viewer else episode).enter_context(_backend(args))
                 if not args.instruction and args.backend == "embodichain":
                     instruction = result["instruction"] = getattr(backend, "instruction", args.task)
                 if hasattr(backend, "action_contract"):
@@ -162,6 +175,9 @@ def _run(args):
                     result.update(
                         run_episode(agent, tools, cells, session, max_turns=args.max_turns)
                     )
+        if args.viewer:
+            sys.stdout.flush()
+            display.callback(backend.wait_for_viewer_close)
         return 2 if result["success"] is False else 0
 
 
@@ -178,6 +194,8 @@ def main(argv, *, in_simulator=False):
     if args.metric3d_url and args.allow_motion:
         parser.error("Monocular estimates are available only in simulation or read-only sessions")
     if args.backend == "host":
+        if args.viewer:
+            parser.error("--viewer requires --backend embodichain")
         if not args.host or not args.robot_model:
             parser.error("Host sessions require --host and --robot_model")
         if args.allow_motion and not args.calibration:

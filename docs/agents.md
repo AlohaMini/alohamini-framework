@@ -14,7 +14,7 @@ If your Fast-RUA checkout is elsewhere, add `--source PATH`.
 
 ## EmbodiChain simulation
 
-Run the reach, push and colour sorting scripts first. They use simulated RGB and aligned depth and require no physical camera or SAM3 service.
+Run the reach, push and colour sorting scripts in Bash from the repository root. They use simulated RGB and aligned depth and require no physical camera or SAM3 service.
 
 ```bash
 for task in reach push color-sort; do
@@ -23,13 +23,29 @@ for task in reach push color-sort; do
 done
 ```
 
+The simulation runs without a window by default. Add `--viewer` to watch it live on the PC. Close the window after the episode to exit. Camera observations are saved in the episode's `pictures/` directory.
+
+```bash
+alohamini agent run --task reach --program examples/agents/reach.py --seed 42 --viewer
+```
+
 ## Local Fast-RUA inference
+
+`--local-model` accepts a local checkpoint directory or a preset. Presets use the [downloaded weights](install.md#robot-agents) in the workspace's `pretrained/` directory.
+
+| `--local-model` | Checkpoint directory | Model |
+|---|---|---|
+| `4B`, `9B`, `27B` | `Fast-RUA-4B-SFT`, `Fast-RUA-9B-SFT`, `Fast-RUA-27B-SFT` | Supervised fine-tuning |
+| `27B-RL` | `Fast-RUA-27B-RL` | Reinforcement learning |
+| `27B-Real` | `Fast-RUA-27B-Real` | Real-robot tasks |
+
+Full variant names such as `9B-SFT` also work. Use `./9B` for a local directory named `9B`. Selecting `27B-Real` does not change the backend or enable robot motion.
 
 Use the 4B model to move the right TCP 7 cm above the centre of the blue block's top face.
 
 ```bash
 alohamini agent run --task reach --seed 7 \
-  --local-model ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT \
+  --local-model 4B \
   --load-in-4bit --vision-on-cpu --max-turns 5 \
   --instruction "Measure the blue block with robot.measure('blue'). Move the right TCP 7 cm above its top centre with pitch=0, yaw=-90, roll=180. Wait 8 ticks."
 ```

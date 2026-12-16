@@ -143,13 +143,16 @@ git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 
 运行仿真示例还需[安装 EmbodiChain](#4-仿真)。
 
-仅在本地运行 [Fast-RUA 4B](agents.md#fast-rua-本地推理) 时，在 PC 环境安装推理扩展并下载权重。脚本示例与模型网关可跳过此步。
+在 PC 上运行 [Fast-RUA 本地推理](agents.md#fast-rua-本地推理) 时，任选一个版本下载。可选 `4B-SFT`、`9B-SFT`、`27B-SFT`、`27B-RL`、`27B-Real`。脚本示例与模型网关可跳过此步。
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'
-hf download Haodong082399/Fast-RUA-4B-SFT --revision 80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101 \
-  --local-dir ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT
+MODEL=4B-SFT
+hf download "Haodong082399/Fast-RUA-$MODEL" \
+  --local-dir "${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/pretrained/Fast-RUA-$MODEL"
 ```
+
+每个版本单独保存权重、处理器和分词器。固定版本时，在 `hf download` 中加 `--revision` 和 [对应的提交哈希](../../src/alohamini/agents/SOURCE.json)。
 
 ### 视觉语言导航
 

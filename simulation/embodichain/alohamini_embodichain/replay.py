@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .viewer import task_viewer_open
+
 
 @dataclass(frozen=True)
 class ObjectTrack:
@@ -183,7 +185,7 @@ def replay_episode(
     for i, (t, lo, hi, f) in enumerate(_samples(times, fps)):
         if viewer:
             world.sim.sleep(max(0.0, (t - times[0]) - (time.monotonic() - start)))
-            if not world.sim.is_viewer_open:
+            if not task_viewer_open(world.sim):
                 raise RuntimeError("Viewer closed before episode replay finished")
         positions = joints[lo] if lo == hi else torch.lerp(joints[lo], joints[hi], f)
         world.robot.set_qpos(positions[None, :], joint_ids=ids, target=False)
