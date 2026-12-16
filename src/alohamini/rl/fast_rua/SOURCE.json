@@ -1,1 +1,17 @@
-{"source":"https://github.com/roboterax/Fast-RUA","revision":"172d879753d07ed73526185e2f9de4a3bc79bb11","model":"Haodong082399/Fast-RUA-27B-RL","sft":"sft/scripts/run_sft_qwen27b.sh","grpo":"rl/scripts/run_rl_libero.sh","evaluation":"harness/src/rua_harness/benches/run.py","license":"Apache-2.0; external installation"}
+{
+  "source": "https://github.com/roboterax/Fast-RUA",
+  "revision": "ff50c03655fc18ed111396f810a199d93b56a0b9",
+  "model": "Haodong082399/Fast-RUA-27B-RL",
+  "sft": "sft/scripts/run_sft_qwen27b.sh",
+  "sft_small": "sft/scripts/run_sft_qwen35.sh",
+  "sft_export": "sft/scripts/export_episodes_to_sft.py",
+  "sft_index": "sft/action_index.py",
+  "grpo": "rl/scripts/run_rl_libero.sh",
+  "grpo_launcher": "rl/scripts/_launch_grpo.sh",
+  "grpo_recipe": "rl/configs/libero_qwen27b.yaml",
+  "grpo_environment": "src/fast_rua/sim/env.py",
+  "grpo_tool": "src/fast_rua/envs/rua_harness/tool.py",
+  "grpo_episodes": "src/fast_rua/agent_loop/dataset.py",
+  "evaluation": "harness/src/rua_harness/benches/run.py",
+  "license": "Apache-2.0; external installation"
+}

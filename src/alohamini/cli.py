@@ -148,7 +148,10 @@ def _main(argv: list[str] | None = None) -> int:
     commands.add_parser("env", help="检查或同步当前代码要求的环境依赖")
     commands.add_parser(
         "train",
-        help="训练策略、在线 RL（sac、dreamerv3）、Q-Planning（qplanning）、RLT 阶段（rlt）、资源检查（check）和实时日志（monitor）",
+        help=(
+            "训练策略、在线 RL（sac、dreamerv3）、Q-Planning（qplanning）、"
+            "RLT（rlt）、Fast-RUA（fast_rua）、资源检查（check）和实时日志（monitor）"
+        ),
     )
     commands.add_parser("inference", help="云端策略服务与树莓派本地动作执行")
     commands.add_parser("navigate", help="LightNav 指令导航、干跑、急停与服务管理")
@@ -248,7 +251,9 @@ def _main(argv: list[str] | None = None) -> int:
     replayer.add_argument("--speed", "--replay.speed", dest="speed", type=float, default=1.0)
     replayer.add_argument("--verbose-actions", action="store_true")
     evaluator = commands.add_parser(
-        "evaluate", help="运行本地策略并可选录制评估数据", epilog="仿真 SAC：alohamini evaluate sac --help"
+        "evaluate",
+        help="运行本地策略并可选录制评估数据",
+        epilog="仿真评估见 alohamini evaluate sac --help 或 alohamini evaluate fast_rua --help",
     )
     from alohamini.apps.policy_cli import add_policy_arguments
 
@@ -569,7 +574,9 @@ def _main(argv: list[str] | None = None) -> int:
                     raise ValueError("--state/--vision-only require --format lerobot-v3")
                 report = export_dataset(args.root, args.output, recover=args.operation == "recover")
             if "published_episodes" in report:
-                print(f"已导出 {report['published_episodes']} 个已评分回合到 {report['dataset_root']}")
+                print(
+                    f"已导出 {report['published_episodes']} 个已评分回合到 {report['dataset_root']}"
+                )
                 return 0
             print_report(report, summarize_warnings=args.operation == "export")
             if args.operation == "export" and report["valid"]:

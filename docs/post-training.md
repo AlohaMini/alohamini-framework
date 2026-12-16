@@ -4,13 +4,14 @@
 
 Activate the `alohamini` environment. For robot collection, prepare a native checkpoint and start the Host. Online SAC can start from scratch in simulation.
 
-| Objective | Collection command | Next step |
+| Objective | Command | Next step |
 |---|---|---|
 | Improve a policy with human corrections | `alohamini collect dagger` | Merge corrections with the original demonstrations and fine-tune from the original checkpoint |
 | Train a residual policy for π0.5 using success or failure rewards | `alohamini collect rlt` | Train the actor and critic offline on scored RLT episodes |
 | Record complete, scored interactions from a native policy | `alohamini collect scored` | Publish a v3 dataset with command receipts and rewards |
 | Score candidate action chunks from rewarded episodes | `alohamini train qplanning` | [Q-Planning](../src/alohamini/rl/qplanning/README.md) |
 | Learn continuous control with a world model | `alohamini train dreamerv3` | [DreamerV3](../src/alohamini/rl/dreamerv3/README.md) |
+| Fine-tune Fast-RUA with SFT or online GRPO | `alohamini train fast_rua` | [Record episodes](agents.md#episode-records) · [Fast-RUA training](../src/alohamini/rl/fast_rua/README.md) |
 | Learn online in a continuous control environment | `alohamini train sac` | Update SAC from replay and evaluate with `alohamini evaluate sac` |
 
 ## DAgger corrections and fine-tuning
@@ -110,5 +111,3 @@ alohamini evaluate sac --policy.path runs/sac/checkpoint --episodes 10
 ```
 
 See the [SAC guide](../src/alohamini/policies/gaussian_actor/README.md) for replay settings, checkpoints and resume.
-
-[Fast-RUA simulation evaluation, SFT and online GRPO](../src/alohamini/rl/fast_rua/README.md)
