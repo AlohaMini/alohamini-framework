@@ -17,19 +17,19 @@ alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace
 
 In `reach` the right gripper holds its starting opening and moves its tool center to a target 7 cm above the blue block. The episode fails if the block moves over 6 mm from its start. In `push` the whole block must finish inside the orange square. Use `--headless` to run a demo without a window.
 
-**Printed tasks.** Prepare the task pieces once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the left arm inserts three pieces on the worktable in the built-in BlackStudioBooth. The default print-kit directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another kit directory.
+**Printed tasks.** Prepare the task pieces once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the three pieces start to the left of the board in BlackStudioBooth. The left arm inserts them in order, rotating the pentagon or square as needed. The default print-kit directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another kit directory.
 
-Find the required 3MF files on [MakerWorld](https://makerworld.com.cn/zh) using the titles and designers below. Pass the paths to your downloads.
+Download the 3MF files from the MakerWorld links below. Use the three-slot board for `tangram` and the blocks and 85 mm basket for `color-sort`. Replace the example filenames with your download paths.
 
 | Option | Model and designer | Print profile |
 | --- | --- | --- |
-| `--tangram` | *蒙特梭利宝宝形状配对盒*, Invent Daily | `Shape_shorter_Coloured.3mf`, 235 mm three-slot board |
-| `--blocks` | *早教益智积木*, 缪佳波 | 12-block set (12 款积木) |
-| `--basket` | *可堆叠 收纳框*, 比个赞 | Large (大号), 230 × 150 × 85 mm |
+| `--tangram` | [Montessori Shape Sorter for Baby's](https://makerworld.com/en/models/3081069-montessori-shape-sorter-for-baby-s#profileId-3470143), Invent Daily | 0.2 mm layers, 2 walls, 15% infill, 235 mm board |
+| `--blocks` | [Early childhood educational building blocks](https://makerworld.com/en/models/1015589-early-childhood-educational-building-blocks#profileId-1011097), Miao Jiabo | 12 brick sets |
+| `--basket` | [Stackable Box](https://makerworld.com/en/models/2207164-stackable-box-flat-bottom-with-cutouts-more-practi#profileId-3701453), bigezan | Large, 230 × 150 × 85 mm. The 80 mm version is incompatible. |
 
 ```bash
 alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
-  --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
+  --blocks blocks.3mf --basket basket.3mf
 alohamini sim demo color-sort
 alohamini sim demo tangram
 alohamini sim collect tangram --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_tangram

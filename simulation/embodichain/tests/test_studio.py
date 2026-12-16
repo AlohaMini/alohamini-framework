@@ -52,6 +52,7 @@ def test_wheel_ships_the_packaged_studio(tmp_path):
     }
     assert prefix + "scene_manifest.json" in expected
     with ZipFile(next(tmp_path.glob("*.whl"))) as wheel:
+        assert "alohamini_embodichain/assets/tangram_layouts.csv" in wheel.namelist()
         assert {name for name in wheel.namelist() if name.startswith(prefix)} == expected
 
 

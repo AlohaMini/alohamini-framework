@@ -17,15 +17,15 @@ alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace
 
 `reach` 保持右爪的起始开度，将工具中心移到蓝色方块顶面上方 7 cm。方块相对起点移动超过 6 mm 即判定失败。`push` 要求整个方块停进橙色目标区。演示加 `--headless` 可无窗口执行同一判定。
 
-**打印件任务。** 首次使用时从原始 3MF 准备任务打印件。`color-sort` 在两个筐内各放一个颜色样例，两臂同步抓起桌上的积木，按颜色分筐。`tangram` 使用仿真包内置的黑色摄影棚，左臂在工作桌上依次将三件模块插入对应槽位。打印件默认目录为 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`，可用 `--asset-dir` 指定其他打印件目录。
+**打印件任务。** 首次使用时从原始 3MF 准备任务打印件。`color-sort` 在两个筐内各放一个颜色样例，两臂同步抓起桌上的积木，按颜色分筐。`tangram` 使用仿真包内置的黑色摄影棚，三块拼块放在底板左侧。左臂依次将它们放进对应槽位，部分回合需要旋转五边形或方块。打印件默认目录为 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`，可用 `--asset-dir` 指定其他打印件目录。
 
-在 [MakerWorld](https://makerworld.com.cn/zh) 上按作品名和作者下载所需任务的 3MF，命令中的文件名可替换为下载路径。
+从下表的 MakerWorld 链接下载 3MF。`tangram` 需要三槽底板和配套拼块，`color-sort` 需要积木和收纳框。将命令中的文件名替换为下载路径。
 
 | 参数 | 作品与作者 | 打印配置 |
 | --- | --- | --- |
-| `--tangram` | 《蒙特梭利宝宝形状配对盒》，Invent Daily | `Shape_shorter_Coloured.3mf`，三槽底板长 235 mm |
-| `--blocks` | 《早教益智积木》，缪佳波 | 12 款积木 |
-| `--basket` | 《可堆叠 收纳框》，比个赞 | 大号，230 × 150 × 85 mm |
+| `--tangram` | [蒙特梭利宝宝形状配对盒](https://makerworld.com.cn/zh/models/2762435-meng-te-suo-li-bao-bao-xing-zhuang-pei-dui-he#profileId-3211362)，Invent Daily | 0.2 mm 层高、2 层墙、15% 填充，底板长 235 mm |
+| `--blocks` | [早教益智积木](https://makerworld.com.cn/zh/models/856263-zao-jiao-yi-zhi-ji-mu#profileId-859550)，缪佳波 | 12 款积木 |
+| `--basket` | [可堆叠收纳框（国际站）](https://makerworld.com/en/models/2207164-stackable-box-flat-bottom-with-cutouts-more-practi#profileId-3701453)，比个赞 | 大号，230 × 150 × 85 mm。80 mm 高的版本不兼容。 |
 
 ```bash
 alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \

@@ -15,17 +15,24 @@ from .color_sort import SortScore
 from .manipulation import Manipulation
 from .runtime import FPS, open_world
 from .scene import TABLE_Z, make_scene
+from .tangram import TangramScore
 from .tasks import TabletopScore, tabletop_goal
 from .viewer import wait_for_viewer_close
 
 _ARMS = ("left", "right")
 _CLOSED, _OPEN = 0.32, -0.75  # Joint angles used by the physical tabletop demonstrations.
+_PLACEMENT_SCORES = {"color-sort": SortScore, "tangram": TangramScore}
 _GOALS = {
     "reach": "Hold the right TCP 7 cm above the centre of the top face. Do not move the block.",
     "push": "Leave the whole block on the pad.",
     "color-sort": (
         "Carry both loose cylinders over the rims simultaneously, keep the samples in place, "
         "release, withdraw and return both arms home."
+    ),
+    "tangram": (
+        "Use the left gripper to grasp each handle in order. Lift each piece at least 25 mm, "
+        "carry it above its slot and seat it flat. Open fully, withdraw at least 40 mm and "
+        "allow five ticks to settle. Leave all three seated and return both arms home."
     ),
 }
 
@@ -64,8 +71,8 @@ class Backend:
                     show_goal=self.task == "push",
                 )
             )
-            if self.task == "color-sort":
-                self.score = SortScore(self.world, self.scene)
+            if self.task in _PLACEMENT_SCORES:
+                self.score = _PLACEMENT_SCORES[self.task](self.world, self.scene)
             else:
                 self.score = TabletopScore(
                     self.world, self.task, tabletop_goal(self.scene, self.task)
@@ -84,7 +91,7 @@ class Backend:
 
     def _observe(self):
         self.score.observe()
-        if self.task == "color-sort":
+        if self.task in _PLACEMENT_SCORES:
             self.postures.append(self.world.joints())
 
     def action_contract(self):
@@ -191,7 +198,7 @@ class Backend:
 
     def verdict(self):
         self.motion.check_viewer()
-        if self.task == "color-sort":
+        if self.task in _PLACEMENT_SCORES:
             report = self.score.report(self.motion.home_status(self.postures))
         else:
             report = self.score.report()
