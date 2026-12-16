@@ -1,8 +1,29 @@
 """Interactive orbit view for the native EmbodiChain task window."""
 
+import os
 import sys
+from contextlib import contextmanager
 
 import numpy as np
+
+
+@contextmanager
+def display_backend(viewer):
+    """DexSim initializes SDL even for offscreen cameras on a headless PC."""
+    if any(os.environ.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER")):
+        yield
+        return
+    if viewer:
+        raise RuntimeError("The EmbodiChain viewer needs a desktop display.")
+    previous = os.environ.get("SDL_VIDEODRIVER")
+    os.environ["SDL_VIDEODRIVER"] = "dummy"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("SDL_VIDEODRIVER", None)
+        else:
+            os.environ["SDL_VIDEODRIVER"] = previous
 
 
 def open_task_viewer(sim, *, eye, target, up, table_pose=None):

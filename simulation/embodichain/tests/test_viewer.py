@@ -1,3 +1,4 @@
+import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -22,6 +23,30 @@ def sim():
         update=Mock(),
         sleep=Mock(),
     )
+
+
+def test_headless_simulation_selects_sdl_only_for_the_world_lifetime(monkeypatch):
+    from alohamini_embodichain import runtime
+
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER"):
+        monkeypatch.delenv(name, raising=False)
+
+    def initialize(*args):
+        assert os.environ["SDL_VIDEODRIVER"] == "dummy"
+        raise RuntimeError("test initialization")
+
+    monkeypatch.setattr(runtime, "SimulationManager", initialize)
+    with pytest.raises(RuntimeError, match="test initialization"), runtime.open_world(camera=True):
+        pytest.fail("simulation should not start")
+    assert "SDL_VIDEODRIVER" not in os.environ
+    with pytest.raises(RuntimeError, match="desktop display"), runtime.open_world(viewer=True):
+        pytest.fail("the viewer requires a display")
+    monkeypatch.setenv("DISPLAY", ":1")
+    with runtime.display_backend(viewer=True):
+        assert "SDL_VIDEODRIVER" not in os.environ
+    monkeypatch.setenv("SDL_VIDEODRIVER", "offscreen")
+    with runtime.display_backend(viewer=False):
+        assert os.environ["SDL_VIDEODRIVER"] == "offscreen"
 
 
 def test_window_closed_during_a_decision_prevents_the_next_motion(sim):

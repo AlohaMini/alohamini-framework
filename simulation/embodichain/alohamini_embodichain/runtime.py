@@ -21,7 +21,7 @@ from alohamini.model.joint_spec import ModelJointSpecification
 from . import studio
 from .appearance import apply_robot_finishes
 from .scene import GOAL_HALF, TABLE_Z, box
-from .viewer import open_task_viewer
+from .viewer import display_backend, open_task_viewer
 
 MODEL = "alohamini2pro"
 PHYSICS_HZ = 200
@@ -136,7 +136,7 @@ def open_world(
         pose.update(zip(recording.names, recording.positions[0], strict=True))
         eye, target, up = recording.eye, recording.target, recording.up
         size, intrinsics = recording.size, recording.intrinsics
-    with TemporaryDirectory(prefix="alohamini-embodichain-") as tmp:
+    with display_backend(viewer), TemporaryDirectory(prefix="alohamini-embodichain-") as tmp:
         urdf, names = _import_urdf(model, Path(tmp))
         cfg = AlohaMiniCfg.from_dict(
             dict(
