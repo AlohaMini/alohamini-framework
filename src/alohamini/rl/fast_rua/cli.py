@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from alohamini.agents.fast_rua import add_source_argument
+from alohamini.agents.fast_rua import add_source_argument, local_model_path
 from alohamini.paths import WorkspacePaths
 
 
@@ -39,8 +39,22 @@ def _parse_args(argv, evaluate):
         export.add_argument("--val-ratio", type=float, default=0.01)
         export.add_argument("--seed", type=int, default=42)
         index = stage.add_parser("index", help="Index the training split in --output_dir")
-        index.add_argument("--model", type=Path, required=True, help="Local training processor")
+        index.add_argument(
+            "--model", type=local_model_path, required=True, help="Local training processor"
+        )
         index.add_argument("--max-length", type=int, default=139264)
+        lora = stage.add_parser("lora", help="Fine-tune a local Fast-RUA 4B with LoRA")
+        lora.add_argument("--model", type=local_model_path, default="4B")
+        lora.add_argument("--dataset", type=Path, required=True)
+        lora.add_argument("--steps", type=int, default=100)
+        lora.add_argument("--grad-accum", type=int, default=8)
+        lora.add_argument("--lr", type=float, default=1e-4)
+        lora.add_argument("--rank", type=int, default=16)
+        lora.add_argument("--alpha", type=float, default=32.0)
+        lora.add_argument("--max-length", type=int, default=16384)
+        lora.add_argument("--eval-steps", type=int, default=0, help="Also validate every N updates")
+        lora.add_argument("--seed", type=int, default=42)
+        lora.set_defaults(device="cuda")
         sft = stage.add_parser("sft")
         sft.add_argument("--size", type=str.upper, choices=["4B", "9B", "27B"], default="27B")
         sft.add_argument("--model", type=Path, required=True)
@@ -62,7 +76,7 @@ def _parse_args(argv, evaluate):
         sim.add_argument("--sim-python", type=Path)
         sim.add_argument("--sim-gpu", help="Dedicated rendering GPU on each simulator node")
         sim.add_argument("--asset-dir", type=Path)
-        sim.add_argument("--tasks", nargs="+", choices=["reach", "push", "color-sort"])
+        sim.add_argument("--tasks", nargs="+", choices=["reach", "push", "color-sort", "tangram"])
         sim.add_argument("--train-seeds", help="Comma-separated seeds and inclusive ranges")
         sim.add_argument("--val-seeds", help="Comma-separated seeds and inclusive ranges")
         sim.add_argument("--server-n", type=int, help="Number of Ray simulator slots")
@@ -172,6 +186,7 @@ def _entry(root, path):
 def _check_episodes(sources):
     """Keep Python tool targets on one robot action contract across all input roots."""
     reference = None
+    expert_seeds = set()
     for source in sources:
         for path in source.rglob("result.json"):
             if not path.with_name("transcript.json").is_file():
@@ -182,6 +197,11 @@ def _check_episodes(sources):
                 raise ValueError(f"Cannot export {agent} structured actions as Fast-RUA: {path}")
             if agent != "fast_rua" or bench not in ("host", "embodichain"):
                 continue
+            if bench == "embodichain" and record.get("expert") and record.get("success"):
+                key = (record["task"], record["seed"])
+                if key in expert_seeds:
+                    raise ValueError(f"Duplicate expert task and seed {key} in {path}")
+                expert_seeds.add(key)
             contract = record.get("action_contract")
             if "action_contract" in record and not isinstance(contract, dict):
                 raise ValueError(f"Expected an action_contract mapping in {path}")
@@ -291,6 +311,15 @@ def main(argv=None, *, evaluate=False):
         return _export(args, root, python, out, env)
     if args.stage == "index":
         return _index(args, root, python, out, env)
+    if args.stage == "lora":
+        if python != Path(sys.executable).absolute() and __name__ != "__main__":
+            options = sys.argv[1:] if argv is None else argv
+            command = [str(python), "-m", __name__, *options]
+            return subprocess.run(command, env=env, check=False).returncode
+        from .lora import train_lora
+
+        print(json.dumps(train_lora(args), ensure_ascii=False))
+        return 0
     if args.stage == "sft":
         return _sft(args, root, python, out, env)
     if args.dry_run:
@@ -324,3 +353,7 @@ def main(argv=None, *, evaluate=False):
             env["RUA_HARNESS_BENCH"] = args.bench or "libero"
         cmd = ["bash", str(entry)]
     return subprocess.run(cmd, cwd=root, env=env, check=False).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -22,6 +22,7 @@ def test_tabletop_collect_and_replay(tmp_path, capsys, use_catalog):
     ]
     if use_catalog:
         scene.extend(["--asset-catalog", str(example / "assets/catalog.json")])
+        scene.extend(["--appearance", "studio"])
         preview = tmp_path / "preview.png"
         assert (
             main(
@@ -63,6 +64,11 @@ def test_tabletop_collect_and_replay(tmp_path, capsys, use_catalog):
     assert result["quality"]["workspace_camera_framing"]["performed"]
 
     manifest = json.loads((output / "dataset.json").read_text())
+    for field in ("environment", "observation_rendering"):
+        if use_catalog:
+            assert manifest[field]["appearance"] == "studio"
+        else:
+            assert "appearance" not in manifest[field]
     assert manifest["split"] == "train"
     assert manifest["environment"]["scene"]["benchmark"] == "alohamini-pick-place-v1"
     spec = ModelJointSpecification.from_model()

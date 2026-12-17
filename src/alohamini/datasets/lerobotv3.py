@@ -66,6 +66,30 @@ def episode_metadata(index, task, length, offset, *, data_location, meta_locatio
     }
 
 
+def _write_index(meta, *, tasks, robot_type, episodes, frames, fps, videos, features):
+    pd.DataFrame({"task_index": list(range(len(tasks)))}, index=tasks).to_parquet(
+        meta / "tasks.parquet"
+    )
+    _write_json(
+        meta / "info.json",
+        {
+            "codebase_version": "v3.0",
+            "robot_type": robot_type,
+            "total_episodes": episodes,
+            "total_frames": frames,
+            "total_tasks": len(tasks),
+            "chunks_size": 1000,
+            "data_files_size_in_mb": 100,
+            "video_files_size_in_mb": 200,
+            "fps": fps,
+            "splits": {"train": f"0:{episodes}"},
+            "data_path": DATA_PATH,
+            "video_path": VIDEO_PATH if videos else None,
+            "features": features,
+        },
+    )
+
+
 class _Stats:
     def __init__(self, features, *, recording=False):
         self.features = features
@@ -465,26 +489,15 @@ def _write_dataset(
         if metadata_writer is not None:
             metadata_writer.close()
     tasks = checker.info.get("tasks", [checker.info["task"]])
-    pd.DataFrame({"task_index": list(range(len(tasks)))}, index=tasks).to_parquet(
-        meta / "tasks.parquet"
-    )
-    _write_json(
-        meta / "info.json",
-        {
-            "codebase_version": "v3.0",
-            "robot_type": checker.info["robot_metadata"]["robot_model"],
-            "total_episodes": checker.num_episodes,
-            "total_frames": offset,
-            "total_tasks": len(tasks),
-            "chunks_size": 1000,
-            "data_files_size_in_mb": 100,
-            "video_files_size_in_mb": 200,
-            "fps": checker.info["fps"],
-            "splits": {"train": f"0:{checker.num_episodes}"},
-            "data_path": DATA_PATH,
-            "video_path": VIDEO_PATH if videos else None,
-            "features": features,
-        },
+    _write_index(
+        meta,
+        tasks=tasks,
+        robot_type=checker.info["robot_metadata"]["robot_model"],
+        episodes=checker.num_episodes,
+        frames=offset,
+        fps=checker.info["fps"],
+        videos=videos,
+        features=features,
     )
     stats_started = time.perf_counter()
     global_result = global_stats.result()

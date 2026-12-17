@@ -2,11 +2,12 @@
 
 [English](../agents.md) | **简体中文**
 
-[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini`，从仓库根目录运行。默认使用 Fast-RUA 和 EmbodiChain，每次 `alohamini agent run` 记录一个回合。
+[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini` 环境。默认使用 Fast-RUA 和 EmbodiChain，每次记录一个回合。
 
 | 运行方式 | 参数 | 适用范围 |
 |---|---|---|
-| 执行示例脚本 | `--program` | Fast-RUA，无需模型或 API |
+| 运行自定义脚本 | `--program` | EmbodiChain 或 Host，无需模型或 API |
+| 运行内置示范 | `--expert` | EmbodiChain，无需模型或 API |
 | 本地模型推理 | `--local-model` | Fast-RUA，无需 API |
 | 调用模型网关 | `--api-base` 和 `--model` | Fast-RUA、ORA、Neso |
 
@@ -14,22 +15,52 @@
 
 ## EmbodiChain 仿真
 
-先用脚本依次运行到达、推动和颜色分拣。示例使用仿真提供的 RGB 和对齐深度，无需实体相机或 SAM3。
+### 内置示范
+
+`--expert` 按任务运行内置示范，无需模型或 API。颜色分拣和七巧板需要先[准备打印件](simulation.md)。任选一条命令运行，回合结束后关闭窗口。
 
 ```bash
-for task in reach push color-sort; do
-  alohamini agent run --task "$task" \
-    --program "examples/agents/${task//-/_}.py" --seed 42
-done
+alohamini agent run --task reach --expert --seed 42 --viewer
+alohamini agent run --task push --expert --seed 42 --viewer
+alohamini agent run --task color-sort --expert --seed 42 --viewer
+alohamini agent run --task tangram --expert --seed 42 --viewer
+```
+
+### 批量采集
+
+去掉 `--viewer` 可无窗口运行。`--episodes` 指定从 `--seed` 开始连续尝试的回合数，最后一行显示成功数。
+
+```bash
+alohamini agent run --task tangram --expert --seed 42 --episodes 10 \
+  --output-dir ~/Alohamini_workspace/runs/agents/tangram
+```
+
+### 七巧板模型推理
+
+按回合导出并[训练 LoRA](../../src/alohamini/rl/fast_rua/README.md#single-gpu-lora) 后，用原始基座加载适配器。省略 `--lora` 可单独评估基座。
+
+```bash
+alohamini agent run --task tangram --seed 100 --local-model 4B \
+  --lora ~/Alohamini_workspace/runs/fast_rua/tangram-lora --viewer
 ```
 
 ## Fast-RUA 本地推理
 
-用 4B 模型控制右臂，将末端移到蓝色方块顶面中心上方 7 cm。
+`--local-model` 接受本地权重目录或下表中的名称。按名称选择时，从工作区的 `pretrained/` 读取[已下载的权重](install.md#机器人智能体)。
+
+| `--local-model` | 权重目录 | 用途 |
+|---|---|---|
+| `4B`、`9B`、`27B` | `Fast-RUA-4B-SFT`、`Fast-RUA-9B-SFT`、`Fast-RUA-27B-SFT` | 监督微调模型 |
+| `27B-RL` | `Fast-RUA-27B-RL` | 强化学习模型 |
+| `27B-Real` | `Fast-RUA-27B-Real` | 真机任务模型 |
+
+也可写完整版本名，如 `9B-SFT`。同名本地目录需写成 `./9B`。`27B-Real` 不会切换后端或使能真机。
+
+用 4B 模型将右臂末端移到蓝色方块顶面中心上方 7 cm。
 
 ```bash
 alohamini agent run --task reach --seed 7 \
-  --local-model ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT \
+  --local-model 4B \
   --load-in-4bit --vision-on-cpu --max-turns 5 \
   --instruction "Measure the blue block with robot.measure('blue'). Move the right TCP 7 cm above its top centre with pitch=0, yaw=-90, roll=180. Wait 8 ticks."
 ```
@@ -53,7 +84,7 @@ alohamini agent run --task reach \
 
 ## 原生 Host
 
-在树莓派上[启动 Host](alohamini.md#4-启动树莓派-host) 并启用 `forward`。将 `PI_IP` 和型号换成实际值。默认只读，以下命令查看状态和图像。
+在树莓派上[启动 Host](alohamini.md#4-启动树莓派-host) 并启用 `forward`。将 `PI_IP` 和型号换成实际值。在仓库根目录运行以下命令，以只读模式查看状态和图像。
 
 ```bash
 alohamini agent run --backend host \

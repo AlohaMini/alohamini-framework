@@ -1,13 +1,14 @@
 """Launch an interactive agent in the environment that owns the robot."""
 
 import argparse
+import json
 import os
 import sys
 from contextlib import ExitStack, nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 
-from alohamini.agents.fast_rua import add_source_argument
+from alohamini.agents.fast_rua import LOCAL_MODELS, add_source_argument, local_model_path
 from alohamini.agents.registry import AGENTS
 from alohamini.model import robot_models
 from alohamini.model.cameras import CAMERA_NAMES
@@ -24,6 +25,9 @@ def _parser():
     run.add_argument("--agent", choices=AGENTS, default="fast_rua")
     add_source_argument(run)
     run.add_argument("--backend", choices=("embodichain", "host"), default="embodichain")
+    run.add_argument(
+        "--viewer", action="store_true", help="Show the live EmbodiChain window until closed"
+    )
     run.add_argument("--host", help="Native Host address")
     run.add_argument("--robot_model", choices=robot_models())
     run.add_argument(
@@ -41,14 +45,27 @@ def _parser():
     run.add_argument("--instruction", help="Language instruction for the model")
     mode = run.add_mutually_exclusive_group(required=True)
     mode.add_argument("--model", help="Model served by the gateway")
-    mode.add_argument("--local-model", type=Path, help="Load a local Fast-RUA checkpoint")
+    mode.add_argument(
+        "--local-model",
+        type=local_model_path,
+        metavar="NAME_OR_PATH",
+        help=(
+            f"Local Fast-RUA directory or workspace preset ({', '.join(LOCAL_MODELS)}). "
+            "4B, 9B and 27B select SFT. Download weights before running."
+        ),
+    )
     run.add_argument("--model-python", type=Path, default=Path(sys.executable))
+    run.add_argument("--lora", type=Path, help="Fast-RUA LoRA directory for --local-model")
     run.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     run.add_argument("--load-in-4bit", action="store_true")
     run.add_argument(
         "--vision-on-cpu", action="store_true", help="Run the local vision encoder on CPU"
     )
-    mode.add_argument("--program", type=Path, help="Local demonstration with # %% cells")
+    mode.add_argument("--program", type=Path, help="Run a custom Python script with # %%%% cells")
+    mode.add_argument(
+        "--expert", action="store_true", help="Run the simulation task's built-in demonstration"
+    )
+    run.add_argument("--episodes", type=int, default=1, help="Consecutive seeds for --expert")
     run.add_argument("--api-base")
     run.add_argument("--sam3-url")
     run.add_argument(
@@ -75,10 +92,10 @@ def _backend(args):
         )
     from alohamini_embodichain.agent import Backend
 
-    return Backend(task=args.task, seed=args.seed, asset_dir=args.asset_dir)
+    return Backend(task=args.task, seed=args.seed, asset_dir=args.asset_dir, viewer=args.viewer)
 
 
-def _run(args):
+def _run(args, *, demonstration=None):
     from alohamini.agents.cells import Cells
     from alohamini.agents.fast_rua.adapter import Program
     from alohamini.agents.runtime import run_episode
@@ -93,6 +110,7 @@ def _run(args):
         )
     root = (args.output_dir or WorkspacePaths().runs / "agents").expanduser().resolve()
     instruction = args.instruction or args.task
+    program = demonstration if isinstance(demonstration, Path) else args.program
     metadata = {
         "bench": args.backend,
         "task": args.task,
@@ -100,17 +118,23 @@ def _run(args):
         "instruction": instruction,
         "agent": args.agent,
         "model": str(args.local_model) if args.local_model else args.model,
-        "program": args.program.name if args.program else None,
+        "program": program.name if program else None,
     }
+    if demonstration is not None:
+        metadata["expert"] = True
+    if args.lora:
+        metadata["lora"] = str(args.lora.expanduser().resolve())
     if args.backend == "host":
         metadata.update(
             robot_model=args.robot_model, cameras=args.camera, allow_motion=args.allow_motion
         )
-    with ExitStack() as stack:
+    with ExitStack() as display, ExitStack() as stack:
         sys.path.insert(0, str(harness))
         stack.callback(sys.path.remove, str(harness))
-        if args.program:
-            agent = Program(args.program.expanduser())
+        if program:
+            agent = Program(program.expanduser())
+        elif demonstration is not None:
+            agent = Program(cells=demonstration)
         elif args.local_model:
             from alohamini.agents.fast_rua.local import LocalFastRua
 
@@ -120,6 +144,7 @@ def _run(args):
                 device=args.device,
                 load_in_4bit=args.load_in_4bit,
                 vision_on_cpu=args.vision_on_cpu,
+                lora=args.lora,
             )
             stack.callback(agent.close)
         else:
@@ -134,7 +159,9 @@ def _run(args):
         vision = Vision(args.sam3_url, estimator=estimator)
         stack.callback(vision.close)
         with record_episode(root, metadata) as (session, result):
-            with _backend(args) as backend:
+            with ExitStack() as episode:
+                # Keep only the displayed world alive after recording and model teardown.
+                backend = (display if args.viewer else episode).enter_context(_backend(args))
                 if not args.instruction and args.backend == "embodichain":
                     instruction = result["instruction"] = getattr(backend, "instruction", args.task)
                 if hasattr(backend, "action_contract"):
@@ -162,7 +189,28 @@ def _run(args):
                     result.update(
                         run_episode(agent, tools, cells, session, max_turns=args.max_turns)
                     )
+        if args.viewer:
+            sys.stdout.flush()
+            display.callback(backend.wait_for_viewer_close)
         return 2 if result["success"] is False else 0
+
+
+def _demonstrate(args):
+    from alohamini_embodichain.demonstrations import DemonstrationFailed, demonstration
+
+    successes = 0
+    for seed in range(args.seed, args.seed + args.episodes):
+        try:
+            source = demonstration(args.task, seed, args.asset_dir)
+        except DemonstrationFailed as exc:
+            print(f"Seed {seed}: {exc}", file=sys.stderr)
+            continue
+        episode = argparse.Namespace(**vars(args))
+        episode.seed = seed
+        if _run(episode, demonstration=source) == 0:
+            successes += 1
+    print(json.dumps({"attempted": args.episodes, "successful": successes}))
+    return 0 if successes == args.episodes else 2
 
 
 def main(argv, *, in_simulator=False):
@@ -173,11 +221,21 @@ def main(argv, *, in_simulator=False):
 
         score_episode(args.episode, args.outcome)
         return 0
+    if args.expert and (args.backend != "embodichain" or args.agent != "fast_rua"):
+        parser.error("--expert requires Fast-RUA simulation")
+    if args.episodes < 1 or (args.episodes != 1 and not args.expert):
+        parser.error("Use --expert with a positive --episodes count for batch collection")
+    if args.expert and (args.seed < 0 or args.seed + args.episodes > 2**32):
+        parser.error("Expert seeds must be between 0 and 4294967295")
+    if args.lora and (not args.local_model or args.load_in_4bit):
+        parser.error("--lora requires --local-model without --load-in-4bit")
     if args.skills and (args.backend != "host" or not args.allow_motion):
         parser.error("Policy execution requires --backend host --allow-motion")
     if args.metric3d_url and args.allow_motion:
         parser.error("Monocular estimates are available only in simulation or read-only sessions")
     if args.backend == "host":
+        if args.viewer:
+            parser.error("--viewer requires --backend embodichain")
         if not args.host or not args.robot_model:
             parser.error("Host sessions require --host and --robot_model")
         if args.allow_motion and not args.calibration:
@@ -218,7 +276,7 @@ def main(argv, *, in_simulator=False):
         if args.local_model:
             argv = [*argv, "--model-python", str(args.model_python.expanduser().absolute())]
         return run_in_simulator("alohamini.agents.cli", argv)
-    return _run(args)
+    return _demonstrate(args) if args.expert else _run(args)
 
 
 if __name__ == "__main__":

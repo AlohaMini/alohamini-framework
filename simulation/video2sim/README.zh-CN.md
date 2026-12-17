@@ -10,7 +10,7 @@ source ~/.venvs/alohamini-video2sim/bin/activate
 python -m pip install -e ./simulation/video2sim
 ```
 
-若要新建与 EmbodiChain 共用的环境，在 [EmbodiChain 安装步骤](../../docs/zh-CN/install.md#4-仿真)的同一条 `pip install` 命令中加上 `-e ./simulation/video2sim`，两者可共用标准包 `open3d==0.19.0`。若已有环境只装了这一种 Open3D 包，激活后只需执行上面的最后一行。若装有 `open3d-cpu` 或其他 Open3D 版本，请按上例独立安装。
+若和 EmbodiChain 共用 [PC 环境](../../docs/zh-CN/install.md#1-pc)，激活 `alohamini` 后只需执行最后一行。若装有 `open3d-cpu` 或 `open3d==0.19.0` 以外的版本，请按上例独立安装。
 
 在同一环境安装 [LingBot-Map 2.0](https://github.com/Robbyant/lingbot-map-v2) 及其 FlashInfer 依赖。将 [Base Streaming 权重](https://huggingface.co/robbyant/lingbot-map-v2-base-streaming)中的 `model_weights.pt` 和 `config.json` 下载到同一目录。公开权重采用 CC BY-NC 4.0 许可。
 

@@ -15,16 +15,24 @@ from .color_sort import SortScore
 from .manipulation import Manipulation
 from .runtime import FPS, open_world
 from .scene import TABLE_Z, make_scene
+from .tangram import TangramScore
 from .tasks import TabletopScore, tabletop_goal
+from .viewer import wait_for_viewer_close
 
 _ARMS = ("left", "right")
 _CLOSED, _OPEN = 0.32, -0.75  # Joint angles used by the physical tabletop demonstrations.
+_PLACEMENT_SCORES = {"color-sort": SortScore, "tangram": TangramScore}
 _GOALS = {
     "reach": "Hold the right TCP 7 cm above the centre of the top face. Do not move the block.",
     "push": "Leave the whole block on the pad.",
     "color-sort": (
         "Carry both loose cylinders over the rims simultaneously, keep the samples in place, "
         "release, withdraw and return both arms home."
+    ),
+    "tangram": (
+        "Use the left gripper to grasp each handle in order. Lift each piece at least 25 mm, "
+        "carry it above its slot and seat it flat. Open fully, withdraw at least 40 mm and "
+        "allow five ticks to settle. Leave all three seated and return both arms home."
     ),
 }
 
@@ -44,26 +52,33 @@ def _pose(xyz, *, pitch=90.0, yaw=0.0, roll=0.0):
 
 
 class Backend:
-    def __init__(self, task: str, seed: int = 0, asset_dir: Path | None = None):
+    def __init__(self, task: str, seed: int = 0, asset_dir: Path | None = None, *, viewer=False):
         if task not in _GOALS:
             raise ValueError(f"Choose an interactive task from {', '.join(_GOALS)}")
         self.task = task
+        self.viewer = viewer
         self.instruction = f"{TASKS[task]} {_GOALS[task]}"
         self.scene = make_scene(task, seed, 0, asset_dir)
 
     def __enter__(self):
         with ExitStack() as stack:
             self.world = stack.enter_context(
-                open_world(self.scene, camera=True, depth=True, show_goal=self.task == "push")
+                open_world(
+                    self.scene,
+                    camera=True,
+                    depth=True,
+                    viewer=self.viewer,
+                    show_goal=self.task == "push",
+                )
             )
-            if self.task == "color-sort":
-                self.score = SortScore(self.world, self.scene)
+            if self.task in _PLACEMENT_SCORES:
+                self.score = _PLACEMENT_SCORES[self.task](self.world, self.scene)
             else:
                 self.score = TabletopScore(
                     self.world, self.task, tabletop_goal(self.scene, self.task)
                 )
             self.postures = deque(maxlen=5)
-            self.motion = Manipulation(self.world, after_step=self._observe)
+            self.motion = Manipulation(self.world, viewer=self.viewer, after_step=self._observe)
             self.motion.hold(0.55 if self.task == "color-sort" else 0.25)
             self.cleanup = stack.pop_all()
         return self
@@ -71,9 +86,12 @@ class Backend:
     def __exit__(self, *_):
         self.cleanup.close()
 
+    def wait_for_viewer_close(self):
+        wait_for_viewer_close(self.world.sim)
+
     def _observe(self):
         self.score.observe()
-        if self.task == "color-sort":
+        if self.task in _PLACEMENT_SCORES:
             self.postures.append(self.world.joints())
 
     def action_contract(self):
@@ -179,7 +197,8 @@ class Backend:
         return self.state()
 
     def verdict(self):
-        if self.task == "color-sort":
+        self.motion.check_viewer()
+        if self.task in _PLACEMENT_SCORES:
             report = self.score.report(self.motion.home_status(self.postures))
         else:
             report = self.score.report()

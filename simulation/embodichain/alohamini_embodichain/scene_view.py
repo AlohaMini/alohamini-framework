@@ -4,6 +4,7 @@ import numpy as np
 from PIL import Image
 
 from .runtime import open_world
+from .viewer import wait_for_viewer_close
 
 
 def preview_scene(asset, translation, yaw_deg, screenshot):
@@ -22,8 +23,7 @@ def preview_scene(asset, translation, yaw_deg, screenshot):
             raise ValueError(f"No scene resources found in {asset}")
         if screenshot is None:
             world.sim.sync_render_state()
-            while world.sim.is_viewer_open:
-                world.sim.sleep(0.05)
+            wait_for_viewer_close(world.sim)
         else:
             image = Image.fromarray(world.rgb())
             with screenshot.open("xb") as stream:

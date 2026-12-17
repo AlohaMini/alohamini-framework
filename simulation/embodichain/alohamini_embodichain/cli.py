@@ -2,8 +2,12 @@
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
+
+from alohamini.simulation.embodichain import sdk_path
 
 from . import PRINTED_TASKS, TASKS
 
@@ -18,10 +22,16 @@ def _nonnegative(value):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["gensim"]:
-        from embodichain.cli.gensim import main as gensim
-
-        gensim(argv[1:])
-        return 0
+        # GenSim launches its own `python -m embodichain` workers for grasp preparation.
+        env = os.environ.copy()
+        directory = sdk_path()
+        if directory.is_dir():
+            env["PYTHONPATH"] = os.pathsep.join(
+                filter(None, (str(directory), env.get("PYTHONPATH")))
+            )
+        return subprocess.run(
+            [sys.executable, "-P", "-m", "embodichain", *argv], env=env
+        ).returncode
     parser = argparse.ArgumentParser(
         prog="alohamini sim", description="AlohaMini EmbodiChain tasks"
     )

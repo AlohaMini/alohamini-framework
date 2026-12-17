@@ -17,6 +17,17 @@ from alohamini.model import get_robot_model
 from alohamini.model.joint_spec import ModelJointSpecification
 
 
+def test_gensim_workers_can_load_the_sdk_without_changing_the_parent_env(monkeypatch, capfd):
+    import os
+
+    from alohamini_embodichain.cli import main
+
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    assert main(["gensim", "scene", "generate", "--help"]) == 0
+    assert "--image" in capfd.readouterr().out
+    assert "PYTHONPATH" not in os.environ
+
+
 def test_native_import_resolves_every_original_visual_and_collision_mesh(tmp_path):
     model = get_robot_model(MODEL)
     path, joints = _import_urdf(model, tmp_path)
@@ -114,7 +125,7 @@ def test_reach_rejects_a_block_lifted_then_returned_to_its_start(monkeypatch):
 
     world = SimpleNamespace(
         command=command,
-        sim=SimpleNamespace(update=lambda **kwargs: None),
+        sim=SimpleNamespace(update=lambda **kwargs: None, is_viewer_open=False),
         tcp_xyz=lambda: goal,
         block_xyz=lambda: start + [0, 0, 0.02 if tick == 3 else 0],
     )
@@ -123,6 +134,8 @@ def test_reach_rejects_a_block_lifted_then_returned_to_its_start(monkeypatch):
     assert report["block_end_m"] == report["block_start_m"]
     assert report["max_block_displacement_m"] == pytest.approx(0.02)
     assert not report["success"]
+    with pytest.raises(RuntimeError, match="Viewer closed"):
+        tasks.rollout(world, SimpleNamespace(description=dict), "reach", viewer=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native RGB-D capture uses CUDA")
@@ -217,14 +230,101 @@ def test_trace_rejects_discontinuous_or_faulted_feedback(tmp_path):
         read_trace(path, "sweep")
 
 
-def test_failed_episode_is_not_published(tmp_path, monkeypatch):
+def test_collect_preserves_pre_action_rgb_and_episode_boundaries(tmp_path, monkeypatch):
+    from alohamini_embodichain import cli, collection
+
+    from alohamini.calibration.joint_space import StandardJointSpace
+    from alohamini.datasets import lerobot_images
+    from alohamini.datasets.tools import check_dataset
+
+    root = tmp_path / "reach"
+    space = StandardJointSpace.from_model(MODEL)
+    states = np.arange(len(space.joints), dtype=np.float32) / 100
+    camera = "observation.images.workspace"
+    indices = iter(range(2))
+
+    def frame(episode, i):
+        state = states + episode / 2 + i / 10
+        rgb = np.full((240, 320, 3), [255, episode, i], dtype=np.uint8)
+        rgb[17:30, 23:30] = [1, 52, 163]
+        return state, state + 0.025, rgb
+
+    def rollout(world, scene, task, *, capture):
+        assert not root.exists()
+        for i in range(world + 2):
+            capture(*frame(world, i))
+        return {"success": True, "frames": world + 2}
+
+    monkeypatch.setattr(collection, "open_world", lambda *a, **kw: nullcontext(next(indices)))
+    monkeypatch.setattr(collection, "rollout", rollout)
+    monkeypatch.setattr(lerobot_images, "DATA_FILE_BYTES", 1)
+    assert cli.main(["collect", "reach", "--output", str(root), "--episodes", "2"]) == 0
+    assert check_dataset(root, decode_images=True)["valid"]
+    assert not (root / "meta/alohamini.json").exists()
+    info = json.loads((root / "meta/info.json").read_text())
+    metadata = json.loads((root / "meta/simulation.json").read_text())
+    assert metadata["frame"] == "pre_action"
+    assert [episode["frames"] for episode in metadata["episodes"]] == [2, 3]
+    assert (info["total_frames"], info["total_episodes"], info["fps"]) == (5, 2, collection.FPS)
+    assert info["features"]["action"] == info["features"]["observation.state"]
+    assert info["features"]["action"]["names"] == list(space.joints)
+    assert info["features"]["action"]["units"] == [j.unit for j in space.joints.values()]
+    stats = json.loads((root / "meta/stats.json").read_text())
+    assert stats[camera]["count"] == [5]
+    source = LeRobotSource(root, info, allow_unannotated=True)
+    assert stats["action"]["q50"] == source.episodes[0]["stats/action/q50"]
+    assert stats["action"]["q99"] == source.episodes[1]["stats/action/q99"]
+    for episode in range(2):
+        assert source.episodes[episode]["data/file_index"] == episode
+        rows, _, _ = source.read_episode(
+            episode, ["observation.state", "action", "timestamp", "task", "index"]
+        )
+        assert len(rows) == episode + 2
+        for i, row in enumerate(rows):
+            state, target, rgb = frame(episode, i)
+            assert row["index"] == episode * 2 + i
+            assert row["timestamp"] == pytest.approx(i / collection.FPS)
+            assert row["task"] == collection.TASKS["reach"]
+            np.testing.assert_array_equal(row["observation.state"], state)
+            np.testing.assert_array_equal(row["action"], target)
+            np.testing.assert_array_equal(source.image(row[camera], "workspace"), rgb)
+    with pytest.raises(FileExistsError):
+        collect(root, "reach", 0, 0, 1)
+
+
+@pytest.mark.parametrize("failure", ["task", "nonfinite", "rgb", "frames"])
+def test_failed_episode_is_not_published(tmp_path, monkeypatch, failure):
     from alohamini_embodichain import collection
 
-    monkeypatch.setattr(collection, "open_world", lambda *args, **kwargs: nullcontext(None))
-    monkeypatch.setattr(collection, "rollout", lambda *args, **kwargs: {"success": False})
+    from alohamini.calibration.joint_space import StandardJointSpace
+
+    episodes = iter(range(2))
+
+    def rollout(world, scene, task, *, capture):
+        state = np.zeros(len(StandardJointSpace.from_model(MODEL).joints), dtype=np.float32)
+        target = state.copy()
+        rgb = np.zeros((240, 320, 3), dtype=np.uint8)
+        if world and failure == "nonfinite":
+            target[0] = np.nan
+        if world and failure == "rgb":
+            rgb = rgb[:-1]
+        capture(state, target, rgb)
+        return {
+            "success": not (world and failure == "task"),
+            "frames": 2 if world and failure == "frames" else 1,
+        }
+
+    monkeypatch.setattr(collection, "open_world", lambda *a, **kw: nullcontext(next(episodes)))
+    monkeypatch.setattr(collection, "rollout", rollout)
     root = tmp_path / "failed"
-    with pytest.raises(RuntimeError, match="failed its task check"):
-        collect(root, "push", 0, 0, 1)
+    error, message = {
+        "task": (RuntimeError, "Episode 1 failed its task check"),
+        "nonfinite": (ValueError, "Nonfinite values in action"),
+        "rgb": (ValueError, "observation.images.workspace"),
+        "frames": (ValueError, "Expected 2 frames, captured 1"),
+    }[failure]
+    with pytest.raises(error, match=message):
+        collect(root, "push", 0, 0, 2)
     assert list(tmp_path.iterdir()) == []
 
 

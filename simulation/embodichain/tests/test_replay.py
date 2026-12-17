@@ -44,6 +44,20 @@ def world():
     return SimpleNamespace(robot=robot, space=SimpleNamespace(joints=joints), objects={}, sim=sim)
 
 
+def test_closed_viewer_interrupts_replay_before_the_first_write(world):
+    world.sim.sleep = lambda _: None
+    world.sim.is_viewer_open = False
+    with pytest.raises(RuntimeError, match="Viewer closed"):
+        replay_episode(
+            world,
+            timestamps_s=[0.0],
+            joint_names=world.robot.joint_names,
+            qpos=[[0, 0, 0]],
+            viewer=True,
+        )
+    assert not world.robot.writes
+
+
 def test_source_clock_and_encoder_branch_are_shared_with_visible_objects(world):
     # The shoulder has travel below -pi. Its encoder crossed the representation seam.
     names = ["left_shoulder_lift", "right_wrist_roll", "vertical_move"]
@@ -161,6 +175,28 @@ def test_printed_demo_loads_one_episode_and_rejects_a_mixed_bundle(tmp_path):
     (bundle / "table.glb").write_bytes(b"another layout")
     with pytest.raises(ValueError, match="does not match this episode"):
         RecordedScene.load("color-sort", bundle)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_demo_waits_for_window_close_after_the_final_frame(monkeypatch, capsys, replay):
+    from alohamini_embodichain import recorded_scene, runtime, scene, tasks
+    from alohamini_embodichain.cli import main
+
+    sim = SimpleNamespace(is_viewer_open=True, sim_config=SimpleNamespace(web=True))
+    sim.sleep = lambda _: setattr(sim, "is_viewer_open", False)
+    world = SimpleNamespace(sim=sim)
+    monkeypatch.setattr(runtime, "open_world", lambda *args, **kw: nullcontext(world))
+    if replay:
+        recording = SimpleNamespace(play=lambda world, viewer: {"frames": 1})
+        monkeypatch.setattr(recorded_scene.RecordedScene, "load", lambda *_: recording)
+        assert main(["demo", "color-sort", "--replay"]) == 0
+        assert json.loads(capsys.readouterr().out)["frames"] == 1
+    else:
+        monkeypatch.setattr(scene, "make_scene", lambda *_: object())
+        monkeypatch.setattr(tasks, "rollout", lambda *args, **kw: {"success": True})
+        assert main(["demo", "color-sort"]) == 0
+        assert json.loads(capsys.readouterr().out)["success"]
+    assert not sim.is_viewer_open
 
 
 def test_printed_demo_defaults_to_physics_and_reports_failed_grasps(monkeypatch, capsys):

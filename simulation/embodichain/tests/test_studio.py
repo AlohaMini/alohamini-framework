@@ -20,7 +20,9 @@ from embodichain.lab.sim.cfg import VisualObjectCfg
 from embodichain.lab.sim.spawn.descriptors import visual_desc_from_cfg
 
 
-def test_wheel_ships_the_packaged_studio(tmp_path):
+def test_wheel_ships_studio_and_demonstration_assets(tmp_path):
+    from alohamini_embodichain.demonstrations import demonstration
+
     package = Path(__file__).resolve().parents[1]
     source = tmp_path / "source"
     shutil.copytree(
@@ -52,7 +54,18 @@ def test_wheel_ships_the_packaged_studio(tmp_path):
     }
     assert prefix + "scene_manifest.json" in expected
     with ZipFile(next(tmp_path.glob("*.whl"))) as wheel:
+        assert "alohamini_embodichain/assets/tangram_layouts.csv" in wheel.namelist()
         assert {name for name in wheel.namelist() if name.startswith(prefix)} == expected
+        for task, name in [
+            ("reach", "reach.py"),
+            ("push", "push.py"),
+            ("color-sort", "color_sort.py"),
+        ]:
+            program = demonstration(task, 42)
+            assert program.name == name
+            assert (
+                wheel.read(f"alohamini_embodichain/assets/experts/{name}") == program.read_bytes()
+            )
 
 
 def test_table_support_preserves_the_work_area_and_open_underframe():

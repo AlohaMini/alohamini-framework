@@ -106,6 +106,7 @@ assert sys.argv[sys.argv.index("--max-length") + 1] == '2048'
     "change,reason",
     [
         ({"bench": "host"}, "benches"),
+        ({"seed": 42}, "Duplicate expert task and seed"),
         ({"action_contract": {"gripper_open_rad": 0.9001}}, "action_contract"),
         ({}, "action_contract"),
         ({"agent": "ora"}, "ora structured"),
@@ -116,10 +117,13 @@ def test_export_rejects_incompatible_actions(tmp_path, launch, change, reason):
     original = {
         "agent": "fast_rua",
         "bench": "embodichain",
+        "task": "tangram",
+        "expert": True,
+        "seed": 42,
         "success": True,
         "action_contract": {"gripper_open_rad": 0.9},
     }
-    other = {**original, **change}
+    other = {**original, "seed": 43, **change}
     if not change:
         del other["action_contract"]
     sources = []
@@ -133,6 +137,37 @@ def test_export_rejects_incompatible_actions(tmp_path, launch, change, reason):
     with pytest.raises(ValueError, match=reason):
         launch("export", "sft/scripts/export_episodes_to_sft.py", *sources)
     assert not (tmp_path / "run").exists()
+
+
+def test_lora_dispatch(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    calls = []
+
+    def train(args):
+        calls.append(args)
+        return {"steps": args.steps}
+
+    monkeypatch.setattr("alohamini.rl.fast_rua.lora.train_lora", train)
+    output = tmp_path / "run"
+    args = ["train", "fast_rua", "--output_dir", str(output)]
+    options = ["lora", "--dataset", "data", "--steps", "2", "--grad-accum", "3"]
+    assert _main([*args, *options]) == 0
+    assert json.loads(capsys.readouterr().out) == {"steps": 2}
+    (config,) = calls
+    assert config.model == tmp_path / "pretrained" / "Fast-RUA-4B-SFT"
+    assert config.output_dir == output and config.dataset == Path("data")
+    assert config.grad_accum == 3 and config.device == "cuda"
+    assert config.rank == 16 and config.alpha == 32 and config.max_length == 16384
+    assert config.lr == 1e-4 and config.eval_steps == 0
+
+    def run(cmd, **kwargs):
+        assert cmd[:3] == ["/env/bin/python", "-m", "alohamini.rl.fast_rua.cli"]
+        assert cmd[3:] == [*args[2:], "--python", "/env/bin/python", *options]
+        return SimpleNamespace(returncode=7)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert _main([*args, "--python", "/env/bin/python", *options]) == 7
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("size", ["4B", "9B", "27B"])
@@ -223,6 +258,7 @@ def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch)
         "--tasks",
         "reach",
         "color-sort",
+        "tangram",
         "--train-seeds",
         "0-2,9",
     ]
@@ -248,7 +284,7 @@ def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch)
     for key, seeds in (("EPISODES", "0-2,9"), ("VAL_EPISODES", "3-5")):
         data = json.loads(Path(env[key]).read_text())
         assert data["data_source"] == "task" and data["env_class"] == config["env_class"]
-        assert data["env"] == {"task": ["reach", "color-sort"], "seed": seeds}
+        assert data["env"] == {"task": ["reach", "color-sort", "tangram"], "seed": seeds}
     with pytest.raises(ValueError, match="configuration changed"):
         launch(*args, "--val-seeds", "6-7")
 

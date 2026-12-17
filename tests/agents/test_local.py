@@ -81,14 +81,64 @@ def test_inline_images_and_previous_calls_use_training_template():
         local._inputs(Processor(), messages, [])
 
 
-def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch):
+def test_local_model_presets_and_explicit_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    parser = cli._parser()
+
+    def resolve(value):
+        return parser.parse_args(["run", "--task", "reach", "--local-model", value]).local_model
+
+    for size in ("4B", "9B", "27B"):
+        expected = tmp_path / "pretrained" / f"Fast-RUA-{size}-SFT"
+        assert resolve(size) == resolve(f"{size}-SFT") == expected
+    for variant in ("27B-RL", "27B-Real"):
+        assert resolve(variant) == tmp_path / "pretrained" / f"Fast-RUA-{variant}"
+    assert resolve("./9B").resolve() == tmp_path / "9B"
+    assert not (tmp_path / "pretrained").exists()
+    with pytest.raises(SystemExit):
+        cli.main(
+            ["run", "--task", "reach", "--local-model", "9B", "--device", "cpu", "--load-in-4bit"]
+        )
+    for mode in (["--program", "demo.py"], ["--local-model", "4B", "--load-in-4bit"]):
+        with pytest.raises(SystemExit):
+            cli.main(["run", "--task", "reach", "--lora", "adapter", *mode])
+
+
+@pytest.mark.parametrize("with_lora", [False, True], ids=["base", "lora"])
+def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch, with_lora):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    variant = "4B-SFT" if with_lora else "27B-RL"
+    checkpoint = tmp_path / "pretrained" / f"Fast-RUA-{variant}"
     entry = tmp_path / "harness/src/rua_harness/kernel/worker.py"
     entry.parent.mkdir(parents=True)
     entry.touch()
     monkeypatch.setitem(
         sys.modules, "rua_harness.runtime.episode", SimpleNamespace(TOOLS=["python"])
     )
-    monkeypatch.setattr(cli, "_backend", lambda args: nullcontext(SimpleNamespace(state=dict)))
+    tools = ["python"]
+    if with_lora:
+        from alohamini.rl.fast_rua import lora
+
+        adapter = tmp_path / "adapter"
+        adapter.mkdir()
+        tools = lora._TOOLS
+        config = {"format": lora._FORMAT, "targets": lora._TARGETS, "tools": tools}
+        (adapter / "adapter_config.json").write_text(json.dumps(config))
+
+    def inspect_result():
+        assert processes[0].returncode == 0
+        events.append("inspect")
+
+    events = []
+
+    def simulator(*, viewer, **kwargs):
+        assert viewer
+        return nullcontext(SimpleNamespace(state=dict, wait_for_viewer_close=inspect_result))
+
+    monkeypatch.setitem(
+        sys.modules, "alohamini_embodichain.agent", SimpleNamespace(Backend=simulator)
+    )
     monkeypatch.setattr(cells, "Cells", lambda *args: nullcontext())
     monkeypatch.setattr(
         session, "record_episode", lambda *args: nullcontext((SimpleNamespace(observe=None), {}))
@@ -98,12 +148,17 @@ def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch):
 
     def start(command, **kwargs):
         assert command[1:4] == ["-I", "-m", "alohamini.agents.fast_rua.local"]
+        assert command[command.index("--model") + 1] == str(checkpoint)
+        if with_lora:
+            assert command[command.index("--lora") + 1] == str(adapter)
+        else:
+            assert "--lora" not in command
         assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
         script = f"""
 import json, sys
 print(json.dumps(dict(ready=True)), flush=True)
 for line in sys.stdin:
-    assert json.loads(line) == dict(messages=['picture'], tools=['python'])
+    assert json.loads(line) == dict(messages=['picture'], tools={tools!r})
     print(json.dumps(dict(answer={CALL!r})), flush=True)
 """
         worker = popen([sys.executable, "-I", "-c", script], **kwargs)
@@ -117,14 +172,54 @@ for line in sys.stdin:
 
     monkeypatch.setattr(subprocess, "Popen", start)
     monkeypatch.setattr(runtime, "run_episode", run)
-    assert (
-        cli.main(
-            ["run", "--source", str(tmp_path), "--task", "check", "--local-model", str(tmp_path)],
-            in_simulator=True,
-        )
-        == 0
-    )
+    args = [
+        "run",
+        "--source",
+        str(tmp_path),
+        "--task",
+        "check",
+        "--local-model",
+        variant,
+        "--viewer",
+    ]
+    if with_lora:
+        args.extend(["--lora", str(adapter)])
+    with pytest.raises(FileNotFoundError, match=checkpoint.name):
+        cli.main(args, in_simulator=True)
+    assert not processes
+    checkpoint.mkdir(parents=True)
+    assert cli.main(args, in_simulator=True) == 0
+    assert events == ["inspect"]
     assert len(processes) == 1 and processes[0].returncode == 0
+
+
+def test_worker_uses_adapter_before_generation(tmp_path, monkeypatch, capsys):
+    from alohamini.rl.fast_rua import lora
+
+    model, adapter = tmp_path / "base", tmp_path / "adapter"
+    argv = ["local", "--model", str(model), "--lora", str(adapter), "--device", "cpu"]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"messages":[],"tools":[]}\n'))
+    monkeypatch.setattr(local, "_load", lambda *args: ("processor", "frozen"))
+
+    def load(base, directory, *, base_model):
+        assert base == "frozen" and base_model == model and directory == adapter
+        return "adapted"
+
+    def generate(processor, loaded, *args, **kwargs):
+        assert loaded == "adapted"
+        return CALL
+
+    monkeypatch.setattr(lora, "load_lora", load)
+    monkeypatch.setattr(local, "_generate", generate)
+    assert local._serve() == 0
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"ready": True},
+        {"answer": CALL},
+    ]
+    argv.append("--load-in-4bit")
+    assert local._serve() == 1
+    assert "unquantized" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_worker_reports_load_failure(monkeypatch, capsys):

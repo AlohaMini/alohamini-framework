@@ -6,10 +6,8 @@ from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import numpy as np
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
 from alohamini.calibration.joint_space import StandardJointSpace
+from alohamini.datasets.lerobot_images import ImageDatasetWriter
 
 from . import TASKS
 from .runtime import BASE_XYZ, FPS, MODEL, PHYSICS_HZ, open_world, workspace_camera
@@ -40,7 +38,7 @@ def collect(
     space = StandardJointSpace.from_model(MODEL)
     numeric = dict(
         dtype="float32",
-        shape=(len(space.joints),),
+        shape=[len(space.joints)],
         names=list(space.joints),
         units=[j.unit for j in space.joints.values()],
     )
@@ -48,35 +46,25 @@ def collect(
         "action": numeric.copy(),
         "observation.state": numeric.copy(),
         "observation.images.workspace": dict(
-            dtype="image", shape=(height, width, 3), names=["height", "width", "channels"]
+            dtype="image", shape=[height, width, 3], names=["height", "width", "channels"]
         ),
     }
     episodes_info = []
     with TemporaryDirectory(prefix=".alohamini-sim-", dir=output.parent) as staging:
         root = Path(staging) / "dataset"
-        ds = LeRobotDataset.create(
-            repo_id="local/alohamini_sim",
-            root=root,
-            robot_type=MODEL,
-            fps=FPS,
-            features=features,
-            use_videos=False,
-            image_writer_threads=1,
-        )
+        with ImageDatasetWriter(
+            root, robot_type=MODEL, task=TASKS[task], fps=FPS, features=features
+        ) as ds:
 
-        def add(state, target, rgb):
-            if not np.isfinite(state).all():
-                raise ValueError("Simulated joint feedback contains a nonfinite position")
-            ds.add_frame(
-                {
-                    "observation.state": state,
-                    "action": target,
-                    "observation.images.workspace": rgb,
-                    "task": TASKS[task],
-                }
-            )
+            def add(state, target, rgb):
+                ds.add_frame(
+                    {
+                        "observation.state": state,
+                        "action": target,
+                        "observation.images.workspace": rgb,
+                    }
+                )
 
-        try:
             for index, scene in enumerate(chain((first_scene,), scenes)):
                 with open_world(
                     scene, camera=True, show_goal=task == "push", visual_prop=visual_prop
@@ -84,10 +72,8 @@ def collect(
                     result = rollout(world, scene, task, capture=add)
                 if not result["success"]:
                     raise RuntimeError(f"Episode {index} failed its task check: {result}")
-                ds.save_episode()
+                ds.save_episode(expected_frames=result["frames"])
                 episodes_info.append(dict(episode_index=index, **result))
-        finally:
-            ds.finalize()
         metadata = dict(
             format="alohamini-embodichain-v1",
             backend="EmbodiChain",

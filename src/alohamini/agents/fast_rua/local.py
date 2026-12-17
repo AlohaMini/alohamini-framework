@@ -139,6 +139,7 @@ def _generate(processor, model, messages, tools, *, vision_on_cpu=False):
 def _serve():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--lora", type=Path)
     parser.add_argument("--device", required=True)
     parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--vision-on-cpu", action="store_true")
@@ -150,7 +151,13 @@ def _serve():
 
     with redirect_stdout(sys.stderr):
         try:
+            if args.lora and args.load_in_4bit:
+                raise ValueError("Fast-RUA adapters require an unquantized base model")
             processor, model = _load(args.model, args.device, args.load_in_4bit)
+            if args.lora:
+                from alohamini.rl.fast_rua.lora import load_lora
+
+                model = load_lora(model, args.lora, base_model=args.model)
             if args.vision_on_cpu:
                 import torch
 
@@ -185,7 +192,14 @@ class LocalFastRua:
     prompt = staticmethod(prompt)
 
     def __init__(
-        self, model: Path, *, python: Path, device: str, load_in_4bit: bool, vision_on_cpu=False
+        self,
+        model: Path,
+        *,
+        python: Path,
+        device: str,
+        load_in_4bit: bool,
+        vision_on_cpu=False,
+        lora: Path | None = None,
     ):
         from rua_harness.runtime.episode import TOOLS
 
@@ -203,6 +217,14 @@ class LocalFastRua:
             "--device",
             device,
         ]
+        if lora:
+            from alohamini.rl.fast_rua.lora import adapter_tools
+
+            if load_in_4bit:
+                raise ValueError("Fast-RUA adapters require an unquantized base model")
+            adapter = lora.expanduser().resolve(strict=True)
+            self.tools = adapter_tools(adapter)
+            command.extend(["--lora", str(adapter)])
         if load_in_4bit:
             command.append("--load-in-4bit")
         if vision_on_cpu:

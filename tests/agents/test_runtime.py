@@ -45,7 +45,7 @@ def test_agent_dispatch_preserves_native_model_python(monkeypatch):
     monkeypatch.setenv("ALOHAMINI_EMBODICHAIN_PYTHON", sys.executable)
     runner = Mock(return_value=SimpleNamespace(returncode=2))
     monkeypatch.setattr("alohamini.simulation.cli.subprocess.run", runner)
-    args = ["run", "--source", "repo", "--task", "reach", "--local-model", "4B"]
+    args = ["run", "--source", "repo", "--task", "reach", "--local-model", "4B", "--viewer"]
     assert cli._main(["agent", *args]) == 2
     assert runner.call_args.args[0] == [
         sys.executable,
@@ -69,6 +69,61 @@ def test_agent_checkout_uses_workspace_and_allows_override(tmp_path, monkeypatch
     assert agent_cli.main(args, in_simulator=True) == checkout
     override = tmp_path / "custom"
     assert agent_cli.main([*args, "--source", str(override)], in_simulator=True) == override
+
+
+def test_expert_replays_distinct_seeds_and_reports_failed_attempts(tmp_path, monkeypatch, capsys):
+    from alohamini.agents import runtime, session
+
+    args = ["run", "--task", "tangram", "--source", str(tmp_path), "--seed", "42"]
+    for extra in (
+        ["--expert", "--backend", "host"],
+        ["--expert", "--agent", "ora"],
+        ["--expert", "--episodes", "0"],
+        ["--expert", "--episodes", "2", "--seed", "4294967295"],
+        ["--expert", "--program", "demo.py"],
+        ["--program", "demo.py", "--episodes", "2"],
+    ):
+        with pytest.raises(SystemExit):
+            agent_cli.main([*args, *extra], in_simulator=True)
+    entry = tmp_path / "harness/src/rua_harness/kernel/worker.py"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    attempts = []
+    recordings = []
+
+    def demonstrate(task, seed, asset_dir):
+        assert task == "tangram" and asset_dir is None
+        attempts.append(seed)
+        if seed == 43:
+            raise RuntimeError("teacher failed")
+        return [f"robot.wait({seed})", "robot.home()"]
+
+    def record(root, meta):
+        recordings.append(meta)
+        return nullcontext((SimpleNamespace(observe=None), meta))
+
+    def replay(agent, *args, **kwargs):
+        seed = recordings[-1]["seed"]
+        assert agent.decide(None).code == f"robot.wait({seed})"
+        assert agent.decide(None).code == "robot.home()"
+        assert agent.decide(None) is None
+        return {"success": seed == 42}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "alohamini_embodichain.demonstrations",
+        SimpleNamespace(DemonstrationFailed=RuntimeError, demonstration=demonstrate),
+    )
+    monkeypatch.setattr(agent_cli, "_backend", lambda args: nullcontext(Robot()))
+    monkeypatch.setattr(cells, "Cells", lambda *args: nullcontext())
+    monkeypatch.setattr(session, "record_episode", record)
+    monkeypatch.setattr(runtime, "run_episode", replay)
+    assert agent_cli.main([*args, "--expert", "--episodes", "3"], in_simulator=True) == 2
+    assert attempts == [42, 43, 44]
+    assert [item["seed"] for item in recordings if item["expert"]] == [42, 44]
+    assert json.loads(capsys.readouterr().out) == {"attempted": 3, "successful": 1}
+    assert agent_cli.main([*args, "--expert"], in_simulator=True) == 0
+    assert json.loads(capsys.readouterr().out) == {"attempted": 1, "successful": 1}
 
 
 def test_host_roles_and_read_only_default(monkeypatch):
@@ -102,6 +157,7 @@ def test_host_roles_and_read_only_default(monkeypatch):
         allow_motion=False,
     )
     for extra in [
+        ["--viewer"],
         ["--allow-motion"],
         ["--allow-motion", "--calibration", "mock", "--metric3d-url", "http://127.0.0.1:18644"],
         ["--camera", "head=forward", "--camera", "head=chest"],
@@ -237,7 +293,8 @@ def test_only_completed_control_sessions_can_be_scored_once(tmp_path):
 @pytest.mark.skipif(
     not os.getenv("ALOHAMINI_FAST_RUA_SOURCE"), reason="requires the Fast-RUA harness"
 )
-def test_real_harness_isolated_episode(monkeypatch, tmp_path):
+@pytest.mark.parametrize("expert", [False, True])
+def test_real_harness_isolated_episode(monkeypatch, tmp_path, expert):
     from alohamini.perception.depth_service import Metric3DClient
 
     source = Path(os.environ["ALOHAMINI_FAST_RUA_SOURCE"])
@@ -262,6 +319,12 @@ target=robot.state().right.xyz
 # %%
 robot.goto("right",target)
 """)
+    if expert:
+        monkeypatch.setitem(
+            sys.modules,
+            "alohamini_embodichain.demonstrations",
+            SimpleNamespace(demonstration=lambda *_: program, DemonstrationFailed=RuntimeError),
+        )
     args = [
         "agent",
         "run",
@@ -269,16 +332,16 @@ robot.goto("right",target)
         str(source),
         "--task",
         "reach",
-        "--program",
-        str(program),
         "--output-dir",
         str(tmp_path),
         "--metric3d-url",
         "http://127.0.0.1:18644",
     ]
+    args.extend(["--expert"] if expert else ["--program", str(program)])
     assert cli._main(args) == 0
     (record,) = tmp_path.glob("*/result.json")
     result = json.loads(record.read_text())
+    assert result["program"] == program.name and result.get("expert", False) is expert
     assert result["success"] and result["turns"] == 2 and result["infrastructure_valid"]
     entries = [json.loads(row) for row in (record.parent / "cells.jsonl").read_text().splitlines()]
     assert requests == [("http://127.0.0.1:18644/metric3d", 1)]

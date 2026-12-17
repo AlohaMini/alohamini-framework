@@ -2,11 +2,12 @@
 
 **English** | [简体中文](zh-CN/agents.md)
 
-[Install the agent dependencies](install.md#robot-agents), activate `alohamini` on the PC and run from the repository root. Each `alohamini agent run` records one episode. The defaults are Fast-RUA and EmbodiChain.
+[Install the agent dependencies](install.md#robot-agents) and activate `alohamini` on the PC. The defaults are Fast-RUA, EmbodiChain and one episode.
 
 | Mode | Options | Agents |
 |---|---|---|
-| Example script | `--program` | Fast-RUA, no model or API required |
+| Custom script | `--program` | EmbodiChain or Host, no model or API required |
+| Built-in demonstrations | `--expert` | EmbodiChain, no model or API required |
 | Local inference | `--local-model` | Fast-RUA, no API required |
 | Model gateway | `--api-base` and `--model` | Fast-RUA, ORA, Neso |
 
@@ -14,22 +15,52 @@ If your Fast-RUA checkout is elsewhere, add `--source PATH`.
 
 ## EmbodiChain simulation
 
-Run the reach, push and colour sorting scripts first. They use simulated RGB and aligned depth and require no physical camera or SAM3 service.
+### Built-in demonstrations
+
+`--expert` runs the demonstration for the selected task without a model or API. [Prepare the printed parts](simulation.md) for colour sorting and tangram. Run one command and close the viewer when the episode ends.
 
 ```bash
-for task in reach push color-sort; do
-  alohamini agent run --task "$task" \
-    --program "examples/agents/${task//-/_}.py" --seed 42
-done
+alohamini agent run --task reach --expert --seed 42 --viewer
+alohamini agent run --task push --expert --seed 42 --viewer
+alohamini agent run --task color-sort --expert --seed 42 --viewer
+alohamini agent run --task tangram --expert --seed 42 --viewer
+```
+
+### Batch collection
+
+Omit `--viewer` to run headlessly. `--episodes` counts attempts on consecutive seeds starting at `--seed`. The final line reports the number of successful episodes.
+
+```bash
+alohamini agent run --task tangram --expert --seed 42 --episodes 10 \
+  --output-dir ~/Alohamini_workspace/runs/agents/tangram
+```
+
+### Tangram inference
+
+After [export and LoRA training](../src/alohamini/rl/fast_rua/README.md#single-gpu-lora), load the adapter with its original base. Omit `--lora` to evaluate the base alone.
+
+```bash
+alohamini agent run --task tangram --seed 100 --local-model 4B \
+  --lora ~/Alohamini_workspace/runs/fast_rua/tangram-lora --viewer
 ```
 
 ## Local Fast-RUA inference
+
+`--local-model` accepts a local checkpoint directory or a preset. Presets use the [downloaded weights](install.md#robot-agents) in the workspace's `pretrained/` directory.
+
+| `--local-model` | Checkpoint directory | Model |
+|---|---|---|
+| `4B`, `9B`, `27B` | `Fast-RUA-4B-SFT`, `Fast-RUA-9B-SFT`, `Fast-RUA-27B-SFT` | Supervised fine-tuning |
+| `27B-RL` | `Fast-RUA-27B-RL` | Reinforcement learning |
+| `27B-Real` | `Fast-RUA-27B-Real` | Real-robot tasks |
+
+Full variant names such as `9B-SFT` also work. Use `./9B` for a local directory named `9B`. Selecting `27B-Real` does not change the backend or enable robot motion.
 
 Use the 4B model to move the right TCP 7 cm above the centre of the blue block's top face.
 
 ```bash
 alohamini agent run --task reach --seed 7 \
-  --local-model ~/Alohamini_workspace/pretrained/Fast-RUA-4B-SFT \
+  --local-model 4B \
   --load-in-4bit --vision-on-cpu --max-turns 5 \
   --instruction "Measure the blue block with robot.measure('blue'). Move the right TCP 7 cm above its top centre with pitch=0, yaw=-90, roll=180. Wait 8 ticks."
 ```
@@ -53,7 +84,7 @@ alohamini agent run --task reach \
 
 ## Native Host
 
-[Start the Raspberry Pi Host](alohamini.md#4-start-the-raspberry-pi-host) with `forward` enabled. Replace `PI_IP` and the model with your settings. This example reads state and images in the default read-only mode.
+[Start the Raspberry Pi Host](alohamini.md#4-start-the-raspberry-pi-host) with `forward` enabled. Replace `PI_IP` and the model with your settings. Run this example from the repository root to read state and images in read-only mode.
 
 ```bash
 alohamini agent run --backend host \

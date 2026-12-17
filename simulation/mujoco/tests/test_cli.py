@@ -202,6 +202,32 @@ def test_headless_replay_does_not_route_native_exports(monkeypatch):
     assert not cli._viewer_directory().exists()
 
 
+def test_view_and_evaluation_select_appearance_but_replay_uses_snapshot(monkeypatch, tmp_path):
+    class ModelRequested(Exception):
+        pass
+
+    def capture(*, profile, scene):
+        raise ModelRequested(profile.appearance)
+
+    monkeypatch.setattr(cli, "_route_viewer_files", lambda argv: None)
+    monkeypatch.setattr(cli, "build_model", capture)
+    monkeypatch.setattr("alohamini_mujoco.scenes.libero.adapter.LiberoScene", lambda *args: None)
+    config = tmp_path / "scene.json"
+    config.write_text("{}")
+    with pytest.raises(ModelRequested, match="urdf"):
+        cli.main(["view"])
+    with pytest.raises(ModelRequested, match="studio"):
+        cli.main(["view", "--appearance", "studio"])
+    with pytest.raises(ModelRequested, match="studio"):
+        cli.main([
+            "evaluate", "checkpoint", "--libero-bundle", "bundle", "--scene-config", str(config),
+            "--output", "output", "--appearance", "studio",
+        ])
+    with pytest.raises(SystemExit) as error:
+        cli.main(["replay", "dataset", "--appearance", "studio"])
+    assert error.value.code == 2
+
+
 def test_viewer_default_directory_is_under_home_workspace(monkeypatch, tmp_path):
     monkeypatch.delenv("ALOHAMINI_WORKSPACE")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)

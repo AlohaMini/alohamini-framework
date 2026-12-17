@@ -24,6 +24,7 @@ from ..assets.inertia import mjcf_attributes
 from ..assets.mesh_codec import msh_bytes, read_mesh
 from ..frames import rigid_transform
 from .actuators import ActuatorProfile
+from .appearance import APPEARANCES, add_robot_appearance
 from .compilation import compile_xml
 
 PARKED_JOINTS = (
@@ -62,8 +63,11 @@ class ModelProfile:
     inertial_bundle: Path | None = None
     description: str = "auto"
     actuator_profile: ActuatorProfile | Path | Mapping | None = None
+    appearance: str = "urdf"
 
     def __post_init__(self):
+        if self.appearance not in APPEARANCES:
+            raise ValueError(f"Unknown robot appearance: {self.appearance}")
         if self.actuator_profile is not None:
             object.__setattr__(
                 self, "actuator_profile", ActuatorProfile.load(self.actuator_profile)
@@ -240,7 +244,6 @@ def build_model(robot_model=None, profile=None, *, scene=None):
     ET.SubElement(option, "flag", filterparent="disable")
     visual = ET.SubElement(root, "visual")
     ET.SubElement(visual, "global", offwidth="960", offheight="720")
-    ET.SubElement(visual, "headlight", ambient="0.4 0.4 0.4", diffuse="0.7 0.7 0.7")
     asset = ET.SubElement(root, "asset")
     ET.SubElement(
         asset,
@@ -254,6 +257,9 @@ def build_model(robot_model=None, profile=None, *, scene=None):
         height="3072",
     )
     world = ET.SubElement(root, "worldbody")
+    link_materials = add_robot_appearance(
+        description.robot_model.model_id, profile.appearance, visual, asset, world
+    )
     contact = ET.SubElement(root, "contact")
     actuators = ET.SubElement(root, "actuator")
     assets, meshes, geometry, files, mesh_names, mesh_files = {}, {}, {}, {}, {}, {}
@@ -304,14 +310,19 @@ def build_model(robot_model=None, profile=None, *, scene=None):
         attributes = {"name": name, **pose_attributes(origin(node)), "mass": "0"}
         if kind == "visual":
             attributes.update(contype="0", conaffinity="0", group="2")
-            mat = node.find("material")
-            rgba = "0.65 0.65 0.65 1"
-            if mat is not None:
-                color = mat.find("color")
-                rgba = (
-                    color.get("rgba") if color is not None else materials.get(mat.get("name"), rgba)
-                )
-            attributes["rgba"] = text(numbers(rgba, 4, "material rgba"))
+            if link_name in link_materials:
+                attributes["material"] = link_materials[link_name]
+            else:
+                mat = node.find("material")
+                rgba = "0.65 0.65 0.65 1"
+                if mat is not None:
+                    color = mat.find("color")
+                    rgba = (
+                        color.get("rgba")
+                        if color is not None
+                        else materials.get(mat.get("name"), rgba)
+                    )
+                attributes["rgba"] = text(numbers(rgba, 4, "material rgba"))
         else:
             attributes.update(
                 contype="1",
@@ -532,6 +543,8 @@ def build_model(robot_model=None, profile=None, *, scene=None):
             "no geometry inference or balancing"
         ),
     }
+    if profile.appearance != "urdf":
+        manifest["appearance"] = profile.appearance
     if scene is not None:
         manifest["scene"] = scene.manifest
     if actuator_profile is not None:
