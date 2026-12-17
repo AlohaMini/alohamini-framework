@@ -37,11 +37,11 @@ jobs:
           python -m pip install pytest
       - name: Test leader calibration, USB setup, and rollback
         run: >-
-          python -m pytest -q tests/test_calibration_procedure.py tests/test_usb_setup.py
+          python -m pytest -q tests/robots/test_calibration_procedure.py tests/robots/test_usb_setup.py
           -k "default_ports_run_usb_setup or capture_assigns_sides or one_pose_writes_both_leaders or ambiguous_insertion or cancel_leaves or failure_rolls_back"
       - name: Test Linux USB aliases after reconnection
         if: runner.os == 'Linux'
-        run: python -m pytest -q tests/test_usb_setup.py::test_setup_persists_serials_installs_aliases_and_reuses_after_port_renumbering
+        run: python -m pytest -q tests/robots/test_usb_setup.py::test_setup_persists_serials_installs_aliases_and_reuses_after_port_renumbering
   host:
     name: Host (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
