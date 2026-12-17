@@ -291,8 +291,9 @@ discovery.advertise_device(WorkspacePaths(sys.argv[2]),'alohamini2pro',bind_host
             wait_for_addresses(None)
             change_addresses([network_address])
         wait_for_addresses((network_address,))
-        change_addresses([network_address, "127.0.0.1"])
-        wait_for_addresses(tuple(sorted([network_address, "127.0.0.1"])))
+        secondary = "127.0.0.2" if network_address == "127.0.0.1" else "127.0.0.1"
+        change_addresses([network_address, secondary])
+        wait_for_addresses(tuple(sorted([network_address, secondary])))
         change_addresses([network_address])
         wait_for_addresses((network_address,))
         change_addresses([])

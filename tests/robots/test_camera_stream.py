@@ -97,6 +97,7 @@ def capture_mjpeg_frames(legacy_frames=(), fourcc="MJPG"):
 
     camera.read.side_effect = read
     with (
+        patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
         patch("cv2.VideoCapture", return_value=camera),
         patch("cv2.imdecode", wraps=cv2.imdecode) as decode,
         patch("cv2.imencode", wraps=cv2.imencode) as encode,
@@ -131,7 +132,10 @@ class CameraReconnectTests(unittest.TestCase):
         return True, self.image
 
     def run_capture(self, devices):
-        with patch("cv2.VideoCapture", side_effect=devices) as create:
+        with (
+            patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
+            patch("cv2.VideoCapture", side_effect=devices) as create,
+        ):
             _capture(self.config, self.output, self.stop, SimpleNamespace(value=True))
         self.assertEqual(
             create.call_args_list, [call(self.config.device, cv2.CAP_V4L2)] * len(devices)
