@@ -103,6 +103,27 @@ time.sleep(300)
         process.stderr.close()
 
 
+def test_encoder_exit_during_memory_read_preserves_success(monkeypatch):
+    from alohamini.datasets import recording_video
+
+    def unavailable(pid):
+        raise ProcessLookupError(errno.ESRCH, "process memory already released")
+
+    waits = []
+    process = SimpleNamespace(
+        pid=100, poll=lambda: None, wait=lambda timeout: waits.append(timeout) or 0,
+        kill=lambda: pytest.fail("completed encoder was killed"),
+    )
+    monitor = object.__new__(recording_video.RecordingVideoEncoder)
+    monitor.process = process
+    monitor._stop = SimpleNamespace(wait=lambda seconds: False)
+    monitor._reason = None
+    monkeypatch.setattr(recording_video, "resident_bytes", unavailable)
+    monitor._watch()
+    assert len(waits) == 1 and 0 < waits[0] <= 0.1
+    assert monitor._reason is None
+
+
 def test_encoder_monitor_failure_preserves_frames_and_falls_back(tmp_path, monkeypatch, caplog):
     import contextlib
 

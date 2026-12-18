@@ -125,7 +125,8 @@ class RecordingVideoEncoder:
             self._warned = True
 
     def _watch(self):
-        while not self._stop.wait(0.1):
+        interval_s = 0.1
+        while not self._stop.wait(interval_s):
             if self.process.poll() is not None:
                 return
             try:
@@ -136,11 +137,13 @@ class RecordingVideoEncoder:
                     self._warning()
                     return
             except (OSError, ValueError) as exc:
-                if self.process.poll() is not None:
-                    return
-                self._reason = f"encoder memory monitoring unavailable: {exc}"
-                self.process.kill()
-                self._warning()
+                # Process accounting can disappear just before the exit status is available.
+                try:
+                    self.process.wait(timeout=interval_s)
+                except subprocess.TimeoutExpired:
+                    self._reason = f"encoder memory monitoring unavailable: {exc}"
+                    self.process.kill()
+                    self._warning()
                 return
 
     def finish(self, length, references):
