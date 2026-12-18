@@ -1,2 +1,5 @@
 # Keep the original formatting of upstream LinearMath sources.
 ros2/vendor/humble/tf2/include/tf2/LinearMath/* -whitespace
+
+# PC and Host compare the bytes of their installed Python source.
+*.py text eol=lf

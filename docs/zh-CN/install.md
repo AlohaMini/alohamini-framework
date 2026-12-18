@@ -62,6 +62,17 @@ PC 环境默认包含遥操、数采、Notebook、策略训练和 EmbodiChain �
 
 **键盘遥操需要 X11 桌面。**
 
+### 按 PC 功能安装
+
+在仓库根目录激活 Python 3.12 环境，选择 `connection`、`calibration`、`recording` 或 `training`。
+
+```bash
+python env/manage.py sync --role pc --feature training
+python env/manage.py check --role pc --feature training
+```
+
+训练功能只安装当前平台的 PC 基础依赖。在 Linux x86_64 上需要 EmbodiChain 时，使用上面的完整 PC 安装命令。Windows x64 和 Linux ARM64 提供录制和训练锁文件，创建环境时分别使用 `env/explicit-pc-win-64.txt` 和 `env/explicit-pc-linux-aarch64.txt`。Apple Silicon 支持 CPU 和 MPS，见 [macOS 使用手册](macos.md)。
+
 ## 2. 树莓派
 
 适用于 64 位 ARM Linux（aarch64）。

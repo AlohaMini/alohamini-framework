@@ -193,6 +193,8 @@ The two right-arm options can be used independently or together on AlohaMini2Pro
 
 ## 5. Inspect state from the PC
 
+To advertise an SSH-capable robot on the local network, run `alohamini advertise --robot_model alohamini2edu` on the robot and `alohamini discover --json` on the PC. Use your robot's model ID. For the optional `alohamini-discovery@.service` unit, set `Environment=ALOHAMINI_ROBOT_MODEL=alohamini2edu` in a systemd service override for an EDU robot.
+
 Keep the Host running and run on the PC:
 
 ```bash

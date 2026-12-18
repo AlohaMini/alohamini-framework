@@ -4,7 +4,7 @@
 
 Run commands from the repository root. Examples reserve episode 1 for validation; for single-episode data, omit `--dataset.eval_episodes` and `--eval_steps`.
 
-Apple Silicon 将 `--policy.device=cuda` 改为 `--policy.device=mps`，公共参数见 [MPS 配置](../../../../docs/training.md#apple-siliconmps)。
+Apple Silicon 将 `--policy.device=cuda` 改为 `--policy.device=mps`，公共参数见 [MPS 配置](../../../../docs/zh-CN/macos.md#8-训练与评估)。
 
 ```bash
 python -m alohamini.learning.train \

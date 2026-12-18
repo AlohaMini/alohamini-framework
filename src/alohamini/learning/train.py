@@ -378,7 +378,7 @@ def update_policy(model, batch, optimizer, grad_clip_norm, *, mixed_precision="n
     }
 
 
-def train(settings, *, interaction=None, _torchrun_cli=False):
+def train(settings, *, _torchrun_cli=False):
     validate_training_budget(settings)
     prepared = prepare_training(settings)
     settings = {
@@ -406,12 +406,10 @@ def train(settings, *, interaction=None, _torchrun_cli=False):
     try:
         if settings.get("num_processes", execution.local_world_size) != execution.local_world_size:
             raise ValueError("Use --background or torchrun to launch the requested num_processes")
-        if interaction is not None and execution.world_size != 1:
-            raise ValueError("桌面交互训练只支持本机单进程")
         with training_logging(execution.main, training=True), tf32_context(settings["tf32"]):
             logger.info("%s", pformat(settings))
             logger.info("Logs will be saved locally.")
-            checkpoint = _train(settings, execution, interaction=interaction, prepared=prepared)
+            checkpoint = _train(settings, execution, prepared=prepared)
     except BaseException:
         # A failed standalone torchrun worker must exit promptly so the launcher
         # can terminate peers. Embedded callers retain their process and must
@@ -426,7 +424,7 @@ def train(settings, *, interaction=None, _torchrun_cli=False):
     return checkpoint
 
 
-def _train(settings, execution, *, interaction=None, prepared=None):
+def _train(settings, execution, *, prepared=None):
     """Local offline training with periodic, fully resumable checkpoints."""
     components = (
         prepared.component if prepared is not None else algorithm(settings.get("policy", "act"))
@@ -595,8 +593,6 @@ def _train(settings, execution, *, interaction=None, prepared=None):
                 lock_file(run_lock)
         except BlockingIOError as exc:
             raise RuntimeError("Another trainer is using this output directory") from exc
-        if interaction is not None:
-            interaction.preparing(output, cfg)
         logger.info("Creating policy")
         resume_state = None
         if cfg.get("resume"):
@@ -1030,8 +1026,6 @@ def _train(settings, execution, *, interaction=None, prepared=None):
             skipped = 0
             skipped_total = 0
             loop_started = time.perf_counter()
-            if interaction is not None:
-                interaction.update(step, steps)
             if events_stream:
                 events_stream.write(
                     {
@@ -1142,8 +1136,6 @@ def _train(settings, execution, *, interaction=None, prepared=None):
                         }
                 progress.samples = count - window_count
                 progress.update(record, window_count)
-                if interaction is not None:
-                    interaction.update(step, steps, loss=record["loss"])
                 if scheduler:
                     scheduler.step()
                 if stream:
@@ -1243,10 +1235,7 @@ def _train(settings, execution, *, interaction=None, prepared=None):
                             )
                     finally:
                         restore_rng(rng)
-                pausing = interaction is not None and interaction.cancelled.is_set()
-                if step % save_freq == 0 or step == steps or pausing:
-                    if interaction is not None:
-                        interaction.saving()
+                if step % save_freq == 0 or step == steps:
                     logger.info("Checkpoint policy after step %d", step)
                     # Snapshot consumed work, not sampler prefetch; keep one RNG per rank.
                     ranks = execution.gather(
@@ -1280,8 +1269,6 @@ def _train(settings, execution, *, interaction=None, prepared=None):
                     )
                     if execution.main:
                         logger.debug("Saved checkpoint: %s", saved)
-                        if interaction is not None:
-                            interaction.saved(saved / "pretrained_model", step)
                         if stream:
                             stream.flush()
                         if events_stream:
@@ -1294,19 +1281,6 @@ def _train(settings, execution, *, interaction=None, prepared=None):
                                 }
                             )
                             events_stream.flush()
-                if pausing:
-                    if events_stream:
-                        events_stream.write(
-                            {
-                                "type": "complete",
-                                "step": step,
-                                "elapsed_s": time.perf_counter() - loop_started,
-                                "event_time_s": time.time(),
-                            }
-                        )
-                        events_stream.flush()
-                    interaction.complete("paused" if step < steps else "succeeded")
-                    return output / "checkpoint"
             if events_stream:
                 events_stream.write(
                     {
@@ -1390,8 +1364,6 @@ def _train(settings, execution, *, interaction=None, prepared=None):
         if execution.main:
             logger.info("End of training")
         execution.barrier()
-        if interaction is not None:
-            interaction.complete("succeeded")
         return checkpoint
 
 

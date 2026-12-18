@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from alohamini.calibration.procedure import calibrate
-from alohamini.interaction import DesktopInteraction
 from alohamini.calibration.reference import load_reference_profile
 from alohamini.calibration.servo import load_motor_calibration
 from alohamini.model import ActuatorSpec, get_robot_model
@@ -140,95 +139,6 @@ class CalibrationProcedureTests(unittest.TestCase):
                         expected[address : address + width],
                         (side, motor_id, address),
                     )
-
-    @contextlib.contextmanager
-    def gui_interaction(self, *, cancel_at=None, wrong_prompt=False):
-        read_fd, write_fd = os.pipe()
-        events = []
-        with os.fdopen(read_fd) as source, os.fdopen(write_fd, "w") as control:
-            class Output(io.StringIO):
-                def flush(output):
-                    event = json.loads(output.getvalue().splitlines()[-1])
-                    events.append(event)
-                    if event["step"] == cancel_at:
-                        control.write('{"action":"cancel"}\n')
-                        control.flush()
-                        self.assertTrue(interaction.cancelled.wait(1), "取消信号未送达")
-                        return
-                    if event["prompt_id"] is not None:
-                        control.write(json.dumps(dict(action="confirm", prompt_id=(
-                            event["prompt_id"] + 1 if wrong_prompt else event["prompt_id"]
-                        ))) + "\n")
-                        control.flush()
-
-            interaction = DesktopInteraction(source, Output())
-            with patch("sys.stdin.isatty", return_value=False), patch(
-                "builtins.input", side_effect=AssertionError("桌面标定不得读取终端")
-            ), contextlib.redirect_stdout(io.StringIO()):
-                yield interaction, events
-
-    def test_gui_recalibration_uses_existing_procedure_without_terminal_input(self):
-        self.configure()
-        self.run_calibration()
-        with self.gui_interaction() as (interaction, events):
-            calibrate("leader", self.model_name, calibration_dir=self.root,
-                      left_port="/dev/test-left", right_port="/dev/test-right", interaction=interaction)
-        self.assertEqual([e["step"] for e in events], [
-            "connecting", "home", "writing_left", "writing_right", "saving"
-        ])
-        self.assertIsNotNone(load_reference_profile(self.root / "am_leader_bi_left.json", self.model_name))
-        self.assert_passive_and_closed()
-
-    def test_gui_cancel_during_second_arm_rolls_back_both_arms_and_files(self):
-        self.configure()
-        with self.gui_interaction(cancel_at="writing_right") as (interaction, _):
-            with self.assertRaises(InterruptedError):
-                calibrate("leader", self.model_name, calibration_dir=self.root,
-                          left_port="/dev/test-left", right_port="/dev/test-right", interaction=interaction)
-        self.assert_restored()
-        self.assert_passive_and_closed()
-        self.assertFalse(list(self.root.glob("*.json")))
-
-    def test_gui_replaces_unreadable_saved_calibration(self):
-        self.configure()
-        (self.root / "am_leader_bi_left.json").write_text("损坏的旧文件", encoding="utf-8")
-        with self.gui_interaction() as (interaction, _):
-            calibrate("leader", self.model_name, calibration_dir=self.root,
-                      left_port="/dev/test-left", right_port="/dev/test-right", interaction=interaction)
-        self.assertIsNotNone(load_reference_profile(self.root / "am_leader_bi_left.json", self.model_name))
-        self.assert_passive_and_closed()
-
-    def test_gui_linux_registration_is_reused_by_default_runtime_without_aliases(self):
-        from alohamini.hardware import leader, usb_setup
-
-        self.configure()
-        directory = self.root / "calibration/devices"
-        directory.mkdir(parents=True)
-        bindings = {side: usb_setup.USBController(f"GUI-{side}", 1, 2) for side in ("left", "right")}
-        (directory / "leader.json").write_text(json.dumps(dict(
-            schema_version=1, role="leader", sides={side: asdict(board) for side, board in bindings.items()}
-        )))
-        with patch.dict(os.environ, ALOHAMINI_WORKSPACE=str(self.root)), patch.object(
-            usb_setup, "usb_ports", return_value={
-                f"/dev/test-{side}": SimpleNamespace(**asdict(board)) for side, board in bindings.items()
-            }
-        ), patch.object(leader.sys, "platform", "linux"), self.gui_interaction() as (interaction, _):
-            calibrate("leader", self.model_name, interaction=interaction)
-            runtime = leader.BimanualLeader(self.model_name)
-            self.assertEqual(runtime._ports, {side: f"/dev/test-{side}" for side in bindings})
-            runtime.connect()
-            runtime.close()
-        self.assert_passive_and_closed()
-
-    def test_gui_stale_confirmation_cannot_zero_motors(self):
-        self.configure()
-        with self.gui_interaction(wrong_prompt=True) as (interaction, _):
-            with self.assertRaisesRegex(ValueError, "步骤已变化"):
-                calibrate("leader", self.model_name, calibration_dir=self.root,
-                          left_port="/dev/test-left", right_port="/dev/test-right", interaction=interaction)
-        self.assert_restored()
-        self.assert_passive_and_closed()
-        self.assertFalse(list(self.root.glob("*.json")))
 
     def test_one_pose_writes_both_leaders_and_generates_matching_profiles(self):
         self.configure()
@@ -547,59 +457,6 @@ class CalibrationProcedureTests(unittest.TestCase):
         self.assertIsNotNone(
             load_reference_profile(self.root / "AlohaMiniRobot.json", self.model_name)
         )
-        self.assert_passive_and_closed()
-
-    def test_follower_gui_cli_confirms_one_home_pose_and_saves_both_arms(self):
-        from alohamini.cli import main
-
-        self.configure("robot")
-        for side in ("left", "right"):
-            self.serials[f"/dev/am_arm_follower_{side}"] = self.serials[f"/dev/test-{side}"]
-        read_fd, write_fd = os.pipe()
-        output, errors = io.StringIO(), io.StringIO()
-        with os.fdopen(read_fd) as source, os.fdopen(write_fd, "w") as control:
-            control.write('{"action":"confirm","prompt_id":1}\n')
-            control.flush()
-            with (
-                patch("sys.stdin", source),
-                patch.dict(os.environ, XDG_CACHE_HOME=str(self.root / "cache")),
-                patch("builtins.input", side_effect=AssertionError("从臂标定不得读取终端")),
-                patch(
-                    "alohamini.hardware.usb_setup.ensure_arm_ports",
-                    return_value=("/dev/am_arm_follower_left", "/dev/am_arm_follower_right"),
-                ),
-                contextlib.redirect_stdout(output),
-                contextlib.redirect_stderr(errors),
-            ):
-                self.assertEqual(main([
-                    "calibrate", "robot", "--gui", "--robot_model", self.model_name,
-                    "--calibration_dir", str(self.root),
-                ]), 0, errors.getvalue())
-        events = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual([event["step"] for event in events], [
-            "connecting", "home", "writing_left", "writing_right", "saving", "succeeded",
-        ])
-        self.assertEqual([event["prompt_id"] for event in events if event["prompt_id"]], [1])
-        profile = load_reference_profile(self.root / "AlohaMiniRobot.json", self.model_name)
-        self.assertEqual(set(profile["arms"]), {"left", "right"})
-        self.assert_passive_and_closed()
-
-    def test_follower_gui_cancel_preserves_previous_robot_calibration(self):
-        self.configure("robot")
-        self.run_calibration()
-        previous = (self.root / "AlohaMiniRobot.json").read_bytes()
-        for side in ("left", "right"):
-            serial = self.serials[f"/dev/test-{side}"]
-            serial.set(1, 56, 2, serial.get(1, 56, 2) + 80)
-            self.original[side] = {
-                motor_id: bytes(registers) for motor_id, registers in serial.registers.items()
-            }
-        with self.gui_interaction(cancel_at="writing_right") as (interaction, _):
-            with self.assertRaises(InterruptedError):
-                calibrate("robot", self.model_name, calibration_dir=self.root,
-                          left_port="/dev/test-left", right_port="/dev/test-right", interaction=interaction)
-        self.assert_restored()
-        self.assertEqual((self.root / "AlohaMiniRobot.json").read_bytes(), previous)
         self.assert_passive_and_closed()
 
     def test_follower_usb_setup_failure_does_not_open_motor_buses(self):

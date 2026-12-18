@@ -193,6 +193,8 @@ MJPG 预览（`5557`）最高 15 fps。图像请求（`5556`）使用全帧率�
 
 ## 5. PC 查询状态
 
+要在局域网发现机器人，可在机器人执行 `alohamini advertise --robot_model alohamini2edu`，在 PC 执行 `alohamini discover --json`。请按实际型号替换。使用可选的 `alohamini-discovery@.service` 时，EDU 机型在 systemd 服务覆盖配置的 `[Service]` 下设置 `Environment=ALOHAMINI_ROBOT_MODEL=alohamini2edu`。
+
 保持 Host 运行，在 PC 执行：
 
 ```bash

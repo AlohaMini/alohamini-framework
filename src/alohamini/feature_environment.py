@@ -42,12 +42,10 @@ def feature_lock(root, feature):
 def inspect_feature_environment(feature):
     root = checkout()
     if root is None:
-        raise ValueError("请从 software 源码检查功能环境。")
+        raise ValueError("请从 AlohaMini 源码仓库检查功能环境。")
     result = {
         "is_ready": False,
-        "installation_ready": False,
         "deployment_supported": True,
-        "can_connect": False,
         "packages": [],
         "python_path": sys.executable,
         "python_version": sys.version.split()[0],
@@ -64,27 +62,26 @@ def inspect_feature_environment(feature):
     result["packages"] = [
         {
             "name": name,
-            "display_name": name,
             "installed": version_matches(versions.get(name, ""), version),
             "version": versions.get(name, ""),
             "expected_version": version,
         }
         for name, version in sorted(expected.items())
     ]
-    # 通信和串口锁不绑定学习环境的 Python 次版本，沿用项目支持范围。
+    # The lightweight tools also support Python versions outside the training lock.
     if feature in {"recording", "training"}:
         import tomllib
 
         python_expected = tomllib.loads((root / "env/dependencies.toml").read_text())["python"]
         if f"{sys.version_info.major}.{sys.version_info.minor}" != python_expected:
-            result["status_message"] = f"需要 Python {python_expected}，请一键安装此功能环境。"
+            result["status_message"] = f"需要 Python {python_expected}。"
             return result
     if not all(row["installed"] for row in result["packages"]):
         return result
     names = {
         "connection": {"pyzmq", "pillow", "zeroconf", "ifaddr"},
         "calibration": command_packages(["calibrate"]),
-        # GUI 采集默认由桌面按钮控制。只有启用键盘控制时才连接系统键盘后端。
+        # Inspecting an installation must not attach to the system keyboard.
         "recording": (command_packages(["record"]) - {"pynput"})
         | command_packages(["dataset"])
         | command_packages(["calibrate"])
@@ -138,8 +135,6 @@ def inspect_feature_environment(feature):
         return result
     result.update(
         is_ready=True,
-        installation_ready=True,
-        can_connect=feature == "connection",
         status_message="此功能环境已就绪。",
     )
     return result
@@ -147,7 +142,7 @@ def inspect_feature_environment(feature):
 
 def sync_feature_environment(root, feature, *, dry_run=False):
     if feature == "training":
-        sync_environment(root, "pc", dry_run=dry_run)
+        sync_environment(root, "pc", dry_run=dry_run, without_simulation=True)
         if not dry_run:
             subprocess.run([sys.executable, str(root / "env/verify_pc.py")], check=True)
         return

@@ -32,7 +32,7 @@ source "$HOME/.zshrc"
 
 ```bash
 cd ~
-git clone https://github.com/AlohaMini/Alohamini_software.git Alohamini
+git clone https://github.com/AlohaMini/alohamini-framework.git Alohamini
 cd ~/Alohamini
 conda env create -f environment.yml
 conda activate alohamini
@@ -223,7 +223,7 @@ Host 的型号、动作单位和标定应与数据一致。数据编辑、导出
 
 ## 8. 训练与评估
 
-按[训练与部署](training.md)和对应策略 README 准备数据与权重，Apple Silicon 的设备参数见 [MPS 配置](training.md#apple-siliconmps)。
+按[训练与部署](training.md)和对应策略 README 准备数据与权重，在 Apple Silicon 上训练 ACT 时使用 `--policy.device=mps`。
 
 ## 9. 工作文件与调试
 

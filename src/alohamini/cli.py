@@ -111,6 +111,7 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.apps.navigation import main as navigate
 
         return navigate(argv[1:])
+
     if argv[:1] == ["inference"]:
         from alohamini.remote.cli import main as remote_inference
 
@@ -233,7 +234,6 @@ def _main(argv: list[str] | None = None) -> int:
                 help="从已有图像型 v3 导出纯视觉副本，保留 action 和索引",
             )
     replayer = commands.add_parser("replay", help="通过 Host 回放本地数据集的动作目标")
-    replayer.add_argument("--gui", action="store_true", help="通过桌面协议接收停止并输出进度")
     replayer.add_argument("--dataset", "--dataset.repo_id", dest="dataset_name", required=True)
     replayer.add_argument("--root", "--dataset.root", dest="root", help="本地数据集自定义目录")
     replayer.add_argument(
@@ -255,14 +255,10 @@ def _main(argv: list[str] | None = None) -> int:
         help="运行本地策略并可选录制评估数据",
         epilog="仿真评估见 alohamini evaluate sac --help 或 alohamini evaluate fast_rua --help",
     )
-    evaluator.add_argument("--gui", action="store_true", help="通过桌面协议接收停止并输出进度")
     from alohamini.apps.policy_cli import add_policy_arguments
 
     add_policy_arguments(evaluator)
     recorder = commands.add_parser("record", help="双主臂多频率数采，本地保存，不上传")
-    recorder.add_argument("--gui", action="store_true", help="通过逐行 JSON 控制采集并在结束后检查数据")
-    recorder.add_argument("--keyboard", dest="keyboard_enabled", action=argparse.BooleanOptionalAction,
-                          default=None, help="桌面采集时同时启用键盘遥操，默认只使用主臂")
     recorder.add_argument(
         "--dataset",
         "--dataset.repo_id",
@@ -356,7 +352,6 @@ def _main(argv: list[str] | None = None) -> int:
         "calibrate", help="Bind USB controllers and calibrate both arms at Home"
     )
     calibration.add_argument("target", choices=("leader", "robot"))
-    calibration.add_argument("--gui", action="store_true", help="通过逐行 JSON 处理桌面标定交互")
     calibration.add_argument(
         "--robot_model", required=True, choices=("alohamini2", "alohamini2pro", "alohamini2edu")
     )
@@ -450,8 +445,6 @@ def _main(argv: list[str] | None = None) -> int:
         "--publish", action="store_true", help="将标定后的目标发布到本机 127.0.0.1:5558",
     )
     teleop = commands.add_parser("teleoperate", help="双主臂与键盘遥操；使用已有标定")
-    teleop.add_argument("--gui", action="store_true", help="通过桌面协议接收停止并输出进度")
-    teleop.add_argument("--verify", action="store_true", help="通过桌面工作流验证双臂跟随")
     teleop.add_argument(
         "--host",
         "--robot.remote_ip",
@@ -505,7 +498,7 @@ def _main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--model", help="预期型号，不匹配时报告错误")
     inspect.add_argument("--timeout", type=float, default=1.0, help="请求超时秒数，默认 1")
     advertiser = commands.add_parser("advertise", help="常驻广播设备身份，不开启电机或相机")
-    advertiser.add_argument("--robot_model", required=True, choices=("alohamini1", "alohamini2", "alohamini2pro"))
+    advertiser.add_argument("--robot_model", required=True, choices=robot_models())
     advertiser.add_argument("--name", help="局域网中显示的机器人名称；默认使用主机名")
     advertiser.add_argument("--bind_host", default="0.0.0.0", help="发布设备的 IPv4 网络接口")
     discovery = commands.add_parser("discover", help="发现局域网中主动广播的机器人")
@@ -634,10 +627,6 @@ def _main(argv: list[str] | None = None) -> int:
             logging.basicConfig(level=logging.WARNING, format="%(message)s")
             options = vars(args).copy()
             options.pop("command")
-            if options.pop("gui"):
-                from alohamini.interaction import run_desktop_operation
-
-                return run_desktop_operation("replaying", replay, **options)
             replay(**options)
             return 0
         if args.command == "record":
@@ -646,32 +635,21 @@ def _main(argv: list[str] | None = None) -> int:
             logging.basicConfig(level=logging.WARNING, format="%(message)s")
             options = vars(args).copy()
             options.pop("command")
-            gui = options.pop("gui")
-            keyboard_enabled = options.pop("keyboard_enabled")
-            if gui:
-                from alohamini.apps.recording_interaction import run_gui_recording
-
-                return run_gui_recording(**options, keyboard_enabled=bool(keyboard_enabled))
             record(**options)
             return 0
         if args.command == "calibrate":
             from alohamini.calibration.procedure import calibrate
 
             logging.basicConfig(level=logging.INFO, format="%(message)s")
-            options = dict(
-                target=args.target,
-                robot_model=args.robot_model,
+            calibrate(
+                args.target,
+                args.robot_model,
                 device_id=args.device_id,
                 calibration_dir=args.calibration_dir,
                 left_port=args.left_port,
                 right_port=args.right_port,
                 arm_profile=args.arm_profile,
             )
-            if args.gui:
-                from alohamini.calibration.interaction import run_gui_calibration
-
-                return run_gui_calibration(**options)
-            calibrate(**options)
             return 0
         if args.command == "paths":
             paths = WorkspacePaths()
@@ -735,20 +713,25 @@ def _main(argv: list[str] | None = None) -> int:
             robot.run(profile_timing=args.profile_timing)
             return 0
         if args.command == "teleoperate":
-            from alohamini.apps.teleoperation import teleoperate, verify_teleoperation
+            from alohamini.apps.teleoperation import teleoperate
 
             logging.basicConfig(level=logging.INFO, format="%(message)s")
-            options = vars(args).copy()
-            options.pop("command")
-            host, model = options.pop("host"), options.pop("robot_model")
-            desktop = options.pop("gui")
-            if options.pop("verify"):
-                return verify_teleoperation(host, model, **options)
-            if desktop:
-                from alohamini.interaction import run_desktop_operation
-
-                return run_desktop_operation("teleoperating", teleoperate, host, model, **options)
-            teleoperate(host, model, **options)
+            teleoperate(
+                args.host,
+                args.robot_model,
+                leader_id=args.leader_id,
+                calibration_dir=args.calibration_dir,
+                left_port=args.left_port,
+                right_port=args.right_port,
+                no_leader=args.no_leader,
+                no_keyboard=args.no_keyboard,
+                no_robot=args.no_robot,
+                no_preview=args.no_preview,
+                fps=args.fps,
+                camera_fps=args.camera_fps,
+                arm_profile=args.arm_profile,
+                tracking=args.tracking,
+            )
             return 0
         if args.command == "preview":
             from alohamini.apps.preview_config import (

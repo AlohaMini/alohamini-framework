@@ -216,15 +216,7 @@ def _confirm_first_action(observation, current, fixed_targets, metadata):
 
 
 def run_evaluation(
-    client,
-    policy,
-    robot_model,
-    *,
-    fps=30,
-    duration_s=60,
-    dataset=None,
-    intervention=None,
-    interaction=None,
+    client, policy, robot_model, *, fps=30, duration_s=60, dataset=None, intervention=None
 ):
     """Run one episode. The caller owns the client, policy and optional open dataset.
 
@@ -393,8 +385,6 @@ def run_evaluation(
         last_action = None
         watchdog_events = initial.payload["_safety"].get("watchdog_events", 0)
         while not episode_ended():
-            if interaction is not None:
-                interaction.check_cancelled()
             loop_started = time.monotonic()
             if loop_started - report_started >= 2.0:
                 elapsed = loop_started - report_started
@@ -483,13 +473,8 @@ def run_evaluation(
                 dataset.check_writer()
             inference_started = time.monotonic()
             # Preserve the exact input for recording even if a policy mutates its argument.
-            value = (
-                policy.select_action(deepcopy(observation))
-                if manual_action is None
-                else manual_action
-            )
-            if interaction is not None:
-                interaction.check_cancelled()
+            value = (policy.select_action(deepcopy(observation))
+                     if manual_action is None else manual_action)
             if intervention is not None and manual_action is None:
                 # A pause requested during synchronous inference invalidates its
                 # result before it can reach the Host.
@@ -630,7 +615,6 @@ def evaluate(
     reset_time_s=10,
     dataset_name=None,
     task="robot task",
-    interaction=None,
     dagger=None,
 ):
     """Load a developer-supplied policy factory before opening any robot connection."""
@@ -673,8 +657,6 @@ def evaluate(
     with ExitStack() as cleanup:
         if getattr(policy, "asynchronous", False) is True:
             cleanup.callback(policy.close)
-        if interaction is not None:
-            interaction.check_cancelled()
         keyboard = None
         if dagger is not None:
             from alohamini.apps.collection.dagger import DAggerKeyboard
@@ -725,8 +707,6 @@ def evaluate(
                 path, policy, evaluation_context, fps=fps, task=task, num_episodes=num_episodes
             )
         for episode in range(num_episodes):
-            if interaction is not None:
-                interaction.check_cancelled()
             intervention = None
             if dagger is not None:
                 from alohamini.apps.collection.dagger import ManualHandover
@@ -739,7 +719,6 @@ def evaluate(
             print(f"Eval episode {episode + 1} of {num_episodes}", flush=True)
             count = run_evaluation(
                 client, policy, robot_model, fps=fps, duration_s=episode_time_s, dataset=dataset,
-                interaction=interaction,
                 **({"intervention": intervention} if intervention is not None else {}),
             )
             if dataset is not None:
@@ -750,8 +729,6 @@ def evaluate(
             if episode + 1 < num_episodes:
                 deadline = time.monotonic() + reset_time_s
                 while time.monotonic() < deadline:
-                    if interaction is not None:
-                        interaction.check_cancelled()
                     print(
                         f"\r[RESET] {math.ceil(deadline - time.monotonic())}s", end="", flush=True
                     )

@@ -62,6 +62,17 @@ Prepare base weights and tokenizers as needed; see [Training and deployment](tra
 
 **Keyboard teleoperation requires an X11 desktop.**
 
+### Install one PC feature
+
+From the repository root, activate a Python 3.12 environment and choose `connection`, `calibration`, `recording` or `training`.
+
+```bash
+python env/manage.py sync --role pc --feature training
+python env/manage.py check --role pc --feature training
+```
+
+The training feature installs the platform's base PC lock. On Linux x86_64, use the full PC installation above to include EmbodiChain. Windows x64 and Linux ARM64 provide recording and training locks; create the environment with `env/explicit-pc-win-64.txt` or `env/explicit-pc-linux-aarch64.txt`. Apple Silicon supports CPU and MPS. [macOS guide (Chinese)](zh-CN/macos.md)
+
 ## 2. Raspberry Pi
 
 Supported on 64-bit ARM Linux (aarch64).

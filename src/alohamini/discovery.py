@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import signal
 import socket
 import sys
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+from alohamini.filesystem import lock_file, sync_directory
 from alohamini.model import get_robot_model
 from alohamini.paths import WorkspacePaths
 
@@ -55,30 +57,38 @@ class DiscoveredRobot:
 def load_identity(paths: WorkspacePaths, name: str | None = None) -> DeviceIdentity:
     """编号首次启动时生成并保存，重启和修改名称不改变编号。"""
     path = paths.device_identity
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        identity = DeviceIdentity(str(uuid4()), name if name is not None else socket.gethostname())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(
-                {"schema_version": 1, "device_id": identity.device_id, "name": identity.name},
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        return identity
-    if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
-        raise ValueError("设备身份文件格式无效，不会重新生成或覆盖编号")
-    if data["schema_version"] != 1:
-        raise ValueError("不支持此设备身份文件版本")
-    identity = DeviceIdentity(data.get("device_id"), name if name is not None else data.get("name"))
-    if identity.name != data.get("name"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Host and the independent advertiser may start together on the first boot.
+    with path.with_suffix(".lock").open("a+b") as lock:
+        lock_file(lock, blocking=True)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            identity = DeviceIdentity(str(uuid4()), socket.gethostname() if name is None else name)
+            data = {"schema_version": 1, "device_id": identity.device_id}
+        else:
+            if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
+                raise ValueError("设备身份文件格式无效，不会重新生成或覆盖编号")
+            if data["schema_version"] != 1:
+                raise ValueError("不支持此设备身份文件版本")
+            identity = DeviceIdentity(data.get("device_id"), data.get("name"))
+            if name is None or name == identity.name:
+                return identity
+            identity = DeviceIdentity(identity.device_id, name)
+
         data["name"] = identity.name
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return identity
+        temporary = path.with_suffix(".pending")
+        try:
+            with temporary.open("w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+            sync_directory(path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return identity
 
 
 def _ipv4_addresses(bind_host):

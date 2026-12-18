@@ -2,9 +2,9 @@ name: 机器人服务发现
 
 on:
   pull_request:
-    paths: ["src/alohamini/discovery.py", "src/alohamini/cli.py", "src/alohamini/client.py", "src/alohamini/runtime/**", "tests/test_discovery.py", "tests/robots/test_client.py", "tests/platform/test_software_version.py", "tests/robots/test_host_version_warning.py", "env/connection.lock", "env/alohamini-discovery@.service", "pyproject.toml", ".github/workflows/discovery.yml"]
+    paths: ["src/alohamini/discovery.py", "src/alohamini/filesystem.py", "src/alohamini/software_version.py", ".gitattributes", "models/**", "src/alohamini/cli.py", "src/alohamini/client.py", "src/alohamini/runtime/**", "tests/test_discovery.py", "tests/robots/test_client.py", "tests/platform/test_software_version.py", "tests/robots/test_host_version_warning.py", "env/connection.lock", "env/alohamini-discovery@.service", "pyproject.toml", ".github/workflows/discovery.yml"]
   push:
-    branches: [main, feat/macos]
+    branches: [main]
     paths: ["src/alohamini/**", "tests/test_discovery.py", "tests/robots/test_client.py", "tests/platform/test_software_version.py", "tests/robots/test_host_version_warning.py", "env/connection.lock", "env/alohamini-discovery@.service", "pyproject.toml", ".github/workflows/discovery.yml"]
   workflow_dispatch:
 

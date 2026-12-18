@@ -197,8 +197,7 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(
                         main(["calibrate", target, "--robot_model", model, "--id", "test"]), 0
                     )
-                    self.assertEqual(calibrate.call_args.kwargs["target"], target)
-                    self.assertEqual(calibrate.call_args.kwargs["robot_model"], model)
+                    self.assertEqual(calibrate.call_args.args, (target, model))
                     self.assertEqual(calibrate.call_args.kwargs["device_id"], "test")
                     self.assertNotIn("rehome", calibrate.call_args.kwargs)
 

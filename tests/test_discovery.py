@@ -35,6 +35,58 @@ def test_identity_survives_restart_and_rename(tmp_path):
     assert load_identity(paths) == renamed
 
 
+def test_concurrent_first_start_shares_one_identity(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    paths = WorkspacePaths(tmp_path)
+    start = Barrier(6)
+
+    def first_start(_):
+        start.wait(timeout=10)
+        return load_identity(paths)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        identities = list(pool.map(first_start, range(6)))
+    assert all(identity == load_identity(paths) for identity in identities)
+
+
+def test_advertise_accepts_host_catalog_models(monkeypatch):
+    from alohamini import cli, discovery
+    from alohamini.model import robot_models
+
+    announced = []
+    monkeypatch.setattr(discovery, "advertise_device", lambda paths, model, **options: announced.append(model))
+    models = list(robot_models())
+    assert "alohamini2edu" in models
+    for model in models:
+        assert cli.main(["advertise", "--robot_model", model]) == 0
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["advertise", "--robot_model", "unknown-model"])
+    assert stopped.value.code == 2
+    assert announced == models
+
+
+def test_advertiser_uses_persisted_identity_for_current_model(tmp_path, monkeypatch):
+    from alohamini import discovery
+
+    paths = WorkspacePaths(tmp_path)
+    first = load_identity(paths, "robot")
+    observed = []
+
+    def stop_at_advertisement(identity, model, addresses):
+        observed.append((identity, model, addresses))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(discovery, "_ipv4_addresses", lambda _: ["127.0.0.1"])
+    monkeypatch.setattr(discovery, "_advertisement", stop_at_advertisement)
+    before = signal.getsignal(signal.SIGINT)
+    with pytest.raises(KeyboardInterrupt):
+        discovery.advertise_device(paths, "alohamini2edu")
+    assert signal.getsignal(signal.SIGINT) == before
+    assert observed == [(first, "alohamini2edu", ["127.0.0.1"])]
+
+
 def test_network_addresses_follow_available_interfaces_and_explicit_binding(monkeypatch):
     adapter = ifaddr.Adapter("测试网卡", "测试网卡", [
         ifaddr.IP("192.168.3.18", 24, "测试网卡"),

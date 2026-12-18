@@ -109,6 +109,32 @@ def test_invalid_feature_does_not_start_install():
     assert result.returncode == 2 and "invalid choice" in result.stderr
 
 
+@pytest.mark.parametrize("extra", [[], ["--without-simulation"]])
+def test_training_feature_plans_only_the_pc_training_lock(monkeypatch, extra):
+    plans = []
+    monkeypatch.setattr(environment, "checkout", lambda: ROOT)
+
+    def plan(root, role, *, dry_run, without_simulation):
+        assert role == "pc" and dry_run
+        files = environment._deployment_files(
+            root, root / "env/pc-linux-64.lock", without_simulation=without_simulation
+        )
+        plans.append([lock.name for lock in files.locks])
+
+    monkeypatch.setattr(features, "sync_environment", plan)
+    assert environment.main(["sync", "--role", "pc", "--feature", "training", "--dry-run", *extra]) == 0
+    assert plans == [["pc-linux-64.lock"]]
+
+
+@pytest.mark.parametrize(("operation", "role"), [("sync", "host"), ("check", "ascend")])
+def test_feature_refuses_non_pc_role_before_inspection_or_install(operation, role, monkeypatch, capsys):
+    monkeypatch.setattr(environment, "checkout", lambda: pytest.fail("unexpected environment access"))
+    with pytest.raises(SystemExit) as stopped:
+        environment.main([operation, "--role", role, "--feature", "training"])
+    assert stopped.value.code == 2
+    assert "requires --role pc" in capsys.readouterr().err
+
+
 def test_failed_lock_resolution_preserves_all_existing_feature_locks(tmp_path, monkeypatch):
     from env import dependencies
 

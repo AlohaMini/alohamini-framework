@@ -8,7 +8,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=%i
 Environment=ALOHAMINI_WORKSPACE=/home/%i/Alohamini_workspace
-ExecStart=/home/%i/miniconda3/envs/alohamini_host/bin/python -m alohamini advertise --robot_model alohamini2pro
+Environment=ALOHAMINI_ROBOT_MODEL=alohamini2pro
+ExecStart=/home/%i/miniconda3/envs/alohamini_host/bin/python -m alohamini advertise --robot_model ${ALOHAMINI_ROBOT_MODEL}
 Restart=on-failure
 RestartSec=3
 PrivateDevices=yes

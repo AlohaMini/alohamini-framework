@@ -178,7 +178,6 @@ def calibrate(
     left_port=None,
     right_port=None,
     arm_profile=None,
-    interaction=None,
 ):
     """Zero both arms in one known pose and generate all dependent device mappings."""
     if target not in ("leader", "robot"):
@@ -187,7 +186,7 @@ def calibrate(
     model, leader = spec.model, target == "leader"
     if arm_profile is not None and (not leader or arm_profile != "am-leader-6dof"):
         raise ValueError("Reference calibration requires the model's am-leader-6dof profile")
-    if interaction is None and not sys.stdin.isatty():
+    if not sys.stdin.isatty():
         raise RuntimeError("Calibration requires an interactive terminal")
     device_id = device_id or ("am_leader_bi" if leader else "AlohaMiniRobot")
     workspace = WorkspacePaths()
@@ -209,9 +208,7 @@ def calibrate(
         if calibration_dir is None:
             preserve_legacy_leader_calibration(workspace, device_id)
         if auto_pair:
-            left_port, right_port = ensure_arm_ports(
-                "leader", workspace=workspace, interaction=interaction
-            )
+            left_port, right_port = ensure_arm_ports("leader", workspace=workspace)
     elif left_port is None and right_port is None:
         from alohamini.hardware.usb_setup import ensure_arm_ports
 
@@ -243,8 +240,7 @@ def calibrate(
         actuators[side] = motors
         expected = motors if leader else model.actuators
         existing[side] = (
-            load_motor_calibration(paths[side], expected)
-            if paths[side].exists() and interaction is None else {}
+            load_motor_calibration(paths[side], expected) if paths[side].exists() else {}
         )
     if (
         leader
@@ -255,8 +251,7 @@ def calibrate(
             return
     reuse = False
     upgrade = None
-    # 桌面端的“重新标定”仍通过界面再次确认 Home 姿势。
-    if all(existing.values()) and interaction is None:
+    if all(existing.values()):
         response = input(
             f"{device_id} has saved calibration. Press ENTER to reuse, or c to recalibrate: "
         ).strip()
@@ -275,9 +270,6 @@ def calibrate(
                 for path in set(paths.values()):
                     load_reference_profile(path, robot_model)
     with ExitStack() as cleanup:
-        if interaction is not None:
-            interaction.check_cancelled()
-            interaction.notify("connecting")
         buses = {}
         for side, port in zip(("left", "right"), ports, strict=True):
             bus = FeetechBusDevice(
@@ -300,23 +292,17 @@ def calibrate(
                     print("Wrist limits updated and verified; previous files backed up.")
                 return
             label = "leader" if leader else "follower"
-            support_hint = " Keep the handles clear of the table." if leader else " Support the lift."
-            if interaction is not None:
-                interaction.confirm("home")
-            if interaction is None:
-                response = input(
-                    f"Place both {label} arms at Home: J1/J5/J6 centered; "
-                    "J2/J3/J4 folded to light contact; grippers closed.\n"
-                    f"Keep both arms stable; do not force the housings.{support_hint}\n"
-                    "Press ENTER to calibrate (any other input cancels): "
-                )
-                if response.strip():
-                    raise InterruptedError("Reference capture cancelled")
+            lift_hint = "" if leader else " Support the lift."
+            response = input(
+                f"Place both {label} arms at Home: J1/J5/J6 centered; "
+                "J2/J3/J4 folded to light contact; grippers closed.\n"
+                f"Keep both arms stable; do not force the housings.{lift_hint}\n"
+                "Press ENTER to calibrate (any other input cancels): "
+            )
+            if response.strip():
+                raise InterruptedError("Reference capture cancelled")
             original, names, values, reference_ticks, mappings = {}, {}, {}, {}, {}
             for side, bus in buses.items():
-                if interaction is not None:
-                    interaction.check_cancelled()
-                    interaction.notify(f"writing_{side}")
                 original[side] = bus.read_calibration()
                 names[side] = [m.name for m in bus.actuators if leader or m.name.startswith("arm_")]
                 bus.configure_calibration(names[side], preserve_other_motors=True)
@@ -350,9 +336,6 @@ def calibrate(
                             "still and retry; if this persists, power-cycle servo power"
                         )
                 print(f"{side.capitalize()} {label} calibration written and verified.")
-            if interaction is not None:
-                interaction.check_cancelled()
-                interaction.notify("saving")
             _save_reference(spec, target, paths, actuators, values, reference_ticks, mappings)
             for path in dict.fromkeys(paths.values()):
                 print(f"Calibration saved: {path}")

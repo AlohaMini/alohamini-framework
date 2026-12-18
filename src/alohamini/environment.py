@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -304,12 +304,6 @@ def command_packages(argv):
     return set()
 
 
-def inspect_pc_environment():
-    """完整 PC 环境沿用训练部署锁，阶段检查使用 feature_environment。"""
-    from alohamini.feature_environment import inspect_feature_environment
-    return inspect_feature_environment("training")
-
-
 def inferred_role():
     if Path(sys.prefix).name.endswith("_host"):
         return "host"
@@ -350,7 +344,7 @@ def runtime_environment(argv):
         platform.system() == "Darwin" and names <= {"pyserial", "feetech-servo-sdk"}
     ):
         # 三端主臂标定共用硬件锁，macOS 的独立串口工具沿用同一检查。
-        with environment_lock() if os.name != "nt" else nullcontext():
+        with environment_lock():
             expected, _ = read_lock(root / "env/hardware.lock")
             installed = installed_versions()
             for name, version in expected.items():
@@ -586,13 +580,15 @@ def main(argv=None):
     parser.add_argument("operation", choices=["check", "sync"])
     parser.add_argument("--role", choices=["pc", "host", "ascend"], default=inferred_role())
     from alohamini.feature_environment import FEATURES
-    parser.add_argument("--feature", choices=FEATURES, help="只检查或安装指定工作阶段")
+    parser.add_argument("--feature", choices=FEATURES, help="仅检查或同步此项 PC 功能的依赖")
     parser.add_argument(
         "--without-simulation", action="store_true", help="仅检查或同步 PC 基础环境，跳过仿真"
     )
     parser.add_argument("--dry-run", action="store_true", help="仅解析同步计划，不安装")
     parser.add_argument("--json", action="store_true", help="输出环境检查 JSON")
     args = parser.parse_args(argv)
+    if args.feature and args.role != "pc":
+        parser.error(f"--feature {args.feature} requires --role pc (selected {args.role})")
     if args.without_simulation and args.role != "pc":
         parser.error("--without-simulation 仅适用于 --role pc")
     root = checkout()

@@ -193,8 +193,6 @@ def record_loop(
     profile_timing=False,
     on_frame=None,
     fixed_dimensions=None,
-    on_progress=None,
-    on_preview=None,
     lift_entry=None,
 ):
     """Source observe -> fresh input -> send -> image/state pair -> save sequence.
@@ -277,8 +275,6 @@ def record_loop(
                 dataset.check_writer()
             remaining = max(0, math.ceil(deadline - start_loop_t))
             if remaining != last_remaining:
-                if on_progress is not None:
-                    on_progress(remaining, dataset.submitted if dataset is not None else 0)
                 print_countdown(
                     "RECORD" if dataset is not None else "RESET",
                     episode_number,
@@ -307,8 +303,6 @@ def record_loop(
                     logging.warning("等待 Host 响应超时，请检查网络连接。")
                     if dataset is not None:
                         dataset.event({"type": "response_timeout"})
-                    if hasattr(keyboard, "set_waiting_host"):
-                        keyboard.set_waiting_host(True)
                 waiting_response = True
                 if not control_feedback_valid(previous):
                     mapper.reset()
@@ -360,8 +354,6 @@ def record_loop(
                 continue
             if waiting_response and new_response:
                 waiting_response = False
-                if hasattr(keyboard, "set_waiting_host"):
-                    keyboard.set_waiting_host(False)
                 logging.info("Host 响应恢复，继续采集。")
                 if dataset is not None:
                     dataset.event({"type": "response_recovered"}, safety)
@@ -511,8 +503,6 @@ def record_loop(
             dataset_write_done_t = time.perf_counter()
             if on_frame is not None:
                 on_frame(snapshot, action)
-            if on_preview is not None:
-                on_preview(snapshot, action)
             work_done_t = time.perf_counter()
             time.sleep(
                 max(0, min(control_interval - (work_done_t - start_loop_t), deadline - work_done_t))
@@ -586,8 +576,6 @@ def record(
     video_encoder="cpu",
     background_video_encoding=True,
     video_encoding_memory_mib=2048,
-    interaction=None,
-    keyboard_enabled=True,
 ):
     from alohamini.datasets.record import LocalDataset, preserve_dataset
     from alohamini.datasets.recording_video import validate_video_options
@@ -659,14 +647,7 @@ def record(
         if ready_units(initial, robot_model, client.client_id) is None:
             raise RuntimeError("Host not ready after Leader setup; recording has not started")
         lift_entry = None if "lift_axis.height_mm" in selected_fixed else LiftHeightEntry()
-        if interaction is None:
-            keyboard = cleanup.enter_context(RecordingKeyboard(lift_entry))
-        else:
-            from alohamini.apps.recording_interaction import RecordingControls
-
-            keyboard = cleanup.enter_context(
-                RecordingControls(interaction, keyboard_enabled=keyboard_enabled)
-            )
+        keyboard = cleanup.enter_context(RecordingKeyboard(lift_entry))
         metadata = initial.payload["_robot_metadata"]
         if reference_info is not None:
             from alohamini.apps.replay import check_recorded_coordinates
@@ -707,17 +688,10 @@ def record(
             preview = cleanup.enter_context(TeleopPreview(host, robot_model, fps=fps))
             on_frame = preview.submit
         recorded_episodes = 0
-        target_episodes = dataset.num_episodes + num_episodes if interaction is not None else num_episodes
         events = keyboard.events
         while recorded_episodes < num_episodes and not events["stop_recording"]:
-            if interaction is not None:
-                keyboard.read()
-                if events["stop_recording"]:
-                    break
             episode_number = dataset.num_episodes + 1
             dataset.begin_episode()
-            if interaction is not None:
-                keyboard.begin(episode_number, target_episodes, dataset.num_episodes)
             print(
                 f"Episode {episode_number} recording started. "
                 f"{num_episodes - recorded_episodes} episode(s) remaining. "
@@ -739,8 +713,6 @@ def record(
                 lift_entry=lift_entry,
                 on_frame=on_frame,
                 **({"fixed_dimensions": fixed_config} if fixed_config else {}),
-                **({"on_progress": keyboard.countdown} if interaction is not None else {}),
-                **({"on_preview": keyboard.preview} if interaction is not None else {}),
             )
             elapsed = time.perf_counter() - started
             capture_rate = dataset.submitted / elapsed if elapsed else 0.0
@@ -750,12 +722,8 @@ def record(
                 flush=True,
             )
             print(f"Episode {episode_number} recording ended. Resetting before save.", flush=True)
-            if interaction is not None:
-                keyboard.read()
             if not events["stop_recording"] and reset_time_s:
                 events["exit_early"] = False
-                if interaction is not None:
-                    keyboard.report("resetting")
                 record_loop(
                     client,
                     robot_model,
@@ -768,11 +736,7 @@ def record(
                     episode_number=episode_number,
                     on_frame=on_frame,
                     **({"fixed_dimensions": fixed_config} if fixed_config else {}),
-                    **({"on_progress": keyboard.countdown} if interaction is not None else {}),
-                    **({"on_preview": keyboard.preview} if interaction is not None else {}),
                 )
-            if interaction is not None:
-                keyboard.read()
             if events["rerecord_episode"]:
                 dataset.discard_episode()
                 print(
@@ -780,11 +744,7 @@ def record(
                     flush=True,
                 )
             else:
-                if interaction is not None:
-                    keyboard.report("saving_episode")
                 print(f"Saving episode {episode_number}; please wait...", flush=True)
-                if dataset.submitted == 0:
-                    logging.warning("本次示范未收到有效帧（通信超时），未计入已保存示范。")
                 save_started = time.perf_counter()
                 previous = dataset.num_episodes
                 dataset.save_episode()
@@ -821,9 +781,5 @@ def record(
                     )
                 else:
                     print("No frames collected; ready to record again.", flush=True)
-            if interaction is not None:
-                keyboard.report("episode_discarded" if events["rerecord_episode"] else "episode_saved",
-                                saved_episodes=dataset.num_episodes)
             events["exit_early"] = events["rerecord_episode"] = False
     print(f"Dataset saved at {path.resolve()}", flush=True)
-    return path.resolve()

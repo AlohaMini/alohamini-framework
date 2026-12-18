@@ -390,16 +390,7 @@ class ReplayGuard:
             self._initial_idle = False
 
 
-def run_replay(
-    client,
-    episode,
-    *,
-    target_model=None,
-    fps=None,
-    speed=1.0,
-    verbose_actions=False,
-    interaction=None,
-):
+def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbose_actions=False):
     """Absolute-time playback with feedback supervision, not per-row ACK blocking.
 
     Overdue rows are skipped rather than burst or replayed for extra time.
@@ -438,8 +429,6 @@ def run_replay(
         watchdog = snapshot.payload["_safety"]["command_watchdog_timeout_s"]
         timeout_count = 0
         while True:
-            if interaction is not None:
-                interaction.check_cancelled()
             now = time.monotonic()
             if snapshot is None:
                 if now >= end:
@@ -536,7 +525,6 @@ def replay(
     fps=None,
     speed=1.0,
     verbose_actions=False,
-    interaction=None,
 ):
     path = Path(root if root is not None else dataset_name).expanduser()
     if root is None and not path.is_absolute():
@@ -546,8 +534,6 @@ def replay(
 
     if not can_bind_model(data.metadata, robot_model):
         raise ValueError("Dataset robot_model does not match --robot_model")
-    if interaction is not None:
-        interaction.check_cancelled()
     with HostClient(
         host, expected_model=robot_model, timeout_s=0.2, prefetch_before_decode=True
     ) as client:
@@ -559,5 +545,4 @@ def replay(
             fps=fps,
             speed=speed,
             verbose_actions=verbose_actions,
-            interaction=interaction,
         )

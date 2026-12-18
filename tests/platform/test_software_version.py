@@ -117,18 +117,14 @@ def test_missing_metadata_and_git_do_not_hide_source_digest(tmp_path, monkeypatc
 
 def test_git_only_identifies_repository_tracking_the_actual_package(tmp_path, monkeypatch):
     root = package(tmp_path)
-    repository = root.parents[1]
     revision = "d" * 40
-    git = Mock(side_effect=[f"{repository}\n{revision}", "src/alohamini/__init__.py"])
+    git = Mock(side_effect=["__init__.py", revision])
     monkeypatch.setattr(version, "_git_output", git)
     assert version._git_revision(root) == revision
     assert all(call.args[0] == root for call in git.call_args_list)
 
     # Finding a parent repo is insufficient if these copied package files are untracked.
-    git.side_effect = [
-        f"{repository}\n{revision}",
-        subprocess.CalledProcessError(1, "git ls-files"),
-    ]
+    git.side_effect = [subprocess.CalledProcessError(1, "git ls-files")]
     assert version._git_revision(root) is None
 
 
@@ -187,6 +183,11 @@ def test_identity_captures_branch_once_and_preserves_commit_after_branch_change(
                    check=True, capture_output=True)
     monkeypatch.setattr(version, "_package_root", lambda: root)
     first = version.software_identity().copy()
+    revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    assert first["git_revision"] == revision
+    untracked = repository / "copied"
+    shutil.copytree(root, untracked)
+    assert version._git_revision(untracked) is None
     subprocess.run(
         ["git", "-C", str(repository), "checkout", "--detach"], check=True, capture_output=True
     )

@@ -108,7 +108,6 @@ def run_policy(options, *, dagger=None):
 
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
     options.pop("command")
-    desktop = options.pop("gui", False)
     if dagger is not None:
         options["dagger"] = dagger
     checkpoint = options.pop("checkpoint")
@@ -180,9 +179,5 @@ def run_policy(options, *, dagger=None):
         options["policy_factory"] = load_checkpoint
     elif qplanner_path or device is not None or overrides or execution != type(execution)():
         raise ValueError("Checkpoint options require --policy.path, not --policy")
-    if desktop:
-        from alohamini.interaction import run_desktop_operation
-
-        return run_desktop_operation("evaluating", evaluate, **options)
     evaluate(**options)
     return 0
