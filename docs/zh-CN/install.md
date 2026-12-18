@@ -4,6 +4,8 @@
 
 PC 使用 `alohamini` 环境进行遥操、数采和开发；树莓派使用轻量的 `alohamini_host` 环境连接硬件。
 
+Ubuntu / Debian 从下节开始。其他 PC 系统见 [Windows x64](windows.md) 或 [macOS](macos.md)。
+
 ## 0. 仓库与环境准备
 
 未安装 Git 时，在 Bash 中执行：
@@ -25,7 +27,7 @@ source "$HOME/.bashrc"
 克隆仓库，再进入仓库根目录：
 
 ```bash
-git clone https://github.com/AlohaMini/Alohamini_software.git Alohamini
+git clone https://github.com/AlohaMini/alohamini-framework.git Alohamini
 cd Alohamini
 ```
 
@@ -40,6 +42,8 @@ sudo apt install -y python3 python-is-python3
 项目仍使用下方 Conda 环境中的 Python，请先激活对应环境。以下命令在仓库根目录执行；已有对应环境时无需重复创建。
 
 ## 1. PC
+
+### Ubuntu / Debian x86_64
 
 Linux x86_64 完整安装需要 glibc 2.31+。GPU 训练与推理需要兼容 CUDA 13 的 NVIDIA 驱动。
 
@@ -62,16 +66,6 @@ PC 环境默认包含遥操、数采、Notebook、策略训练和 EmbodiChain �
 
 **Linux 键盘遥操需要 X11 桌面。**
 
-Windows x64 在仓库目录的 Conda 终端中运行
-
-```powershell
-conda create -n alohamini --file env/explicit-pc-win-64.txt
-conda activate alohamini
-python env/manage.py sync --role pc
-```
-
-检测到支持的 NVIDIA 显卡（驱动 R580 及以上、计算能力 7.5 及以上）时自动安装 CUDA 版；没有 NVIDIA 显卡时安装 CPU 版。如果驱动或显卡不兼容，可更新驱动，或在 PowerShell 中设置 `$env:ALOHAMINI_WINDOWS_COMPUTE="cpu"` 后再同步。
-
 ### 按 PC 功能安装
 
 在仓库根目录激活 Python 3.12 环境，选择 `connection`、`calibration`、`recording` 或 `training`。
@@ -81,7 +75,7 @@ python env/manage.py sync --role pc --feature training
 python env/manage.py check --role pc --feature training
 ```
 
-`--feature training` 只安装训练依赖，设备选择与完整 PC 安装相同。只需采集可以用 `--feature recording`，无需安装 PyTorch。Linux x86_64 的完整安装包含 EmbodiChain。Linux ARM64 使用 `env/explicit-pc-linux-aarch64.txt` 创建环境。Apple Silicon 支持 CPU 和 MPS。[macOS 使用手册](macos.md)
+`--feature training` 只安装训练依赖，设备选择与完整 PC 安装相同。只需采集可以用 `--feature recording`，无需安装 PyTorch。Linux x86_64 的完整安装包含 EmbodiChain。Linux ARM64 使用 `env/explicit-pc-linux-aarch64.txt` 创建环境。Apple Silicon 支持 CPU 和 MPS。
 
 ## 2. 树莓派
 

@@ -4,6 +4,8 @@
 
 Use the `alohamini` environment on the PC for teleoperation, data collection, and development. Use the lightweight `alohamini_host` environment on the Raspberry Pi for hardware access.
 
+On Ubuntu or Debian, start below. For other PC systems, see the [Windows x64 guide](windows.md) or the [macOS guide (Chinese)](zh-CN/macos.md).
+
 ## 0. Prepare the repository and environments
 
 If Git is not installed, run in Bash:
@@ -25,7 +27,7 @@ source "$HOME/.bashrc"
 Clone the repository and enter its root directory:
 
 ```bash
-git clone https://github.com/AlohaMini/Alohamini_software.git Alohamini
+git clone https://github.com/AlohaMini/alohamini-framework.git Alohamini
 cd Alohamini
 ```
 
@@ -40,6 +42,8 @@ sudo apt install -y python3 python-is-python3
 The project uses Python from the Conda environments below; activate the appropriate environment first. Run the following commands from the repository root. Do not recreate an existing environment.
 
 ## 1. PC
+
+### Ubuntu / Debian x86_64
 
 On Linux x86_64, the full installation requires glibc 2.31+. GPU training and inference require an NVIDIA driver compatible with CUDA 13.
 
@@ -62,16 +66,6 @@ Prepare base weights and tokenizers as needed; see [Training and deployment](tra
 
 **Linux keyboard teleoperation requires an X11 desktop.**
 
-On Windows x64, run the following from the repository in a Conda prompt:
-
-```powershell
-conda create -n alohamini --file env/explicit-pc-win-64.txt
-conda activate alohamini
-python env/manage.py sync --role pc
-```
-
-The installer selects CUDA for a supported NVIDIA GPU (driver R580 or newer, compute capability 7.5 or newer) and CPU on PCs without NVIDIA graphics. If the installed driver or GPU is incompatible, update the driver or choose CPU explicitly in PowerShell with `$env:ALOHAMINI_WINDOWS_COMPUTE="cpu"` before running sync.
-
 ### Install one PC feature
 
 From the repository root, activate a Python 3.12 environment and choose `connection`, `calibration`, `recording` or `training`.
@@ -81,7 +75,7 @@ python env/manage.py sync --role pc --feature training
 python env/manage.py check --role pc --feature training
 ```
 
-`--feature training` installs the platform's training dependencies with the same device selection as the full PC installation. Use `--feature recording` for capture without PyTorch. The full Linux x86_64 installation includes EmbodiChain. On Linux ARM64, create the environment with `env/explicit-pc-linux-aarch64.txt`. Apple Silicon supports CPU and MPS. [macOS guide (Chinese)](zh-CN/macos.md)
+`--feature training` installs the platform's training dependencies with the same device selection as the full PC installation. Use `--feature recording` for capture without PyTorch. The full Linux x86_64 installation includes EmbodiChain. On Linux ARM64, create the environment with `env/explicit-pc-linux-aarch64.txt`. Apple Silicon supports CPU and MPS.
 
 ## 2. Raspberry Pi
 

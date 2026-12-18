@@ -4,6 +4,8 @@
 
 Complete [installation](install.md) first and connect the PC and Raspberry Pi to the same LAN. Replace `<MODEL>` with the actual model and `<PI_IP>` with the Raspberry Pi address below.
 
+The PC examples use Bash on Ubuntu. For other systems, see the [Windows PC guide](windows.md) or the [macOS guide (Chinese)](zh-CN/macos.md).
+
 ## 1. Models and wiring
 
 | Model | Each follower arm | Leader calibration ID |
@@ -62,7 +64,7 @@ Use the Home procedure below for AM-ARM models (`alohamini2`, `alohamini2pro`, a
 
 Press Enter to reuse an existing calibration, or enter `c` to redo it. Calibration survives power cycles; normal startup does not require resetting the zero position.
 
-On first use, configure device access groups and log in again:
+On Ubuntu or Debian, configure device access groups on first use and log in again.
 
 ```bash
 sudo usermod -aG dialout,video "$USER"
@@ -70,7 +72,7 @@ sudo usermod -aG dialout,video "$USER"
 
 If the current terminal still reports insufficient serial permissions, run `newgrp dialout` and reactivate the Conda environment.
 
-Home pose:
+### Home pose
 
 | Servo | Pose |
 | --- | --- |
@@ -193,8 +195,6 @@ The two right-arm options can be used independently or together on AlohaMini2Pro
 
 ## 5. Inspect state from the PC
 
-To advertise an SSH-capable robot on the local network, run `alohamini advertise --robot_model alohamini2edu` on the robot and `alohamini discover --json` on the PC. Use your robot's model ID. For the optional `alohamini-discovery@.service` unit, set `Environment=ALOHAMINI_ROBOT_MODEL=alohamini2edu` in a systemd service override for an EDU robot.
-
 Keep the Host running and run on the PC:
 
 ```bash
@@ -236,7 +236,7 @@ Use the same `--teleop.id` as calibration. Defaults are 50 Hz control, 30 Hz ima
 | `h` → type a height → Enter | Move to and hold an absolute height in mm. Backspace edits, Space cancels, and `u` / `j` take over |
 | `q`, Esc, Ctrl+C | Exit teleoperation |
 
-**Keyboard control requires an X11 desktop.**
+**Keyboard control on Linux requires an X11 desktop.**
 
 Add `--no_keyboard` for leaders only, `--no_leader` for keyboard only, or `--no_preview` to disable preview.
 
