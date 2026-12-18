@@ -35,6 +35,34 @@ _ARM_MOTION_PROFILE = PositionMotionProfile(goal_velocity=2400, acceleration=120
 _GRIPPER_MOTION_PROFILE = PositionMotionProfile(goal_velocity=2000, acceleration=100)
 
 
+def arm_coordinates(motors, calibrations, use_degrees=False):
+    """Share calibrated limits, gripper endpoints and action units with local arms."""
+    joints, units = [], {}
+    for motor in motors:
+        calibration = calibrations[motor.name]
+        gripper = motor.name.rsplit("_", 1)[-1] == "gripper"
+        normalization = "range_0_100" if gripper else "degrees" if use_degrees else "range_m100_100"
+        wire = calibration.position_units(normalization)
+        encoder = calibration.encoder_calibration()
+        # Inversion belongs to wire conversion, not a second encoder inversion.
+        contact = (
+            GripperContactCalibration(
+                encoder.position_from_tick(wire.to_tick(0)),
+                encoder.position_from_tick(wire.to_tick(100)),
+            )
+            if gripper
+            else JointContactCalibration(
+                math.tau
+                / 4096
+                * (4095 / 360 if use_degrees else (wire.range_max - wire.range_min) / 200)
+            )
+        )
+        joints.append(ArmJointSpec(motor, encoder, contact))
+        units[motor.name] = wire
+    positions = {joint.actuator.name: joint.calibration for joint in joints}
+    return joints, units, positions
+
+
 def open_host(
     robot_model: str,
     *,
@@ -62,6 +90,8 @@ def open_host(
     file. A mismatch requires interactive confirmation before restoring EEPROM
     from that file. cameras={} explicitly selects camera-free operation.
     """
+    if robot_model == "alohamini3":
+        raise ValueError("AlohaMini3 currently supports standalone arms. Use alohamini arm.")
     if right_arm_pid not in ("default", "tuned") or type(right_arm_gravity) is not bool:
         raise ValueError("Select default or tuned right-arm PID and a boolean gravity setting")
     if type(camera_mjpeg) is not bool:
@@ -124,31 +154,9 @@ def _open_host(
             f"with --calibration, or run alohamini calibrate robot --robot_model {robot_model}; "
             "do not substitute another robot's calibration."
         ) from exc
-    joints, units = [], {}
-    for motor in model.actuators:
-        if not motor.name.startswith("arm_"):
-            continue
-        calibration = calibrations[motor.name]
-        gripper = motor.name.endswith("_gripper")
-        normalization = "range_0_100" if gripper else "degrees" if use_degrees else "range_m100_100"
-        wire = calibration.position_units(normalization)
-        encoder = calibration.encoder_calibration()
-        # Inversion belongs to wire conversion, not a second encoder inversion.
-        contact = (
-            GripperContactCalibration(
-                encoder.position_from_tick(wire.to_tick(0)),
-                encoder.position_from_tick(wire.to_tick(100)),
-            )
-            if gripper
-            else JointContactCalibration(
-                math.tau
-                / 4096
-                * (4095 / 360 if use_degrees else (wire.range_max - wire.range_min) / 200)
-            )
-        )
-        joints.append(ArmJointSpec(motor, encoder, contact))
-        units[motor.name] = wire
-    positions = {joint.actuator.name: joint.calibration for joint in joints}
+    joints, units, positions = arm_coordinates(
+        (m for m in model.actuators if m.name.startswith("arm_")), calibrations, use_degrees
+    )
     reference_profile = load_reference_profile(path, robot_model)
     pid = TUNED_RIGHT_PID if right_arm_pid == "tuned" else {}
     feedforward = (

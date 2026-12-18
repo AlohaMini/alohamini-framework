@@ -106,6 +106,18 @@ USB 绑定完成后才进入 Home 标定。首次或重做时，将双从臂一�
 
 串口查询用 `alohamini find-port`；自定义串口须同时传入 `--left_port`、`--right_port`。
 
+### PC 直连单臂
+
+二代、Pro 和 EDU 从臂可直接连接 PC。关闭占用串口的程序，托稳机械臂，保持供电并关闭扭矩。首次标定指定名称和机型。
+
+```bash
+alohamini arm calibrate bench --robot_model alohamini2pro
+```
+
+程序自动识别控制板并按序列号保存绑定。连接多块板时，按提示拔插目标板一次。将机械臂摆到 Home，轻合夹爪，保持静止并按 Enter 写入标定。重新标定用 `alohamini arm calibrate bench`。
+
+运行 `alohamini arm jog bench`，确认周围净空后输入 `ENABLE`。数字键选关节，`+` / `-` 点动 1°，托稳后按 `q` 卸力退出。
+
 ## 3. 相机
 
 D435i 按 [安装指南](install.md#2-树莓派) 查询 SDK 序列号，无需绑定 `/dev/am_camera_*`。

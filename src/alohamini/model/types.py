@@ -62,6 +62,7 @@ class RobotModel:
     default_kinematic_preset: str | None = None
     description_views: Mapping[str, DescriptionView] = field(default_factory=dict)
     default_cameras: tuple[str, ...] = DEFAULT_CAMERAS
+    arm_variants: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def asset_path(self, relative: str) -> Path:
         return asset_path(self.directory, relative)

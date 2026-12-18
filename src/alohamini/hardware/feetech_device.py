@@ -117,7 +117,237 @@ def _finish_cleanup(errors: Mapping[str, str], interrupts: Sequence[BaseExceptio
         raise DeviceOperationError(errors)
 
 
-class FeetechBusDevice(MotorsBus):
+class _RegisterTransport:
+    """Bounded STS transactions shared by device control and read-only discovery."""
+
+    def _open_port(self):
+        from scservo_sdk.protocol_packet_handler import protocol_packet_handler
+        from serial import Serial
+
+        self._handler = protocol_packet_handler()
+        # Retain the object before open, so partial connection cleanup can close it.
+        self._serial = Serial(
+            port=None,
+            baudrate=1_000_000,
+            timeout=0,
+            write_timeout=0.005,
+            bytesize=8,
+            parity="N",
+            stopbits=1,
+            exclusive=True,
+        )
+        self._serial.port = self._path
+        self._serial.open()
+
+    def _check_thread(self) -> None:
+        if threading.get_ident() != self._thread:
+            raise RuntimeError("Serial operations require the owning Host thread")
+
+    def _packet_port(self, deadline: float | None = None, *, register: bool = False) -> _PacketPort:
+        self._check_thread()
+        if self._serial is None or not self._serial.is_open:
+            raise ConnectionError("Serial device is not open")
+        budget = _REGISTER_IO_BUDGET_S if register else _IO_BUDGET_S
+        if deadline is not None:
+            budget = min(budget, _CRITICAL_REGISTER_S)
+        limit = time.monotonic() + budget
+        return _PacketPort(
+            self._serial,
+            limit if deadline is None else min(limit, deadline),
+            write_timeout_s=budget if register else None,
+        )
+
+    def _read_register(
+        self, name: str, address: int, width: int, *, deadline: float | None = None
+    ) -> int:
+        data = self._register_transaction(name, address, width, deadline=deadline)
+        return int.from_bytes(data, "little")
+
+    def _write_register(self, name: str, address: int, width: int, value: int) -> None:
+        self._register_transaction(name, address, width, value=value)
+
+    def _register_transaction(
+        self,
+        name: str,
+        address: int,
+        width: int,
+        *,
+        value: int | None = None,
+        deadline: float | None = None,
+    ) -> bytes:
+        from scservo_sdk.scservo_def import COMM_RX_CORRUPT, COMM_RX_TIMEOUT, COMM_TX_FAIL
+        from serial import SerialTimeoutException
+
+        # Repeat only RAM target/Profile/output-limit writes, or torque OFF. Never blindly
+        # repeat EEPROM, EEPROM lock, torque enable, or calibration commands.
+        repeatable = (
+            value is None
+            or address in (41, 42, 44, 46, _OUTPUT_LIMIT, 85)
+            or (address == _TORQUE_ENABLE and value == 0)
+        )
+        attempts = _REGISTER_ATTEMPTS if deadline is None and repeatable else 1
+        operation = f"Read {address}" if value is None else f"Write {address}={value}"
+        if value is None and address == 3:
+            operation += " (model number register)"
+        context = f"{self._path} {name} (ID {self._ids[name]}): {operation}"
+        for attempt in range(attempts):
+            port = self._packet_port(deadline, register=True)
+            result, error = 0, 0
+            try:
+                if value is None:
+                    result = self._handler.readTx(port, self._ids[name], address, width)
+                else:
+                    result = self._handler.writeTxOnly(
+                        port, self._ids[name], address, width, list(value.to_bytes(width, "little"))
+                    )
+                expected = width if value is None else 0
+                while result == 0:
+                    packet, result = port.read_packet()
+                    if result != 0:
+                        break
+                    if packet[2] != self._ids[name]:
+                        continue
+                    error = packet[4]
+                    # A voltage-only alarm does not invalidate proof that torque
+                    # is OFF. Accept only a complete one-byte zero readback;
+                    # torque ON, other registers and combined faults stay strict.
+                    if (
+                        error == 0x01
+                        and value is None
+                        and address == _TORQUE_ENABLE
+                        and width == 1
+                        and len(packet) == 7
+                        and packet[3] == 3
+                        and packet[5] == 0
+                    ):
+                        return b"\x00"
+                    if error:
+                        break
+                    # An old write ACK must not be decoded as a one-byte read
+                    # (the SDK readTxRx otherwise slices its checksum as data).
+                    if len(packet) == expected + 6 and packet[3] == expected + 2:
+                        return bytes(packet[5:-1])
+                reason = f"transport={result}, servo_error=0x{error:02x}"
+                description = {
+                    COMM_RX_TIMEOUT: (
+                        "No valid reply from servo before timeout"
+                        if value is None
+                        else "No acknowledgement from servo; command acceptance is unknown"
+                    )
+                    + ". Check motor power supply, bus cable, servo ID, and baud rate",
+                    COMM_RX_CORRUPT: "Invalid servo reply (corrupt data or checksum error)",
+                    COMM_TX_FAIL: "Failed to send servo request; check USB/serial connection",
+                }.get(result)
+                if description is not None:
+                    reason = f"{description}; {reason}"
+                if error:
+                    reason += f" ({self._handler.getRxPacketError(error)})"
+                    if error & 0x01:
+                        reason += f"; {_INPUT_VOLTAGE_HINT}"
+                retry = not error and result in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT, COMM_TX_FAIL)
+            except OSError as exc:
+                if deadline is not None and not port.write_started:
+                    raise ConnectionError(f"{context}: request not sent: {exc}") from exc
+                # Disconnected/closed ports and other OS errors are not transient
+                # packet loss; do not spend retries on them.
+                if not isinstance(exc, (TimeoutError, SerialTimeoutException)):
+                    raise ConnectionError(f"{context}: {exc}") from exc
+                reason, retry = str(exc), True
+                if isinstance(exc, SerialTimeoutException):
+                    reason += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
+                elif isinstance(exc, TimeoutError):
+                    description = (
+                        "No valid reply from servo before timeout"
+                        if value is None
+                        else "Servo write timed out; command acceptance is unknown"
+                    )
+                    reason = (
+                        f"{description}. Check motor power supply, bus cable, servo ID, "
+                        f"and baud rate; {reason}"
+                    )
+            finally:
+                port.is_using = False
+            if not retry or attempt + 1 == attempts:
+                raise ConnectionError(f"{context}: {reason} (attempts={attempt + 1})")
+        raise AssertionError("Register transaction exhausted without a result")
+
+    def _installed_calibration(self):
+        result = {}
+        for name, motor_id in self._ids.items():
+            raw_offset = self._read_register(name, 31, 2)
+            if raw_offset & ~0xFFF:
+                raise ValueError(f"Invalid STS homing offset: {name}")
+            offset = raw_offset & 0x7FF
+            result[name] = MotorCalibration(
+                motor_id,
+                0,
+                -offset if raw_offset & 0x800 else offset,
+                self._read_register(name, 9, 2),
+                self._read_register(name, 11, 2),
+            )
+        return result
+
+
+class StsInspection(_RegisterTransport):
+    """Read individual addresses before a device model is known. Never broadcast."""
+
+    def __init__(self, port: str, ids: Mapping[str, int]):
+        if not ids or any(type(i) is not int or not 1 <= i <= 253 for i in ids.values()):
+            raise ValueError("Use individual STS IDs in [1, 253]")
+        if len(set(ids.values())) != len(ids):
+            raise ValueError("Duplicate servo IDs")
+        self._ids = dict(ids)
+        self._path = port
+        self._thread = threading.get_ident()
+        self._serial = None
+
+    def __enter__(self):
+        try:
+            self._open_port()
+        except BaseException:
+            if self._serial is not None:
+                self._serial.close()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self._serial.close()
+
+    def identity(self, name: str) -> tuple[int, str]:
+        data = self._register_transaction(name, 0, 6)
+        if data[5] != self._ids[name]:
+            raise ConnectionError(f"Unexpected ID in servo reply: {name}")
+        return int.from_bytes(data[3:5], "little"), f"{data[0]}.{data[1]}"
+
+    def torque(self, name: str) -> int:
+        return self._read_register(name, _TORQUE_ENABLE, 1)
+
+    def probe(self, name: str) -> tuple[int, str, int, int]:
+        """Two identical model replies alone can mask collisions at a shared ID."""
+        identity = self.identity(name)
+        torque = self.torque(name)
+        self.read_positions([name])
+        if identity != self.identity(name):
+            raise ConnectionError(f"Unstable servo identity at ID {self._ids[name]}")
+        return *identity, torque, self.read_positions([name])[name]
+
+    def read_calibration(self):
+        for name in self._ids:
+            if self.torque(name) != 0:
+                raise ValueError(f"{name}: support the arm and disable torque before measuring")
+            if self._read_register(name, 33, 1) != 0:
+                raise ValueError(f"{name}: position mode required")
+        return self._installed_calibration()
+
+    def read_positions(self, names):
+        positions = {name: self._read_register(name, _START, 2) for name in names}
+        for name, tick in positions.items():
+            if tick >= 4096:
+                raise ValueError(f"{name}: expected a single-turn position, got {tick}")
+        return positions
+
+
+class FeetechBusDevice(MotorsBus, _RegisterTransport):
     """Concrete HostDevice with an exclusive 1 Mbaud, 8N1 serial connection.
 
     Position joints require explicit device calibration and limits. Velocity
@@ -264,138 +494,6 @@ class FeetechBusDevice(MotorsBus):
         """Last confirmed RAM output limits, expressed as fractions of full output."""
         return MappingProxyType(self._output_limits)
 
-    def _check_thread(self) -> None:
-        if threading.get_ident() != self._thread:
-            raise RuntimeError("Serial operations require the owning Host thread")
-
-    def _packet_port(self, deadline: float | None = None, *, register: bool = False) -> _PacketPort:
-        self._check_thread()
-        if self._serial is None or not self._serial.is_open:
-            raise ConnectionError("Serial device is not open")
-        budget = _REGISTER_IO_BUDGET_S if register else _IO_BUDGET_S
-        if deadline is not None:
-            budget = min(budget, _CRITICAL_REGISTER_S)
-        limit = time.monotonic() + budget
-        return _PacketPort(
-            self._serial,
-            limit if deadline is None else min(limit, deadline),
-            write_timeout_s=budget if register else None,
-        )
-
-    def _read_register(
-        self, name: str, address: int, width: int, *, deadline: float | None = None
-    ) -> int:
-        data = self._register_transaction(name, address, width, deadline=deadline)
-        return int.from_bytes(data, "little")
-
-    def _write_register(self, name: str, address: int, width: int, value: int) -> None:
-        self._register_transaction(name, address, width, value=value)
-
-    def _register_transaction(
-        self,
-        name: str,
-        address: int,
-        width: int,
-        *,
-        value: int | None = None,
-        deadline: float | None = None,
-    ) -> bytes:
-        from scservo_sdk.scservo_def import COMM_RX_CORRUPT, COMM_RX_TIMEOUT, COMM_TX_FAIL
-        from serial import SerialTimeoutException
-
-        # Repeat only RAM target/Profile/output-limit writes, or torque OFF. Never blindly
-        # repeat EEPROM, EEPROM lock, torque enable, or calibration commands.
-        repeatable = (
-            value is None
-            or address in (41, 42, 44, 46, _OUTPUT_LIMIT, 85)
-            or (address == _TORQUE_ENABLE and value == 0)
-        )
-        attempts = _REGISTER_ATTEMPTS if deadline is None and repeatable else 1
-        operation = f"Read {address}" if value is None else f"Write {address}={value}"
-        if value is None and address == 3:
-            operation += " (model number register)"
-        context = f"{self._path} {name} (ID {self._ids[name]}): {operation}"
-        for attempt in range(attempts):
-            port = self._packet_port(deadline, register=True)
-            result, error = 0, 0
-            try:
-                if value is None:
-                    result = self._handler.readTx(port, self._ids[name], address, width)
-                else:
-                    result = self._handler.writeTxOnly(
-                        port, self._ids[name], address, width, list(value.to_bytes(width, "little"))
-                    )
-                expected = width if value is None else 0
-                while result == 0:
-                    packet, result = port.read_packet()
-                    if result != 0:
-                        break
-                    if packet[2] != self._ids[name]:
-                        continue
-                    error = packet[4]
-                    # A voltage-only alarm does not invalidate proof that torque
-                    # is OFF. Accept only a complete one-byte zero readback;
-                    # torque ON, other registers and combined faults stay strict.
-                    if (
-                        error == 0x01
-                        and value is None
-                        and address == _TORQUE_ENABLE
-                        and width == 1
-                        and len(packet) == 7
-                        and packet[3] == 3
-                        and packet[5] == 0
-                    ):
-                        return b"\x00"
-                    if error:
-                        break
-                    # An old write ACK must not be decoded as a one-byte read
-                    # (the SDK readTxRx otherwise slices its checksum as data).
-                    if len(packet) == expected + 6 and packet[3] == expected + 2:
-                        return bytes(packet[5:-1])
-                reason = f"transport={result}, servo_error=0x{error:02x}"
-                description = {
-                    COMM_RX_TIMEOUT: (
-                        "No valid reply from servo before timeout"
-                        if value is None
-                        else "No acknowledgement from servo; command acceptance is unknown"
-                    )
-                    + ". Check motor power supply, bus cable, servo ID, and baud rate",
-                    COMM_RX_CORRUPT: "Invalid servo reply (corrupt data or checksum error)",
-                    COMM_TX_FAIL: "Failed to send servo request; check USB/serial connection",
-                }.get(result)
-                if description is not None:
-                    reason = f"{description}; {reason}"
-                if error:
-                    reason += f" ({self._handler.getRxPacketError(error)})"
-                    if error & 0x01:
-                        reason += f"; {_INPUT_VOLTAGE_HINT}"
-                retry = not error and result in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT, COMM_TX_FAIL)
-            except OSError as exc:
-                if deadline is not None and not port.write_started:
-                    raise ConnectionError(f"{context}: request not sent: {exc}") from exc
-                # Disconnected/closed ports and other OS errors are not transient
-                # packet loss; do not spend retries on them.
-                if not isinstance(exc, (TimeoutError, SerialTimeoutException)):
-                    raise ConnectionError(f"{context}: {exc}") from exc
-                reason, retry = str(exc), True
-                if isinstance(exc, SerialTimeoutException):
-                    reason += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
-                elif isinstance(exc, TimeoutError):
-                    description = (
-                        "No valid reply from servo before timeout"
-                        if value is None
-                        else "Servo write timed out; command acceptance is unknown"
-                    )
-                    reason = (
-                        f"{description}. Check motor power supply, bus cable, servo ID, "
-                        f"and baud rate; {reason}"
-                    )
-            finally:
-                port.is_using = False
-            if not retry or attempt + 1 == attempts:
-                raise ConnectionError(f"{context}: {reason} (attempts={attempt + 1})")
-        raise AssertionError("Register transaction exhausted without a result")
-
     def connect(self, host_session_id: str) -> None:
         self._connect(host_session_id, passive=False)
 
@@ -411,32 +509,20 @@ class FeetechBusDevice(MotorsBus):
         if self._used:
             raise RuntimeError("Create a new bus device for each Host session")
         self._used = True
-        from scservo_sdk.protocol_packet_handler import protocol_packet_handler
-        from serial import Serial
-
-        self._handler = protocol_packet_handler()
-        # Retain the object before open, so partial connection cleanup can close it.
-        self._serial = Serial(
-            port=None,
-            baudrate=1_000_000,
-            timeout=0,
-            write_timeout=0.005,
-            bytesize=8,
-            parity="N",
-            stopbits=1,
-            exclusive=True,
-        )
-        self._serial.port = self._path
         try:
-            self._serial.open()
+            self._open_port()
             self._reader = FeetechFeedbackReader(
                 self._serial, self._actuators, clock_id=host_session_id
             )
             profile_valid = True
             for motor in self._actuators:
                 name = motor.name
-                if self._read_register(name, 3, 2) != _MODEL_NUMBERS[motor.motor_model]:
-                    raise ConnectionError(f"Motor model mismatch: {name}")
+                number = self._read_register(name, 3, 2)
+                if number != _MODEL_NUMBERS[motor.motor_model]:
+                    raise ConnectionError(
+                        f"Motor model mismatch: {name} (ID {motor.motor_id}), "
+                        f"expected {motor.motor_model}, read {number}"
+                    )
                 self._verified.add(name)
                 if passive or (not self._positions and not self._velocities):
                     continue  # Passive/unconfigured access has no motion readiness.
@@ -798,20 +884,7 @@ class FeetechBusDevice(MotorsBus):
         self._check_thread()
         if self._reader is None or self._verified != self._ids.keys():
             raise ConnectionError("Connect and verify every motor before reading calibration")
-        result = {}
-        for name, motor_id in self._ids.items():
-            raw_offset = self._read_register(name, 31, 2)
-            if raw_offset & ~0xFFF:
-                raise ValueError(f"Invalid STS homing offset: {name}")
-            offset = raw_offset & 0x7FF
-            result[name] = MotorCalibration(
-                motor_id,
-                0,
-                -offset if raw_offset & 0x800 else offset,
-                self._read_register(name, 9, 2),
-                self._read_register(name, 11, 2),
-            )
-        return result
+        return self._installed_calibration()
 
     def _calibration_write(self, name: str, settings: Sequence[tuple[int, int, int]]) -> None:
         """Changed EEPROM fields only, each acknowledged and read back, then locked."""
@@ -960,24 +1033,38 @@ class FeetechBusDevice(MotorsBus):
         current, overload and unloading protections are left untouched.
         """
         self.verify_calibration(calibrations)
+        self._prepare_outputs(configure=True)
+
+    def prepare_local_arm(self, calibrations: Mapping[str, MotorCalibration]) -> None:
+        """Keep the installed position modes and PID gains on an isolated arm."""
+        if not self._positions or self._velocities or self._position_pid:
+            raise ValueError("Local arms require position motors without PID overrides")
+        self.verify_calibration(calibrations)
+        for name in self._positions:
+            if self._read_register(name, 33, 1) != 0:
+                raise ValueError(f"{name}: position mode required")
+        self._prepare_outputs(configure=False)
+
+    def _prepare_outputs(self, *, configure: bool):
         self._modes.clear()
         for motor in self._actuators:
             name = motor.name
             position = name in self._positions
-            settings = [(7, 0), (33, 0 if position else 1)]
-            if motor.motor_model == "sts3215":
-                settings.append((18, self._read_register(name, 18, 1) & ~0x10))
-            registers = [(address, 1, value) for address, value in settings]
-            if position:
-                pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
-                if (
-                    pid.integral_limit is not None
-                    and self._read_register(name, 25, 1) != pid.integral_limit
-                    and self._read_register(name, 23, 1) != 0
-                ):
-                    self._calibration_write(name, [(23, 1, 0)])
-                registers.extend(pid.registers)
-            self._calibration_write(name, registers)
+            if configure:
+                settings = [(7, 0), (33, 0 if position else 1)]
+                if motor.motor_model == "sts3215":
+                    settings.append((18, self._read_register(name, 18, 1) & ~0x10))
+                registers = [(address, 1, value) for address, value in settings]
+                if position:
+                    pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
+                    if (
+                        pid.integral_limit is not None
+                        and self._read_register(name, 25, 1) != pid.integral_limit
+                        and self._read_register(name, 23, 1) != 0
+                    ):
+                        self._calibration_write(name, [(23, 1, 0)])
+                    registers.extend(pid.registers)
+                self._calibration_write(name, registers)
             self._modes.add(name)
             self._write_verified(name, 85, 1, 254)
             self._write_verified(

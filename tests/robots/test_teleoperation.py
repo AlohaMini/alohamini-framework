@@ -12,8 +12,6 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tests.robots.test_feetech_device import DelayedRegisterSerial, RegisterSerial, SimulatedClock
-
 from alohamini.apps.teleop_monitor import TeleopMonitor, tracking_rows
 from alohamini.apps.teleoperation import (
     KeyboardInput,
@@ -32,6 +30,7 @@ from alohamini.hardware.leader import BimanualLeader
 from alohamini.model import get_robot_model
 from alohamini.protocol import HostSnapshot
 from alohamini.schema import CommandIdentity
+from tests.robots.test_feetech_device import DelayedRegisterSerial, RegisterSerial, SimulatedClock
 
 
 def snapshot(model="alohamini2pro"):
@@ -199,6 +198,18 @@ class LeaderTests(unittest.TestCase):
                 self.assertEqual(
                     len(leader.read(ready_units(snapshot(model), model, "client"))), count
                 )
+
+    def test_noninteractive_connection_rejects_changed_calibration_without_restore(self):
+        self.serials["left"].set(1, 31, 2, 0)
+        with self.assertRaisesRegex(ValueError, "mismatch"), BimanualLeader(
+            "alohamini2pro",
+            calibration_dir=self.directory,
+            interactive_calibration=False,
+            left_port="/dev/test-left",
+            right_port="/dev/test-right",
+        ):
+            self.fail("Expected a calibration mismatch")
+        self.assertEqual(self.serials["left"].get(1, 31, 2), 0)
 
     def test_connection_and_cleanup_never_write_motion_or_calibration_targets(self):
         with self.leader():

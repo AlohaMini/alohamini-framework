@@ -36,13 +36,15 @@ class ModelTests(unittest.TestCase):
 
     def test_supported_layouts_and_bus_addresses(self):
         self.assertEqual(
-            robot_models(), ("alohamini1", "alohamini2", "alohamini2pro", "alohamini2edu")
+            robot_models(),
+            ("alohamini1", "alohamini2", "alohamini2pro", "alohamini2edu", "alohamini3"),
         )
         for name, count in (
             ("alohamini1", 16),
             ("alohamini2", 18),
             ("alohamini2pro", 18),
             ("alohamini2edu", 18),
+            ("alohamini3", 18),
         ):
             with self.subTest(name=name):
                 model = get_robot_model(name)
@@ -81,6 +83,7 @@ class ModelTests(unittest.TestCase):
             ("alohamini2", 0.063, 0.195, 0.131),
             ("alohamini2pro", 0.063, 0.195, 0.131),
             ("alohamini2edu", 0.063, 0.195, 0.131),
+            ("alohamini3", 0.063, 0.195, 0.131),
         ):
             model = get_robot_model(name)
             self.assertEqual(

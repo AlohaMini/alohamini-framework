@@ -275,7 +275,7 @@ def command_packages(argv):
         elif command == "teleoperate" and "--no_preview" not in argv:
             packages.add("rerun-sdk")
         return packages
-    if command in {"find-port", "calibrate"}:
+    if command in {"find-port", "calibrate", "arm"}:
         return {"pyserial", "feetech-servo-sdk"}
     if command == "find-cameras":
         return {"numpy", "opencv-python-headless"}

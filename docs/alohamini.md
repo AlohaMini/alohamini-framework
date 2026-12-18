@@ -106,6 +106,18 @@ Home calibration starts only after USB binding completes. For first-time or repe
 
 Use `alohamini find-port` to inspect serial ports. Custom ports require both `--left_port` and `--right_port`.
 
+### Single arm connected to a PC
+
+Connect a generation 2, Pro or EDU follower directly to the PC. Close other programs using the port. Support the arm with servo power on and torque off. Choose a name and specify the model on first use.
+
+```bash
+alohamini arm calibrate bench --robot_model alohamini2pro
+```
+
+The program identifies the controller and saves its USB serial number. With multiple controllers connected, reconnect the target board once when prompted. Fold the arm to Home, gently close the gripper, hold still and press Enter to write the calibration. To recalibrate, run `alohamini arm calibrate bench`.
+
+Run `alohamini arm jog bench`, clear the workspace and type `ENABLE`. Select a joint by number and step 1° with `+` or `-`. Support the arm before pressing `q` to release torque and exit.
+
 ## 3. Cameras
 
 For the D435i, [look up the SDK serial](install.md#2-raspberry-pi). No `/dev/am_camera_*` alias is needed.

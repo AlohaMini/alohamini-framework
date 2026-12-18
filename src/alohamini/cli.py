@@ -348,6 +348,9 @@ def _main(argv: list[str] | None = None) -> int:
     recorder.add_argument(
         "--display_data", "--display-data", type=parse_bool, nargs="?", const=True, default=False
     )
+    from alohamini.apps.single_arm import add_arm_commands, run_arm
+
+    add_arm_commands(commands)
     calibration = commands.add_parser(
         "calibrate", help="Bind USB controllers and calibrate both arms at Home"
     )
@@ -605,6 +608,8 @@ def _main(argv: list[str] | None = None) -> int:
             options.pop("command")
             record(**options)
             return 0
+        if args.command == "arm":
+            return run_arm(args)
         if args.command == "calibrate":
             from alohamini.calibration.procedure import calibrate
 

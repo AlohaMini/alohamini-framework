@@ -122,6 +122,19 @@ def load_robot_model(directory: str | Path) -> RobotModel:
         names.add(row["name"])
         addresses.add(address)
         actuators.append(ActuatorSpec(**row))
+    variants = data.get("arm_variants", {})
+    if not isinstance(variants, dict):
+        raise ValueError("arm_variants must be an object")
+    arm_variants = {}
+    for variant, overrides in variants.items():
+        identifier(variant, "arm variant")
+        if not isinstance(overrides, dict):
+            raise ValueError("Arm variants must map joint names to motor models")
+        for joint, drive in overrides.items():
+            if f"arm_left_{joint}" not in names:
+                raise ValueError(f"Unknown arm joint in {variant}: {joint}")
+            identifier(drive, "motor model")
+        arm_variants[variant] = MappingProxyType(dict(overrides))
     descriptions = data["descriptions"]
     if not isinstance(descriptions, dict):
         raise ValueError("descriptions must be an object")
@@ -200,6 +213,7 @@ def load_robot_model(directory: str | Path) -> RobotModel:
         default_kinematic_preset=default_preset,
         description_views=MappingProxyType(derived),
         default_cameras=tuple(cameras),
+        arm_variants=MappingProxyType(arm_variants),
     )
 
 
