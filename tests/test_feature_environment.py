@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -156,12 +157,114 @@ def test_failed_lock_resolution_preserves_all_existing_feature_locks(tmp_path, m
 def test_windows_has_locked_recording_and_training_profiles(monkeypatch):
     monkeypatch.setattr(environment.platform, "system", lambda: "Windows")
     monkeypatch.setattr(environment.platform, "machine", lambda: "AMD64")
+    monkeypatch.delenv("ALOHAMINI_WINDOWS_COMPUTE", raising=False)
+    monkeypatch.setattr(environment, "_windows_nvidia_devices", lambda: [])
     for name in ("recording", "training"):
         locked = requirements(features.feature_lock(ROOT, name))
         assert {"numpy", "pyarrow", "av", "pynput", "pyzmq"} <= locked.keys()
         assert not {"evdev", "torchcodec", "pin"} & locked.keys()
         assert ("torch" in locked) == (name == "training")
+        if name == "training":
+            assert str(locked["torch"][0].specifier).endswith("+cpu")
+            assert features.feature_lock(ROOT, name) == environment.lock_path(ROOT, "pc")
     assert "torchcodec" not in environment.command_packages(["train"])
+
+
+def test_windows_full_pc_and_training_select_the_same_cuda_build(monkeypatch):
+    monkeypatch.setattr(environment.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(environment.platform, "machine", lambda: "AMD64")
+    monkeypatch.delenv("ALOHAMINI_WINDOWS_COMPUTE", raising=False)
+    monkeypatch.setattr(
+        environment, "_windows_nvidia_devices", lambda: [(580, (6, 1)), (595, (12, 0))]
+    )
+    plan = environment._deployment_plan(ROOT, "pc")
+    lock = features.feature_lock(ROOT, "training")
+    assert plan.locks == [lock] and lock.name == "pc-win-64-cuda.lock"
+    assert plan.versions["torch"].endswith("+cu132")
+    assert plan.versions["torchvision"].endswith("+cu132")
+    assert str(lock.resolve()) in environment.dependency_snapshot(ROOT, lock)
+
+
+@pytest.mark.parametrize("devices", [[(575, (8, 9))], [(596, (6, 1))]])
+def test_windows_incompatible_gpu_is_reported_before_install(monkeypatch, devices):
+    monkeypatch.setattr(environment.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(environment.platform, "machine", lambda: "AMD64")
+    monkeypatch.delenv("ALOHAMINI_WINDOWS_COMPUTE", raising=False)
+    monkeypatch.setattr(environment, "_windows_nvidia_devices", lambda: devices)
+    report = features.inspect_feature_environment("training")
+    assert not report["is_ready"] and not report["deployment_supported"]
+    assert "R580+" in report["status_message"]
+    assert "ALOHAMINI_WINDOWS_COMPUTE=cpu" in report["status_message"]
+
+
+def test_windows_recording_and_explicit_cpu_do_not_probe_hardware(monkeypatch, tmp_path):
+    monkeypatch.setattr(environment.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(environment.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(
+        environment, "_windows_nvidia_devices", lambda: pytest.fail("unexpected GPU probe")
+    )
+    monkeypatch.delenv("ALOHAMINI_WINDOWS_COMPUTE", raising=False)
+    assert features.feature_lock(ROOT, "recording").name == "recording-win-64.lock"
+    assert "torch" not in environment._deployment_plan(ROOT, "pc", names={"pyarrow"}).versions
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(features.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    features.sync_feature_environment(ROOT, "recording", dry_run=True)
+    assert len(calls) == 1 and "--dry-run" in calls[0]
+    assert str(ROOT / "env/recording-win-64.lock") in calls[0]
+    monkeypatch.setenv("ALOHAMINI_WINDOWS_COMPUTE", "cpu")
+    assert features.feature_lock(ROOT, "training").name == "pc-win-64.lock"
+    monkeypatch.setenv("ALOHAMINI_WINDOWS_COMPUTE", "unknown")
+    with pytest.raises(ValueError, match="auto"):
+        environment.lock_path(ROOT, "pc")
+
+
+@pytest.mark.parametrize(("smi_output", "pnp_output", "expected"), [
+    ("595.99, 12.0\n595.99, 7.5", None, [(595, (12, 0)), (595, (7, 5))]),
+    (None, "False", []),
+    ("N/A", "True", "nvidia-smi"),
+    (None, None, "ALOHAMINI_WINDOWS_COMPUTE=cpu"),
+])
+def test_windows_nvidia_inventory(monkeypatch, smi_output, pnp_output, expected):
+    monkeypatch.setattr(environment.shutil, "which", lambda name: name if smi_output else None)
+    monkeypatch.delenv("SystemRoot", raising=False)
+    monkeypatch.delenv("ProgramFiles", raising=False)
+
+    def run(command, **kwargs):
+        if command[0] == "nvidia-smi.exe":
+            assert "--query-gpu=driver_version,compute_cap" in command
+            value = smi_output
+        else:
+            assert command[0] == "powershell.exe" and "VEN_10DE" in command[-1]
+            if pnp_output is None:
+                raise FileNotFoundError(command[0])
+            value = pnp_output
+        return subprocess.CompletedProcess(command, 0, stdout=value)
+
+    monkeypatch.setattr(environment.subprocess, "run", run)
+    probe = environment._windows_nvidia_devices.__wrapped__
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            probe()
+    else:
+        assert probe() == expected
+
+
+def test_windows_cuda_lock_requires_working_cuda_for_training_readiness(monkeypatch):
+    monkeypatch.setattr(environment.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(environment.platform, "machine", lambda: "AMD64")
+    monkeypatch.delenv("ALOHAMINI_WINDOWS_COMPUTE", raising=False)
+    monkeypatch.setattr(environment, "_windows_nvidia_devices", lambda: [(595, (12, 0))])
+    locked, _ = environment.read_lock(features.feature_lock(ROOT, "training"))
+    monkeypatch.setattr(features, "installed_versions", lambda: locked)
+    unavailable = SimpleNamespace(is_available=lambda: False)
+    torch = SimpleNamespace(cuda=unavailable, backends=SimpleNamespace(mps=unavailable))
+    modules = SimpleNamespace(import_module=lambda name: torch if name == "torch" else object())
+    monkeypatch.setattr(features, "importlib", modules)
+    report = features.inspect_feature_environment("training")
+    assert report["deployment_supported"] and not report["is_ready"]
+    assert "CUDA 不可用" in report["status_message"]
 
 
 def test_linux_arm64_uses_separate_pc_recording_and_host_locks(monkeypatch):

@@ -418,6 +418,28 @@ def test_sync_checks_plan_installs_hashed_lock_and_verifies(sync_setup, tmp_path
     assert not output.err
 
 
+@pytest.mark.parametrize(("role_args", "devices", "tag", "device"), [
+    ([], [], "cpu", "cpu"),
+    (["--feature", "training"], [(595, (12, 0))], "cu132", "cuda"),
+])
+def test_windows_pc_sync_verifies_selected_device_once(
+    sync_setup, monkeypatch, role_args, devices, tag, device
+):
+    root, calls, _ = sync_setup
+    monkeypatch.setattr(env.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(env.platform, "machine", lambda: "AMD64")
+    monkeypatch.delenv("ALOHAMINI_WINDOWS_COMPUTE", raising=False)
+    monkeypatch.setattr(env, "_windows_nvidia_devices", lambda: devices)
+    with (root / "env/dependencies.toml").open("a") as manifest:
+        manifest.write('[windows_cuda]\nbackend="cu132"\nmin_driver_major=580\nmin_compute_capability="7.5"\n')
+    lock = "pc-win-64-cuda.lock" if devices else "pc-win-64.lock"
+    (root / "env" / lock).write_text(f"torch==2.15.0+{tag}\n")
+    assert env.main(["sync", "--role", "pc", *role_args]) == 0
+    assert sum("verify_pc.py" in str(call) for call in calls) == 1
+    assert calls[-1] == [sys.executable, str(root / "env/verify_pc.py"), "--device", device]
+    assert any(str(root) + "[pc-windows]" in call for call in calls)
+
+
 def test_already_matching_environment_leaves_no_record(sync_setup, monkeypatch, tmp_path):
     root, _, distributions = sync_setup
     distributions[:] = [

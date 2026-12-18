@@ -238,6 +238,39 @@ def test_simulation_lock_extends_the_pc_without_replacing_shared_packages(manife
         check(manifests)
 
 
+def test_windows_lock_refresh_resolves_both_backends_before_publication(manifests, monkeypatch):
+    from env import dependencies
+
+    outputs = {path: path.read_bytes() for path in (manifests / "env").glob("*win-64*")}
+    resolved = []
+    fail_cuda = True
+
+    def resolve(root, source, output, *, architecture, torch_backend=None, **kwargs):
+        assert architecture == "win-64"
+        resolved.append((output.name, torch_backend))
+        if torch_backend == "cu132" and fail_cuda:
+            raise RuntimeError("CUDA resolution failed")
+        # The resolver replaces its version preferences with a fresh lock.
+        lines = (
+            line for line in output.read_text().splitlines()
+            if not line.startswith("--extra-index-url")
+        )
+        output.write_text("\n".join(lines) + "\n")
+
+    monkeypatch.setattr(dependencies, "compile_lock", resolve)
+    with pytest.raises(RuntimeError, match="CUDA resolution failed"):
+        dependencies.main(["windows-lock", "--root", str(manifests)])
+    assert all(path.read_bytes() == data for path, data in outputs.items())
+    resolved.clear()
+    fail_cuda = False
+    dependencies.main(["windows-lock", "--root", str(manifests)])
+    assert resolved == [
+        ("pc-win-64.lock", "cpu"),
+        ("pc-win-64-cuda.lock", "cu132"),
+        ("recording-win-64.lock", None),
+    ]
+
+
 def test_lock_requires_hashes(manifests):
     path = manifests / "env/hardware.lock"
     path.write_text("pyserial==3.5\nfeetech-servo-sdk==1.0.0\n")

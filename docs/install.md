@@ -41,7 +41,7 @@ The project uses Python from the Conda environments below; activate the appropri
 
 ## 1. PC
 
-Supported on Linux x86_64 (glibc 2.31+). GPU training and inference require an NVIDIA driver compatible with CUDA 13.
+On Linux x86_64, the full installation requires glibc 2.31+. GPU training and inference require an NVIDIA driver compatible with CUDA 13.
 
 On a fresh Ubuntu / Debian installation, first install the build tools required by keyboard input:
 
@@ -60,7 +60,17 @@ python env/manage.py sync --role pc
 The PC environment includes teleoperation, data collection, notebooks, policy training and EmbodiChain simulation. To skip simulation or use glibc 2.28–2.30, add `--without-simulation` to `sync` and `check`.
 Prepare base weights and tokenizers as needed; see [Training and deployment](training.md).
 
-**Keyboard teleoperation requires an X11 desktop.**
+**Linux keyboard teleoperation requires an X11 desktop.**
+
+On Windows x64, run the following from the repository in a Conda prompt:
+
+```powershell
+conda create -n alohamini --file env/explicit-pc-win-64.txt
+conda activate alohamini
+python env/manage.py sync --role pc
+```
+
+The installer selects CUDA for a supported NVIDIA GPU (driver R580 or newer, compute capability 7.5 or newer) and CPU on PCs without NVIDIA graphics. If the installed driver or GPU is incompatible, update the driver or choose CPU explicitly in PowerShell with `$env:ALOHAMINI_WINDOWS_COMPUTE="cpu"` before running sync.
 
 ### Install one PC feature
 
@@ -71,7 +81,7 @@ python env/manage.py sync --role pc --feature training
 python env/manage.py check --role pc --feature training
 ```
 
-The training feature installs the platform's base PC lock. On Linux x86_64, use the full PC installation above to include EmbodiChain. Windows x64 and Linux ARM64 provide recording and training locks; create the environment with `env/explicit-pc-win-64.txt` or `env/explicit-pc-linux-aarch64.txt`. Apple Silicon supports CPU and MPS. [macOS guide (Chinese)](zh-CN/macos.md)
+`--feature training` installs the platform's training dependencies with the same device selection as the full PC installation. Use `--feature recording` for capture without PyTorch. The full Linux x86_64 installation includes EmbodiChain. On Linux ARM64, create the environment with `env/explicit-pc-linux-aarch64.txt`. Apple Silicon supports CPU and MPS. [macOS guide (Chinese)](zh-CN/macos.md)
 
 ## 2. Raspberry Pi
 

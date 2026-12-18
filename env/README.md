@@ -10,6 +10,8 @@ python env/dependencies.py refresh
 python env/dependencies.py refresh --group models --report /tmp/dependency-changes.md
 ```
 
+`python env/dependencies.py windows-lock` regenerates the Windows CPU and CUDA locks from the same PC manifest. Update the Windows driver and compute capability requirements in `dependencies.toml` when changing the CUDA build. On a Windows NVIDIA machine, `python env/verify_pc.py --device cuda` exercises a forward and backward pass, checkpoint and torchvision operators.
+
 `refresh` modifies dependency files only. Existing locked versions are preferred. With a group specified, it checks stable releases at least 7 days old within the same major version and resolves again. Resolution failure restores original files. `models`, `compute`, `host`, and `tools` manage model, compute, hardware, and remaining tool/data dependencies, respectively. PC/Host shared dependencies keep identical versions.
 
 A selected group updates only that group and its transitive dependencies, keeping other groups locked, without automatic downgrades or major upgrades. For coordinated group migrations, explicitly change project declarations or deployment constraints first, then run `refresh` without `--group` and run regression checks.

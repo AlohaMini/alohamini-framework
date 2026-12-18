@@ -41,7 +41,7 @@ sudo apt install -y python3 python-is-python3
 
 ## 1. PC
 
-适用于 Linux x86_64（glibc 2.31+）。GPU 训练与推理需要兼容 CUDA 13 的 NVIDIA 驱动。
+Linux x86_64 完整安装需要 glibc 2.31+。GPU 训练与推理需要兼容 CUDA 13 的 NVIDIA 驱动。
 
 Ubuntu / Debian 首次安装时，先准备键盘依赖的编译工具：
 
@@ -60,7 +60,17 @@ python env/manage.py sync --role pc
 PC 环境默认包含遥操、数采、Notebook、策略训练和 EmbodiChain 仿真。无需仿真或使用 glibc 2.28–2.30 时，在 `sync` 和 `check` 命令后加 `--without-simulation`。
 基座权重和 tokenizer 按需准备，见[训练与部署](training.md)。
 
-**键盘遥操需要 X11 桌面。**
+**Linux 键盘遥操需要 X11 桌面。**
+
+Windows x64 在仓库目录的 Conda 终端中运行
+
+```powershell
+conda create -n alohamini --file env/explicit-pc-win-64.txt
+conda activate alohamini
+python env/manage.py sync --role pc
+```
+
+检测到支持的 NVIDIA 显卡（驱动 R580 及以上、计算能力 7.5 及以上）时自动安装 CUDA 版；没有 NVIDIA 显卡时安装 CPU 版。如果驱动或显卡不兼容，可更新驱动，或在 PowerShell 中设置 `$env:ALOHAMINI_WINDOWS_COMPUTE="cpu"` 后再同步。
 
 ### 按 PC 功能安装
 
@@ -71,7 +81,7 @@ python env/manage.py sync --role pc --feature training
 python env/manage.py check --role pc --feature training
 ```
 
-训练功能只安装当前平台的 PC 基础依赖。在 Linux x86_64 上需要 EmbodiChain 时，使用上面的完整 PC 安装命令。Windows x64 和 Linux ARM64 提供录制和训练锁文件，创建环境时分别使用 `env/explicit-pc-win-64.txt` 和 `env/explicit-pc-linux-aarch64.txt`。Apple Silicon 支持 CPU 和 MPS，见 [macOS 使用手册](macos.md)。
+`--feature training` 只安装训练依赖，设备选择与完整 PC 安装相同。只需采集可以用 `--feature recording`，无需安装 PyTorch。Linux x86_64 的完整安装包含 EmbodiChain。Linux ARM64 使用 `env/explicit-pc-linux-aarch64.txt` 创建环境。Apple Silicon 支持 CPU 和 MPS。[macOS 使用手册](macos.md)
 
 ## 2. 树莓派
 

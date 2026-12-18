@@ -11,12 +11,14 @@ import os
 import platform
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from alohamini.filesystem import lock_file, unlock_file
@@ -33,7 +35,88 @@ def checkout():
     return root if (root / "env/dependencies.toml").is_file() else None
 
 
-def lock_path(root, role):
+@lru_cache(maxsize=1)
+def _windows_nvidia_devices():
+    """Return driver branch and compute capability before installing PyTorch."""
+    smi = shutil.which("nvidia-smi.exe")
+    if not smi:
+        for variable, subpath in (
+            ("SystemRoot", "System32/nvidia-smi.exe"),
+            ("ProgramFiles", "NVIDIA Corporation/NVSMI/nvidia-smi.exe"),
+        ):
+            directory = os.environ.get(variable)
+            if directory and (path := Path(directory) / subpath).is_file():
+                smi = str(path)
+                break
+    options = dict(capture_output=True, text=True, errors="replace", timeout=10)
+    if smi:
+        try:
+            query = subprocess.run(
+                [smi, "--query-gpu=driver_version,compute_cap", "--format=csv,noheader,nounits"],
+                **options,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            devices = []
+            for row in query.stdout.splitlines():
+                match = re.fullmatch(r"\s*(\d+)(?:\.\d+)+,\s*(\d+)\.(\d+)\s*", row)
+                if match:
+                    driver, major, minor = map(int, match.groups())
+                    devices.append((driver, (major, minor)))
+            if query.returncode == 0 and devices:
+                return devices
+    # A missing or unusable driver can hide a physical GPU from nvidia-smi.
+    pnp_query = (
+        "$ErrorActionPreference='Stop'; [bool](Get-CimInstance Win32_PnPEntity "
+        "-Filter \"PNPDeviceID LIKE 'PCI%VEN_10DE%'\" | Where-Object { "
+        "$_.Present -ne $false -and ($_.PNPClass -eq 'Display' -or "
+        "$_.CompatibleID -like 'PCI\\CC_03*') })"
+    )
+    cpu_hint = "如需仅使用 CPU，请设置 ALOHAMINI_WINDOWS_COMPUTE=cpu。"
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", pnp_query],
+            check=True, **options,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"无法检测 Windows 显卡。{cpu_hint}") from error
+    if result.stdout.strip().lower() == "false":
+        return []
+    if result.stdout.strip().lower() == "true":
+        raise ValueError(
+            f"检测到 NVIDIA 显卡，但 nvidia-smi 无法读取驱动或计算能力。请检查驱动。{cpu_hint}"
+        )
+    raise ValueError(f"无法识别 Windows 显卡检测结果。{cpu_hint}")
+
+
+def _windows_pc_lock(root):
+    import tomllib
+
+    mode = os.environ.get("ALOHAMINI_WINDOWS_COMPUTE", "auto").strip().lower()
+    cpu_lock = root / "env/pc-win-64.lock"
+    if mode == "cpu":
+        return cpu_lock
+    if mode != "auto":
+        raise ValueError("ALOHAMINI_WINDOWS_COMPUTE 支持 auto 或 cpu。")
+    devices = _windows_nvidia_devices()
+    if not devices:
+        return cpu_lock
+    with (root / "env/dependencies.toml").open("rb") as manifest:
+        policy = tomllib.load(manifest)["windows_cuda"]
+    driver = policy["min_driver_major"]
+    capability = tuple(map(int, policy["min_compute_capability"].split(".")))
+    if any(branch >= driver and cc >= capability for branch, cc in devices):
+        return root / "env/pc-win-64-cuda.lock"
+    detected = ", ".join(f"driver {branch}, SM {cc[0]}.{cc[1]}" for branch, cc in devices)
+    raise ValueError(
+        f"Windows {policy['backend']} 需要 NVIDIA 驱动 R{driver}+ 和计算能力 "
+        f"{policy['min_compute_capability']}+；检测结果：{detected}。"
+        "请检查显卡驱动，或设置 ALOHAMINI_WINDOWS_COMPUTE=cpu 以使用 CPU。"
+    )
+
+
+def lock_path(root, role, *, compute=True):
     system, machine = platform.system(), platform.machine()
     arch = {"x86_64": "linux-64", "aarch64": "linux-aarch64"}.get(machine)
     if role == "ascend":
@@ -43,7 +126,7 @@ def lock_path(root, role):
     if role not in {"pc", "host"}:
         raise ValueError(f"No {role} deployment lock for {system}/{machine}")
     if system == "Windows" and machine.lower() in ("amd64", "x86_64") and role == "pc":
-        return root / "env/pc-win-64.lock"
+        return _windows_pc_lock(root) if compute else root / "env/pc-win-64.lock"
     if system == "Darwin":
         mac_arch = {"arm64": "osx-arm64", "x86_64": "osx-64"}.get(machine)
         if role == "host":
@@ -134,9 +217,9 @@ def dependency_snapshot(root, lock):
 
 
 def _deployment_plan(root, role, *, without_simulation=False, names=None):
-    deployment = _deployment_files(
-        root, lock_path(root, role), without_simulation=without_simulation, names=names
-    )
+    compute = names is None or not {"torch", "torchvision"}.isdisjoint(names)
+    lock = lock_path(root, role, compute=compute)
+    deployment = _deployment_files(root, lock, without_simulation=without_simulation, names=names)
     if deployment.installer is None:
         return deployment
     components = runpy.run_path(str(deployment.installer))
@@ -557,6 +640,12 @@ def sync_environment(root, role, *, dry_run=False, without_simulation=False):
                 report = inspect_environment(root, role, without_simulation=without_simulation)
                 if not report["matched"]:
                     raise RuntimeError("安装后的版本仍与锁文件不一致；请运行 alohamini env check。")
+                if role == "pc" and platform.system() == "Windows":
+                    device = "cuda" if deployment.locks[0].stem.endswith("-cuda") else "cpu"
+                    subprocess.run(
+                        [sys.executable, str(root / "env/verify_pc.py"), "--device", device],
+                        check=True,
+                    )
             except (Exception, KeyboardInterrupt) as exc:
                 directory = Path(
                     tempfile.mkdtemp(prefix="sync-", dir=_logs_directory(WorkspacePaths()))

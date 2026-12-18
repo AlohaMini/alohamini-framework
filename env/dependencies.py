@@ -188,7 +188,9 @@ def check(root):
     windows_input = pc_input(root, system="Windows", architecture="AMD64")
     if (root / "env/pc-win-64.in").read_text() != windows_input:
         raise ValueError("env/pc-win-64.in is stale; run python env/dependencies.py windows-lock")
-    roles.append(("pc-win-64", declared(root, ["pc-windows"], system="Windows", architecture="AMD64")))
+    windows_deps = declared(root, ["pc-windows"], system="Windows", architecture="AMD64")
+    windows_cuda = policy(root)["windows_cuda"]["backend"]
+    roles.extend((role, windows_deps) for role in ("pc-win-64", "pc-win-64-cuda"))
     for role, deps in roles:
         locked = requirements(root / f"env/{role}.lock")
         for name, (req, line) in locked.items():
@@ -205,13 +207,20 @@ def check(root):
             version = exact_version(locked[name][0])
             if any(version not in req.specifier for req in constraints):
                 raise ValueError(f"{role}: {name}=={version} violates project requirements")
-        if role in ("pc-linux-aarch64", "pc-osx-arm64", "pc-win-64"):
-            if any(name == "triton" or name.startswith(("nvidia-", "cuda-")) for name in locked):
+        if role in ("pc-linux-aarch64", "pc-osx-arm64", "pc-win-64", "pc-win-64-cuda"):
+            if role != "pc-win-64-cuda" and any(
+                name == "triton" or name.startswith(("nvidia-", "cuda-")) for name in locked
+            ):
                 raise ValueError(f"CUDA packages found in {role}")
             for name in locked.keys() & pc.keys():
                 version = exact_version(locked[name][0]).partition("+")[0]
                 if version != exact_version(pc[name][0]):
                     raise ValueError(f"Linux/{role} version mismatch: {name}")
+        if role in ("pc-win-64", "pc-win-64-cuda"):
+            backend = windows_cuda if role == "pc-win-64-cuda" else "cpu"
+            for name in ("torch", "torchvision"):
+                if Version(exact_version(locked[name][0])).local != backend:
+                    raise ValueError(f"{role}: expected {name} built for {backend}")
         if role == "pc-linux-aarch64":
             for name in ("torch", "torchvision", "torchcodec"):
                 if not exact_version(locked[name][0]).endswith("+cpu"):
@@ -341,7 +350,7 @@ def compile_lock(
     *,
     architecture="linux-64",
     group=None,
-    cpu=False,
+    torch_backend=None,
     constraint=None,
     python=None,
 ):
@@ -379,8 +388,8 @@ def compile_lock(
         output.write_text(text)
     if constraint:
         command += ["--constraint", str(constraint)]
-    if cpu:
-        command += ["--torch-backend", "cpu"]
+    if torch_backend:
+        command += ["--torch-backend", torch_backend]
     if group:
         existing = requirements(root / "env/pc-linux-64.lock")
         for name in existing:
@@ -492,7 +501,8 @@ def _refresh(root, *, group=None):
         )
         output = root / "env/ascend-linux-aarch64.lock"
         compile_lock(
-            root, source, output, architecture="linux-aarch64", cpu=True, python=ascend["python"]
+            root, source, output, architecture="linux-aarch64",
+            torch_backend="cpu", python=ascend["python"],
         )
         output.write_text(
             "--extra-index-url https://download.pytorch.org/whl/cpu\n" + output.read_text()
@@ -557,33 +567,45 @@ def refresh_macos(root):
 
 
 def refresh_windows(root):
-    refresh_pc_variant(root, "win-64", system="Windows", machine="AMD64")
+    refresh_pc_variant(
+        root, "win-64", system="Windows", machine="AMD64",
+        backends=(
+            ("pc-win-64", "cpu"), ("pc-win-64-cuda", policy(root)["windows_cuda"]["backend"]),
+        ),
+    )
 
 
 def refresh_linux_arm64(root):
-    refresh_pc_variant(root, "linux-aarch64", system="Linux", machine="aarch64", cpu=True)
+    refresh_pc_variant(
+        root, "linux-aarch64", system="Linux", machine="aarch64",
+        backends=(("pc-linux-aarch64", "cpu"),),
+    )
 
 
-def refresh_pc_variant(root, architecture, *, system, machine, cpu=False):
-    """按目标架构生成桌面 PC 锁，复用 Linux x64 的依赖版本。"""
+def refresh_pc_variant(root, architecture, *, system, machine, backends):
+    """Publish the platform's input and locks only after all variants resolve."""
     source = root / f"env/pc-{architecture}.in"
-    output = root / f"env/pc-{architecture}.lock"
     with tempfile.TemporaryDirectory(prefix="alohamini-pc-lock-") as directory:
-        candidate = Path(directory) / output.name
-        manifest = Path(directory) / source.name
+        directory = Path(directory)
+        manifest = directory / source.name
         manifest.write_text(pc_input(root, system=system, architecture=machine))
-        if output.exists():
-            candidate.write_bytes(output.read_bytes())
-        compile_lock(root, manifest, candidate, architecture=architecture, cpu=cpu,
-                     constraint=root / "env/pc-linux-64.lock")
-        if cpu:
-            # CUDA 构建要求的 cuSPARSELt ARM64 包使用了 pip 无法识别的内部平台标签。
-            candidate.write_text(
-                "--extra-index-url https://download.pytorch.org/whl/cpu\n"
+        outputs = {}
+        for role, backend in backends:
+            output = root / f"env/{role}.lock"
+            candidate = directory / output.name
+            if output.exists():
+                candidate.write_bytes(output.read_bytes())
+            compile_lock(
+                root, manifest, candidate, architecture=architecture, torch_backend=backend,
+                constraint=root / "env/pc-linux-64.lock",
+            )
+            outputs[output] = (
+                f"--extra-index-url https://download.pytorch.org/whl/{backend}\n"
                 + candidate.read_text()
             )
         source.write_bytes(manifest.read_bytes())
-        output.write_bytes(candidate.read_bytes())
+        for output, content in outputs.items():
+            output.write_text(content)
 
 
 def refresh_features(root, *, selected=None):
@@ -651,9 +673,12 @@ def main(argv=None):
         (root / "env/pc-osx-arm64.in").write_text(
             pc_input(root, system="Darwin", architecture="arm64")
         )
+        (root / "env/pc-win-64.in").write_text(
+            pc_input(root, system="Windows", architecture="AMD64")
+        )
     elif args.command == "windows-lock":
         refresh_windows(root)
-        refresh_features(root)
+        refresh_features(root, selected="recording-win-64")
         check(root)
     elif args.command == "arm64-lock":
         refresh_linux_arm64(root)
@@ -673,7 +698,8 @@ def main(argv=None):
             source = Path(directory) / "ci.in"
             source.write_text(pc_input(root, extra_groups=policy(root).get("ci_extras", [])))
             compile_lock(
-                root, source, args.output, cpu=True, constraint=root / "env/pc-linux-64.lock"
+                root, source, args.output, torch_backend="cpu",
+                constraint=root / "env/pc-linux-64.lock",
             )
     else:
         before = requirements(root / "env/pc-linux-64.lock")

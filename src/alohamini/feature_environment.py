@@ -19,8 +19,8 @@ from alohamini.environment import (
     installed_versions,
     lock_path,
     read_lock,
-    version_matches,
     sync_environment,
+    version_matches,
 )
 
 FEATURES = ("connection", "calibration", "recording", "training")
@@ -32,7 +32,7 @@ def feature_lock(root, feature):
     if feature == "calibration":
         return root / "env/hardware.lock"
     if feature == "recording":
-        pc_lock = lock_path(root, "pc")
+        pc_lock = lock_path(root, "pc", compute=False)
         return pc_lock.with_name(pc_lock.name.replace("pc-", "recording-"))
     if feature == "training":
         return lock_path(root, "pc")
@@ -118,6 +118,14 @@ def inspect_feature_environment(feature):
                     if module.backends.mps.is_available()
                     else "cpu"
                 )
+                if (
+                    platform.system() == "Windows"
+                    and "+cu" in expected["torch"]
+                    and result["compute_device"] != "cuda"
+                ):
+                    raise RuntimeError(
+                        "已安装 CUDA 版 PyTorch，但 CUDA 不可用。请检查驱动和设备可见性。"
+                    )
         if feature == "recording":
             importlib.import_module("alohamini.apps.recording")
             importlib.import_module("alohamini.datasets.lerobotv3")
@@ -143,7 +151,7 @@ def inspect_feature_environment(feature):
 def sync_feature_environment(root, feature, *, dry_run=False):
     if feature == "training":
         sync_environment(root, "pc", dry_run=dry_run, without_simulation=True)
-        if not dry_run:
+        if not dry_run and platform.system() != "Windows":
             subprocess.run([sys.executable, str(root / "env/verify_pc.py")], check=True)
         return
     from pathlib import Path
