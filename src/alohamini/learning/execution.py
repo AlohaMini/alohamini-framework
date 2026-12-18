@@ -24,6 +24,7 @@ from packaging.version import Version
 
 from alohamini.learning.data_index import batches_per_epoch
 from alohamini.learning.metrics import MetricAccumulator, accumulation_dtype
+from alohamini.learning.precision import reduction_device
 from alohamini.learning.training_state import EpisodeAwareSampler
 
 
@@ -39,6 +40,14 @@ def validate_local_workers(processes, device):
                 "Ascend training requires a matching torch_npu and CANN installation"
             ) from exc
     device = torch.device(device)
+    if device.type == "mps":
+        if processes != 1:
+            raise ValueError("MPS training requires num_processes=1; DDP/FSDP2 require CUDA or CPU")
+        if not torch.backends.mps.is_available():
+            raise ValueError(
+                "MPS unavailable: use native arm64 Python/PyTorch on a supported macOS "
+                "and Metal GPU, or select policy.device=cpu explicitly"
+            )
     if device.type in ("cuda", "npu"):
         runtime = torch.get_device_module(device)
         unit = "NPU" if device.type == "npu" else "GPU"
@@ -106,6 +115,8 @@ class Execution:
         self.world_size = int(os.environ.get("WORLD_SIZE", "1"))
         self.rank = int(os.environ.get("RANK", "0"))
         self.local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(self.world_size)))
+        if torch.device(device).type == "mps" and self.world_size != 1:
+            raise ValueError("MPS training requires WORLD_SIZE=1; distributed MPS is unsupported")
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         if not 0 <= self.rank < self.world_size or not 0 <= local_rank < self.local_world_size:
             raise ValueError("Invalid distributed rank configuration")
@@ -118,8 +129,14 @@ class Execution:
             elif self.device.index is None:
                 self.device = torch.device(self.device.type, runtime.current_device())
             runtime.set_device(self.device)
-        if precision == "float16" and self.device.type != "cuda":
-            raise ValueError("float16 training requires CUDA GradScaler")
+        if precision == "float16" and self.device.type not in ("cuda", "mps"):
+            raise ValueError("float16 training requires CUDA or MPS GradScaler")
+        if (
+            self.device.type == "mps"
+            and precision == "bfloat16"
+            and not torch.backends.mps.is_macos_or_newer(14, 0)
+        ):
+            raise ValueError("MPS bfloat16 requires macOS 14+; select mixed_precision=none")
         self.precision = precision
         self.owns_group = (self.world_size > 1 or self.sharded) and not dist.is_initialized()
         plugin = None
@@ -403,6 +420,8 @@ class Execution:
         rows = [[counts[key] for key in keys] for counts in local_counts]
         if any(not math.isfinite(value) or value < 0 for row in rows for value in row):
             raise ValueError("Loss denominators must be finite and nonnegative")
+        acc_device = reduction_device(self.device)
+        acc_dtype = accumulation_dtype(self.device)
         if self.world_size == 1:
             totals_cpu = [sum(row[i] for row in rows) for i in range(len(keys))]
             if not any(total > 0 for total in totals_cpu):
@@ -412,7 +431,7 @@ class Execution:
                 for row in rows
             ]
         else:
-            counts = torch.tensor(rows, device=self.device, dtype=accumulation_dtype(self.device))
+            counts = torch.tensor(rows, device=acc_device, dtype=acc_dtype)
             totals = self.accelerator.reduce(counts.sum(0), reduction="sum")
             # An optional objective can have no valid targets in an update (e.g. a
             # frequency loss that excludes incomplete chunks). Its contribution is zero.
@@ -420,9 +439,9 @@ class Execution:
             totals_cpu, *weights = torch.cat((totals[None], ratios)).tolist()
             if not any(total > 0 for total in totals_cpu):
                 raise ValueError("At least one loss term needs a positive global denominator")
-        metrics = torch.zeros((), device=self.device, dtype=accumulation_dtype(self.device))
+        metrics = torch.zeros((), device=acc_device, dtype=acc_dtype)
         diagnostics = MetricAccumulator(metric_specs, device=self.device)
-        finite = torch.ones((), device=self.device, dtype=torch.int32)
+        finite = torch.ones((), device=acc_device, dtype=torch.int32)
         defer_fsdp_sync = (
             self.sharded
             and self.world_size > 1
@@ -446,8 +465,8 @@ class Execution:
                 with synchronize, self.autocast():
                     loss, outputs = model(batch)
                     diagnostics.add(outputs, raw, local_counts[index])
-                    finite = finite & torch.isfinite(loss).int()
-                    metrics += loss.detach().to(metrics.dtype)
+                    finite = finite & torch.isfinite(loss).to(acc_device, dtype=torch.int32)
+                    metrics += loss.detach().to(acc_device, dtype=acc_dtype)
                     self.accelerator.backward(loss)
         finally:
             if defer_fsdp_sync:

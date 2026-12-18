@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from alohamini.learning.precision import reduction_device
+
 
 def accumulation_dtype(device):
     """Ascend 910B reductions use FP32; retain FP64 on CPU and CUDA."""
@@ -71,7 +73,7 @@ class MetricAccumulator:
         if len({s.name for s in self.specs}) != len(self.specs):
             raise ValueError("Metric names must be unique")
         self.totals = torch.zeros(
-            (len(self.specs), 2), device=device, dtype=accumulation_dtype(device)
+            (len(self.specs), 2), device=reduction_device(device), dtype=accumulation_dtype(device)
         )
 
     def add(self, outputs, batch, counts):
@@ -86,13 +88,17 @@ class MetricAccumulator:
                 )
                 if not isinstance(count, torch.Tensor) and (not math.isfinite(count) or count < 0):
                     raise ValueError(f"{spec.name}: invalid metric denominator {count}")
-                value = torch.as_tensor(
-                    outputs[spec.source], device=self.totals.device, dtype=self.totals.dtype
-                ).detach()
+                value = outputs[spec.source]
+                value = (
+                    value.detach().to(self.totals.device, dtype=self.totals.dtype)
+                    if isinstance(value, torch.Tensor)
+                    else torch.as_tensor(value, device=self.totals.device, dtype=self.totals.dtype)
+                )
                 if value.numel() != 1:
                     raise ValueError(f"{spec.name}: expected a scalar policy metric")
                 # A batch with no valid targets contributes neither sum nor count.
                 if isinstance(count, torch.Tensor):
+                    count = count.detach().to(self.totals.device)
                     # Class supports are detached bincounts. Keep them on device;
                     # validate the aggregate once in result(), not once per class.
                     self.totals[index, 0].add_(

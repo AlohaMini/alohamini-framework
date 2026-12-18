@@ -8,6 +8,7 @@ import torch
 
 from alohamini.learning.loading import collate_samples
 from alohamini.learning.metrics import accumulation_dtype
+from alohamini.learning.precision import reduction_device
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +124,7 @@ def evaluate_loss(
     model, processor, loader, reduction, totals, *, device, log_freq=50, metrics=None, reduce=None
 ):
     """Sum contributions using global denominators, including across FSDP ranks."""
-    loss_sum = torch.zeros((), dtype=accumulation_dtype(device), device=device)
+    loss_sum = torch.zeros((), dtype=accumulation_dtype(device), device=reduction_device(device))
     batches = timed_batches(loader, device=device, label="Validation", log_freq=log_freq)
     for number, raw in enumerate(batches):
         padding = is_padding_batch(loader, number)
@@ -138,7 +139,7 @@ def evaluate_loss(
         loss, outputs = model(batch)
         if metrics is not None and not padding:
             metrics.add(outputs, raw, counts)
-        value = loss.detach().to(loss_sum.dtype)
+        value = loss.detach().to(loss_sum.device, dtype=loss_sum.dtype)
         # Padding contributes zero for every finite value. Preserve NaN/Inf
         # from a failing placeholder so every rank reports it after the last forward.
         loss_sum += value * 0 if padding else value

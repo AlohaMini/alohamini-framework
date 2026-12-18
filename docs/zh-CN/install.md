@@ -4,6 +4,8 @@
 
 PC 使用 `alohamini` 环境进行遥操、数采和开发；树莓派使用轻量的 `alohamini_host` 环境连接硬件。
 
+Ubuntu / Debian 从下节开始。其他 PC 系统见 [Windows x64](windows.md) 或 [macOS](macos.md)。
+
 ## 0. 仓库与环境准备
 
 未安装 Git 时，在 Bash 中执行：
@@ -25,7 +27,7 @@ source "$HOME/.bashrc"
 克隆仓库，再进入仓库根目录：
 
 ```bash
-git clone https://github.com/AlohaMini/Alohamini_software.git Alohamini
+git clone https://github.com/AlohaMini/alohamini-framework.git Alohamini
 cd Alohamini
 ```
 
@@ -41,7 +43,9 @@ sudo apt install -y python3 python-is-python3
 
 ## 1. PC
 
-适用于 Linux x86_64（glibc 2.31+）。GPU 训练与推理需要兼容 CUDA 13 的 NVIDIA 驱动。
+### Ubuntu / Debian x86_64
+
+Linux x86_64 完整安装需要 glibc 2.31+。GPU 训练与推理需要兼容 CUDA 13 的 NVIDIA 驱动。
 
 Ubuntu / Debian 首次安装时，先准备键盘依赖的编译工具：
 
@@ -60,7 +64,18 @@ python env/manage.py sync --role pc
 PC 环境默认包含遥操、数采、Notebook、策略训练和 EmbodiChain 仿真。无需仿真或使用 glibc 2.28–2.30 时，在 `sync` 和 `check` 命令后加 `--without-simulation`。
 基座权重和 tokenizer 按需准备，见[训练与部署](training.md)。
 
-**键盘遥操需要 X11 桌面。**
+**Linux 键盘遥操需要 X11 桌面。**
+
+### 按 PC 功能安装
+
+在仓库根目录激活 Python 3.12 环境，选择 `connection`、`calibration`、`recording` 或 `training`。
+
+```bash
+python env/manage.py sync --role pc --feature training
+python env/manage.py check --role pc --feature training
+```
+
+`--feature training` 只安装训练依赖，设备选择与完整 PC 安装相同。只需采集可以用 `--feature recording`，无需安装 PyTorch。Linux x86_64 的完整安装包含 EmbodiChain。Linux ARM64 使用 `env/explicit-pc-linux-aarch64.txt` 创建环境。Apple Silicon 支持 CPU 和 MPS。
 
 ## 2. 树莓派
 

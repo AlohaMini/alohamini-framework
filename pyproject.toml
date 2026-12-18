@@ -12,6 +12,9 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
+discovery = ["zeroconf==0.154.0", "ifaddr==0.2.0"]
+connection = ["alohamini-platform[zmq,discovery]", "pillow>=11"]
+recording = ["alohamini-platform[connection,feetech]", "numpy>=2,<3", "pyarrow>=18", "pandas==2.3.3", "opencv-python-headless==4.13.0.92", "pynput==1.8.2", "av==15.1.0"]
 agents = ["numpy>=1.26,<3", "pyyaml>=6", "httpx>=0.27,<1", "opencv-python-headless>=4.10,<5", "Pillow>=10", "jsonschema>=4,<5"]
 fast-rua = [
     "alohamini-platform[agents,learning]",
@@ -92,7 +95,8 @@ learning = [
     "opencv-python-headless==4.13.0.92",
     "pillow>=11",
 ]
-pc = ["alohamini-platform[learning,notebook,zmq,feetech]", "pynput==1.8.2", "rerun-sdk==0.43.1", "av==15.1.0", "torchcodec==0.17.0", "pandas==2.3.3", "scipy==1.18.0"]
+pc = ["alohamini-platform[learning,notebook,zmq,feetech,discovery]", "pynput==1.8.2", "rerun-sdk==0.43.1", "av==15.1.0", "torchcodec==0.17.0", "pandas==2.3.3", "scipy==1.18.0"]
+pc-windows = ["alohamini-platform[recording,learning,notebook,analysis,acdit,hyvla05,openwam,gr00t_n17,lingbot_vla_v2]", "scipy==1.18.0"]
 notebook = ["nbformat==5.10.4", "nbclient==0.10.2", "ipykernel==6.30.1", "matplotlib==3.10.8"]
 zmq = ["pyzmq>=22"]
 feetech = ["feetech-servo-sdk==1.0.0", "pyserial==3.5"]
@@ -102,6 +106,7 @@ joycon = [
     "joycon-robotics @ git+https://github.com/box2ai-robotics/joycon-robotics.git@6f87e3b7055c1defd63d139df8b24c571825b938",
 ]
 host = [
+    "alohamini-platform[discovery]",
     "pyzmq>=22",
     "feetech-servo-sdk==1.0.0",
     "pyserial==3.5",
@@ -185,3 +190,6 @@ select = ["E", "F", "I", "UP", "B"]
 
 "src/alohamini/policies/xiaomi_robotics1/_vendor/**/*.py" = ["ALL"]
 "src/alohamini/policies/lingbot_vla_v2/_vendor/**/*.py" = ["ALL"]
+
+[tool.pytest.ini_options]
+markers = ["multicast: 需要本机网络支持 mDNS 组播的真实集成测试"]

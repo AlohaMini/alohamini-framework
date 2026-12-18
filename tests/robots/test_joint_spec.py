@@ -189,6 +189,30 @@ def test_explicit_home_must_be_finite_and_within_limits(specification, angle):
         ModelJointSpecification(specification.model, descriptor)
 
 
+@pytest.mark.parametrize("model", ["alohamini2", "alohamini2pro"])
+def test_v1_contract_remains_available_without_changing_recorded_ranges(model):
+    current = ModelJointSpecification.from_model(model)
+    old = ModelJointSpecification.from_model(model, version=1)
+    assert ModelJointSpecification.from_signature(model, old.signature).signature == old.signature
+    assert current.signature != old.signature
+    assert current.capture_positions == old.capture_positions
+    for side in ("left", "right"):
+        assert old.joints[f"{side}_wrist_flex"].upper == math.radians(87)
+        for view in ("collision", "kinematic"):
+            node = current.geometry_model.description_tree(view).find(
+                f"joint[@name='{side}_wrist_flex']/limit"
+            )
+            assert float(node.get("upper")) == pytest.approx(math.radians(91))
+
+
+@pytest.mark.parametrize("angle", [True, float("nan"), -96, 92])
+def test_explicit_home_must_be_finite_and_within_limits(specification, angle):
+    descriptor = specification.descriptor
+    descriptor["calibration_pose"]["arm_joints"]["wrist_flex"]["angle_deg"] = angle
+    with pytest.raises(ValueError):
+        ModelJointSpecification(specification.model, descriptor)
+
+
 def test_new_specification_does_not_reinterpret_existing_checkpoint_ranges():
     old = StandardJointSpace.from_model()
     saved = old.descriptor

@@ -193,7 +193,7 @@ def _main(argv: list[str] | None = None) -> int:
         ("check", "只读检查数据结构、反馈、图像和保护记录"),
         ("recover", "将中断前的完整帧恢复到新目录，保留原始数据"),
         ("repair", "修复 AlohaMini 或 LeRobot v3 数据，输出到新目录"),
-        ("preview", "生成 MP4 预览，不改动原始帧"),
+        ("preview", "查看回合 MP4 位置，或为逐帧图片生成预览"),
         ("export", "导出数据集到新目录，不修改原始数据"),
         ("stats", "计算基础统计或按训练配置生成可复用统计"),
     ):
@@ -207,7 +207,9 @@ def _main(argv: list[str] | None = None) -> int:
             command.add_argument("--output-json", help="将检查报告保存到新 JSON 文件")
             command.add_argument("--fail-on-warnings", action="store_true")
         elif operation == "preview":
-            command.add_argument("--output", help="新目录；默认保存在数据集的 previews/ 下")
+            command.add_argument(
+                "--output", help="输出到新目录；默认复用回合 MP4，图片数据生成到 previews/"
+            )
         elif operation == "stats":
             command.add_argument("--output", required=True, help="数据集目录外的新 JSON 文件")
         else:
@@ -287,9 +289,9 @@ def _main(argv: list[str] | None = None) -> int:
     )
     recorder.add_argument(
         "--video-encoder",
-        choices=("cpu", "nvenc"),
+        choices=("cpu", "nvenc", "videotoolbox"),
         default="cpu",
-        help="H.264 编码器：CPU libx264 或 NVIDIA NVENC（不可用时回退 CPU）",
+        help="H.264 编码器：CPU、NVIDIA NVENC 或 Apple VideoToolbox（不可用时回退 CPU）",
     )
     recorder.add_argument(
         "--background-video-encoding",
@@ -497,8 +499,40 @@ def _main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--port", type=int, default=5556, help="状态端口，默认 5556")
     inspect.add_argument("--model", help="预期型号，不匹配时报告错误")
     inspect.add_argument("--timeout", type=float, default=1.0, help="请求超时秒数，默认 1")
+    advertiser = commands.add_parser("advertise", help="常驻广播设备身份，不开启电机或相机")
+    advertiser.add_argument("--robot_model", required=True, choices=robot_models())
+    advertiser.add_argument("--name", help="局域网中显示的机器人名称；默认使用主机名")
+    advertiser.add_argument("--bind_host", default="0.0.0.0", help="发布设备的 IPv4 网络接口")
+    discovery = commands.add_parser("discover", help="发现局域网中主动广播的机器人")
+    discovery.add_argument("--timeout-s", type=float, default=3.0, help="等待秒数，最多 10 秒")
+    discovery.add_argument("--json", action="store_true", help="输出设备列表 JSON")
     args = parser.parse_args(argv)
     try:
+        if args.command == "advertise":
+            from alohamini.discovery import advertise_device
+
+            logging.basicConfig(level=logging.INFO, format="%(message)s")
+            advertise_device(
+                WorkspacePaths(), args.robot_model, name=args.name, bind_host=args.bind_host
+            )
+            return 0
+        if args.command == "discover":
+            from dataclasses import asdict
+
+            from alohamini.discovery import discover_robots
+
+            robots = discover_robots(args.timeout_s)
+            if args.json:
+                print(json.dumps([asdict(robot) for robot in robots], ensure_ascii=False))
+                return 0
+            for robot in robots:
+                print(
+                    f"{robot.name} · {robot.device_id} · {robot.robot_model} · "
+                    f"{', '.join(robot.addresses)}:{robot.state_port}"
+                )
+            if not robots:
+                print("未发现设备，请确认设备发现服务已启动且在同一局域网")
+            return 0
         if args.command == "detect-3d":
             from alohamini.apps.detect_3d import detect_3d
 
@@ -647,12 +681,16 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError("--rgbd-fps requires --realsense-depth")
             if args.realsense_imu and not args.realsense_depth:
                 raise ValueError("--realsense-imu requires --realsense-depth")
+            from alohamini.discovery import load_identity
+
+            identity = load_identity(WorkspacePaths())
             robot = open_host(
                 args.robot_model,
                 calibration_file=args.calibration,
                 left_port=args.left_port,
                 right_port=args.right_port,
                 bind_host=args.bind_host,
+                device_id=identity.device_id,
                 use_degrees=args.use_degrees,
                 camera_mjpeg=args.camera_mjpeg,
                 right_arm_pid=args.right_arm_pid,

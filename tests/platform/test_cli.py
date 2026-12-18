@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from alohamini.cli import main
@@ -208,7 +209,11 @@ class CliTests(unittest.TestCase):
                 calibrate.assert_not_called()
 
     def test_host_accepts_both_edu_front_cameras(self):
-        with patch("alohamini.runtime.startup.open_host") as open_host:
+        with (
+            patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+            patch("alohamini.discovery.load_identity", return_value=SimpleNamespace(device_id="test-device")),
+            patch("alohamini.runtime.startup.open_host") as open_host,
+        ):
             self.assertEqual(
                 main([
                     "host", "--robot_model", "alohamini2edu", "--cameras",
@@ -223,7 +228,11 @@ class CliTests(unittest.TestCase):
 
     def test_host_distinguishes_model_defaults_from_explicit_no_cameras(self):
         for options, expected in (([], None), (["--cameras"], {})):
-            with patch("alohamini.runtime.startup.open_host") as open_host:
+            with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.discovery.load_identity", return_value=SimpleNamespace(device_id="test-device")),
+                patch("alohamini.runtime.startup.open_host") as open_host,
+            ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2edu", *options]), 0)
                 self.assertEqual(open_host.call_args.kwargs["cameras"], expected)
 
@@ -231,13 +240,21 @@ class CliTests(unittest.TestCase):
         for options, expected in (
             ([], True), (["--camera-mjpeg"], True), (["--no-camera-mjpeg"], False),
         ):
-            with patch("alohamini.runtime.startup.open_host") as open_host:
+            with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.discovery.load_identity", return_value=SimpleNamespace(device_id="test-device")),
+                patch("alohamini.runtime.startup.open_host") as open_host,
+            ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *options]), 0)
                 self.assertIs(open_host.call_args.kwargs["camera_mjpeg"], expected)
 
     def test_host_selects_realsense_only_with_explicit_role_and_serial(self):
         args = ["host", "--robot_model", "alohamini2pro"]
-        with patch("alohamini.runtime.startup.open_host") as open_host:
+        with (
+            patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+            patch("alohamini.discovery.load_identity", return_value=SimpleNamespace(device_id="test-device")),
+            patch("alohamini.runtime.startup.open_host") as open_host,
+        ):
             self.assertEqual(main(args + ["--cameras", "forward_d435i"]), 1)
             self.assertEqual(main(args + ["--realsense-serial", "123456"]), 1)
             self.assertEqual(main(args + ["--realsense-depth"]), 1)
@@ -253,7 +270,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cameras["wrist_right"].device, "/dev/am_camera_wrist_right")
         self.assertIsNone(cameras["wrist_right"].realsense_serial)
         self.assertFalse(cameras["forward_d435i"].realsense_depth)
-        with patch("alohamini.runtime.startup.open_host") as open_host:
+        with (
+            patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+            patch("alohamini.discovery.load_identity", return_value=SimpleNamespace(device_id="test-device")),
+            patch("alohamini.runtime.startup.open_host") as open_host,
+        ):
             self.assertEqual(main(args + [
                 "--cameras", "forward_d435i", "--realsense-serial", "123456",
                 "--realsense-depth", "--realsense-imu", "--rgbd-fps", "10",
@@ -268,7 +289,11 @@ class CliTests(unittest.TestCase):
             (["--right-arm-gravity"], ("default", True)),
             (["--right-arm-pid", "tuned", "--right-arm-gravity"], ("tuned", True)),
         ):
-            with patch("alohamini.runtime.startup.open_host") as open_host:
+            with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.discovery.load_identity", return_value=SimpleNamespace(device_id="test-device")),
+                patch("alohamini.runtime.startup.open_host") as open_host,
+            ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *options]), 0)
                 kwargs = open_host.call_args.kwargs
                 self.assertEqual((kwargs["right_arm_pid"], kwargs["right_arm_gravity"]), expected)
@@ -324,11 +349,25 @@ class CliTests(unittest.TestCase):
             (["--profile-timing", "false"], False),
         ):
             with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.discovery.load_identity", return_value=SimpleNamespace(device_id="test-device")),
                 patch("alohamini.runtime.startup.open_host") as open_host,
                 patch("alohamini.cli.logging.info"),
             ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *option]), 0)
                 open_host.return_value.run.assert_called_once_with(profile_timing=enabled)
+
+    def test_host_does_not_publish_or_remove_device_discovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.dict(os.environ, {"ALOHAMINI_WORKSPACE": directory}),
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.runtime.startup.open_host") as host,
+                patch("alohamini.discovery.advertise_robot", side_effect=AssertionError("Host 不应管理广播")),
+            ):
+                self.assertEqual(main(["host", "--robot_model", "alohamini2pro"]), 0)
+                host.return_value.run.assert_called_once()
+                self.assertEqual(len(host.call_args.kwargs["device_id"]), 36)
 
     def test_paths_is_local_only_and_reports_all_storage_directories(self):
         with (

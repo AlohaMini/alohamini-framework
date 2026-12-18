@@ -13,6 +13,12 @@ pins = [
   "packaging==25.0", "protobuf==7.36.2",
 ]
 
+[windows_cuda]
+backend = "cu132"
+# CUDA 13.x minor-version compatibility and the architectures supported by the Windows PyTorch wheel.
+min_driver_major = 580
+min_compute_capability = "7.5"
+
 [ascend]
 python = "3.11"
 pins = ["torch==2.9.0+cpu", "torchvision==0.24.0"]
@@ -20,5 +26,5 @@ pins = ["torch==2.9.0+cpu", "torchvision==0.24.0"]
 [groups]
 models = ["transformers", "tokenizers", "huggingface-hub", "accelerate", "diffusers", "sentencepiece", "safetensors", "einops", "timm", "ftfy", "num2words", "protobuf"]
 compute = ["torch", "torchvision", "torchcodec", "triton", "nvidia-*", "cuda-*", "av"]
-host = ["numpy", "opencv-python-headless", "pyzmq", "pyserial", "feetech-servo-sdk"]
+host = ["zeroconf", "ifaddr", "numpy", "opencv-python-headless", "pyzmq", "pyserial", "feetech-servo-sdk"]
 tools = ["*"]

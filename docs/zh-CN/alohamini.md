@@ -4,6 +4,8 @@
 
 先完成[安装](install.md)，将 PC 与树莓派连接到同一局域网。下文将 `<型号>` 替换为实际型号，`<树莓派_IP>` 替换为树莓派地址。
 
+本页 PC 命令以 Ubuntu 和 Bash 为例。其他系统见 [Windows PC 指南](windows.md)和 [macOS 使用手册](macos.md)。
+
 ## 1. 型号与接线
 
 | 型号 | 单侧从臂 | 主臂标定 ID |
@@ -62,7 +64,7 @@ AM-ARM（`alohamini2`、`alohamini2pro`、`alohamini2edu`）按以下 Home 流�
 
 已有标定时按 Enter 复用，输入 `c` 重做。标定掉电保留，正常开机无需重新置零。
 
-首次使用设置设备访问组，并重新登录：
+在 Ubuntu / Debian 上首次使用时，设置设备访问组并重新登录。
 
 ```bash
 sudo usermod -aG dialout,video "$USER"
@@ -70,7 +72,7 @@ sudo usermod -aG dialout,video "$USER"
 
 当前终端仍提示串口权限不足时，执行 `newgrp dialout` 后重新激活 Conda 环境。
 
-Home 摆位：
+### Home 摆位
 
 | 舵机 | 摆位 |
 | --- | --- |
@@ -234,7 +236,7 @@ alohamini teleoperate \
 | `h` → 输入高度 → Enter | 到达并保持指定的绝对高度（mm）。Backspace 修改，空格取消，`u` / `j` 接管 |
 | `q`、Esc、Ctrl+C | 退出遥操 |
 
-**键盘需要 X11 桌面。**
+**Linux 上使用键盘遥操需要 X11 桌面。**
 
 仅用主臂加 `--no_keyboard`；仅用键盘加 `--no_leader`；关闭预览加 `--no_preview`。
 

@@ -7,7 +7,6 @@ Accelerate DDP/AMP, accumulation and resumable per-rank state. Dataset/policy fa
 use AlohaMini interfaces; no Hub or robot connection.
 """
 
-import fcntl
 import json
 import logging
 import os
@@ -33,6 +32,7 @@ import numpy as np
 import torch
 from accelerate import __version__ as accelerate_version
 
+from alohamini.filesystem import lock_file
 from alohamini.learning.action_fields import configure_action_fields
 from alohamini.learning.checkpoint import (
     initialize_policy,
@@ -68,7 +68,12 @@ from alohamini.learning.policy import (
     make_processor,
     predict_physical_batch,
 )
-from alohamini.learning.precision import resolve_tf32, tf32_context, validate_trainable_dtype
+from alohamini.learning.precision import (
+    reduction_device,
+    resolve_tf32,
+    tf32_context,
+    validate_trainable_dtype,
+)
 from alohamini.learning.resources import prepare_training
 from alohamini.learning.statistics import sample_arguments, training_statistics, write_statistics
 from alohamini.learning.streaming import StreamingBatchSampler
@@ -133,6 +138,9 @@ def launch_training(settings):
                 "-m",
                 "torch.distributed.run",
                 "--standalone",
+                # This launcher starts local workers; use the loopback address
+                # directly instead of resolving the machine hostname.
+                "--local-addr=127.0.0.1",
                 f"--nproc_per_node={processes}",
                 "-m",
                 "alohamini.learning.train",
@@ -299,7 +307,10 @@ def _offline_evaluate_chunks(
     if total is None:
         raise ValueError("Evaluation requires at least one batch")
     if reduce is not None:
-        total = reduce(total.to(device, dtype=accumulation_dtype(device)), reduction="sum").cpu()
+        total = reduce(
+            total.to(reduction_device(device), dtype=accumulation_dtype(device)),
+            reduction="sum",
+        ).cpu()
     if not torch.isfinite(total).all():
         raise ValueError("Non-finite residual on a valid action")
     count = int(total[:, -1].sum())
@@ -579,7 +590,7 @@ def _train(settings, execution, *, prepared=None):
     with (output / "training.lock").open("a+b") if execution.main else nullcontext() as run_lock:
         try:
             if execution.main:
-                fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_file(run_lock)
         except BlockingIOError as exc:
             raise RuntimeError("Another trainer is using this output directory") from exc
         logger.info("Creating policy")
@@ -1143,7 +1154,7 @@ def _train(settings, execution, *, prepared=None):
                     progress.log(step)
                 if validation and eval_steps and step % eval_steps == 0:
                     # Evaluation must not perturb dropout/CVAE RNG for subsequent updates.
-                    rng = rng_state()
+                    rng = rng_state(device)
                     try:
                         if execution.main:
                             logger.info(
@@ -1229,7 +1240,7 @@ def _train(settings, execution, *, prepared=None):
                     # Snapshot consumed work, not sampler prefetch; keep one RNG per rank.
                     ranks = execution.gather(
                         dict(
-                            rng=rng_state(),
+                            rng=rng_state(device),
                             loader_epoch_rng=(
                                 loader_epoch_rng
                                 if consumed % sampler.batches

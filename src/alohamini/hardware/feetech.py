@@ -8,6 +8,7 @@ import select
 import threading
 import time
 from collections.abc import Sequence
+from sys import platform as _PLATFORM
 from typing import Protocol
 
 from alohamini._validation import finite_number, identifier
@@ -99,14 +100,25 @@ class _PacketPort:
 
     def writePort(self, packet: list[int]) -> int:
         self._check_deadline()
+        if _PLATFORM == "darwin":
+            # 修改写超时会重新配置 macOS 串口，可能丢失这次请求的应答。
+            timeout = self.serial.write_timeout
+            finite_number(timeout, "serial write_timeout")
+            if timeout <= 0:
+                raise ValueError("Serial write_timeout must be positive")
+            remaining = self.deadline - time.monotonic()
+            if self.write_timeout_s is not None:
+                remaining = min(remaining, self.write_timeout_s)
+            if timeout > remaining:
+                raise TimeoutError("Insufficient time for the configured serial write timeout")
+            return self.serial.write(bytes(packet))
         if self.write_timeout_s is None:
             self.write_started = True
             return self.serial.write(bytes(packet))
         previous = self.serial.write_timeout
+        budget = min(self.write_timeout_s, self.deadline - time.monotonic())
         try:
-            self.serial.write_timeout = min(
-                self.write_timeout_s, max(0.0, self.deadline - time.monotonic())
-            )
+            self.serial.write_timeout = max(0.0, budget)
             self._check_deadline()
             self.write_started = True
             return self.serial.write(bytes(packet))

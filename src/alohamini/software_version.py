@@ -68,21 +68,14 @@ def _git_output(root: Path, *arguments: str) -> str:
 
 def _git_revision(root: Path) -> str | None:
     try:
-        lines = _git_output(root, "rev-parse", "--show-toplevel", "HEAD").splitlines()
-        if len(lines) != 2:
+        # Let Git resolve its worktree paths, including Windows short names and junctions.
+        tracked = _git_output(root, "ls-files", "--error-unmatch", "--", "__init__.py")
+        if tracked != "__init__.py":
             return None
-        repository, revision = Path(lines[0]), lines[1]
-        if not repository.is_absolute() or not root.is_relative_to(repository):
-            return None
+        revision = _git_output(root, "rev-parse", "--verify", "HEAD")
         if len(revision) not in (40, 64) or any(c not in "0123456789abcdef" for c in revision):
             return None
-        expected = (root / "__init__.py").relative_to(repository).as_posix()
-        # A copied/uninstalled package may sit inside an unrelated parent Git
-        # checkout. Its untracked __init__.py must not borrow that repo's HEAD.
-        tracked = _git_output(
-            root, "ls-files", "--error-unmatch", "--full-name", "--", "__init__.py"
-        )
-        return revision if tracked == expected else None
+        return revision
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         return None
 
@@ -99,9 +92,17 @@ def software_identity() -> dict:
         root = _package_root()
     except (OSError, RuntimeError):
         root = None
+    revision = _git_revision(root) if root is not None else None
+    branch = None
+    if revision is not None:
+        try:
+            branch = _git_output(root, "branch", "--show-current") or None
+        except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+            pass
     return {
         "schema_version": 1,
         "package_version": _package_version(),
         "source_sha256": _source_sha256(root) if root is not None else None,
-        "git_revision": _git_revision(root) if root is not None else None,
+        "git_revision": revision,
+        "git_branch": branch,
     }

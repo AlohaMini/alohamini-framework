@@ -300,6 +300,7 @@ def record_loop(
             except ResponseTimeoutError:
                 new_response = False
                 if not waiting_response:
+                    logging.warning("等待 Host 响应超时，请检查网络连接。")
                     if dataset is not None:
                         dataset.event({"type": "response_timeout"})
                 waiting_response = True
@@ -307,6 +308,9 @@ def record_loop(
                     mapper.reset()
                     if keyboard.read() is None:
                         events["stop_recording"] = True
+                        break
+                    if events["exit_early"]:
+                        events["exit_early"] = False
                         break
                     time.sleep(max(0, control_interval - (time.perf_counter() - start_loop_t)))
                     continue
@@ -694,7 +698,7 @@ def record(
                 "Press -> to end recording; press R to discard and re-record.",
                 flush=True,
             )
-            started = time.monotonic()
+            started = time.perf_counter()
             record_loop(
                 client,
                 robot_model,
@@ -710,9 +714,10 @@ def record(
                 on_frame=on_frame,
                 **({"fixed_dimensions": fixed_config} if fixed_config else {}),
             )
-            elapsed = time.monotonic() - started
+            elapsed = time.perf_counter() - started
+            capture_rate = dataset.submitted / elapsed if elapsed else 0.0
             print(
-                f"Episode {episode_number} capture rate: {dataset.submitted / elapsed:.2f} FPS "
+                f"Episode {episode_number} capture rate: {capture_rate:.2f} FPS "
                 f"({dataset.submitted} submitted frames in {elapsed:.2f}s; target {fps} FPS)",
                 flush=True,
             )
