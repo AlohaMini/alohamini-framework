@@ -194,9 +194,9 @@ def test_two_same_name_devices_and_service_shutdown(network_address):
     second = DeviceIdentity(str(uuid4()), "同名机器人")
     with advertise_robot(first, "alohamini2pro", bind_host=network_address):
         with advertise_robot(second, "alohamini2", bind_host=network_address):
-            robots = discover_robots(1, interfaces=[network_address])
+            robots = discover_robots(interfaces=[network_address])
             assert {first.device_id, second.device_id} <= {robot.device_id for robot in robots}
-        robots = discover_robots(1, interfaces=[network_address])
+        robots = discover_robots(interfaces=[network_address])
         assert first.device_id in {robot.device_id for robot in robots}
         assert second.device_id not in {robot.device_id for robot in robots}
     assert first.device_id not in {

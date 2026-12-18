@@ -53,8 +53,6 @@ class Issue:
 
 @contextmanager
 def _read_lock(root: Path):
-    import fcntl
-
     # Do not create files during inspection or read a changing recording.
     with (root / "recording.lock").open("rb") as lock:
         try:
