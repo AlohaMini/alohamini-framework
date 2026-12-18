@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
+from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
@@ -24,8 +25,10 @@ from .scene import GOAL_HALF, TABLE_Z, box
 from .viewer import display_backend, open_task_viewer
 
 MODEL = "alohamini2pro"
-PHYSICS_HZ = 200
-FPS = 20
+FPS = 30
+SUBSTEPS = 10
+PHYSICS_HZ = FPS * SUBSTEPS
+SETTLING_FRAMES = ceil(0.25 * FPS)
 BASE_XYZ = (-0.089, 0.0, 0.0)
 
 

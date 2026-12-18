@@ -85,7 +85,7 @@ def test_collection_reads_back_the_task_actions(tmp_path, task):
     info = json.loads((root / "meta/info.json").read_text())
     source = LeRobotSource(root, info, allow_unannotated=True)
     rows, _, _ = source.read_episode(0, ["observation.state", "action", "timestamp", "task"])
-    assert len(rows) == episode["frames"]
+    assert len(rows) == episode["frames"] == (63 if task == "reach" else 162)
     names = info["features"]["action"]["names"]
     assert names == info["features"]["observation.state"]["names"]
     for name, angle in ModelJointSpecification.from_model(MODEL).capture_positions.items():
@@ -149,6 +149,8 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
         assert backend.action_contract() == {
             "robot_model": "alohamini2pro",
             "frame": "world",
+            "control_fps": 30,
+            "physics_hz": 300,
             "gripper_closed_rad": 0.32,
             "gripper_open_rad": -0.75,
             "home_moves_gripper": True,
@@ -265,7 +267,8 @@ def test_collect_preserves_pre_action_rgb_and_episode_boundaries(tmp_path, monke
     metadata = json.loads((root / "meta/simulation.json").read_text())
     assert metadata["frame"] == "pre_action"
     assert [episode["frames"] for episode in metadata["episodes"]] == [2, 3]
-    assert (info["total_frames"], info["total_episodes"], info["fps"]) == (5, 2, collection.FPS)
+    assert (info["total_frames"], info["total_episodes"], info["fps"]) == (5, 2, 30)
+    assert (metadata["fps"], metadata["physics_hz"]) == (30, 300)
     assert info["features"]["action"] == info["features"]["observation.state"]
     assert info["features"]["action"]["names"] == list(space.joints)
     assert info["features"]["action"]["units"] == [j.unit for j in space.joints.values()]
@@ -360,4 +363,5 @@ def test_trace_does_not_apply_a_later_target_before_its_timestamp(tmp_path, monk
 
     monkeypatch.setattr(validation, "open_world", lambda **kwargs: nullcontext(Drive()))
     report = validation.compare_trace(path, "pulse")
+    assert report["physics_hz"] == 300
     assert report["joints"]["right_wrist_roll"]["max_abs_deg"] == pytest.approx(0)

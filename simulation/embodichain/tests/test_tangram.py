@@ -182,6 +182,11 @@ def test_agent_requires_ordered_carry_release_withdrawal_and_home(layout, monkey
         assert set(backend.state()) == {"left", "right", "step"}
         assert "left gripper" in backend.instruction
 
+        settling = tangram.SETTLING_FRAMES
+        assert settling == 8
+        assert "at least 8 ticks" in backend.describe()
+        assert f"One tick is {1 / 30:g} s" in backend.describe()
+
         def sample(uid, ticks=1, **kwargs):
             feedback(uid, **kwargs)
             backend.wait(ticks)
@@ -191,39 +196,39 @@ def test_agent_requires_ordered_carry_release_withdrawal_and_home(layout, monkey
             return sample(uid, z=height, closed=True, distance=0.01)
 
         assert carry("orange") == "pending"
-        assert sample("orange", 5) == "pending"
+        assert sample("orange", settling) == "pending"
         assert carry("green", 0.02) == "pending"
-        assert sample("green", 5) == "pending"
+        assert sample("green", settling) == "pending"
         assert carry("green") == "carried"
-        assert sample("green", 4, offset=0.0015) == "released"
+        assert sample("green", settling - 1, offset=0.0015) == "released"
         assert sample("green") == "released"  # Fits but moved over 1 mm.
-        assert sample("green", 4, distance=0.01) == "released"
+        assert sample("green", settling - 1, distance=0.01) == "released"
         assert sample("green") == "placed"
         # Seating the next piece briefly rocks the first one in its recess.
         assert sample("green", z=0.00412, offset=0.00364) == "placed"
         assert sample("green") == "placed"
         for uid in ("orange", "purple"):
             assert carry(uid) == "carried"
-            assert sample(uid, 4) == "released"
+            assert sample(uid, settling - 1) == "released"
             assert sample(uid) == "placed"
         assert not backend.verdict()["success"]
-        sample("purple", 5, closed=True)
+        sample("purple", settling, closed=True)
         assert backend.verdict()["success"]
 
-        # Home is still insufficient until the disturbed seat is stable for five ticks.
+        # The disturbed seat must settle again even after returning home.
         assert sample("green", z=0.00412, closed=True) == "placed"
-        sample("green", 4, closed=True)
+        sample("green", settling - 1, closed=True)
         assert not backend.verdict()["success"]
         sample("green", closed=True)
         assert backend.verdict()["success"]
 
         # Pushing a disturbed piece back into its slot cannot replace a fresh lift.
         assert sample("green", offset=0.08) == "pending"
-        assert sample("green", 5, closed=True) == "pending"
+        assert sample("green", settling, closed=True) == "pending"
         assert not backend.verdict()["success"]
         assert carry("green") == "carried"
-        assert sample("green", 5) == "placed"
-        sample("green", 5, closed=True)
+        assert sample("green", settling) == "placed"
+        sample("green", settling, closed=True)
         assert backend.verdict()["success"]
 
 

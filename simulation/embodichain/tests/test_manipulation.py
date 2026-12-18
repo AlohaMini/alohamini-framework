@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import torch
 from alohamini_embodichain.manipulation import Manipulation
+from alohamini_embodichain.runtime import SETTLING_FRAMES
 
 
 def test_bimanual_targets_share_each_tick_and_reject_a_wrist_wrap(monkeypatch):
@@ -48,7 +49,7 @@ def test_return_verifies_both_arms_and_grippers_throughout_the_settling_window(m
     for index in (0, 1, 3, 4):
         stuck = goal.copy()
         stuck[index] += 0.1
-        world.joints = iter((goal, stuck, goal, goal, goal)).__next__
+        world.joints = iter([goal] * (SETTLING_FRAMES - 1) + [stuck]).__next__
         outcome = motion.return_to_start()
         assert not outcome["reached"] and outcome["worst_joint"] == names[index]
     world.joints = lambda: goal

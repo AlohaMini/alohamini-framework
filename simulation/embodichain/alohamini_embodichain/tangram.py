@@ -21,7 +21,7 @@ from embodichain.lab.sim.shapes import CompoundShapeCfg, MeshCfg, MeshCollisionC
 from scipy.spatial import ConvexHull
 
 from . import black_studio
-from .runtime import BASE_XYZ, FPS, tabletop_initial_positions
+from .runtime import BASE_XYZ, FPS, SETTLING_FRAMES, tabletop_initial_positions
 from .studio import TABLE_Z
 
 # The Shape_shorter print has a 2 mm floor and 12 mm flanges under 57 mm knobs.
@@ -31,7 +31,6 @@ GRIP_HEIGHT = 0.035
 _LIFT = 0.025
 _RELEASE_ANGLE = -0.5
 _WITHDRAWAL = 0.04
-_SETTLING_FRAMES = 5
 # Median board registration relative to base_link. The simulated base is set back
 # from the origin. Keep the printed board and the slots on the same transform.
 BOARD_XY = np.array(BASE_XYZ[:2]) + (0.276, 0.011)
@@ -270,7 +269,7 @@ def _pose(world, piece):
 
 
 def _seat_result(window):
-    if len(window) < _SETTLING_FRAMES:
+    if len(window) < SETTLING_FRAMES:
         return {"seated": False}
     protrusion = max(m[0] for m in window)
     depth_error = max(m[1] for m in window)
@@ -285,7 +284,7 @@ def _seat_result(window):
 
 def _confirm_seats(world, motion, pieces):
     samples = {p.uid: [] for p in pieces}
-    for _ in range(_SETTLING_FRAMES):
+    for _ in range(SETTLING_FRAMES):
         motion.hold(1 / FPS)
         for piece in pieces:
             samples[piece.uid].append(piece.measure_seat(_pose(world, piece)))
@@ -300,7 +299,7 @@ class TangramScore:
         self.layout = scene.description()
         self.pieces = scene.pieces
         self.gripper = world.names.index("left_gripper")
-        self.samples = {p.uid: deque(maxlen=_SETTLING_FRAMES) for p in self.pieces}
+        self.samples = {p.uid: deque(maxlen=SETTLING_FRAMES) for p in self.pieces}
         self.phase = dict.fromkeys(self.samples, "pending")
 
     def observe(self):
@@ -318,7 +317,7 @@ class TangramScore:
             over_slot = np.linalg.norm(handle[:2] - piece.slot_xy) <= 0.04
             lifted = pose[2, 3] - TABLE_Z >= _LIFT
             # A neighbouring insertion can rock a seated piece. Preserve its completed
-            # grasp unless it leaves the slot, and always recheck the final five frames.
+            # grasp unless it leaves the slot, and always recheck the final settling window.
             if self.phase[uid] == "placed" and over_slot and not lifted:
                 continue
             # A displaced piece needs a fresh attempt. Only the first unfinished

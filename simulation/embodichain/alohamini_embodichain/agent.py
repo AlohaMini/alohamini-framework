@@ -11,9 +11,10 @@ from alohamini.agents.types import CameraView, tcp_rotation
 from alohamini.simulation.frames import vector
 
 from . import TASKS
+from .color_sort import SETTLING_FRAMES as SORT_SETTLING_FRAMES
 from .color_sort import SortScore
 from .manipulation import Manipulation
-from .runtime import FPS, open_world
+from .runtime import FPS, PHYSICS_HZ, SETTLING_FRAMES, open_world
 from .scene import TABLE_Z, make_scene
 from .tangram import TangramScore
 from .tasks import TabletopScore, tabletop_goal
@@ -32,7 +33,7 @@ _GOALS = {
     "tangram": (
         "Use the left gripper to grasp each handle in order. Lift each piece at least 25 mm, "
         "carry it above its slot and seat it flat. Open fully, withdraw at least 40 mm and "
-        "allow five ticks to settle. Leave all three seated and return both arms home."
+        f"allow {SETTLING_FRAMES} ticks to settle. Leave all seated and return both arms home."
     ),
 }
 
@@ -77,7 +78,7 @@ class Backend:
                 self.score = TabletopScore(
                     self.world, self.task, tabletop_goal(self.scene, self.task)
                 )
-            self.postures = deque(maxlen=5)
+            self.postures = deque(maxlen=SETTLING_FRAMES)
             self.motion = Manipulation(self.world, viewer=self.viewer, after_step=self._observe)
             self.motion.hold(0.55 if self.task == "color-sort" else 0.25)
             self.cleanup = stack.pop_all()
@@ -98,12 +99,15 @@ class Backend:
         return {
             "robot_model": "alohamini2pro",
             "frame": "world",
+            "control_fps": FPS,
+            "physics_hz": PHYSICS_HZ,
             "gripper_closed_rad": _CLOSED,
             "gripper_open_rad": _OPEN,
             "home_moves_gripper": True,
         }
 
     def describe(self):
+        settle = SORT_SETTLING_FRAMES if self.task == "color-sort" else SETTLING_FRAMES
         return (
             f"AlohaMini2 Pro, X forward, Y left, Z up. Table z={TABLE_Z} m. "
             f"One tick is {1 / FPS:g} s. The head camera provides RGB and optical depth. "
@@ -111,7 +115,7 @@ class Backend:
             f"Gripper control is limited to {_CLOSED} rad (0) to {_OPEN} rad (1). "
             "home resets each selected arm and its gripper. "
             "Use pitch=0, yaw=-90, roll=180 for horizontal reaches. "
-            "Let the pose settle for at least five ticks after the move. "
+            f"Let the pose settle for at least {settle} ticks after the move. "
             f"Goal: {self.instruction}"
         )
 

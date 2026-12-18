@@ -5,7 +5,7 @@ import time
 import numpy as np
 import torch
 
-from .runtime import FPS, PHYSICS_HZ
+from .runtime import FPS, SETTLING_FRAMES, SUBSTEPS
 from .viewer import task_viewer_open
 
 _DEFAULT_GRIP_TILT = np.deg2rad(42.0)
@@ -56,7 +56,7 @@ class Manipulation:
         if self.capture is not None:
             self.capture(self.world.joints(), self.target.copy(), self.world.rgb())
         self.world.command(self.target)
-        self.world.sim.update(step=PHYSICS_HZ // FPS, render_final_step=self.viewer)
+        self.world.sim.update(step=SUBSTEPS, render_final_step=self.viewer)
         self.frames += 1
         if self.after_step is not None:
             self.after_step()
@@ -148,7 +148,7 @@ class Manipulation:
         self._ramp(indices, self.start[indices], 1.6)
         self.hold(0.25)
         window = []
-        for _ in range(5):
+        for _ in range(SETTLING_FRAMES):
             self.hold(1 / FPS)
             window.append(self.world.joints())
         return self.home_status(window, sides)

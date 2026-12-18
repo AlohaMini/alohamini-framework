@@ -6,5 +6,5 @@ print(target)
 
 # %% Approach horizontally and check the settled position.
 robot.goto("right", target, pitch=0, yaw=-90, roll=180)
-robot.wait(8)
+robot.wait(12)
 print(robot.state().right.xyz)

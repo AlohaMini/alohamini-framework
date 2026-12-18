@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 from alohamini_embodichain.manipulation import Manipulation
+from alohamini_embodichain.runtime import FPS
 from alohamini_embodichain.viewer import open_task_viewer, wait_for_viewer_close
 
 
@@ -52,11 +53,11 @@ def test_headless_simulation_selects_sdl_only_for_the_world_lifetime(monkeypatch
 def test_window_closed_during_a_decision_prevents_the_next_motion(sim):
     world = SimpleNamespace(sim=sim, drive=torch.zeros(1, 1), indices=[0], command=Mock())
     motion = Manipulation(world, viewer=True)
-    motion.hold(0.05)
-    assert sim.update.call_args.kwargs["render_final_step"]
+    motion.hold(1 / FPS)
+    assert sim.update.call_args.kwargs == {"step": 10, "render_final_step": True}
     sim.is_viewer_open = False
     with pytest.raises(RuntimeError, match="Viewer closed"):
-        motion.hold(0.05)
+        motion.hold(1 / FPS)
     world.command.assert_called_once()
     sim.update.assert_called_once()
 

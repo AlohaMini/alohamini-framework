@@ -61,3 +61,44 @@ def test_color_sort_checks_entire_print_against_the_assigned_basket_over_time():
     moved = pose.copy()
     moved[0, 3] += 0.005
     assert not check(pose, moved, pose)["settled"]
+
+
+def test_sort_requires_full_lift_and_settling_times(monkeypatch):
+    hull = np.array(list(product([-0.02, 0.02], [-0.02, 0.02], [0.0, 0.045])))
+    poses, blocks = {}, []
+
+    def at(x, y, height):
+        pose = np.eye(4)
+        pose[:3, 3] = [x, y, color_sort.TABLE_Z + height]
+        return pose
+
+    for side, (x, y) in color_sort._BASKETS.items():
+        poses[side + "_basket"] = at(x, y, 0)
+        for preloaded, dx in [(True, 0.05), (False, -0.045)]:
+            uid = side + ("_example" if preloaded else "_block")
+            poses[uid] = at(x + dx, y, color_sort._FLOOR)
+            blocks.append(
+                SimpleNamespace(
+                    uid=uid,
+                    side=side,
+                    hull=hull,
+                    preloaded=preloaded,
+                    start_xy=(x - 0.21, y),
+                    drop_xy=(x + dx, y),
+                )
+            )
+    scene = SimpleNamespace(blocks=blocks, description=dict)
+    monkeypatch.setattr(color_sort, "_pose", lambda world, uid: poses[uid].copy())
+    for raised in (4, 5):
+        score = color_sort.SortScore(None, scene)
+        for side, (x, y) in color_sort._BASKETS.items():
+            poses[side + "_block"] = at(x - 0.105, y, 0.11)
+        for _ in range(raised):
+            score.observe()
+        for side, (x, y) in color_sort._BASKETS.items():
+            poses[side + "_block"] = at(x - 0.045, y, color_sort._FLOOR)
+        for _ in range(10):
+            score.observe()
+        assert not score.report({"reached": True})["success"]
+        score.observe()
+        assert score.report({"reached": True})["success"] == (raised == 5)

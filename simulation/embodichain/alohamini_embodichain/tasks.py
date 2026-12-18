@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from . import PRINTED_TASKS, TASKS, printed_task
-from .runtime import FPS, PHYSICS_HZ
+from .runtime import FPS, SETTLING_FRAMES, SUBSTEPS
 from .scene import BLOCK_HALF, GOAL_HALF, TABLE_Z
 from .viewer import task_viewer_open
 
@@ -26,8 +26,8 @@ class TabletopScore:
         self.task = task
         self.goal = goal
         self.initial = world.block_xyz()
-        self.tail = deque(maxlen=5)
-        self.footprints = deque(maxlen=5)
+        self.tail = deque(maxlen=SETTLING_FRAMES)
+        self.footprints = deque(maxlen=SETTLING_FRAMES)
         self.max_displacement = 0.0
 
     def observe(self):
@@ -41,7 +41,7 @@ class TabletopScore:
             self.footprints.append(BLOCK_HALF * np.abs(pose[:2, :3]).sum(axis=1))
 
     def report(self):
-        if len(self.tail) < 5:
+        if len(self.tail) < SETTLING_FRAMES:
             return {"success": False}
         tail = np.asarray(self.tail)
         error = float(np.linalg.norm(tail - self.goal, axis=1).max())
@@ -50,7 +50,7 @@ class TabletopScore:
         if self.task == "reach":
             success = error <= 0.01 and self.max_displacement <= 0.006
         else:
-            # The entire rotated footprint must fit over the final five ticks.
+            # The entire rotated footprint must fit throughout the settling window.
             success = (
                 (np.abs(tail[:, :2] - self.goal[:2]) + self.footprints).max() <= GOAL_HALF
                 and np.abs(tail[:, 2] - self.goal[2]).max() <= 0.005
@@ -114,8 +114,7 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
         return {"mode": "physics", **result}
     if task not in TASKS:
         raise ValueError(f"Unknown tabletop task: {task}")
-    substeps = PHYSICS_HZ // FPS
-    world.sim.update(step=substeps, render_final_step=False)
+    world.sim.update(step=SUBSTEPS, render_final_step=False)
     times, keys, goal = _trajectory(world, scene, task)
     frames = round((times[-1] + 0.6) * FPS)
     score = TabletopScore(world, task, goal)
@@ -126,7 +125,7 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
         if capture is not None:
             capture(world.joints(), target.copy(), world.rgb())
         world.command(target)
-        world.sim.update(step=substeps, render_final_step=viewer)
+        world.sim.update(step=SUBSTEPS, render_final_step=viewer)
         score.observe()
         if viewer:
             if not task_viewer_open(world.sim):

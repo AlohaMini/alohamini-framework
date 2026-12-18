@@ -42,7 +42,7 @@ In the demo window, drag with the left or middle mouse button to orbit, drag wit
 
 **Recorded replay.** `alohamini sim demo color-sort --replay` plays the joint and object tracks from the bundle in `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/`. Use `--recording DIR` for another bundle of the same task. Replay follows recorded poses and does not evaluate grasp success.
 
-Collection writes a new LeRobot v3 directory. Each 20 Hz frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Images are 640×480 for the printed tasks and 320×240 for `reach` and `push`. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=auto`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
+Collection writes a new LeRobot v3 directory. Physics runs at 300 Hz. Each 30 Hz control frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Images are 640×480 for the printed tasks and 320×240 for `reach` and `push`. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=auto`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
 
 **Generated scenes.** With the upstream GenSim model services and Blender worker configured, generate a scene from a tabletop photo and inspect it beside AlohaMini. The scene viewer accepts USD, USDZ and GenSim scene packages. Use `--translate X Y Z` (metres) and `--yaw-deg` for alignment.
 

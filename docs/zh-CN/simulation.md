@@ -42,7 +42,7 @@ alohamini sim collect color-sort --seed 42 --episodes 2 --output ~/Alohamini_wor
 
 **实录回放。** `alohamini sim demo color-sort --replay` 读取 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/` 内的单回合包。用 `--recording 目录` 可选择同一任务的其他回合。该模式按记录的位姿播放。
 
-采集输出到新的 LeRobot v3 目录。每帧保存动作前的工作区 RGB 图像、15 维实测关节位置、下一控制周期的位置目标，帧率为 20 Hz。打印件任务的图像为 640×480，`reach` 和 `push` 为 320×240。双臂和夹爪使用弧度，升降使用米。平台训练时使用 `--dataset.allow_unannotated=true --state=auto`。回合种子、坐标定义和成功判定保存在 `meta/simulation.json`。
+采集输出到新的 LeRobot v3 目录。每帧保存动作前的工作区 RGB 图像、15 维实测关节位置、下一控制周期的位置目标。物理仿真频率为 300 Hz，控制与采集频率为 30 Hz。打印件任务的图像为 640×480，`reach` 和 `push` 为 320×240。双臂和夹爪使用弧度，升降使用米。平台训练时使用 `--dataset.allow_unannotated=true --state=auto`。回合种子、坐标定义和成功判定保存在 `meta/simulation.json`。
 
 **生成场景。** 配好上游 GenSim 的模型服务和 Blender 环境后，可从桌面照片生成场景，与 AlohaMini 一起查看。支持 USD、USDZ 与 GenSim 场景包。可用 `--translate X Y Z`（米）和 `--yaw-deg` 对齐场景。
 

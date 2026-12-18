@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from math import ceil
 from typing import ClassVar
 
 import numpy as np
@@ -27,6 +28,8 @@ _INNER_HALF_XY = np.array((0.105, 0.063))
 _OUTER_HALF_XY = np.array((0.115, 0.075))
 _FLOOR = 0.003806
 _RIM = 0.085
+SETTLING_FRAMES = ceil(0.35 * FPS)
+_MIN_RAISED_FRAMES = ceil(0.15 * FPS)
 
 
 @dataclass(frozen=True)
@@ -161,7 +164,7 @@ class SortScore:
     def __init__(self, world, scene):
         self.world = world
         self.scene = scene
-        self.samples = {b.uid: deque(maxlen=7) for b in scene.blocks}
+        self.samples = {b.uid: deque(maxlen=SETTLING_FRAMES) for b in scene.blocks}
         self.active = {b.side: b for b in scene.blocks if not b.preloaded}
         self.examples = {b.side: b for b in scene.blocks if b.preloaded}
         self.preset_start = {
@@ -199,7 +202,7 @@ class SortScore:
         self.simultaneously_raised += int(all(raised))
 
     def report(self, returned, *, lifts=None, carried=None):
-        if any(len(window) < 7 for window in self.samples.values()):
+        if any(len(window) < SETTLING_FRAMES for window in self.samples.values()):
             return {"success": False}
         lifts = self.lifts if lifts is None else lifts
         carried = self.carried if carried is None else carried
@@ -229,7 +232,7 @@ class SortScore:
                 )
         success = (
             returned["reached"]
-            and self.simultaneously_raised >= 3
+            and self.simultaneously_raised >= _MIN_RAISED_FRAMES
             and all(
                 r["inside"]
                 and r["on_basket_floor"]
@@ -340,7 +343,7 @@ def rollout(world, scene, *, capture=None, viewer=False):
     returned = controller.return_to_start()
     phases["settle"] = controller.frames
     controller.hold(0.40)
-    controller.hold(7 / FPS)
+    controller.hold(SETTLING_FRAMES / FPS)
     return {
         **score.report(returned, lifts=lifts, carried=carried),
         "frames": controller.frames,
