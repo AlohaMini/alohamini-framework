@@ -144,9 +144,8 @@ class DatasetToolsTests(unittest.TestCase):
         self.dataset.close()
         before = hashes(self.root)
         result = generate_previews(self.root)
-        self.assertEqual(
-            result, {"output": str(self.root / "episodes"), "generated": 0, "reused": 1}
-        )
+        self.assertEqual((result["generated"], result["reused"]), (0, 1))
+        self.assertTrue((self.root / "episodes").samefile(result["output"]))
         path = self.root / "episodes/episode_000000/videos/forward.mp4"
         self.assertEqual(
             inspect_video(path, decode=True), {"frames": 3, "fps": 30.0, "shape": [16, 24, 3]}
