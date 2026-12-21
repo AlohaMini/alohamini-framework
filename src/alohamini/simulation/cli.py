@@ -27,7 +27,7 @@ def main(argv: list[str]) -> int:
     if not configured and find_spec("alohamini_embodichain") is not None:
         from alohamini_embodichain.cli import main as simulate
 
-        return simulate(argv)
+        return simulate(argv, standalone=True)
 
     return run_in_simulator("alohamini_embodichain.cli", argv)
 

@@ -247,6 +247,8 @@ alohamini sim demo reach --headless
 
 Shared resources download on first launch. See the [driver requirements](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html). Only set `ALOHAMINI_EMBODICHAIN_PYTHON` when using a separate simulator interpreter.
 
+On a headless Ubuntu server with only `nvidia-headless-*`, install `libvulkan1`, `libegl1` and the matching `libnvidia-gl-<version>` for offscreen rendering. For OptiX error `7804`, run `ldconfig -p | grep libnvoptix.so.1` to check that the driver library is visible.
+
 ### MuJoCo
 
 Install in the PC environment:

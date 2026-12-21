@@ -2,7 +2,7 @@
 
 Photorealistic dark-curtain tabletop studio booth environment assets for **EmbodiChain / DexSim** (work desk, spherical softbox paper lantern & stand, black velvet curtains, speckled studio carpet, aluminum booth frame, and studio weights).
 
-The EmbodiChain package includes this studio. After preparing the corresponding print kit, run `alohamini sim demo tangram` or `alohamini sim demo color-sort`.
+The EmbodiChain package includes this studio. After preparing the corresponding print kit, run `alohamini sim demo` with `tangram`, `color-sort` or `color-sort-handover`.
 
 Studio meshes, textures and light presets were contributed by [aaaaa272 in PR #18](https://github.com/AlohaMini/alohamini-framework/pull/18).
 
@@ -33,7 +33,13 @@ simulation/embodichain/alohamini_embodichain/assets/black_studio_booth/
 └── README.md
 ```
 
-Both tasks use the PBR maps and three rectangular lights listed in the manifest. `tangram_intensity_scale` scales their output for the demo camera. The baked-GI and photoreal maps support other render setups.
+Set `ALOHAMINI_STUDIO_RENDER_MODE` before launching the demo or collector.
+
+| Mode | Renderer | Lighting |
+| --- | --- | --- |
+| `baked_fastrt` (default) | FastRT + DLSS | Cycles lightmaps, HDRI probe and dynamic shadows |
+| `pbr` | OfflineRT + OptiX | PBR surfaces and four softboxes |
+| `baked_rt` | OfflineRT + OptiX | Emissive lightmaps and indirect desk lighting |
 
 ## Workspace & Coordinate System
 
@@ -41,6 +47,3 @@ Both tasks use the PBR maps and three rectangular lights listed in the manifest.
 - **Work Desk Collider**: Box `[0.70, 1.40, 0.025]` centered at `(0.40, 0.0, 0.7375)` → tabletop surface at `Z = 0.75 m`.
 - **Demo placement**: Place the desk-top mesh at the collider center. The desk frame and lamp use their exported coordinates. The demo translates the curtain enclosure, its frame and its weights together by 0.55 m along +X for camera orbit clearance.
 - **Recommended Robot Base Pose**: `(-0.089, 0.0, 0.0)` facing `+X`.
-- **Lighting Options**:
-  - **OfflineRT PBR (`rt`)**: Use `meshes/` + `textures/pbr/` + `textures/photoreal/` (`black_booth_studio.hdr`).
-  - **Real-Time Baked-GI Fusion (`fast-rt` + `DLSS_RR`)**: Use `baked_cycles/` lightmaps + `baked_booth_probe.hdr` + hybrid shadow-receiving desk for Cycles-like lighting at real-time frame rates.

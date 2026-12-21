@@ -90,7 +90,23 @@ def test_board_registration_and_handle_offsets_match_across_entry_points(
         np.array([p["slot_xy_m"] for p in description["pieces"]]) - tangram.BOARD_XY
     ) @ tangram.BOARD_ROTATION
     np.testing.assert_allclose(slots[:, 0], [-0.073, 0.002, 0.077])
-    assert agent.Backend("tangram", seed=42).scene.description() == description
+    scene = agent.Backend("tangram", seed=42).scene
+    assert scene.description() == description
+    from embodichain.lab.sim.cfg import VisualObjectCfg
+
+    pads = {
+        e.uid: e
+        for e in scene.entities
+        if isinstance(e, VisualObjectCfg) and e.uid.startswith("slot_pad_")
+    }
+    assert set(pads) == {"slot_pad_circle", "slot_pad_pentagon", "slot_pad_square"}
+    for piece, name in zip(scene.pieces, ("circle", "pentagon", "square"), strict=True):
+        mesh = pads[f"slot_pad_{name}"].shape
+        np.testing.assert_allclose(mesh.vertices[:, 2], TABLE_Z + FLOOR + tangram._SLOT_PAD_LIFT)
+        np.testing.assert_allclose(mesh.normals, np.tile([0.0, 0.0, 1.0], (len(mesh.vertices), 1)))
+        # Every pad vertex stays strictly inside its corresponding slot half-spaces.
+        signed = mesh.vertices[:, :2] @ piece.half_spaces[:, :2].T + piece.half_spaces[:, 2]
+        assert signed.max() < 0.0
 
     def check_scene(scene, **kwargs):
         assert scene.description() == description

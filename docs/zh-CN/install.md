@@ -247,6 +247,8 @@ alohamini sim demo reach --headless
 
 首次启动会下载公共仿真资源。[驱动要求](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html)。仅在使用独立仿真环境时，将 `ALOHAMINI_EMBODICHAIN_PYTHON` 设为该环境的 Python 可执行文件。
 
+无桌面的 Ubuntu 服务器若只装了 `nvidia-headless-*`，离屏渲染还需 `libvulkan1`、`libegl1` 和与驱动版本一致的 `libnvidia-gl-<版本>`。遇到 OptiX 错误 `7804` 时，用 `ldconfig -p | grep libnvoptix.so.1` 检查运行环境能否找到驱动库。
+
 ### MuJoCo
 
 在 PC 环境安装：

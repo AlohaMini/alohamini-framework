@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "BlackStudioBooth",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Photorealistic dark-curtain tabletop robotics studio booth environment (black velvet curtains, speckled studio carpet, height-adjustable satin work desk at Z=0.75m, aluminum booth frame, studio weights, and spherical softbox paper lantern). Includes unpacked PBR maps, photoreal ray-tracing textures, and optional Blender Cycles offline-baked GI lightmaps + 360-deg HDRI radiance probe for real-time FastRT + DLSS_RR.",
   "coordinate_system": {
     "units": "meters",
@@ -70,7 +70,6 @@
     }
   },
   "lighting": {
-    "tangram_intensity_scale": 0.45,
     "hdri_probe_baked": "baked_cycles/baked_booth_probe.hdr",
     "hdri_studio_rt": "textures/photoreal/black_booth_studio.hdr",
     "live_lights": [
@@ -143,6 +142,124 @@
         "intensity": 14.4,
         "enable_shadow": false
       }
+    ],
+    "fastrt_lantern_uplight": {
+      "uid": "lantern_shell_uplight",
+      "light_type": "spot",
+      "init_pos": [
+        0.24,
+        0.42,
+        1.12
+      ],
+      "direction": [
+        -0.01,
+        0.72,
+        0.69
+      ],
+      "spot_angle_inner": 0.523599,
+      "spot_angle_outer": 0.837758,
+      "radius": 0.02,
+      "color": [
+        1.0,
+        0.975,
+        0.935
+      ],
+      "intensity": 220.0,
+      "enable_shadow": false
+    },
+    "pbr_lights": [
+      {
+        "uid": "lantern_softbox_key",
+        "light_type": "rect",
+        "init_pos": [
+          0.2,
+          0.8,
+          1.98
+        ],
+        "direction": [
+          0.02,
+          -0.52,
+          -0.85
+        ],
+        "rect_width": 0.95,
+        "rect_height": 0.95,
+        "color": [
+          1.0,
+          0.968,
+          0.915
+        ],
+        "intensity": 46.0,
+        "enable_shadow": true
+      },
+      {
+        "uid": "booth_ceiling_softbox",
+        "light_type": "rect",
+        "init_pos": [
+          0.1,
+          0.05,
+          2.28
+        ],
+        "direction": [
+          0.02,
+          0.04,
+          -0.999
+        ],
+        "rect_width": 1.8,
+        "rect_height": 1.8,
+        "color": [
+          0.95,
+          0.975,
+          1.0
+        ],
+        "intensity": 20.0,
+        "enable_shadow": true
+      },
+      {
+        "uid": "arm_rim_softbox",
+        "light_type": "rect",
+        "init_pos": [
+          -0.82,
+          -0.45,
+          2.15
+        ],
+        "direction": [
+          0.55,
+          0.36,
+          -0.75
+        ],
+        "rect_width": 1.1,
+        "rect_height": 1.1,
+        "color": [
+          0.95,
+          0.975,
+          1.0
+        ],
+        "intensity": 28.0,
+        "enable_shadow": false
+      },
+      {
+        "uid": "arm_front_fill",
+        "light_type": "rect",
+        "init_pos": [
+          0.62,
+          -0.48,
+          2.15
+        ],
+        "direction": [
+          -0.48,
+          0.42,
+          -0.77
+        ],
+        "rect_width": 1.1,
+        "rect_height": 1.0,
+        "color": [
+          0.94,
+          0.97,
+          1.0
+        ],
+        "intensity": 22.0,
+        "enable_shadow": false
+      }
     ]
   },
   "assets": {
@@ -160,7 +277,15 @@
           0.0
         ],
         "vertices": 4,
-        "material": "carpet"
+        "material": "carpet",
+        "baked_lightmap": "baked_cycles/baked_booth_carpet_lightmap.png",
+        "baked_gain": 0.44,
+        "fastrt_base_color": [
+          0.68,
+          0.68,
+          0.68,
+          1.0
+        ]
       },
       "booth_curtain_back.obj": {
         "path": "meshes/booth_curtain_back.obj",
@@ -176,7 +301,16 @@
         ],
         "vertices": 2993,
         "material": "curtain_back",
-        "enclosure": true
+        "enclosure": true,
+        "baked_lightmap": "baked_cycles/baked_booth_curtain_back_lightmap.png",
+        "baked_gain": 0.72,
+        "fastrt_base_color": [
+          0.68,
+          0.68,
+          0.68,
+          1.0
+        ],
+        "double_sided": true
       },
       "booth_curtain_left.obj": {
         "path": "meshes/booth_curtain_left.obj",
@@ -192,7 +326,16 @@
         ],
         "vertices": 2993,
         "material": "curtain_left",
-        "enclosure": true
+        "enclosure": true,
+        "baked_lightmap": "baked_cycles/baked_booth_curtain_left_lightmap.png",
+        "baked_gain": 0.68,
+        "fastrt_base_color": [
+          0.72,
+          0.72,
+          0.72,
+          1.0
+        ],
+        "double_sided": true
       },
       "booth_curtain_rear.obj": {
         "path": "meshes/booth_curtain_rear.obj",
@@ -208,7 +351,16 @@
         ],
         "vertices": 2993,
         "material": "curtain_rear",
-        "enclosure": true
+        "enclosure": true,
+        "baked_lightmap": "baked_cycles/baked_booth_curtain_rear_lightmap.png",
+        "baked_gain": 0.68,
+        "fastrt_base_color": [
+          0.72,
+          0.72,
+          0.72,
+          1.0
+        ],
+        "double_sided": true
       },
       "booth_curtain_right.obj": {
         "path": "meshes/booth_curtain_right.obj",
@@ -224,7 +376,16 @@
         ],
         "vertices": 2993,
         "material": "curtain_right",
-        "enclosure": true
+        "enclosure": true,
+        "baked_lightmap": "baked_cycles/baked_booth_curtain_right_lightmap.png",
+        "baked_gain": 0.68,
+        "fastrt_base_color": [
+          0.72,
+          0.72,
+          0.72,
+          1.0
+        ],
+        "double_sided": true
       },
       "booth_desk_accessories.obj": {
         "path": "meshes/booth_desk_accessories.obj",
@@ -239,7 +400,16 @@
           0.724
         ],
         "vertices": 1824,
-        "material": "dark_fittings"
+        "material": "dark_fittings",
+        "baked_uv": "baked_cycles/booth_desk_acc_uv.obj",
+        "baked_lightmap": "baked_cycles/baked_booth_desk_acc_lightmap.png",
+        "baked_gain": 0.9,
+        "fastrt_base_color": [
+          0.84,
+          0.84,
+          0.84,
+          1.0
+        ]
       },
       "booth_desk_frame.obj": {
         "path": "meshes/booth_desk_frame.obj",
@@ -254,7 +424,16 @@
           0.725
         ],
         "vertices": 1056,
-        "material": "coated_steel"
+        "material": "coated_steel",
+        "baked_uv": "baked_cycles/booth_desk_frame_uv.obj",
+        "baked_lightmap": "baked_cycles/baked_booth_desk_frame_lightmap.png",
+        "baked_gain": 0.85,
+        "fastrt_base_color": [
+          0.84,
+          0.84,
+          0.84,
+          1.0
+        ]
       },
       "booth_desk_top.obj": {
         "path": "meshes/booth_desk_top.obj",
@@ -285,7 +464,16 @@
         ],
         "vertices": 180,
         "material": "aluminum",
-        "enclosure": true
+        "enclosure": true,
+        "baked_uv": "baked_cycles/booth_frame_alu_uv.obj",
+        "baked_lightmap": "baked_cycles/baked_booth_frame_alu_lightmap.png",
+        "baked_gain": 0.85,
+        "fastrt_base_color": [
+          0.84,
+          0.84,
+          0.84,
+          1.0
+        ]
       },
       "booth_lantern_ribs.obj": {
         "path": "meshes/booth_lantern_ribs.obj",
@@ -300,7 +488,16 @@
           1.8061
         ],
         "vertices": 2400,
-        "material": "dark_fittings"
+        "material": "lantern_ribs",
+        "baked_uv": "baked_cycles/booth_lantern_ribs_uv.obj",
+        "baked_lightmap": "baked_cycles/baked_booth_lantern_ribs_lightmap.png",
+        "baked_gain": 0.85,
+        "fastrt_base_color": [
+          0.84,
+          0.84,
+          0.84,
+          1.0
+        ]
       },
       "booth_lantern_shell.obj": {
         "path": "meshes/booth_lantern_shell.obj",
@@ -315,7 +512,15 @@
           1.8055
         ],
         "vertices": 2297,
-        "material": "lantern_paper"
+        "material": "lantern_paper",
+        "baked_lightmap": "baked_cycles/baked_booth_lantern_shell_lightmap.png",
+        "baked_gain": 2.15,
+        "fastrt_base_color": [
+          1.0,
+          0.99,
+          0.96,
+          1.0
+        ]
       },
       "booth_lantern_stand.obj": {
         "path": "meshes/booth_lantern_stand.obj",
@@ -330,7 +535,16 @@
           2.2
         ],
         "vertices": 604,
-        "material": "coated_steel"
+        "material": "coated_steel",
+        "baked_uv": "baked_cycles/booth_lantern_stand_uv.obj",
+        "baked_lightmap": "baked_cycles/baked_booth_lantern_stand_lightmap.png",
+        "baked_gain": 0.85,
+        "fastrt_base_color": [
+          0.84,
+          0.84,
+          0.84,
+          1.0
+        ]
       },
       "booth_weights_blue.obj": {
         "path": "meshes/booth_weights_blue.obj",
@@ -346,7 +560,16 @@
         ],
         "vertices": 192,
         "material": "blue_weight",
-        "enclosure": true
+        "enclosure": true,
+        "baked_uv": "baked_cycles/booth_weights_blue_uv.obj",
+        "baked_lightmap": "baked_cycles/baked_booth_weights_blue_lightmap.png",
+        "baked_gain": 0.88,
+        "fastrt_base_color": [
+          0.84,
+          0.84,
+          0.84,
+          1.0
+        ]
       }
     },
     "pbr_textures_count": 36,
@@ -366,12 +589,23 @@
         1.0,
         1.0
       ],
+      "metallic": 0.0,
+      "roughness": 0.94,
       "textures": {
-        "base_color_texture": "textures/pbr/tex_carpet_rgb.png",
+        "base_color_texture": "textures/photoreal/tex_carpet_dark.png",
         "normal_texture": "textures/pbr/tex_carpet_norm.png",
         "ao_texture": "textures/pbr/tex_carpet_ao.png",
         "roughness_texture": "textures/pbr/tex_carpet_roughness.png",
         "metallic_texture": "textures/pbr/tex_carpet_metallic.png"
+      },
+      "parameters": {
+        "sheen_color": [
+          0.18,
+          0.19,
+          0.21
+        ],
+        "sheen_roughness": 0.72,
+        "specular_strength": 0.18
       }
     },
     "desk": {
@@ -381,12 +615,20 @@
         1.0,
         1.0
       ],
+      "metallic": 0.04,
+      "roughness": 0.44,
+      "ior": 1.48,
       "textures": {
-        "base_color_texture": "textures/pbr/tex_desk_rgb.png",
+        "base_color_texture": "textures/photoreal/tex_desk_dark.png",
         "normal_texture": "textures/pbr/tex_desk_norm.png",
         "ao_texture": "textures/pbr/tex_desk_ao.png",
-        "roughness_texture": "textures/pbr/tex_desk_roughness.png",
+        "roughness_texture": "textures/photoreal/tex_desk_rough_satin.png",
         "metallic_texture": "textures/pbr/tex_desk_metallic.png"
+      },
+      "parameters": {
+        "clearcoat": 0.035,
+        "clearcoat_roughness": 0.36,
+        "specular_strength": 0.42
       }
     },
     "curtain_back": {
@@ -396,15 +638,24 @@
         1.0,
         1.0
       ],
+      "metallic": 0.0,
+      "roughness": 0.96,
       "textures": {
-        "base_color_texture": "textures/pbr/tex_curtain_back_rgb.png",
+        "base_color_texture": "textures/photoreal/tex_curtain_back_dark.png",
         "normal_texture": "textures/pbr/tex_curtain_norm.png",
         "ao_texture": "textures/pbr/tex_curtain_back_ao.png",
         "roughness_texture": "textures/pbr/tex_curtain_back_roughness.png",
         "metallic_texture": "textures/pbr/tex_curtain_back_metallic.png"
       },
       "parameters": {
-        "double_sided": true
+        "double_sided": true,
+        "sheen_color": [
+          0.22,
+          0.23,
+          0.25
+        ],
+        "sheen_roughness": 0.68,
+        "specular_strength": 0.14
       }
     },
     "curtain_left": {
@@ -414,15 +665,24 @@
         1.0,
         1.0
       ],
+      "metallic": 0.0,
+      "roughness": 0.96,
       "textures": {
-        "base_color_texture": "textures/pbr/tex_curtain_left_rgb.png",
+        "base_color_texture": "textures/photoreal/tex_curtain_left_dark.png",
         "normal_texture": "textures/pbr/tex_curtain_norm.png",
         "ao_texture": "textures/pbr/tex_curtain_left_ao.png",
         "roughness_texture": "textures/pbr/tex_curtain_left_roughness.png",
         "metallic_texture": "textures/pbr/tex_curtain_left_metallic.png"
       },
       "parameters": {
-        "double_sided": true
+        "double_sided": true,
+        "sheen_color": [
+          0.22,
+          0.23,
+          0.25
+        ],
+        "sheen_roughness": 0.68,
+        "specular_strength": 0.14
       }
     },
     "curtain_right": {
@@ -432,15 +692,24 @@
         1.0,
         1.0
       ],
+      "metallic": 0.0,
+      "roughness": 0.96,
       "textures": {
-        "base_color_texture": "textures/pbr/tex_curtain_right_rgb.png",
+        "base_color_texture": "textures/photoreal/tex_curtain_right_dark.png",
         "normal_texture": "textures/pbr/tex_curtain_norm.png",
         "ao_texture": "textures/pbr/tex_curtain_right_ao.png",
         "roughness_texture": "textures/pbr/tex_curtain_right_roughness.png",
         "metallic_texture": "textures/pbr/tex_curtain_right_metallic.png"
       },
       "parameters": {
-        "double_sided": true
+        "double_sided": true,
+        "sheen_color": [
+          0.22,
+          0.23,
+          0.25
+        ],
+        "sheen_roughness": 0.68,
+        "specular_strength": 0.14
       }
     },
     "curtain_rear": {
@@ -450,75 +719,158 @@
         1.0,
         1.0
       ],
+      "metallic": 0.0,
+      "roughness": 0.96,
       "textures": {
-        "base_color_texture": "textures/pbr/tex_curtain_rear_rgb.png",
+        "base_color_texture": "textures/photoreal/tex_curtain_rear_dark.png",
         "normal_texture": "textures/pbr/tex_curtain_norm.png",
         "ao_texture": "textures/pbr/tex_curtain_rear_ao.png",
         "roughness_texture": "textures/pbr/tex_curtain_rear_roughness.png",
         "metallic_texture": "textures/pbr/tex_curtain_rear_metallic.png"
       },
       "parameters": {
-        "double_sided": true
+        "double_sided": true,
+        "sheen_color": [
+          0.22,
+          0.23,
+          0.25
+        ],
+        "sheen_roughness": 0.68,
+        "specular_strength": 0.14
       }
     },
     "lantern_paper": {
       "base_color": [
-        1.0,
-        1.0,
-        1.0,
+        0.96,
+        0.94,
+        0.9,
         1.0
       ],
-      "roughness": 0.82,
+      "metallic": 0.0,
+      "roughness": 0.88,
       "emissive": [
         1.0,
-        0.91,
-        0.75
+        0.96,
+        0.9
       ],
-      "emissive_intensity": 0.5,
+      "emissive_intensity": 3.2,
       "textures": {
-        "base_color_texture": "textures/pbr/tex_lantern_rgb.png",
+        "base_color_texture": "textures/photoreal/tex_lantern_warm.png",
         "normal_texture": "textures/pbr/tex_lantern_norm.png"
       }
     },
     "coated_steel": {
       "base_color": [
-        0.055,
-        0.06,
-        0.07,
+        0.14,
+        0.15,
+        0.17,
         1.0
       ],
-      "metallic": 0.52,
-      "roughness": 0.47
+      "metallic": 0.72,
+      "roughness": 0.34,
+      "parameters": {
+        "clearcoat": 0.05,
+        "clearcoat_roughness": 0.28
+      }
     },
     "dark_fittings": {
       "base_color": [
-        0.065,
-        0.065,
-        0.075,
+        0.16,
+        0.17,
+        0.19,
         1.0
       ],
-      "metallic": 0.2,
-      "roughness": 0.6
+      "metallic": 0.14,
+      "roughness": 0.44
     },
     "aluminum": {
       "base_color": [
-        0.38,
-        0.4,
-        0.42,
+        0.74,
+        0.76,
+        0.79,
         1.0
       ],
-      "metallic": 0.85,
-      "roughness": 0.32
+      "metallic": 0.88,
+      "roughness": 0.25
     },
     "blue_weight": {
       "base_color": [
-        0.055,
         0.12,
-        0.25,
+        0.28,
+        0.62,
         1.0
       ],
-      "metallic": 0.26,
-      "roughness": 0.62
+      "metallic": 0.0,
+      "roughness": 0.84
+    },
+    "lantern_ribs": {
+      "base_color": [
+        0.24,
+        0.23,
+        0.22,
+        1.0
+      ],
+      "metallic": 0.1,
+      "roughness": 0.8
+    }
+  },
+  "rendering": {
+    "default_mode": "baked_fastrt",
+    "tone_mapping_type": "aces",
+    "lightmap_gain": 1.0,
+    "desk_gi_gain": 0.92,
+    "fastrt_desk_blend": [
+      0.94,
+      0.36
+    ],
+    "desk_textures": {
+      "base_color": "textures/photoreal/tex_desk_dark.png",
+      "roughness": "textures/photoreal/tex_desk_rough_satin.png",
+      "normal": "textures/pbr/tex_desk_norm.png",
+      "indirect_gi": "baked_cycles/baked_desk_indirect_gi.png"
+    },
+    "modes": {
+      "pbr": {
+        "renderer": "rt",
+        "spp": 4,
+        "denoiser": "optix",
+        "min_bounces": 2,
+        "max_bounces": 6,
+        "lights_key": "pbr_lights",
+        "intensity_scale": 1.0,
+        "ambient_color": [
+          0.1,
+          0.11,
+          0.13
+        ],
+        "ambient_intensity": 0.95,
+        "exposure": 0.65
+      },
+      "baked_fastrt": {
+        "renderer": "fast-rt",
+        "spp": 2,
+        "denoiser": "dlss",
+        "dlss_quality": 5,
+        "min_bounces": 1,
+        "max_bounces": 2,
+        "lights_key": "live_lights",
+        "intensity_scale": 1.0,
+        "hdri": "baked_cycles/baked_booth_probe.hdr",
+        "env_intensity": 1.32,
+        "exposure": 1.06
+      },
+      "baked_rt": {
+        "renderer": "rt",
+        "spp": 4,
+        "denoiser": "optix",
+        "min_bounces": 1,
+        "max_bounces": 2,
+        "lights_key": "live_lights",
+        "intensity_scale": 1.0,
+        "hdri": "baked_cycles/baked_booth_probe.hdr",
+        "env_intensity": 1.32,
+        "exposure": 1.06
+      }
     }
   }
 }

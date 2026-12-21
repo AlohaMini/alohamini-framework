@@ -12,10 +12,10 @@ from embodichain.lab.sim.cfg import (
     RigidBodyPhysicsCfg,
     RigidObjectCfg,
 )
-from embodichain.lab.sim.material import VisualMaterialCfg
 from embodichain.lab.sim.shapes import MeshCfg, MeshCollisionCfg
 
 from . import black_studio
+from .appearance import pla_material
 from .manipulation import Manipulation, closing_angle, grip_offset, grip_rotation
 from .print_assets import load_kit
 from .runtime import FPS, tabletop_initial_positions
@@ -89,7 +89,15 @@ def _printed_body(kit, uid, part, xy, color, *, mass=None, z=TABLE_Z):
         collision=MeshCollisionCfg(
             approximation="triangle_mesh" if mass is None else "convex_hull"
         ),
-        visual_material=VisualMaterialCfg(base_color=[*color, 1.0]),
+        visual_material=pla_material(
+            f"sort_{uid}",
+            color,
+            is_rt=ColorSort.studio.is_offline_rt(),
+            roughness=0.37 if mass is None else 0.29,
+            clearcoat=0.10 if mass is None else 0.16,
+            transmission=0.03,
+            transmission_color=color,
+        ),
     )
     return RigidObjectCfg(
         uid=uid,

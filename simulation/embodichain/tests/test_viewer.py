@@ -1,3 +1,4 @@
+import json
 import os
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -37,6 +38,11 @@ def test_headless_simulation_selects_sdl_only_for_the_world_lifetime(monkeypatch
         raise RuntimeError("test initialization")
 
     monkeypatch.setattr(runtime, "SimulationManager", initialize)
+    with (
+        pytest.raises(ValueError, match="Physics-only"),
+        runtime.open_world(camera=True, physics_only=True),
+    ):
+        pass
     with pytest.raises(RuntimeError, match="test initialization"), runtime.open_world(camera=True):
         pytest.fail("simulation should not start")
     assert "SDL_VIDEODRIVER" not in os.environ
@@ -48,6 +54,131 @@ def test_headless_simulation_selects_sdl_only_for_the_world_lifetime(monkeypatch
     monkeypatch.setenv("SDL_VIDEODRIVER", "offscreen")
     with runtime.display_backend(viewer=False):
         assert os.environ["SDL_VIDEODRIVER"] == "offscreen"
+
+
+def test_demo_recording_views_preserve_the_manifest_and_workspace_optics():
+    from alohamini_embodichain import black_studio, runtime
+    from alohamini_embodichain.video import demo_camera
+
+    for name in ("front_oblique_3p", "behind_3p"):
+        camera = demo_camera(None, name)
+        spec = black_studio.recommended_camera(name)
+        assert camera.size == (1920, 1080)
+        np.testing.assert_allclose(camera.eye_m, spec["eye"])
+        np.testing.assert_allclose(camera.look_at_m, spec["target"])
+        fov = 2 * np.arctan(camera.size[1] / (2 * camera.focal_px))
+        assert np.rad2deg(fov) == pytest.approx(spec["fovy_deg"])
+    for scene in (None, SimpleNamespace(studio=black_studio)):
+        source = runtime.workspace_camera(scene)
+        head = demo_camera(scene, "head")
+        assert head.size == (1280, 960)
+        assert head.eye_m == source.eye_m and head.look_at_m == source.look_at_m
+        assert head.focal_px / head.size[1] == pytest.approx(source.focal_px / source.size[1])
+
+
+@pytest.mark.parametrize("task", ["reach", "color-sort"])
+def test_headless_demo_records_pre_action_rgb_at_the_control_rate(
+    task, tmp_path, monkeypatch, capsys, sim
+):
+    import av
+    from alohamini_embodichain import cli, color_sort, runtime, scene, tasks
+
+    from alohamini.datasets.video import inspect_video
+
+    path = tmp_path / "nested" / "demo.mp4"
+    goal = np.array([0.30, -0.18, 0.88])
+    command = Mock()
+    world = SimpleNamespace(
+        sim=sim,
+        camera=SimpleNamespace(cfg=SimpleNamespace(width=32, height=24)),
+        drive=torch.zeros(1, 1),
+        indices=[0],
+        joints=lambda: np.zeros(1),
+        rgb=lambda: np.full((24, 32, 3), [200, 0, command.call_count * 10], np.uint8),
+        command=command,
+        block_xyz=lambda: np.array([0.30, -0.18, 0.78]),
+        tcp_xyz=lambda: goal,
+    )
+    opened = Mock(return_value=nullcontext(world))
+    monkeypatch.setattr(runtime, "open_world", opened)
+    monkeypatch.setattr(scene, "make_scene", lambda *_: SimpleNamespace(description=dict))
+    monkeypatch.setattr(tasks, "_trajectory", lambda *_: (np.zeros(1), np.zeros((1, 1)), goal))
+
+    def failed_grasp(world, scene, *, capture, viewer):
+        motion = Manipulation(world, capture=capture, viewer=viewer)
+        motion.hold(3 / FPS)
+        return {"frames": motion.frames, "success": False}
+
+    monkeypatch.setattr(color_sort, "rollout", failed_grasp)
+    args = ["demo", task, "--headless", "--record", str(path)]
+    camera, frames = "front_oblique_3p", round(0.6 * FPS)
+    if task == "color-sort":
+        camera, frames = "left_wrist", 3
+        args.extend(["--camera", camera])
+    assert cli.main(args, standalone=True) == (0 if task == "reach" else 1)
+    assert not opened.call_args.kwargs["viewer"]
+    assert not opened.call_args.kwargs["physics_only"]
+    selected = opened.call_args.kwargs["camera"]
+    if task == "reach":
+        assert selected.size == (1920, 1080)
+    else:
+        assert selected == camera
+    result = json.loads(capsys.readouterr().out)
+    assert command.call_count == result["frames"] == frames
+    assert result["video"] == {
+        "path": str(path),
+        "camera": camera,
+        **inspect_video(path, decode=True),
+    }
+    assert result["video"]["fps"] == FPS and result["video"]["frames"] == frames
+    with av.open(str(path)) as container:
+        colors = [f.to_ndarray(format="rgb24")[0, 0] for f in container.decode(video=0)]
+    np.testing.assert_allclose(colors, [[200, 0, i * 10] for i in range(frames)], atol=5)
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_only_a_standalone_headless_demo_can_disable_the_process_renderer(monkeypatch, standalone):
+    from alohamini_embodichain import cli, runtime, scene
+
+    monkeypatch.setattr(scene, "make_scene", lambda *args: object())
+
+    def check_selected_renderer(*args, **kwargs):
+        assert kwargs["physics_only"] is standalone
+        raise RuntimeError("renderer checked")
+
+    monkeypatch.setattr(runtime, "open_world", check_selected_renderer)
+    with pytest.raises(RuntimeError, match="renderer checked"):
+        cli.main(["demo", "color-sort", "--headless"], standalone=standalone)
+
+
+def test_demo_video_rejects_invalid_combinations_and_discards_partial_output(tmp_path, monkeypatch):
+    from alohamini_embodichain import cli, runtime, tasks
+
+    existing = tmp_path / "existing.mp4"
+    existing.write_bytes(b"old video")
+    path = tmp_path / "demo.mp4"
+    for args in (
+        ["--record", str(existing)],
+        ["--record", "file.avi"],
+        ["--camera", "head"],
+        ["--record", str(path), "--replay"],
+        ["--record", str(path), "--recording", "source"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["demo", "tangram", "--headless", *args])
+        assert exc.value.code == 2
+    assert existing.read_bytes() == b"old video"
+
+    def wrong_size(*args, capture, viewer):
+        capture(None, None, np.zeros((24, 32, 3), np.uint8))
+        capture(None, None, np.zeros((16, 32, 3), np.uint8))
+
+    world = SimpleNamespace(camera=SimpleNamespace(cfg=SimpleNamespace(width=32, height=24)))
+    monkeypatch.setattr(runtime, "open_world", lambda *a, **kw: nullcontext(world))
+    monkeypatch.setattr(tasks, "rollout", wrong_size)
+    with pytest.raises(ValueError, match="size changed"):
+        cli.main(["demo", "push", "--headless", "--record", str(path), "--camera", "right_wrist"])
+    assert list(tmp_path.iterdir()) == [existing]
 
 
 def test_window_closed_during_a_decision_prevents_the_next_motion(sim):

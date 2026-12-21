@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from embodichain.extensions.robots import AlohaMiniCfg
 from embodichain.lab.sim import SimulationManager, SimulationManagerCfg
-from embodichain.lab.sim.cfg import DLSSCfg, RenderCfg, UsdImportCfg, UsdSourceCfg, VisualObjectCfg
+from embodichain.lab.sim.cfg import RenderCfg, UsdImportCfg, UsdSourceCfg, VisualObjectCfg
 from embodichain.lab.sim.sensors import CameraCfg
 
 from alohamini.calibration.joint_space import StandardJointSpace
@@ -102,20 +102,23 @@ class World:
         self.camera.update()
         return self.camera.get_data()["color"][0, :, :, :3].cpu().numpy().copy()
 
-    def wrist_camera(self, role, link):
+    def wrist_camera(self, role, link, *, size=(320, 240), depth=True, robot_mask=None):
         # The optical axis is local +Z. The lens protrudes 19.1 mm from the link.
-        focal = 120 / np.tan(np.deg2rad(30))
+        width, height = size
+        focal = height / 2 / np.tan(np.deg2rad(30))
+        if robot_mask is None:
+            robot_mask = self.camera is not None and self.camera.cfg.enable_mask
         sensor = self.sim.add_sensor(
             CameraCfg(
                 uid=role,
-                width=320,
-                height=240,
-                intrinsics=(focal, focal, 160.0, 120.0),
+                width=width,
+                height=height,
+                intrinsics=(focal, focal, width / 2, height / 2),
                 extrinsics=CameraCfg.ExtrinsicsCfg(
                     parent=link, eye=(0.0, 0.0, 0.020), target=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)
                 ),
-                enable_depth=True,
-                enable_mask=self.camera.cfg.enable_mask,
+                enable_depth=depth,
+                enable_mask=robot_mask,
             )
         )
         if not sensor.is_attached:
@@ -161,10 +164,11 @@ class World:
 def open_world(
     scene=None,
     *,
-    camera=False,
+    camera: bool | WorkspaceCamera | str = False,
     depth=False,
     robot_mask=False,
     viewer=False,
+    physics_only=False,
     initial=None,
     show_goal=False,
     scene_asset=None,
@@ -173,12 +177,16 @@ def open_world(
     recording=None,
 ):
     """Release the native world before removing its resolved URDF."""
+    if physics_only and (camera or viewer or show_goal or visual_prop or scene_asset or recording):
+        raise ValueError("Physics-only mode cannot use cameras, a viewer or visual assets")
     model = get_robot_model(MODEL)
     space = StandardJointSpace.from_model(MODEL)
     pose = tabletop_initial_positions()
     pose.update(getattr(scene, "initial", {}) or {})
     pose.update(initial or {})
-    view = workspace_camera(scene)
+    if isinstance(camera, str) and camera not in ("left_wrist", "right_wrist"):
+        raise ValueError(f"Unsupported wrist camera {camera!r}")
+    view = camera if isinstance(camera, WorkspaceCamera) else workspace_camera(scene)
     eye, target, up = np.asarray(view.eye_m), np.asarray(view.look_at_m), np.array([0.0, 0.0, 1.0])
     size, intrinsics = view.size, view.intrinsics
     if recording is not None:
@@ -196,10 +204,13 @@ def open_world(
             )
         )
         studio = getattr(scene, "studio", None)
-        # Render fine details of the printed parts at the recorded image resolution.
-        render_cfg = (
-            RenderCfg(dlss=DLSSCfg(dlss_quality=5)) if camera and studio is not None else None
-        )
+        # DexSim keeps the process renderer after closing a world. Only opt out
+        # when the caller will never open another world with cameras.
+        render_cfg = None
+        if physics_only:
+            render_cfg = RenderCfg(renderer="no-render")
+        elif studio is not None:
+            render_cfg = studio.render_cfg()
         sim = SimulationManager(
             SimulationManagerCfg(
                 headless=True,
@@ -245,19 +256,35 @@ def open_world(
             if studio is not None and sim.has_native_renderer:
                 sim.set_ground_plane_visibility(False)
                 sim.add_visual_object(studio.floor())
+                studio.configure_lighting(sim)
                 for light in studio.lights():
                     sim.add_light(light)
             sim.prepare()
             if sim.has_native_renderer:
-                apply_robot_finishes(sim, robot)
+                apply_robot_finishes(
+                    sim,
+                    robot,
+                    studio=studio is not None,
+                    is_rt=render_cfg is not None and render_cfg.renderer == "rt",
+                )
+                if studio is not None:
+                    studio.bind_materials(sim, Path(tmp))
             reset = robot.get_qpos().clone()
             for name in space.joints:
                 reset[0, robot.joint_names.index(name)] = pose.get(name, 0.0)
             robot.set_qpos(reset, target=False)
             robot.set_qpos(reset)
-            sensor = None
-            if camera:
-                sensor = sim.add_sensor(
+            world = World(sim, robot, space, objects, None, imported)
+            if isinstance(camera, str):
+                world.camera = world.wrist_camera(
+                    camera,
+                    camera.removesuffix("_wrist") + "_camera",
+                    size=(1280, 960),
+                    depth=depth,
+                    robot_mask=robot_mask,
+                )
+            elif camera:
+                world.camera = sim.add_sensor(
                     CameraCfg(
                         uid="workspace",
                         width=size[0],
@@ -269,7 +296,7 @@ def open_world(
                         enable_normal=False,
                     )
                 )
-                sensor.look_at(
+                world.camera.look_at(
                     *(torch.as_tensor(v[None], dtype=torch.float32) for v in (eye, target, up))
                 )
             if viewer:
@@ -280,7 +307,7 @@ def open_world(
                     up=up,
                     table_pose=recording.table_pose if recording is not None else None,
                 )
-            yield World(sim, robot, space, objects, sensor, imported)
+            yield world
         finally:
             try:
                 sim.destroy(exit_process=False)

@@ -19,7 +19,7 @@ def _nonnegative(value):
     return n
 
 
-def main(argv=None):
+def main(argv=None, *, standalone=False):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["gensim"]:
         # GenSim launches its own `python -m embodichain` workers for grasp preparation.
@@ -41,8 +41,14 @@ def main(argv=None):
     prepare.add_argument("--tangram", type=Path, help="Three-slot board and three handled pieces")
     prepare.add_argument("--blocks", type=Path, help="Printed building block set")
     prepare.add_argument("--basket", type=Path, help="Large printed sorting basket")
-    demo = commands.add_parser("demo", help="Run a tabletop task in the viewer")
-    demo.add_argument("--headless", action="store_true")
+    demo = commands.add_parser("demo", help="Run a tabletop task")
+    demo.add_argument("--headless", action="store_true", help="Run without a viewer window")
+    demo.add_argument("--record", type=Path, metavar="FILE.mp4", help="Save a physics demo video")
+    demo.add_argument(
+        "--camera",
+        choices=("front_oblique_3p", "behind_3p", "head", "left_wrist", "right_wrist"),
+        help="Recording view (default: front_oblique_3p)",
+    )
     source = demo.add_mutually_exclusive_group()
     source.add_argument(
         "--replay", action="store_true", help="Replay the prepared recorded episode"
@@ -86,6 +92,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if getattr(args, "episodes", 1) < 1:
         parser.error("--episodes must be positive")
+    if args.operation == "demo":
+        if args.camera and not args.record:
+            parser.error("--camera requires --record")
+        if args.record:
+            if args.replay or args.recording:
+                parser.error("--record is only available for physics demos")
+            if args.record.suffix.lower() != ".mp4":
+                parser.error("--record requires an .mp4 filename")
+            args.record = args.record.expanduser().absolute()
+            if args.record.exists():
+                parser.error(f"Choose a new video file: {args.record}")
+            args.camera = args.camera or "front_oblique_3p"
     if args.operation == "demo" and (args.replay or args.recording is not None):
         if args.task not in PRINTED_TASKS:
             parser.error("Recorded episode replay requires a printed task")
@@ -153,13 +171,31 @@ def main(argv=None):
             from .viewer import wait_for_viewer_close
 
             scene = make_scene(args.task, args.seed, args.ordinal, args.asset_dir)
+            camera = False
+            if args.record:
+                from .video import demo_camera, record_rollout
+
+                camera = demo_camera(scene, args.camera)
             with open_world(
                 scene,
+                camera=camera,
                 viewer=not args.headless,
+                physics_only=(
+                    standalone
+                    and args.headless
+                    and not camera
+                    and visual_prop is None
+                    and args.task in PRINTED_TASKS
+                ),
                 show_goal=args.task == "push",
                 visual_prop=visual_prop,
             ) as world:
-                result = rollout(world, scene, args.task, viewer=not args.headless)
+                if args.record:
+                    result = record_rollout(
+                        world, scene, args.task, args.record, args.camera, viewer=not args.headless
+                    )
+                else:
+                    result = rollout(world, scene, args.task, viewer=not args.headless)
                 print(json.dumps(result, indent=2), flush=True)
                 if not args.headless:
                     wait_for_viewer_close(world.sim)
@@ -170,6 +206,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(standalone=True))
     except (OSError, RuntimeError, ValueError) as exc:
         sys.exit(f"alohamini: {exc}")
