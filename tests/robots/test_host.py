@@ -20,7 +20,6 @@ from tests.robots.test_feetech_device import RegisterSerial
 from alohamini.calibration import EncoderCalibration
 from alohamini.calibration.encoder import HostPositionUnits
 from alohamini.client import HostClient
-from alohamini.datasets.images import image_shape
 from alohamini.hardware.camera import CameraConfig, OpenCVCamera, _capture
 from alohamini.hardware.feetech_device import FeetechBusDevice
 from alohamini.model import get_robot_model
@@ -880,6 +879,7 @@ class HostIntegrationTests(unittest.TestCase):
         from tests.datasets.test_dataset import jpeg
 
         from alohamini.apps.recording import record_loop
+        from alohamini.datasets.images import image_shape
         from alohamini.datasets.record import _EpisodeWriter as LocalDataset
         from alohamini.datasets.tools import IntegrityChecker
 

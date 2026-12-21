@@ -387,8 +387,13 @@ def command_packages(argv):
     return set()
 
 
+def _host_release():
+    root = checkout()
+    return root is not None and (root / "env/host-release.json").is_file()
+
+
 def inferred_role():
-    if Path(sys.prefix).name.endswith("_host"):
+    if _host_release() or Path(sys.prefix).name.endswith("_host"):
         return "host"
     if (
         platform.system() == "Linux"
@@ -667,12 +672,16 @@ def _logs_directory(paths):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="alohamini env", description="检查和同步当前代码的依赖")
     parser.add_argument("operation", choices=["check", "sync"])
-    parser.add_argument("--role", choices=["pc", "host", "ascend"], default=inferred_role())
-    from alohamini.feature_environment import FEATURES
-    parser.add_argument("--feature", choices=FEATURES, help="仅检查或同步此项 PC 功能的依赖")
-    parser.add_argument(
-        "--without-simulation", action="store_true", help="仅检查或同步 PC 基础环境，跳过仿真"
-    )
+    if _host_release():
+        parser.add_argument("--role", choices=["host"], default="host")
+        parser.set_defaults(feature=None, without_simulation=False)
+    else:
+        parser.add_argument("--role", choices=["pc", "host", "ascend"], default=inferred_role())
+        from alohamini.feature_environment import FEATURES
+        parser.add_argument("--feature", choices=FEATURES, help="仅检查或同步此项 PC 功能的依赖")
+        parser.add_argument(
+            "--without-simulation", action="store_true", help="仅检查或同步 PC 基础环境，跳过仿真"
+        )
     parser.add_argument("--dry-run", action="store_true", help="仅解析同步计划，不安装")
     parser.add_argument("--json", action="store_true", help="输出环境检查 JSON")
     args = parser.parse_args(argv)

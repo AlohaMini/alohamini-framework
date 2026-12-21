@@ -1,0 +1,82 @@
+name: Raspberry Pi Host
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["deploy/**", ".github/workflows/pi-release.yml", "scripts/*pi_release.*", "env/**", "src/**", "models/**", "examples/debug/**", "tests/robots/**", "pyproject.toml", "setup.py"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    outputs:
+      tree: ${{ steps.build.outputs.tree }}
+      changed: ${{ steps.build.outputs.changed }}
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Generate Host distribution
+        id: build
+        run: |
+          python3 scripts/build_pi_release.py "$RUNNER_TEMP/pi-release"
+          cd "$RUNNER_TEMP/pi-release"
+          git init -q
+          git add --force --all -- .
+          tree=$(git write-tree)
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          previous=$(git -C "$GITHUB_WORKSPACE" ls-remote origin refs/heads/pi-release | cut -f1)
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$previous" ]]; then
+            git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin refs/heads/pi-release
+            if [[ $(git -C "$GITHUB_WORKSPACE" rev-parse 'FETCH_HEAD^{tree}') == "$tree" ]]; then
+              echo "Host files unchanged."
+              exit 0
+            fi
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb
+        if: steps.build.outputs.changed == 'true'
+        with:
+          miniforge-version: latest
+          auto-activate-base: false
+      - name: Install and exercise the standalone Host
+        if: steps.build.outputs.changed == 'true'
+        run: |
+          cd "$RUNNER_TEMP/pi-release"
+          bash install.sh
+          conda activate alohamini_host
+          alohamini env check
+          alohamini host --help
+          python -m pip install --target "$RUNNER_TEMP/test-tools" pytest
+          packages=$(python -S -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          export PYTHONPATH="$PWD/src:$packages:$RUNNER_TEMP/test-tools"
+          python -S -m pytest -q "$GITHUB_WORKSPACE"/tests/robots/test_{startup,command_client,protocol,host_version_warning}.py \
+            "$GITHUB_WORKSPACE/tests/robots/test_client.py::ClientConfigurationTests" \
+            "$GITHUB_WORKSPACE/tests/platform/test_cli.py::CliTests::test_host_right_arm_pid_and_gravity_are_independent" \
+            "$GITHUB_WORKSPACE/tests/robots/test_reference_workflow.py::test_host_right_arm_gravity_uses_bound_model_coordinates"
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.install.outputs.changed == 'true'
+    needs: install
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Advance pi-release
+        env:
+          TESTED_TREE: ${{ needs.install.outputs.tree }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          bash scripts/publish_pi_release.sh "$TESTED_TREE"

@@ -83,19 +83,16 @@ python env/manage.py check --role pc --feature training
 
 适用于 64 位 ARM Linux（aarch64）。
 
-安装 Git、curl 和 Conda 后，执行以下命令。脚本从 GitHub 的 `pi5` 分支检出 Host 所需文件，创建 `alohamini_host` 环境并自检，不启动电机。
+安装 Git 和 Conda 后，克隆独立的 `pi-release` 分支。安装脚本创建 `alohamini_host` 环境并执行离线自检，不启动电机。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AlohaMini/alohamini-framework/pi5/deploy/pi5.sh -o pi5.sh && bash pi5.sh
+git clone --single-branch -b pi-release https://github.com/AlohaMini/alohamini-framework.git ~/Alohamini_pi_release
+cd ~/Alohamini_pi_release
+bash install.sh
+conda activate alohamini_host
 ```
 
-默认目录为 `~/Alohamini_pi5`。已有目录或同名环境时，脚本会退出。只下载代码可用 `bash pi5.sh --checkout-only ~/Alohamini_pi5`。更新前停止 Host，在该目录执行 `git pull --ff-only`，然后激活环境并执行 `alohamini env check --role host`。
-
-旧版稀疏检出更新后，执行 `git sparse-checkout add /examples/debug/` 补齐舵机和相机排障脚本。若代理下出现 Git HTTP/2 超时，可在新目录重试，仅为本次安装指定 HTTP/1.1。
-
-```bash
-GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1 bash pi5.sh ~/Alohamini_pi5_retry
-```
+更新前停止 Host，在仓库目录执行 `git pull --ff-only` 和 `alohamini env check`。若代理下 Git HTTP/2 超时，可将克隆命令中的 `git clone` 换成 `git -c http.version=HTTP/1.1 clone`。
 
 已有源码时，可在仓库根目录手动安装：
 
