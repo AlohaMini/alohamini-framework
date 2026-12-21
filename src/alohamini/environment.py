@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from alohamini._distribution import HOST_ONLY
 from alohamini.filesystem import lock_file, unlock_file
 
 _WARNED = set()
@@ -387,13 +388,8 @@ def command_packages(argv):
     return set()
 
 
-def _host_release():
-    root = checkout()
-    return root is not None and (root / "env/host-release.json").is_file()
-
-
 def inferred_role():
-    if _host_release() or Path(sys.prefix).name.endswith("_host"):
+    if HOST_ONLY or Path(sys.prefix).name.endswith("_host"):
         return "host"
     if (
         platform.system() == "Linux"
@@ -672,7 +668,7 @@ def _logs_directory(paths):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="alohamini env", description="检查和同步当前代码的依赖")
     parser.add_argument("operation", choices=["check", "sync"])
-    if _host_release():
+    if HOST_ONLY:
         parser.add_argument("--role", choices=["host"], default="host")
         parser.set_defaults(feature=None, without_simulation=False)
     else:
