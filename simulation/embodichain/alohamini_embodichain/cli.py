@@ -41,6 +41,8 @@ def main(argv=None):
     prepare.add_argument("--tangram", type=Path, help="Three-slot board and three handled pieces")
     prepare.add_argument("--blocks", type=Path, help="Printed building block set")
     prepare.add_argument("--basket", type=Path, help="Large printed sorting basket")
+    prepare.add_argument("--mug-tree", type=Path, help="Printed mug tree 3MF assembly")
+    prepare.add_argument("--mug", type=Path, help="Mug mesh (STL/3MF/OBJ)")
     demo = commands.add_parser("demo", help="Run a tabletop task in the viewer")
     demo.add_argument("--headless", action="store_true")
     source = demo.add_mutually_exclusive_group()
@@ -114,7 +116,12 @@ def main(argv=None):
         from .print_assets import prepare_assets
 
         result = prepare_assets(
-            args.asset_dir, tangram=args.tangram, blocks=args.blocks, basket=args.basket
+            args.asset_dir,
+            tangram=args.tangram,
+            blocks=args.blocks,
+            basket=args.basket,
+            mug_tree=args.mug_tree,
+            mug=args.mug,
         )
     elif args.operation == "scene":
         from .scene_view import preview_scene

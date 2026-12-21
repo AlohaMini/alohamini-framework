@@ -15,6 +15,7 @@ from . import TASKS
 from .color_sort import SETTLING_FRAMES as SORT_SETTLING_FRAMES
 from .color_sort import SortScore
 from .manipulation import Manipulation, closing_angle, gap_at_pad, grip_offset, pad_offset
+from .mug_tree import MugTreeScore
 from .runtime import FPS, PHYSICS_HZ, SETTLING_FRAMES, open_world
 from .scene import TABLE_Z, make_scene
 from .tangram import TangramScore
@@ -25,7 +26,7 @@ _ARMS = ("left", "right")
 _CAMERAS = {"head": "workspace", **{f"{side}_wrist": f"{side}_camera" for side in _ARMS}}
 _CLOSED, _OPEN = 0.32, -0.75  # Joint angles used by the physical tabletop demonstrations.
 _GRIPPER_STILL_RAD_S = 0.1  # Less than 0.4 mm of pad travel per control tick.
-_PLACEMENT_SCORES = {"color-sort": SortScore, "tangram": TangramScore}
+_PLACEMENT_SCORES = {"color-sort": SortScore, "tangram": TangramScore, "mug-tree": MugTreeScore}
 _GOALS = {
     "reach": (
         "Hover the right TCP 7 cm vertically above the centre of the block's top face. "
@@ -40,6 +41,10 @@ _GOALS = {
         "Use the left gripper to grasp each handle in order. Lift each piece at least 25 mm, "
         "carry it above its slot and seat it flat. Open fully, withdraw at least 40 mm and "
         f"allow {SETTLING_FRAMES} ticks to settle. Leave all seated and return both arms home."
+    ),
+    "mug-tree": (
+        "Grasp each mug, hang its handle onto a peg of the mug tree, allow "
+        f"{SETTLING_FRAMES} ticks to settle, and return both arms home."
     ),
 }
 
@@ -196,7 +201,9 @@ class Backend:
 
     def enable_step_budget(self):
         # Single, double and triple object budgets in simulated seconds.
-        seconds = {"reach": 80, "push": 80, "color-sort": 160, "tangram": 240}[self.task]
+        seconds = {"reach": 80, "push": 80, "color-sort": 160, "mug-tree": 160, "tangram": 240}[
+            self.task
+        ]
         self.step_limit = round(seconds * FPS)
 
     def _observe(self):

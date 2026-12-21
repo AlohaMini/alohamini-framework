@@ -14,9 +14,10 @@ TASKS = {
         "pentagonal slot, then the purple module in the left square slot."
     ),
     "color-sort": "Put each loose block in the basket with the matching color block.",
+    "mug-tree": "Hang the red mug and the blue mug onto the pegs of the mug tree.",
 }
 
-PRINTED_TASKS = {"tangram": ".tangram", "color-sort": ".color_sort"}
+PRINTED_TASKS = {"tangram": ".tangram", "color-sort": ".color_sort", "mug-tree": ".mug_tree"}
 
 
 def printed_task(task):
