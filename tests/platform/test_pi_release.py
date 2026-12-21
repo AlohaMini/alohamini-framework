@@ -13,27 +13,30 @@ from alohamini import environment
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.fixture
-def release(tmp_path):
+def build_release(tmp_path):
     build = runpy.run_path(str(ROOT / "scripts/build_pi_release.py"))["build"]
     target = tmp_path / "host"
     build(target)
     return target
 
 
-def test_standalone_host_layout_and_environment(release, monkeypatch, capsys):
+def test_standalone_host_layout_and_environment(tmp_path, monkeypatch, capsys):
+    release = build_release(tmp_path)
     package = release / "src/alohamini"
     for name in ("policies", "agents", "datasets", "rl", "learning", "monitor"):
         assert not (package / name).exists()
     assert not any(p.suffix.lower() in {".obj", ".stl"} for p in (release / "models").rglob("*"))
     for name in ("motors.py", "test_cv.py"):
         assert (release / "examples/debug" / name).is_file()
-    monkeypatch.setattr(environment, "checkout", lambda: release)
+    config = runpy.run_path(str(package / "_distribution.py"))
+    monkeypatch.setattr(environment, "HOST_ONLY", config["HOST_ONLY"])
+    monkeypatch.setattr(environment, "checkout", lambda: pytest.fail("early checkout"))
+    cli = runpy.run_path(str(ROOT / "deploy/pi-release/cli.py"))["main"]
     assert environment.inferred_role() == "host"
     with pytest.raises(SystemExit, match="2"):
-        environment.main(["check", "--role", "pc"])
+        cli(["env", "check", "--role", "pc"])
 
-    cli = runpy.run_path(str(ROOT / "deploy/pi-release/cli.py"))["main"]
+    monkeypatch.setattr(environment, "checkout", lambda: release)
     assert cli(["paths"]) == 0
     assert "calibration" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="2"):
@@ -46,9 +49,16 @@ def test_standalone_host_layout_and_environment(release, monkeypatch, capsys):
         check=True, text=True, capture_output=True,
     )
     assert "host" in result.stdout and "train" not in result.stdout
+    rejected = subprocess.run(
+        [sys.executable, "-S", "-m", "alohamini", "env", "check", "--role", "pc"],
+        cwd=release, env={**os.environ, "PYTHONPATH": str(package.parent)},
+        text=True, capture_output=True,
+    )
+    assert rejected.returncode == 2 and "invalid choice" in rejected.stderr
 
 
-def test_release_rejects_edited_locks_and_existing_destination(release):
+def test_release_rejects_edited_locks_and_existing_destination(tmp_path):
+    release = build_release(tmp_path)
     command = [sys.executable, "env/dependencies.py", "check"]
     subprocess.run(command, check=True, cwd=release)
     (release / "env/hardware.lock").write_text("changed")

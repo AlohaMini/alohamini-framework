@@ -63,6 +63,8 @@ def build(target: Path):
         ("cli.py", "src/alohamini/cli.py"), ("dependencies.py", "env/dependencies.py"),
     ]:
         copy(TEMPLATES / source, target / destination)
+    # Choose the CLI surface before argument validation, without inspecting a checkout.
+    (target / package / "_distribution.py").write_text("HOST_ONLY = True\n")
     (target / "install.sh").chmod(0o755)
     (target / ".gitignore").write_text("__pycache__/\n*.egg-info/\n.pytest_cache/\nbuild/\nlogs/\n")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
