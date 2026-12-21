@@ -17,19 +17,23 @@ jobs:
     name: 同步到 ${{ matrix.target }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: Gitee
+            protocol: ssh
             host: gitee.com
-            url: https://gitee.com/dijkstra402/Alohamini_software.git
-            username: ${{ vars.GITEE_USERNAME }}
-            secret: GITEE_TOKEN
+            url: git@gitee.com:dijkstra402/Alohamini_software.git
+            ssh_host_key: "gitee.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEKxHSJ7084RmkJ4YdEi5tngynE8aZe2uEoVVsB/OvYN"
+            username: ""
+            secret: GITEE_SSH_PRIVATE_KEY
           - target: CNB
+            protocol: https
             host: cnb.cool
             url: https://cnb.cool/emoera/Alohamini_software
+            ssh_host_key: ""
             username: cnb
             secret: CNB_TOKEN
     steps:
@@ -41,31 +45,76 @@ jobs:
       - name: 推送 main
         shell: bash
         env:
+          MIRROR_PROTOCOL: ${{ matrix.protocol }}
           MIRROR_HOST: ${{ matrix.host }}
           MIRROR_URL: ${{ matrix.url }}
+          MIRROR_HOST_KEY: ${{ matrix.ssh_host_key }}
           MIRROR_USERNAME: ${{ matrix.username }}
-          MIRROR_TOKEN: ${{ secrets[matrix.secret] }}
+          MIRROR_SECRET: ${{ secrets[matrix.secret] }}
           GIT_TERMINAL_PROMPT: "0"
           LC_ALL: C
         run: |
-          case "$MIRROR_URL" in
-            "https://$MIRROR_HOST/"?*) ;;
-            *) printf '请配置 %s 上的 HTTPS 镜像仓库地址。\n' "$MIRROR_HOST" >&2; exit 1 ;;
-          esac
-          if [[ -z "$MIRROR_USERNAME" || -z "$MIRROR_TOKEN" ]]; then
-            printf '请配置 %s 的用户名和推送令牌。\n' "$MIRROR_HOST" >&2
-            exit 1
-          fi
-          GIT_ASKPASS="$(mktemp "$RUNNER_TEMP/mirror-askpass.XXXXXX")"
-          export GIT_ASKPASS
-          trap 'rm -f "$GIT_ASKPASS"' EXIT
-          cat > "$GIT_ASKPASS" <<'SCRIPT'
+          set -euo pipefail
+          WORK_TMP="$(mktemp -d "$RUNNER_TEMP/mirror-sync.XXXXXX")"
+          trap 'rm -rf "$WORK_TMP"' EXIT
+
+          push_once() {
+            if [[ "$MIRROR_PROTOCOL" == "ssh" ]]; then
+              git -c credential.helper= push --no-follow-tags -- "$MIRROR_URL" HEAD:refs/heads/main
+            else
+              git -c credential.helper= -c http.followRedirects=false -c http.postBuffer=524288000 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60 push --no-follow-tags -- "$MIRROR_URL" HEAD:refs/heads/main
+            fi
+          }
+
+          if [[ "$MIRROR_PROTOCOL" == "ssh" ]]; then
+            case "$MIRROR_URL" in
+              "git@$MIRROR_HOST:"?*) ;;
+              *) printf '请配置 %s 上的 SSH 镜像仓库地址（git@%s:...）。\n' "$MIRROR_HOST" "$MIRROR_HOST" >&2; exit 1 ;;
+            esac
+            if [[ -z "$MIRROR_SECRET" ]]; then
+              printf '请配置 %s 的 SSH 私钥 Secret（GITEE_SSH_PRIVATE_KEY）。\n' "$MIRROR_HOST" >&2
+              exit 1
+            fi
+            KEY_FILE="$WORK_TMP/id_mirror"
+            KNOWN_HOSTS_FILE="$WORK_TMP/known_hosts"
+            printf '%s\n' "$MIRROR_SECRET" > "$KEY_FILE"
+            printf '%s\n' "$MIRROR_HOST_KEY" > "$KNOWN_HOSTS_FILE"
+            chmod 600 "$KEY_FILE" "$KNOWN_HOSTS_FILE"
+            export GIT_SSH_COMMAND="ssh -i '$KEY_FILE' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$KNOWN_HOSTS_FILE' -o ConnectTimeout=20 -o ServerAliveInterval=20 -o ServerAliveCountMax=6"
+          else
+            case "$MIRROR_URL" in
+              "https://$MIRROR_HOST/"?*) ;;
+              *) printf '请配置 %s 上的 HTTPS 镜像仓库地址。\n' "$MIRROR_HOST" >&2; exit 1 ;;
+            esac
+            if [[ -z "$MIRROR_USERNAME" || -z "$MIRROR_SECRET" ]]; then
+              printf '请配置 %s 的用户名和推送令牌。\n' "$MIRROR_HOST" >&2
+              exit 1
+            fi
+            GIT_ASKPASS="$WORK_TMP/askpass.sh"
+            export GIT_ASKPASS
+            cat > "$GIT_ASKPASS" <<'SCRIPT'
           #!/bin/sh
           case "$1" in
             Username*) printf '%s\n' "$MIRROR_USERNAME" ;;
-            Password*) printf '%s\n' "$MIRROR_TOKEN" ;;
+            Password*) printf '%s\n' "$MIRROR_SECRET" ;;
             *) exit 1 ;;
           esac
           SCRIPT
-          chmod 700 "$GIT_ASKPASS"
-          git -c credential.helper= -c http.followRedirects=false push --no-follow-tags -- "$MIRROR_URL" HEAD:refs/heads/main
+            chmod 700 "$GIT_ASKPASS"
+          fi
+
+          ERR_LOG="$WORK_TMP/push.err"
+          for attempt in 1 2 3; do
+            if push_once 2> >(tee "$ERR_LOG" >&2); then
+              exit 0
+            fi
+            if grep -qE "Permission denied \(publickey\)|DeployKey does not support push code|Authentication failed" "$ERR_LOG"; then
+              printf '鉴权未通过：若目标为 Gitee，请在「个人设置 -> 安全设置 -> SSH公钥」（https://gitee.com/profile/sshkeys）添加同步公钥（注意：仓库级部署公钥为只读，不支持推送）。\n' >&2
+              exit 1
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              printf '第 %d 次推送未完成，5 秒后自动重试…\n' "$attempt" >&2
+              sleep 5
+            fi
+          done
+          exit 1
