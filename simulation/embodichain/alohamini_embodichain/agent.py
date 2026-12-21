@@ -14,6 +14,8 @@ from alohamini.simulation.frames import vector
 from . import TASKS
 from .color_sort import SETTLING_FRAMES as SORT_SETTLING_FRAMES
 from .color_sort import SortScore
+from .color_sort_handover import HandoverScore
+from .jaw_contacts import JawContacts as _JawContacts
 from .manipulation import Manipulation, closing_angle, gap_at_pad, grip_offset, pad_offset
 from .runtime import FPS, PHYSICS_HZ, SETTLING_FRAMES, open_world
 from .scene import TABLE_Z, make_scene
@@ -25,7 +27,12 @@ _ARMS = ("left", "right")
 _CAMERAS = {"head": "workspace", **{f"{side}_wrist": f"{side}_camera" for side in _ARMS}}
 _CLOSED, _OPEN = 0.32, -0.75  # Joint angles used by the physical tabletop demonstrations.
 _GRIPPER_STILL_RAD_S = 0.1  # Less than 0.4 mm of pad travel per control tick.
-_PLACEMENT_SCORES = {"color-sort": SortScore, "tangram": TangramScore}
+_PLACEMENT_SCORES = {
+    "color-sort": SortScore,
+    "color-sort-handover": HandoverScore,
+    "tangram": TangramScore,
+}
+_SORT_TASKS = {"color-sort", "color-sort-handover"}
 _GOALS = {
     "reach": (
         "Hover the right TCP 7 cm vertically above the centre of the block's top face. "
@@ -35,6 +42,11 @@ _GOALS = {
     "color-sort": (
         "Carry both loose cylinders over the rims simultaneously, keep the samples in place, "
         "release, withdraw and return both arms home."
+    ),
+    "color-sort-handover": (
+        "Lift both bars above the rims together, green in the left hand, blue in the right. "
+        "Set the wedge upright at the table centre before the second pickup. "
+        "Keep the examples in their baskets, release, withdraw and return both arms home."
     ),
     "tangram": (
         "Use the left gripper to grasp each handle in order. Lift each piece at least 25 mm, "
@@ -80,51 +92,6 @@ def _alternative_orientations(rotation, pitch, yaw, roll):
             continue
         tried.append(candidate)
         yield candidate, dict(pitch=tilt, yaw=heading, roll=twist)
-
-
-class _JawContacts:
-    """Require opposing pressure on both jaws across successive control ticks."""
-
-    def __init__(self, world):
-        from embodichain.lab.sim.sensors.contact import (
-            ArticulationContactFilterCfg,
-            ContactSensorCfg,
-        )
-
-        links = [f"{arm}_{part}_Jaw" for arm in _ARMS for part in ("Fixed", "Moving")]
-        robot = world.robot.uid
-        self.sensor = world.sim.add_sensor(
-            ContactSensorCfg(
-                uid="jaw_contacts",
-                articulation_cfg_list=[
-                    ArticulationContactFilterCfg(articulation_uid=robot, link_name_list=links)
-                ],
-                filter_need_both_actor=False,
-            )
-        )
-        ids = self.sensor.get_actor_ids(robot, links)[0].tolist()
-        self.pads = dict(zip(_ARMS, zip(ids[::2], ids[1::2], strict=True), strict=True))
-        self.ticks = dict.fromkeys(_ARMS, 0)
-
-    def update(self, world):
-        self.sensor.update()
-        data = self.sensor.get_data()
-        valid = data["is_valid"] & data["impulse_valid"] & (data["impulse"] > 0)
-        contacts = data["user_ids"][valid].tolist()
-        normals = data["normal"][valid].cpu().numpy()
-        for arm, (fixed, moving) in self.pads.items():
-            pressed = set()
-            if contacts:
-                # Contact normals point from the first body to the second.
-                inward = normals @ world.link_pose(f"{arm}_tcp")[:3, 1]
-                for (a, b), dot in zip(contacts, inward, strict=True):
-                    if a in (fixed, moving) and b in (fixed, moving):
-                        continue
-                    if (a == fixed and dot > 0.5) or (b == fixed and dot < -0.5):
-                        pressed.add(fixed)
-                    if (a == moving and dot < -0.5) or (b == moving and dot > 0.5):
-                        pressed.add(moving)
-            self.ticks[arm] = self.ticks[arm] + 1 if len(pressed) == 2 else 0
 
 
 class Backend:
@@ -181,10 +148,10 @@ class Backend:
                 self.score = TabletopScore(
                     self.world, self.task, tabletop_goal(self.scene, self.task)
                 )
-            self.contacts = _JawContacts(self.world)
+            self.contacts = getattr(self.score, "contacts", None) or _JawContacts(self.world)
             self.postures = deque(maxlen=SETTLING_FRAMES)
             self.motion = Manipulation(self.world, viewer=self.viewer, after_step=self._observe)
-            self.motion.hold(0.55 if self.task == "color-sort" else 0.25)
+            self.motion.hold(0.55 if self.task in _SORT_TASKS else 0.25)
             self.cleanup = stack.pop_all()
         return self
 
@@ -196,7 +163,13 @@ class Backend:
 
     def enable_step_budget(self):
         # Single, double and triple object budgets in simulated seconds.
-        seconds = {"reach": 80, "push": 80, "color-sort": 160, "tangram": 240}[self.task]
+        seconds = {
+            "reach": 80,
+            "push": 80,
+            "color-sort": 160,
+            "color-sort-handover": 240,
+            "tangram": 240,
+        }[self.task]
         self.step_limit = round(seconds * FPS)
 
     def _observe(self):
@@ -219,7 +192,7 @@ class Backend:
         }
 
     def describe(self):
-        settle = SORT_SETTLING_FRAMES if self.task == "color-sort" else SETTLING_FRAMES
+        settle = SORT_SETTLING_FRAMES if self.task in _SORT_TASKS else SETTLING_FRAMES
         return (
             f"AlohaMini2 Pro, X forward, Y left, Z up. Table z={TABLE_Z} m. "
             f"One tick is {1 / FPS:g} s. The head camera provides RGB and optical depth. "

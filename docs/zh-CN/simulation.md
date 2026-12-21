@@ -17,9 +17,15 @@ alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace
 
 `reach` 保持右爪的起始开度，将工具中心移到蓝色方块顶面上方 7 cm。方块相对起点移动超过 6 mm 即判定失败。`push` 要求整个方块停进橙色目标区。演示加 `--headless` 可无窗口执行同一判定。
 
-**打印件任务。** 两个任务共用内置的黑色摄影棚 BlackStudioBooth。首次使用时从原始 3MF 准备任务打印件。`color-sort` 在两个筐内各放一个颜色样例，两臂同步抓起桌上的积木，按颜色分筐。`tangram` 的三块拼块放在底板左侧。左臂依次将它们放进对应槽位，部分回合需要旋转五边形或方块。打印件默认目录为 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`，可用 `--asset-dir` 指定其他打印件目录。
+**打印件任务。** 从原始 3MF 准备打印件，默认存放在 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`。可用 `--asset-dir` 指定其他目录。
 
-从下表的 MakerWorld 链接下载 3MF。`tangram` 需要三槽底板和配套拼块，`color-sort` 需要积木和收纳框。将命令中的文件名替换为下载路径。
+| 任务 | 操作 |
+| --- | --- |
+| `color-sort` | 双臂同步抓起两块积木，按筐内样例的颜色分拣。 |
+| `color-sort-handover` | 双臂同步分拣两根长条。右臂把绿色楔形块放到桌面中央，左臂再抓起放进绿筐。 |
+| `tangram` | 左臂依次将圆形、五边形、方形拼块放入对应槽位，按需旋转。 |
+
+从下表的 MakerWorld 链接下载 3MF。`tangram` 需要三槽底板和配套拼块，两个分拣任务共用积木和收纳框。已有套件缺少 `wedge.obj` 时，用同一组 `--blocks` 和 `--basket` 重新运行 `prepare-assets`。将命令中的文件名替换为下载路径。
 
 | 参数 | 作品与作者 | 打印配置 |
 | --- | --- | --- |
@@ -31,16 +37,26 @@ alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace
 alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
   --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
 alohamini sim demo color-sort
+alohamini sim demo color-sort-handover
 alohamini sim demo tangram
 alohamini sim collect tangram --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_tangram
 alohamini sim collect color-sort --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_color_sort
 ```
 
-`alohamini sim generate tangram --seed 42 --episodes 2` 可查看两个物理回合的起始布局。用相同的 `--seed` 和 `--ordinal` 可在演示或采集中复现指定布局。示范控制器读取仿真器中的物体位姿，引导抓取和放置。两个打印件任务均从机型标定规定的折叠姿态启动，双臂和夹爪收回、物体在目标位置稳定后才判定成功。
+`alohamini sim generate tangram --seed 42 --episodes 2` 可查看两个物理回合的起始布局。用相同的 `--seed` 和 `--ordinal` 可在演示或采集中复现指定布局。示范控制器读取仿真器中的物体位姿，引导抓取和放置。打印件任务均从机型标定规定的折叠姿态启动，双臂和夹爪收回、物体在目标位置稳定后才判定成功。
 
 演示窗口支持左键或中键拖动旋转、右键拖动平移、滚轮缩放。动作完成后可继续检查摆放结果，关闭窗口即退出。采集相机的视角固定。
 
-**实录回放。** `alohamini sim demo color-sort --replay` 读取 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/` 内的单回合包。用 `--recording 目录` 可选择同一任务的其他回合。该模式按记录的位姿播放。
+**渲染与录屏。** 打印件任务默认使用 `baked_fastrt`（FastRT + DLSS）。将 `ALOHAMINI_STUDIO_RENDER_MODE` 设为 `pbr` 或 `baked_rt` 可使用 OfflineRT + OptiX，后者使用预烘焙光照。
+
+```bash
+alohamini sim demo color-sort-handover --headless --record handover.mp4 --camera front_oblique_3p
+ALOHAMINI_STUDIO_RENDER_MODE=pbr alohamini sim demo tangram --headless --record tangram.mp4
+```
+
+`--record` 只用于物理演示，输出到新的 MP4 文件（30 FPS）。`--camera` 可选 `front_oblique_3p`（默认）、`behind_3p`、`head`、`left_wrist` 或 `right_wrist`。
+
+**实录回放。** `alohamini sim demo color-sort --replay` 读取 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/` 内的单回合包。用 `--recording 目录` 可选择同一任务的其他回合。该模式按记录的位姿播放。回放包须为 v2，机型和模型资源版本须与当前仿真一致。旧包需按原始升降零点重新导出。
 
 采集输出到新的 LeRobot v3 目录。每帧保存动作前的工作区 RGB 图像、15 维实测关节位置、下一控制周期的位置目标。物理仿真频率为 300 Hz，控制与采集频率为 30 Hz。打印件任务的图像为 640×480，`reach` 和 `push` 为 320×240。双臂和夹爪使用弧度，升降使用米。平台训练时使用 `--dataset.allow_unannotated=true --state=auto`。回合种子、坐标定义和成功判定保存在 `meta/simulation.json`。
 

@@ -17,9 +17,15 @@ alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace
 
 In `reach` the right gripper holds its starting opening and moves its tool center to a target 7 cm above the blue block. The episode fails if the block moves over 6 mm from its start. In `push` the whole block must finish inside the orange square. Use `--headless` to run a demo without a window.
 
-**Printed tasks.** Both tasks use the built-in BlackStudioBooth. Prepare the pieces once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the three pieces start to the left of the board. The left arm inserts them in order, rotating the pentagon or square as needed. The default print-kit directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another kit directory.
+**Printed tasks.** Prepare the print kit from the original 3MF files. The default directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` for another directory.
 
-Download the 3MF files from the MakerWorld links below. Use the three-slot board for `tangram` and the blocks and 85 mm basket for `color-sort`. Replace the example filenames with your download paths.
+| Task | Goal |
+| --- | --- |
+| `color-sort` | Pick up both blocks simultaneously and match them to the samples in the baskets. |
+| `color-sort-handover` | Sort two bars simultaneously. Set the green wedge down at the centre of the table with the right arm, then pick it up with the left arm and place it in the green basket. |
+| `tangram` | Use the left arm to insert the circle, pentagon and square in order, rotating as needed. |
+
+Download the 3MF files from the MakerWorld links below. Use the three-slot board for `tangram` and the blocks and 85 mm basket for both sorting tasks. If the kit lacks `wedge.obj`, rerun `prepare-assets` with the same `--blocks` and `--basket` files. Replace the example filenames with your download paths.
 
 | Option | Model and designer | Print profile |
 | --- | --- | --- |
@@ -31,16 +37,26 @@ Download the 3MF files from the MakerWorld links below. Use the three-slot board
 alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
   --blocks blocks.3mf --basket basket.3mf
 alohamini sim demo color-sort
+alohamini sim demo color-sort-handover
 alohamini sim demo tangram
 alohamini sim collect tangram --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_tangram
 alohamini sim collect color-sort --seed 42 --episodes 2 --output ~/Alohamini_workspace/datasets/sim_color_sort
 ```
 
-`alohamini sim generate tangram --seed 42 --episodes 2` prints the starting layouts for two physics episodes. Use the same `--seed` and `--ordinal` to reproduce a layout in a demo or collection. The demonstration controller reads simulated object poses to guide grasping and placement. Both printed tasks finish when the pieces have settled and the arms and grippers have returned to the model's folded calibration posture.
+`alohamini sim generate tangram --seed 42 --episodes 2` prints the starting layouts for two physics episodes. Use the same `--seed` and `--ordinal` to reproduce a layout in a demo or collection. The demonstration controller reads simulated object poses to guide grasping and placement. Printed tasks finish when the pieces have settled and the arms and grippers have returned to the model's folded calibration posture.
 
 In the demo window, drag with the left or middle mouse button to orbit, drag with the right button to pan, and scroll to zoom. The final scene stays open until you close the window. The dataset camera stays fixed.
 
-**Recorded replay.** `alohamini sim demo color-sort --replay` plays the joint and object tracks from the bundle in `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/`. Use `--recording DIR` for another bundle of the same task. Replay follows recorded poses and does not evaluate grasp success.
+**Rendering and video.** Printed tasks default to `baked_fastrt` (FastRT + DLSS). Set `ALOHAMINI_STUDIO_RENDER_MODE` to `pbr` or `baked_rt` for OfflineRT + OptiX. The latter uses baked lighting.
+
+```bash
+alohamini sim demo color-sort-handover --headless --record handover.mp4 --camera front_oblique_3p
+ALOHAMINI_STUDIO_RENDER_MODE=pbr alohamini sim demo tangram --headless --record tangram.mp4
+```
+
+`--record` saves a physics demo to a new MP4 file at 30 FPS. Choose `front_oblique_3p` (default), `behind_3p`, `head`, `left_wrist` or `right_wrist` with `--camera`.
+
+**Recorded replay.** `alohamini sim demo color-sort --replay` plays the joint and object tracks from the bundle in `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets/color-sort/recording/`. Use `--recording DIR` for another bundle of the same task. Replay follows recorded poses and does not evaluate grasp success. Use a v2 bundle matching the robot model and asset revision. Re-export older bundles using the original lift reference.
 
 Collection writes a new LeRobot v3 directory. Physics runs at 300 Hz. Each 30 Hz control frame contains the workspace RGB image, the 15 measured joint positions before the action, and the target for the next interval. Images are 640×480 for the printed tasks and 320×240 for `reach` and `push`. Arm and gripper positions use radians and the lift uses metres. In platform training select `--dataset.allow_unannotated=true --state=auto`. The episode seeds, coordinate definitions and outcomes are in `meta/simulation.json`.
 

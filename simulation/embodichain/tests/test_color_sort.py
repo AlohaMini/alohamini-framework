@@ -1,8 +1,10 @@
 import json
+from contextlib import nullcontext
 from itertools import product
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 import trimesh
 from alohamini_embodichain import agent, cli, color_sort
 from alohamini_embodichain.tangram import TangramScene
@@ -113,3 +115,83 @@ def test_sort_requires_full_lift_and_settling_times(monkeypatch):
         assert not score.report({"reached": True})["success"]
         score.observe()
         assert score.report({"reached": True})["success"] == (raised == 5)
+
+
+def test_handover_requires_synchronized_bars_and_two_distinct_wedge_grasps(monkeypatch, tmp_path):
+    from alohamini_embodichain import color_sort_handover as handover
+
+    shapes = {
+        "long_block": trimesh.creation.box(extents=[0.09, 0.045, 0.045]),
+        "wedge": trimesh.creation.box(extents=[0.0855, 0.045, 0.0585]),
+    }
+    for mesh in shapes.values():
+        mesh.apply_translation([0, 0, mesh.extents[2] / 2])
+    kit = SimpleNamespace(mesh=shapes.__getitem__, path=lambda n: tmp_path / n, source_hashes={})
+    monkeypatch.setattr(handover, "load_kit", lambda *_: kit)
+    backend = agent.Backend("color-sort-handover", seed=42)
+    backend.enable_step_budget()
+    assert backend.step_limit == 240 * 30
+    scene = backend.scene
+    description = scene.description()
+    assert "centre" in backend.instruction
+    assert description["blocks"]["green_wedge"]["source_part"] == "wedge"
+    actor_ids, poses = {}, {}
+    for index, body in enumerate(scene.entities):
+        if body.uid in description["blocks"] or body.uid.endswith("_basket"):
+            assert (body.body_type == "dynamic") == (body.uid in description["blocks"])
+            actor_ids[body.uid] = np.array([[index]])
+            poses[body.uid] = np.eye(4)
+            poses[body.uid][:3, 3] = body.init_pos
+            if body.uid.endswith("_example"):
+                poses[body.uid][:2, :2] = [[0, -1], [1, 0]]
+    contacts = SimpleNamespace(held_ids={"left": set(), "right": set()}, update=lambda world: None)
+    contacts.sensor = SimpleNamespace(get_actor_ids=actor_ids.__getitem__)
+    monkeypatch.setattr(handover, "JawContacts", lambda world: contacts)
+    monkeypatch.setattr(handover, "_pose", lambda world, uid: poses[uid].copy())
+    world = SimpleNamespace(
+        drive=torch.zeros(1, 1),
+        indices=[0],
+        command=lambda target: None,
+        joints=lambda: np.zeros(1),
+        sim=SimpleNamespace(update=lambda **kw: None),
+    )
+    monkeypatch.setattr(agent, "open_world", lambda *args, **kw: nullcontext(world))
+    with backend:
+        assert backend.contacts is contacts
+        assert "at least 11 ticks" in backend.describe()
+        score = backend.score
+
+    def place(uid, xy, z):
+        poses[uid][:3, 3] = [*xy, color_sort.TABLE_Z + z]
+
+    def report():
+        for b in scene.blocks:
+            place(b.uid, b.drop_xy, color_sort._FLOOR)
+        contacts.held_ids = {"left": set(), "right": set()}
+        for _ in range(color_sort.SETTLING_FRAMES):
+            score.observe()
+        return score.report({"reached": True})
+
+    assert not report()["success"]  # Correct final positions alone do not establish a handover.
+    for side, uid in (("left", "green_bar"), ("right", "blue_bar")):
+        contacts.held_ids[side] = {score.ids[uid]}
+        place(uid, (0.245, 0.165 if side == "left" else -0.165), 0.12)
+    for _ in range(5):
+        score.observe()
+    assert not report()["success"]
+    wedge = "green_wedge"
+    contacts.held_ids["right"] = {score.ids[wedge]}
+    place(wedge, (0.165, -0.100), 0.12)
+    score.observe()
+    assert not report()["success"]
+    place(wedge, description["handover_xy_m"], 0)
+    for _ in range(color_sort.SETTLING_FRAMES - 1):
+        score.observe()
+    assert not score.at_centre
+    score.observe()
+    assert score.at_centre and not score.report({"reached": True})["success"]
+    contacts.held_ids["left"] = {score.ids[wedge]}
+    place(wedge, (0.165, 0.100), 0.12)
+    score.observe()
+    assert report()["success"]
+    assert not score.report({"reached": False})["success"]

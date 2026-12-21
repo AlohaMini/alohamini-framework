@@ -51,3 +51,29 @@ def test_incomplete_prints_do_not_leave_a_partial_kit(tmp_path):
     with pytest.raises(ValueError, match="missing the circle"):
         prepare_assets(output, tangram=source)
     assert not (output / "tangram").exists()
+
+
+def test_sort_kit_adds_upright_wedge_only_from_matching_prints(tmp_path):
+    blocks, basket = tmp_path / "blocks.3mf", tmp_path / "basket.3mf"
+    _print_file(blocks, {"11": (45, 45, 45), "3": (90, 45, 45), "7": (85.5, 58.5, 45)})
+    _print_file(basket, {"1": (230, 150, 85)})
+    prepare_assets(tmp_path, blocks=blocks, basket=basket)
+    kit = load_kit(tmp_path, "color-sort-handover")
+    np.testing.assert_allclose(
+        kit.mesh("wedge").bounds, [[-0.04275, -0.0225, 0], [0.04275, 0.0225, 0.0585]]
+    )
+    # Kits prepared for the two-piece task have no wedge.
+    previous = kit.path("wedge").read_bytes()
+    kit.path("wedge").unlink()
+    assert load_kit(tmp_path, "color-sort") == kit
+    with pytest.raises(FileNotFoundError, match="prepare-assets"):
+        load_kit(tmp_path, "color-sort-handover")
+    other = tmp_path / "other.3mf"
+    _print_file(other, {"11": (45, 45, 45)})
+    with pytest.raises(FileExistsError, match="different color-sort kit"):
+        prepare_assets(tmp_path, blocks=other, basket=basket)
+    assert not kit.path("wedge").exists()
+    original = kit.path("long_block").stat().st_mtime_ns
+    prepare_assets(tmp_path, blocks=blocks, basket=basket)
+    assert kit.path("wedge").read_bytes() == previous
+    assert kit.path("long_block").stat().st_mtime_ns == original

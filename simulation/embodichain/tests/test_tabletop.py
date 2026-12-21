@@ -268,6 +268,11 @@ def test_jaw_contact_requires_opposing_pressure_and_ignores_invalid_rows():
     for _ in range(3):
         contacts.update(world)
     assert contacts.ticks == {"left": 3, "right": 0}
+    assert contacts.held_ids == {"left": {9}, "right": set()}
+    data["user_ids"][0, 1, 0] = 10
+    contacts.update(world)
+    assert not contacts.held_ids["left"]  # Pressure on two different objects is not a grasp.
+    data["user_ids"][0, 1, 0] = 9
     data["impulse"][0, 1] = 0
     contacts.update(world)
     assert contacts.ticks["left"] == 0

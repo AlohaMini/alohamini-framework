@@ -28,6 +28,7 @@ _PARTS = {
         "blocks": {
             "short_block": ("11", (0.045, 0.045, 0.045)),
             "long_block": ("3", (0.090, 0.045, 0.045)),
+            "wedge": ("7", (0.0855, 0.0585, 0.045)),
         },
     },
 }
@@ -52,6 +53,9 @@ class PrintKit:
 
 
 def load_kit(asset_dir, task):
+    handover = task == "color-sort-handover"
+    if handover:
+        task = "color-sort"
     directory = asset_root(asset_dir) / task
     manifest = directory / "kit.json"
     if not manifest.is_file():
@@ -66,8 +70,13 @@ def load_kit(asset_dir, task):
     kit = PrintKit(directory, data["source_sha256"])
     for parts in _PARTS[task].values():
         for name in parts:
+            if name == "wedge" and not handover:
+                continue
             if not kit.path(name).is_file():
-                raise FileNotFoundError(f"Incomplete {task} kit: {kit.path(name)}")
+                raise FileNotFoundError(
+                    f"Incomplete {task} kit: {kit.path(name)}. "
+                    "Run alohamini sim prepare-assets with the original prints."
+                )
     return kit
 
 
@@ -85,6 +94,9 @@ def _export_parts(path, parts, directory):
             raise ValueError(
                 f"{path.name}: unexpected printed dimensions for {name}: {mesh.extents}"
             )
+        if name == "wedge":
+            # The print lies on one triangular end. Stand it on its long rectangular base.
+            mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
         mesh.apply_translation(np.r_[-mesh.bounds.mean(axis=0)[:2], -mesh.bounds[0, 2]])
         mesh.export(directory / f"{name}.obj", include_color=False, include_texture=False, digits=9)
 
@@ -109,6 +121,14 @@ def _prepare_kit(root, task, sources):
     kit = load_kit(root, task)
     if kit.source_hashes != hashes:
         raise FileExistsError(f"A different {task} kit exists at {target}. Use a new --asset-dir.")
+    if task == "color-sort" and not kit.path("wedge").exists():
+        # Extend matching kits without replacing any existing meshes or recordings.
+        with TemporaryDirectory(prefix=".prepare-", dir=root) as temp:
+            _export_parts(sources["blocks"], {"wedge": _PARTS[task]["blocks"]["wedge"]}, Path(temp))
+            try:
+                kit.path("wedge").hardlink_to(Path(temp) / "wedge.obj")
+            except FileExistsError:
+                pass
     return str(target)
 
 
