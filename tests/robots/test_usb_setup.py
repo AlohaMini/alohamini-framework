@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import sys
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +12,12 @@ import pytest
 from alohamini.hardware import usb_setup
 from alohamini.hardware.usb_setup import USBController
 from alohamini.paths import WorkspacePaths
+
+
+@pytest.fixture(autouse=True)
+def linux_alias_environment(monkeypatch):
+    # 本文件的既有用例模拟 udev；不修改进程平台，避免影响 macOS 上的 pytest。
+    monkeypatch.setattr(usb_setup, "sys", SimpleNamespace(platform="linux", stdin=sys.stdin))
 
 
 def port(serial):

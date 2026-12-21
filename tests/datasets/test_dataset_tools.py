@@ -144,8 +144,9 @@ class DatasetToolsTests(unittest.TestCase):
         self.dataset.close()
         before = hashes(self.root)
         result = generate_previews(self.root)
-        self.assertEqual(result["generated"], 1)
-        path = self.root / "previews/episode_000000/forward.mp4"
+        self.assertEqual((result["generated"], result["reused"]), (0, 1))
+        self.assertTrue((self.root / "episodes").samefile(result["output"]))
+        path = self.root / "episodes/episode_000000/videos/forward.mp4"
         self.assertEqual(
             inspect_video(path, decode=True), {"frames": 3, "fps": 30.0, "shape": [16, 24, 3]}
         )
@@ -155,14 +156,14 @@ class DatasetToolsTests(unittest.TestCase):
             ]
         for actual, expected in zip(pixels, colors, strict=True):
             np.testing.assert_allclose(actual, expected, atol=8)
-        after = hashes(self.root)
-        self.assertEqual({k: after[k] for k in before}, before)
+        self.assertEqual(hashes(self.root), before)
         reused = generate_previews(self.root)
         self.assertEqual((reused["generated"], reused["reused"]), (0, 1))
         self.assertTrue(self.check(decode_videos=True)["valid"])
 
     def test_preview_failure_retains_originals_and_can_retry(self):
         self.finish()
+        as_png_v1(self.root)
         before = hashes(self.root)
         with patch("alohamini.datasets.video._encode_frames", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(RuntimeError, "source unchanged"):
@@ -214,7 +215,9 @@ class DatasetToolsTests(unittest.TestCase):
                     },
                     {},
                 )
-        generate_previews(source)
+        as_png_v1(source)
+        result = generate_previews(source)
+        self.assertEqual(result["generated"], 1)
         directory = source / "previews/episode_000000"
         for camera in ("forward", "wrist_left"):
             self.assertEqual(
@@ -227,18 +230,20 @@ class DatasetToolsTests(unittest.TestCase):
 
         self.finish()
         generate_previews(self.root)
-        original = hashes(self.root / "previews/episode_000000")
+        original = hashes(self.root / "episodes/episode_000000")
         with closing(
             LocalDataset(self.root, fps=30, task="pick", robot_metadata=metadata(), resume=True)
         ) as dataset:
             dataset.begin_episode()
             dataset.add_frame(frame(dataset), {"forward": jpeg()}, {})
         result = generate_previews(self.root)
-        self.assertEqual((result["generated"], result["reused"]), (1, 1))
-        self.assertEqual(hashes(self.root / "previews/episode_000000"), original)
+        self.assertEqual((result["generated"], result["reused"]), (0, 2))
+        self.assertEqual(hashes(self.root / "episodes/episode_000000"), original)
+        self.assertFalse((self.root / "previews").exists())
 
     def test_preview_corruption_warns_but_does_not_invalidate_raw_capture(self):
         self.finish()
+        as_png_v1(self.root)
         generate_previews(self.root)
         path = self.root / "previews/episode_000000/forward.mp4"
         path.write_bytes(b"broken")

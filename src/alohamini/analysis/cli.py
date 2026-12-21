@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import time
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from alohamini.filesystem import lock_file
 from alohamini.paths import WorkspacePaths
 
 
@@ -101,14 +101,14 @@ def parser():
     return command
 
 
-def _lock_recording(root, stack):
+def _lock_recording(root, stack, *, message="数据集正在录制或编辑，请结束后查看"):
     path = root / "recording.lock"
     if path.is_file():
         lock = stack.enter_context(path.open("rb"))
         try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            lock_file(lock, exclusive=False)
         except BlockingIOError as exc:
-            raise RuntimeError("数据集正在录制或编辑，请结束后查看") from exc
+            raise RuntimeError(message) from exc
 
 
 def _validate_cameras(data, cameras):
@@ -171,7 +171,7 @@ def main(argv=None):
         raise ValueError(f"输出目录已存在，请指定新目录：{output}")
     started = time.perf_counter()
     with ExitStack() as stack:
-        _lock_recording(root, stack)
+        _lock_recording(root, stack, message="数据集正在录制/编辑，请结束后分析")
         from .comparison import prepare
         from .media import MediaReader
         from .metrics import analyze
@@ -211,7 +211,7 @@ def main(argv=None):
                 raise ValueError("分析结果必须保存在训练数据集之外")
             if (reference_root / "recording.lock").is_file() and reference_root != root:
                 reference_lock = stack.enter_context((reference_root / "recording.lock").open("rb"))
-                fcntl.flock(reference_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                lock_file(reference_lock, exclusive=False)
             reference_data = load_episode(
                 reference_root,
                 reference_index,

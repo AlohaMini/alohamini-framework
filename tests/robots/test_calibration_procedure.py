@@ -673,7 +673,11 @@ class CalibrationProcedureTests(unittest.TestCase):
 
     def test_delayed_fragmented_replies_still_calibrate_one_pose(self):
         self.configure("robot", serial_type=DelayedCalibrationSerial)
-        self.run_calibration()
+        clock = self.serials["/dev/test-left"].clock
+        self.serials["/dev/test-right"].clock = clock
+        # Schedule both buses' replies and expire their packet deadlines on the same clock.
+        with patch("time.monotonic", new=clock):
+            self.run_calibration()
         self.assert_passive_and_closed()
 
     def test_no_arms_sweep_target_or_headless_calibration(self):

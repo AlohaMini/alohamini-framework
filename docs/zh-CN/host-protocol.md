@@ -82,7 +82,7 @@ Host 看门狗超时为 2 秒。只有完成硬件写入的有效命令可续期
 | `_host_timing` | Host 提供的采样时间及其时钟域 |
 | `_safety` | Host 保护、命令来源、控制权和会话信息 |
 | `_motor_feedback` | 可选电机反馈，可能只有部分字段 |
-| `_software` | 可选软件标识：`schema_version=1`、安装版本、Git 提交及实际 Python 源码 SHA256 |
+| `_software` | 可选软件标识，包含 `schema_version=1`、安装版本、Python 源码 SHA256 以及可用的 Git 提交和分支名 |
 | `*.pos` | 现有 Host 的关节位置值，单位由相应电机的 normalization 决定 |
 | `lift_axis.height_mm` | 现有 Host 的升降高度，毫米 |
 | `lift_axis.homed` | 连续编码器高度参考是否有效；不表示存在高度传感器或下限位开关 |
@@ -91,6 +91,8 @@ Host 看门狗超时为 2 秒。只有完成硬件写入的有效命令可续期
 | `lift_axis.reference_sequence` | 本次 Host 会话内建立高度参考的次数；重新建立参考后递增 |
 
 使用 `_motor_feedback` 前检查版本、读取时间和有效值，缺失字段不补零。
+
+`client.software_version` 返回包含 `pc`、`host` 和 `status` 的独立副本。仅根据 Python 源码摘要判断 `matching` 或 `different`，缺少摘要时为 `unconfirmed`。首次收到响应前、读取超时、连接失效或调用 `close()` 后，状态为 `unconfirmed`，`host` 为 `None`。下一次成功读取会刷新结果。更新代码后请重启对应进程以刷新本地版本信息。
 
 升降机构参数位于 `_robot_metadata.lift_axis`：`ticks_per_revolution`、`lead_mm_per_revolution`（已含传动比）和 `direction_sign`。高度满足 `height_mm = direction_sign × (extended_ticks - zero_extended_ticks) × lead_mm_per_revolution / ticks_per_revolution`。连续计数只在同一 Host 会话、同一有效参考内使用；采样工具应检查 `reference_sequence`，不能跨重连拼接。
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import math
 import multiprocessing
+import platform
 import threading
 import time
 from collections import deque
@@ -25,7 +26,7 @@ _RGBD = 2
 
 @dataclass(frozen=True)
 class CameraConfig:
-    device: str | None
+    device: str | int | None
     width: int = 640
     height: int = 480
     fps: int = 30
@@ -56,12 +57,20 @@ class CameraConfig:
                 raise ValueError("RealSense capture requires a serial number and no V4L2 device")
             if self.mjpeg:
                 raise ValueError("RealSense RGB capture does not support MJPEG passthrough")
-        elif (
-            not isinstance(self.device, str)
-            or not self.device.startswith("/dev/")
-            or "\x00" in self.device
-        ):
-            raise ValueError("Camera device must be an explicit /dev/ path")
+        else:
+            if isinstance(self.device, str) and self.device.isascii() and self.device.isdecimal():
+                object.__setattr__(self, "device", int(self.device))
+            if not (
+                (type(self.device) is int and 0 <= self.device < 60)
+                or (
+                    isinstance(self.device, str)
+                    and self.device.startswith("/dev/")
+                    and "\x00" not in self.device
+                )
+            ):
+                raise ValueError(
+                    "Camera device must be a local index (0–59) or explicit /dev/ path"
+                )
         for name, maximum in (("width", 4096), ("height", 2160), ("fps", 30)):
             if type(getattr(self, name)) is not int or not 1 <= getattr(self, name) <= maximum:
                 raise ValueError(f"{name} must be an integer in [1, {maximum}]")
@@ -69,6 +78,18 @@ class CameraConfig:
             raise ValueError("rotation must be 0, 90, 180 or 270 degrees clockwise")
         if type(self.mjpeg) is not bool or (self.mjpeg and self.rotation):
             raise ValueError("MJPEG passthrough requires a boolean flag and rotation=0")
+
+
+def camera_backend():
+    """Select the local capture API without accepting video files or network URLs."""
+    import cv2
+
+    system = platform.system()
+    if system == "Darwin":
+        return cv2.CAP_AVFOUNDATION
+    if system == "Linux":
+        return cv2.CAP_V4L2
+    raise ValueError("Local camera capture supports Linux and macOS")
 
 
 @dataclass(frozen=True)
@@ -195,6 +216,27 @@ def _capture(config: CameraConfig, output, stop, stream_enabled, legacy_until=No
         cv2.setNumThreads(1)
         if config.realsense_serial is not None:
             capture = RealSenseCapture(config)
+        elif platform.system() == "Darwin" or type(config.device) is int:
+            if platform.system() == "Darwin" and type(config.device) is not int:
+                raise ValueError("macOS cameras require a numeric index; run alohamini find-cameras")
+            capture = cv2.VideoCapture(config.device, camera_backend())
+            if not capture.isOpened():
+                hint = (
+                    "; allow camera access for the terminal/app in macOS Privacy & Security"
+                    if platform.system() == "Darwin"
+                    else ""
+                )
+                raise OSError(f"Cannot open camera: {config.device}{hint}")
+            for prop, value in (
+                (cv2.CAP_PROP_FRAME_WIDTH, config.width),
+                (cv2.CAP_PROP_FRAME_HEIGHT, config.height),
+                (cv2.CAP_PROP_FPS, config.fps),
+            ):
+                if not capture.set(prop, value):
+                    raise OSError(f"Camera rejected property {prop}={value}")
+            actual_fps = capture.get(cv2.CAP_PROP_FPS)
+            if not math.isclose(config.fps, actual_fps, rel_tol=1e-3):
+                raise OSError(f"Camera failed to set fps={config.fps} (actual_fps={actual_fps})")
         else:
             capture = _V4L2Capture(config, output, stop)
         preview_stride = (

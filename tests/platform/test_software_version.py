@@ -46,10 +46,10 @@ def test_same_git_revision_does_not_hide_source_content_or_path_changes(tmp_path
     monkeypatch.setattr(version, "_package_root", lambda: root)
     monkeypatch.setattr(version, "_package_version", lambda: "0.1.0.dev0")
     monkeypatch.setattr(version, "_git_revision", lambda _: "a" * 40)
-    first = version.software_identity().copy()
+    first = version.software_identity()
     (root / "worker.py").write_bytes(b"VALUE = 2\n")
     version.software_identity.cache_clear()
-    edited = version.software_identity().copy()
+    edited = version.software_identity()
     (root / "worker.py").rename(root / "renamed.py")
     version.software_identity.cache_clear()
     renamed = version.software_identity()
@@ -72,8 +72,11 @@ def test_identity_helpers_run_only_on_first_call(monkeypatch, tmp_path):
         "package_version": "test-version",
         "source_sha256": "b" * 64,
         "git_revision": None,
+        "git_branch": None,
     }
-    assert version.software_identity() == expected
+    reported = version.software_identity()
+    assert reported == expected
+    reported.clear()
     assert version.software_identity() == expected
     for helper in helpers.values():
         helper.assert_called_once()
@@ -98,6 +101,7 @@ def test_unreadable_source_keeps_available_version_and_git_revision(tmp_path, mo
         "package_version": "installed",
         "source_sha256": None,
         "git_revision": "c" * 40,
+        "git_branch": None,
     }
 
 
@@ -115,18 +119,14 @@ def test_missing_metadata_and_git_do_not_hide_source_digest(tmp_path, monkeypatc
 
 def test_git_only_identifies_repository_tracking_the_actual_package(tmp_path, monkeypatch):
     root = package(tmp_path)
-    repository = root.parents[1]
     revision = "d" * 40
-    git = Mock(side_effect=[f"{repository}\n{revision}", "src/alohamini/__init__.py"])
+    git = Mock(side_effect=["__init__.py", revision])
     monkeypatch.setattr(version, "_git_output", git)
     assert version._git_revision(root) == revision
     assert all(call.args[0] == root for call in git.call_args_list)
 
     # Finding a parent repo is insufficient if these copied package files are untracked.
-    git.side_effect = [
-        f"{repository}\n{revision}",
-        subprocess.CalledProcessError(1, "git ls-files"),
-    ]
+    git.side_effect = [subprocess.CalledProcessError(1, "git ls-files")]
     assert version._git_revision(root) is None
 
 
@@ -156,6 +156,7 @@ def test_missing_package_directory_keeps_installed_version(monkeypatch, failure)
         "package_version": "installed",
         "source_sha256": None,
         "git_revision": None,
+        "git_branch": None,
     }
 
 
@@ -168,3 +169,35 @@ def test_missing_empty_or_externally_linked_source_is_not_reported_as_equal(tmp_
     (target / "module.py").write_text("outside = True\n")
     (root / "linked").symlink_to(target, target_is_directory=True)
     assert version._source_sha256(root) is None
+
+
+def test_identity_captures_branch_once_and_preserves_commit_after_branch_change(
+    tmp_path, monkeypatch
+):
+    root = package(tmp_path)
+    repository = root.parents[1]
+    subprocess.run(
+        ["git", "init", "-b", "feat/macos", str(repository)], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repository), "-c", "user.name=版本测试", "-c",
+                    "user.email=version@example.test", "commit", "-m", "初始化测试源码"],
+                   check=True, capture_output=True)
+    monkeypatch.setattr(version, "_package_root", lambda: root)
+    first = version.software_identity()
+    revision = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    assert first["git_revision"] == revision
+    untracked = repository / "copied"
+    shutil.copytree(root, untracked)
+    assert version._git_revision(untracked) is None
+    subprocess.run(
+        ["git", "-C", str(repository), "checkout", "--detach"], check=True, capture_output=True
+    )
+    assert version.software_identity() == first
+    version.software_identity.cache_clear()
+    detached = version.software_identity()
+    assert first["git_branch"] == "feat/macos"
+    assert detached["git_branch"] is None
+    assert detached["git_revision"] == first["git_revision"]

@@ -495,6 +495,7 @@ class FeetechDeviceTests(unittest.TestCase):
         self.assertEqual(writes[0][7:-1], bytes([1, 0, 9]))
         self.assertEqual(writes[1][7:-1], bytes([2, 0x14, 0x85]))
 
+    @patch("alohamini.hardware.feetech._PLATFORM", "linux")
     def test_group_writes_allow_short_usb_delay_without_changing_feedback_budget(self):
         from serial import SerialTimeoutException
 
@@ -511,6 +512,7 @@ class FeetechDeviceTests(unittest.TestCase):
             return original(packet)
 
         with (
+            patch("sys.platform", "linux"),
             patch("time.monotonic", side_effect=clock),
             patch.object(self.serial, "write", side_effect=delayed_write),
         ):
@@ -522,6 +524,7 @@ class FeetechDeviceTests(unittest.TestCase):
             self.assertAlmostEqual(self.device._packet_port().deadline - clock.now, 0.008)
         self.assertEqual(self.serial.write_timeout, 0.005)
 
+    @patch("alohamini.hardware.feetech._PLATFORM", "linux")
     def test_group_write_timeout_is_bounded_contextual_and_never_retried(self):
         from serial import SerialTimeoutException
 
@@ -534,6 +537,7 @@ class FeetechDeviceTests(unittest.TestCase):
             raise SerialTimeoutException("Write timeout")
 
         with (
+            patch("sys.platform", "linux"),
             patch("time.monotonic", side_effect=clock),
             patch.object(self.serial, "write", side_effect=blocked_write) as write,
         ):
@@ -1814,11 +1818,12 @@ class FeetechDeviceTests(unittest.TestCase):
             self.device._write_register("wheel", 46, 2, 0)
         self.assertEqual(len(self.serial.requests), 1)
 
+    @patch("alohamini.hardware.feetech._PLATFORM", "linux")
     def test_cyclic_register_fallback_does_not_retry_or_extend_deadline(self):
         self.connect()
         self.serial.drop.add((1, 2, 69))
         started = time.monotonic()
-        with self.assertRaisesRegex(ConnectionError, "attempts=1"):
+        with patch("sys.platform", "linux"), self.assertRaisesRegex(ConnectionError, "attempts=1"):
             self.device._read_register("joint", 69, 2, deadline=started + 0.003)
         self.assertEqual(len(self.serial.requests), 1)
         self.assertLess(time.monotonic() - started, 0.025)
@@ -2011,9 +2016,10 @@ class FeetechDeviceTests(unittest.TestCase):
         self.assertEqual(len(self.serial.requests), 4)
         self.assertFalse(self.writes())
 
+    @patch("alohamini.hardware.feetech._PLATFORM", "linux")
     def test_register_fallback_write_cannot_exceed_its_cyclic_deadline(self):
         self.connect()
-        with patch("time.monotonic", return_value=1.0):
+        with patch("sys.platform", "linux"), patch("time.monotonic", return_value=1.0):
             port = self.device._packet_port(1.003, register=True)
             observed = []
             with patch.object(

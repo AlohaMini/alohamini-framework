@@ -29,7 +29,7 @@ def synthetic_stream_capture(_config, output, stop, stream_enabled):
 
 
 def capture_frame(enabled=True, rotation=0, fail_stream=False):
-    """One synthetic V4L2 read; no device is opened."""
+    """One synthetic local-camera read; no device is opened."""
     stop, stream_enabled = threading.Event(), SimpleNamespace(value=enabled)
     output = Queue(maxsize=8)
     output.cancel_join_thread = lambda: None
@@ -58,7 +58,7 @@ def capture_frame(enabled=True, rotation=0, fail_stream=False):
         patch("cv2.imencode", side_effect=encoding),
     ):
         _capture(
-            CameraConfig("/dev/test-only", width=16, height=8, rotation=rotation),
+            CameraConfig(0, width=16, height=8, rotation=rotation),
             output,
             stop,
             stream_enabled,
@@ -97,6 +97,7 @@ def capture_mjpeg_frames(legacy_frames=(), fourcc="MJPG"):
 
     camera.read.side_effect = read
     with (
+        patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
         patch("cv2.VideoCapture", return_value=camera),
         patch("cv2.imdecode", wraps=cv2.imdecode) as decode,
         patch("cv2.imencode", wraps=cv2.imencode) as encode,
@@ -131,7 +132,10 @@ class CameraReconnectTests(unittest.TestCase):
         return True, self.image
 
     def run_capture(self, devices):
-        with patch("cv2.VideoCapture", side_effect=devices) as create:
+        with (
+            patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
+            patch("cv2.VideoCapture", side_effect=devices) as create,
+        ):
             _capture(self.config, self.output, self.stop, SimpleNamespace(value=True))
         self.assertEqual(
             create.call_args_list, [call(self.config.device, cv2.CAP_V4L2)] * len(devices)

@@ -208,7 +208,10 @@ class CliTests(unittest.TestCase):
                 calibrate.assert_not_called()
 
     def test_host_accepts_both_edu_front_cameras(self):
-        with patch("alohamini.runtime.startup.open_host") as open_host:
+        with (
+            patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+            patch("alohamini.runtime.startup.open_host") as open_host,
+        ):
             self.assertEqual(
                 main([
                     "host", "--robot_model", "alohamini2edu", "--cameras",
@@ -223,7 +226,10 @@ class CliTests(unittest.TestCase):
 
     def test_host_distinguishes_model_defaults_from_explicit_no_cameras(self):
         for options, expected in (([], None), (["--cameras"], {})):
-            with patch("alohamini.runtime.startup.open_host") as open_host:
+            with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.runtime.startup.open_host") as open_host,
+            ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2edu", *options]), 0)
                 self.assertEqual(open_host.call_args.kwargs["cameras"], expected)
 
@@ -231,13 +237,19 @@ class CliTests(unittest.TestCase):
         for options, expected in (
             ([], True), (["--camera-mjpeg"], True), (["--no-camera-mjpeg"], False),
         ):
-            with patch("alohamini.runtime.startup.open_host") as open_host:
+            with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.runtime.startup.open_host") as open_host,
+            ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *options]), 0)
                 self.assertIs(open_host.call_args.kwargs["camera_mjpeg"], expected)
 
     def test_host_selects_realsense_only_with_explicit_role_and_serial(self):
         args = ["host", "--robot_model", "alohamini2pro"]
-        with patch("alohamini.runtime.startup.open_host") as open_host:
+        with (
+            patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+            patch("alohamini.runtime.startup.open_host") as open_host,
+        ):
             self.assertEqual(main(args + ["--cameras", "forward_d435i"]), 1)
             self.assertEqual(main(args + ["--realsense-serial", "123456"]), 1)
             self.assertEqual(main(args + ["--realsense-depth"]), 1)
@@ -253,7 +265,10 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cameras["wrist_right"].device, "/dev/am_camera_wrist_right")
         self.assertIsNone(cameras["wrist_right"].realsense_serial)
         self.assertFalse(cameras["forward_d435i"].realsense_depth)
-        with patch("alohamini.runtime.startup.open_host") as open_host:
+        with (
+            patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+            patch("alohamini.runtime.startup.open_host") as open_host,
+        ):
             self.assertEqual(main(args + [
                 "--cameras", "forward_d435i", "--realsense-serial", "123456",
                 "--realsense-depth", "--realsense-imu", "--rgbd-fps", "10",
@@ -268,7 +283,10 @@ class CliTests(unittest.TestCase):
             (["--right-arm-gravity"], ("default", True)),
             (["--right-arm-pid", "tuned", "--right-arm-gravity"], ("tuned", True)),
         ):
-            with patch("alohamini.runtime.startup.open_host") as open_host:
+            with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.runtime.startup.open_host") as open_host,
+            ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *options]), 0)
                 kwargs = open_host.call_args.kwargs
                 self.assertEqual((kwargs["right_arm_pid"], kwargs["right_arm_gravity"]), expected)
@@ -324,6 +342,7 @@ class CliTests(unittest.TestCase):
             (["--profile-timing", "false"], False),
         ):
             with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
                 patch("alohamini.runtime.startup.open_host") as open_host,
                 patch("alohamini.cli.logging.info"),
             ):

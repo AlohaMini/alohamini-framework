@@ -24,6 +24,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
+from alohamini.filesystem import lock_file
 from alohamini.datasets.images import (
     IMAGE_COLOR,
     IMAGE_FORMAT,
@@ -52,12 +53,10 @@ class Issue:
 
 @contextmanager
 def _read_lock(root: Path):
-    import fcntl
-
     # Do not create files during inspection or read a changing recording.
     with (root / "recording.lock").open("rb") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            lock_file(lock, exclusive=False)
         except BlockingIOError as exc:
             raise RuntimeError(
                 "Dataset is in use; stop recording before offline operations"

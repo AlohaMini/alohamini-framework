@@ -8,6 +8,7 @@ and explicit report/output paths. No installation or Git operation is performed.
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -31,7 +32,10 @@ SIMULATION_ROLE = "pc-simulation-linux-64"
 SIMULATION_LOCK = Path(f"env/{SIMULATION_ROLE}.lock")
 PLATFORMS = {
     "linux-64": "x86_64-unknown-linux-gnu",
-    "linux-aarch64": "aarch64-unknown-linux-gnu",
+    "linux-aarch64": "aarch64-manylinux_2_28",
+    "osx-arm64": "aarch64-apple-darwin",
+    "osx-64": "x86_64-apple-darwin",
+    "win-64": "x86_64-pc-windows-msvc",
     SIMULATION_ROLE: "x86_64-manylinux_2_31",  # Match the native DexSim wheel.
 }
 
@@ -74,14 +78,15 @@ def exact_version(req):
     return specs[0].version
 
 
-def declared(root, extras, *, architecture="x86_64", python=None):
+def declared(root, extras, *, architecture="x86_64", system="Linux", python=None):
     project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
     name = canonicalize_name(project["name"])
     python = python or policy(root)["python"]
     environment = {
         **default_environment(),
-        "sys_platform": "linux",
-        "platform_system": "Linux",
+        "sys_platform": {"Darwin": "darwin", "Windows": "win32"}.get(system, "linux"),
+        "os_name": "nt" if system == "Windows" else "posix",
+        "platform_system": system,
         "platform_machine": architecture,
         "python_version": python,
         "python_full_version": python + ".0",
@@ -116,9 +121,10 @@ def declared(root, extras, *, architecture="x86_64", python=None):
     return result
 
 
-def pc_input(root, *, extra_groups=()):
+def pc_input(root, *, system="Linux", architecture="x86_64", extra_groups=()):
     config = policy(root)
-    deps = declared(root, [*config["pc_extras"], *extra_groups])
+    extras = ["pc-windows"] if system == "Windows" else config["pc_extras"]
+    deps = declared(root, [*extras, *extra_groups], system=system, architecture=architecture)
     pins = {canonicalize_name(r.name): r for r in map(Requirement, config["pins"])}
     lines = []
     for name in sorted(deps.keys() | pins.keys()):
@@ -153,7 +159,11 @@ def check(root):
     if (root / "env/pc-linux-64.in").read_text() != expected:
         raise ValueError("env/pc-linux-64.in is stale; run python env/dependencies.py refresh")
     pc = requirements(root / "env/pc-linux-64.lock")
-    roles = [("pc-linux-64", declared(root, policy(root)["pc_extras"]))]
+    pc_extras = policy(root)["pc_extras"]
+    roles = [
+        ("pc-linux-64", declared(root, pc_extras)),
+        ("pc-linux-aarch64", declared(root, pc_extras, architecture="aarch64")),
+    ]
     simulation = simulation_requirements(root)
     if simulation is not None:
         if not (root / SIMULATION_LOCK).is_file():
@@ -165,12 +175,22 @@ def check(root):
             declared(
                 root, ["ascend"], architecture="aarch64", python=policy(root)["ascend"]["python"]
             ),
-        )
+        ),
     )
     roles += [
         (f"host-{arch}", declared(root, ["host"], architecture=machine))
         for arch, machine in (("linux-64", "x86_64"), ("linux-aarch64", "aarch64"))
     ]
+    mac_input = pc_input(root, system="Darwin", architecture="arm64")
+    roles.append(("pc-osx-arm64", declared(
+        root, policy(root)["pc_extras"], system="Darwin", architecture="arm64"
+    )))
+    windows_input = pc_input(root, system="Windows", architecture="AMD64")
+    if (root / "env/pc-win-64.in").read_text() != windows_input:
+        raise ValueError("env/pc-win-64.in is stale; run python env/dependencies.py windows-lock")
+    windows_deps = declared(root, ["pc-windows"], system="Windows", architecture="AMD64")
+    windows_cuda = policy(root)["windows_cuda"]["backend"]
+    roles.extend((role, windows_deps) for role in ("pc-win-64", "pc-win-64-cuda"))
     for role, deps in roles:
         locked = requirements(root / f"env/{role}.lock")
         for name, (req, line) in locked.items():
@@ -187,6 +207,24 @@ def check(root):
             version = exact_version(locked[name][0])
             if any(version not in req.specifier for req in constraints):
                 raise ValueError(f"{role}: {name}=={version} violates project requirements")
+        if role in ("pc-linux-aarch64", "pc-osx-arm64", "pc-win-64", "pc-win-64-cuda"):
+            if role != "pc-win-64-cuda" and any(
+                name == "triton" or name.startswith(("nvidia-", "cuda-")) for name in locked
+            ):
+                raise ValueError(f"CUDA packages found in {role}")
+            for name in locked.keys() & pc.keys():
+                version = exact_version(locked[name][0]).partition("+")[0]
+                if version != exact_version(pc[name][0]):
+                    raise ValueError(f"Linux/{role} version mismatch: {name}")
+        if role in ("pc-win-64", "pc-win-64-cuda"):
+            backend = windows_cuda if role == "pc-win-64-cuda" else "cpu"
+            for name in ("torch", "torchvision"):
+                if Version(exact_version(locked[name][0])).local != backend:
+                    raise ValueError(f"{role}: expected {name} built for {backend}")
+        if role == "pc-linux-aarch64":
+            for name in ("torch", "torchvision", "torchcodec"):
+                if not exact_version(locked[name][0]).endswith("+cpu"):
+                    raise ValueError(f"{role} 需要 PyTorch 官方 CPU 包：{name}")
         if role == "ascend-linux-aarch64":
             for pin in map(Requirement, policy(root)["ascend"]["pins"]):
                 if exact_version(locked[canonicalize_name(pin.name)][0]) != exact_version(pin):
@@ -198,9 +236,40 @@ def check(root):
             for name in locked.keys() & pc.keys():
                 if exact_version(locked[name][0]) != exact_version(pc[name][0]):
                     raise ValueError(f"PC/Host version mismatch: {name}")
-    for name, (req, _) in requirements(root / "env/pc-linux-64.in").items():
-        if name not in pc or exact_version(pc[name][0]) not in req.specifier:
-            raise ValueError(f"PC lock does not satisfy {req}")
+    arm_input = root / "env/pc-linux-aarch64.in"
+    if arm_input.read_text() != pc_input(root, architecture="aarch64"):
+        raise ValueError("env/pc-linux-aarch64.in 已过时，请运行 python env/dependencies.py arm64-lock")
+    for architecture, locked in (
+        ("linux-64", pc), ("linux-aarch64", requirements(root / "env/pc-linux-aarch64.lock")),
+    ):
+        for name, (req, _) in requirements(root / f"env/pc-{architecture}.in").items():
+            if name not in locked or exact_version(locked[name][0]) not in req.specifier:
+                raise ValueError(f"PC {architecture} lock does not satisfy {req}")
+    if (root / "env/pc-osx-arm64.in").read_text() != mac_input:
+        raise ValueError("env/pc-osx-arm64.in is stale; run python env/dependencies.py mac-lock")
+    for name, extra, architecture, system in (
+        ("connection", "connection", "x86_64", "Linux"),
+        ("recording-linux-64", "recording", "x86_64", "Linux"),
+        ("recording-linux-aarch64", "recording", "aarch64", "Linux"),
+        ("recording-osx-arm64", "recording", "arm64", "Darwin"),
+        ("recording-win-64", "recording", "AMD64", "Windows"),
+    ):
+        locked = requirements(root / f"env/{name}.lock")
+        for package, (requirement, line) in locked.items():
+            version = exact_version(requirement)
+            if "--hash=sha256:" not in line:
+                raise ValueError(f"Missing SHA256 for {package} in {name}")
+            if package in pc and version != exact_version(pc[package][0]):
+                raise ValueError(f"Feature/PC version mismatch: {package}")
+        for package, constraints in declared(
+            root, [extra], architecture=architecture, system=system
+        ).items():
+            if package not in locked or any(
+                exact_version(locked[package][0]) not in req.specifier for req in constraints
+            ):
+                raise ValueError(f"{name} does not satisfy {package}")
+        if {"torch", "transformers", "torchcodec"} & locked.keys():
+            raise ValueError(f"Training dependencies found in {name}")
 
 
 def dependency_group(name, groups):
@@ -281,7 +350,7 @@ def compile_lock(
     *,
     architecture="linux-64",
     group=None,
-    cpu=False,
+    torch_backend=None,
     constraint=None,
     python=None,
 ):
@@ -319,8 +388,8 @@ def compile_lock(
         output.write_text(text)
     if constraint:
         command += ["--constraint", str(constraint)]
-    if cpu:
-        command += ["--torch-backend", "cpu"]
+    if torch_backend:
+        command += ["--torch-backend", torch_backend]
     if group:
         existing = requirements(root / "env/pc-linux-64.lock")
         for name in existing:
@@ -350,7 +419,11 @@ def compile_lock(
                 + "\n"
             )
             command += ["--constraint", str(bounds)]
-        subprocess.run(command, cwd=root, check=True, stdout=subprocess.DEVNULL)
+        environment = (
+            {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "14.0"}
+            if architecture.startswith("osx-") else None
+        )
+        subprocess.run(command, cwd=root, check=True, stdout=subprocess.DEVNULL, env=environment)
     # pip's --only-binary :all: clears earlier source exceptions. uv emits
     # those exceptions first, so put the global rule before them for pip too.
     # Constraints can repeat build options; preserve a stable, unique list.
@@ -398,7 +471,7 @@ def refresh(root, *, group=None):
     paths = [
         root / "pyproject.toml",
         root / "env/dependencies.toml",
-        root / "env/pc-linux-64.in",
+        *sorted((root / "env").glob("*.in")),
         *sorted((root / "env").glob("*.lock")),
     ]
     originals = {path: path.read_bytes() for path in paths}
@@ -428,7 +501,8 @@ def _refresh(root, *, group=None):
         )
         output = root / "env/ascend-linux-aarch64.lock"
         compile_lock(
-            root, source, output, architecture="linux-aarch64", cpu=True, python=ascend["python"]
+            root, source, output, architecture="linux-aarch64",
+            torch_backend="cpu", python=ascend["python"],
         )
         output.write_text(
             "--extra-index-url https://download.pytorch.org/whl/cpu\n" + output.read_text()
@@ -466,8 +540,100 @@ def _refresh(root, *, group=None):
     (root / "env/dev-linux-64.lock").write_text(
         GENERATED + "-r runtime-linux-64.lock\n" + pc["ruff"][1] + "\n"
     )
+    refresh_macos(root)
+    refresh_windows(root)
+    refresh_linux_arm64(root)
+    refresh_features(root)
     refresh_simulation(root)
     check(root)
+
+
+def refresh_macos(root):
+    """Resolve native Apple Silicon PC dependencies at deployment versions."""
+    source = root / "env/pc-osx-arm64.in"
+    output = root / "env/pc-osx-arm64.lock"
+    originals = {p: p.read_bytes() if p.exists() else None for p in (source, output)}
+    try:
+        source.write_text(pc_input(root, system="Darwin", architecture="arm64"))
+        compile_lock(root, source, output, architecture="osx-arm64",
+                     constraint=root / "env/pc-linux-64.lock")
+    except BaseException:
+        for path, content in originals.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
+        raise
+
+
+def refresh_windows(root):
+    refresh_pc_variant(
+        root, "win-64", system="Windows", machine="AMD64",
+        backends=(
+            ("pc-win-64", "cpu"), ("pc-win-64-cuda", policy(root)["windows_cuda"]["backend"]),
+        ),
+    )
+
+
+def refresh_linux_arm64(root):
+    refresh_pc_variant(
+        root, "linux-aarch64", system="Linux", machine="aarch64",
+        backends=(("pc-linux-aarch64", "cpu"),),
+    )
+
+
+def refresh_pc_variant(root, architecture, *, system, machine, backends):
+    """Publish the platform's input and locks only after all variants resolve."""
+    source = root / f"env/pc-{architecture}.in"
+    with tempfile.TemporaryDirectory(prefix="alohamini-pc-lock-") as directory:
+        directory = Path(directory)
+        manifest = directory / source.name
+        manifest.write_text(pc_input(root, system=system, architecture=machine))
+        outputs = {}
+        for role, backend in backends:
+            output = root / f"env/{role}.lock"
+            candidate = directory / output.name
+            if output.exists():
+                candidate.write_bytes(output.read_bytes())
+            compile_lock(
+                root, manifest, candidate, architecture=architecture, torch_backend=backend,
+                constraint=root / "env/pc-linux-64.lock",
+            )
+            outputs[output] = (
+                f"--extra-index-url https://download.pytorch.org/whl/{backend}\n"
+                + candidate.read_text()
+            )
+        source.write_bytes(manifest.read_bytes())
+        for output, content in outputs.items():
+            output.write_text(content)
+
+
+def refresh_features(root, *, selected=None):
+    """复用 PC 版本和官方解析器生成轻量功能锁，保留所有间接依赖的哈希。"""
+    with tempfile.TemporaryDirectory(prefix="alohamini-feature-lock-") as directory:
+        directory = Path(directory)
+        for name, extra, architecture, system, machine in (
+            ("connection", "connection", "linux-64", "Linux", "x86_64"),
+            ("recording-linux-64", "recording", "linux-64", "Linux", "x86_64"),
+            ("recording-linux-aarch64", "recording", "linux-aarch64", "Linux", "aarch64"),
+            ("recording-osx-arm64", "recording", "osx-arm64", "Darwin", "arm64"),
+            ("recording-win-64", "recording", "win-64", "Windows", "AMD64"),
+        ):
+            if selected is not None and name != selected:
+                continue
+            source, output = directory / f"{name}.in", directory / f"{name}.lock"
+            existing = root / f"env/{name}.lock"
+            if existing.exists():
+                output.write_bytes(existing.read_bytes())
+            source.write_text("\n".join(
+                str(req) for constraints in declared(
+                    root, [extra], system=system, architecture=machine
+                ).values() for req in constraints
+            ) + "\n")
+            compile_lock(root, source, output, architecture=architecture,
+                         constraint=root / "env/pc-linux-64.lock")
+        for output in directory.glob("*.lock"):
+            (root / "env" / output.name).write_bytes(output.read_bytes())
 
 
 def write_report(before, root, output):
@@ -491,7 +657,7 @@ def write_report(before, root, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "inputs", "refresh", "ci-lock"))
+    parser.add_argument("command", choices=("check", "inputs", "refresh", "ci-lock", "mac-lock", "windows-lock", "arm64-lock", "feature-locks"))
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--group", choices=tuple(policy(ROOT)["groups"]))
     parser.add_argument("--output", type=Path)
@@ -503,6 +669,27 @@ def main(argv=None):
         print("PASS: project requirements, generated inputs, hashes and deployment locks")
     elif args.command == "inputs":
         (root / "env/pc-linux-64.in").write_text(pc_input(root))
+        (root / "env/pc-linux-aarch64.in").write_text(pc_input(root, architecture="aarch64"))
+        (root / "env/pc-osx-arm64.in").write_text(
+            pc_input(root, system="Darwin", architecture="arm64")
+        )
+        (root / "env/pc-win-64.in").write_text(
+            pc_input(root, system="Windows", architecture="AMD64")
+        )
+    elif args.command == "windows-lock":
+        refresh_windows(root)
+        refresh_features(root, selected="recording-win-64")
+        check(root)
+    elif args.command == "arm64-lock":
+        refresh_linux_arm64(root)
+        refresh_features(root, selected="recording-linux-aarch64")
+        check(root)
+    elif args.command == "feature-locks":
+        refresh_features(root)
+        check(root)
+    elif args.command == "mac-lock":
+        refresh_macos(root)
+        check(root)
     elif args.command == "ci-lock":
         if args.output is None:
             parser.error("ci-lock requires --output")
@@ -511,7 +698,8 @@ def main(argv=None):
             source = Path(directory) / "ci.in"
             source.write_text(pc_input(root, extra_groups=policy(root).get("ci_extras", [])))
             compile_lock(
-                root, source, args.output, cpu=True, constraint=root / "env/pc-linux-64.lock"
+                root, source, args.output, torch_backend="cpu",
+                constraint=root / "env/pc-linux-64.lock",
             )
     else:
         before = requirements(root / "env/pc-linux-64.lock")

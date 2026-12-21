@@ -193,7 +193,7 @@ def _main(argv: list[str] | None = None) -> int:
         ("check", "只读检查数据结构、反馈、图像和保护记录"),
         ("recover", "将中断前的完整帧恢复到新目录，保留原始数据"),
         ("repair", "修复 AlohaMini 或 LeRobot v3 数据，输出到新目录"),
-        ("preview", "生成 MP4 预览，不改动原始帧"),
+        ("preview", "查看回合 MP4 位置，或为逐帧图片生成预览"),
         ("export", "导出数据集到新目录，不修改原始数据"),
         ("stats", "计算基础统计或按训练配置生成可复用统计"),
     ):
@@ -207,7 +207,9 @@ def _main(argv: list[str] | None = None) -> int:
             command.add_argument("--output-json", help="将检查报告保存到新 JSON 文件")
             command.add_argument("--fail-on-warnings", action="store_true")
         elif operation == "preview":
-            command.add_argument("--output", help="新目录；默认保存在数据集的 previews/ 下")
+            command.add_argument(
+                "--output", help="输出到新目录；默认复用回合 MP4，图片数据生成到 previews/"
+            )
         elif operation == "stats":
             command.add_argument("--output", required=True, help="数据集目录外的新 JSON 文件")
         else:
@@ -287,9 +289,9 @@ def _main(argv: list[str] | None = None) -> int:
     )
     recorder.add_argument(
         "--video-encoder",
-        choices=("cpu", "nvenc"),
+        choices=("cpu", "nvenc", "videotoolbox"),
         default="cpu",
-        help="H.264 编码器：CPU libx264 或 NVIDIA NVENC（不可用时回退 CPU）",
+        help="H.264 编码器：CPU、NVIDIA NVENC 或 Apple VideoToolbox（不可用时回退 CPU）",
     )
     recorder.add_argument(
         "--background-video-encoding",
