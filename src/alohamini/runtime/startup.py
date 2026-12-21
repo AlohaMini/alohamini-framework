@@ -58,6 +58,7 @@ def open_host(
     Homing advances in run/step; ordinary commands are rejected until it finishes.
     The caller owns the returned Host and must run it or close it immediately.
     Bind only on a trusted robot network; ZMQ here does not authenticate clients.
+    An optional deployment-provided device_id is echoed in state replies.
 
     Calibration is read from the visible workspace or one explicitly supplied
     file. A mismatch requires interactive confirmation before restoring EEPROM

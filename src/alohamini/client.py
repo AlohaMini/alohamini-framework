@@ -10,8 +10,9 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
-from uuid import UUID, uuid4
+from uuid import uuid4
 
+from alohamini._validation import identifier
 from alohamini.errors import (
     CommandRejectedError,
     ConnectionError,
@@ -186,6 +187,8 @@ class HostClient:
     not this method, is responsible for stopping a disconnected controller.
     Teleoperation opts into prefetch_before_decode; other workflows retain
     explicit prefetch so their sampling/refresh boundaries do not change.
+    An explicit expected_device_id or ALOHAMINI_EXPECTED_DEVICE_ID requires
+    a matching Host identifier before binding commands.
     """
 
     def __init__(
@@ -224,11 +227,11 @@ class HostClient:
         self._endpoint = f"tcp://{host}:{port}"
         self._command_endpoint = f"tcp://{host}:{command_port}"
         self._expected_model = expected_model
-        device_id = (
-            expected_device_id if expected_device_id is not None
-            else os.environ.get("ALOHAMINI_EXPECTED_DEVICE_ID", "")
-        )
-        self._expected_device_id = str(UUID(device_id)) if device_id else None
+        if expected_device_id is None:
+            expected_device_id = os.environ.get("ALOHAMINI_EXPECTED_DEVICE_ID") or None
+        if expected_device_id is not None:
+            identifier(expected_device_id, "expected_device_id")
+        self._expected_device_id = expected_device_id
         # Capture once before the first request deadline; no filesystem or Git
         # work belongs in the observation/control loop.
         self._software = dict(software_identity())
@@ -606,7 +609,7 @@ class HostClient:
                 self._expected_device_id is not None
                 and payload.get("_device_id") != self._expected_device_id
             ):
-                raise ProtocolError("机器人编号与所选设备不符，请重新查找并选择机器人")
+                raise ProtocolError("Host 未返回预期的设备编号，请核对连接地址和设备编号")
             self._bind_command_context(snapshot)
             return snapshot
         except zmq.ZMQError as exc:

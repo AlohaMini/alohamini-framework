@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict
 
+from alohamini._validation import identifier
 from alohamini.calibration.servo import MotorCalibration
 from alohamini.errors import ProtocolError
 from alohamini.kinematics import OmniBaseKinematics
@@ -136,6 +137,8 @@ class NativeHost:
     ) -> None:
         if not isinstance(model, RobotModel):
             raise TypeError("Expected RobotModel")
+        if device_id is not None:
+            identifier(device_id, "device_id")
         if (
             not isinstance(bind_host, str)
             or not bind_host

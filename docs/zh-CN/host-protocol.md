@@ -6,12 +6,6 @@
 
 本文面向自定义客户端与策略开发；日常遥操、数采和评估见[使用手册](alohamini.md)与[训练与部署](training.md)。
 
-## 可选的局域网设备发现
-
-要在同一局域网查找机器人，在树莓派运行 `alohamini advertise --robot_model <型号>`，在 PC 运行 `alohamini discover`。脚本可加 `--json` 获取设备编号、型号和 IPv4 地址。广播可独立于 Host 运行。要读取机器人状态，启动 Host 后使用 `alohamini inspect --host <树莓派_IP> --model <型号>`。
-
-需要开机广播时，可使用 [systemd 服务模板](../../env/alohamini-discovery@.service)。模板默认型号为 `alohamini2pro`。其他机型在服务覆盖配置的 `[Service]` 段设置 `Environment=ALOHAMINI_ROBOT_MODEL=<型号>`。
-
 ## 机器人描述
 
 ```python

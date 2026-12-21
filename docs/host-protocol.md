@@ -6,12 +6,6 @@
 
 This reference is for custom clients and policy development. For daily teleoperation, collection, and evaluation, see the [user guide](alohamini.md) and [training and deployment](training.md).
 
-## Optional LAN discovery
-
-To find a robot on the same LAN, run `alohamini advertise --robot_model <MODEL>` on the Pi and `alohamini discover` on the PC. Scripts can add `--json` to read device IDs, model IDs, and IPv4 addresses. The advertiser runs independently of the Host. To read robot state, start the Host and run `alohamini inspect --host <PI_IP> --model <MODEL>`.
-
-For advertising at boot, use the [systemd service template](../env/alohamini-discovery@.service). It defaults to `alohamini2pro`. For another model, set `Environment=ALOHAMINI_ROBOT_MODEL=<MODEL>` in the service override's `[Service]` section.
-
 ## Robot descriptions
 
 ```python

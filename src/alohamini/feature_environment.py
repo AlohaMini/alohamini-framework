@@ -79,7 +79,7 @@ def inspect_feature_environment(feature):
     if not all(row["installed"] for row in result["packages"]):
         return result
     names = {
-        "connection": {"pyzmq", "pillow", "zeroconf", "ifaddr"},
+        "connection": {"pyzmq", "pillow"},
         "calibration": command_packages(["calibrate"]),
         # Inspecting an installation must not attach to the system keyboard.
         "recording": (command_packages(["record"]) - {"pynput"})

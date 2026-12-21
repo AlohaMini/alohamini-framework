@@ -140,6 +140,9 @@ jobs:
         run: |
           python -m pytest -q --tb=short --junitxml=reports/cpu.xml \
             tests/platform/test_dependencies.py tests/platform/test_environment_sync.py \
+            tests/platform/test_software_version.py tests/robots/test_host_version_warning.py \
+            tests/robots/test_client.py::ClientTransportTests::test_selected_device_identity_is_checked_before_binding_commands \
+            tests/robots/test_client.py::ClientTransportTests::test_selected_device_environment_applies_to_existing_cli_clients \
             tests/robots/test_model.py tests/robots/test_model_assets.py tests/robots/test_model_views.py \
             tests/navigation/test_navigation_install.py tests/navigation/test_navigation_native.py \
             tests/robots/test_kinematic_reference.py tests/robots/test_standard_joint_space.py \

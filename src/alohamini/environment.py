@@ -300,7 +300,7 @@ def _record_preview_enabled(argv):
 
 def command_packages(argv):
     """Check only packages used by this entry point; optional policies stay lazy."""
-    if not argv or "--help" in argv or "-h" in argv or argv[0] in {"env", "paths", "inspect", "discover", "advertise"}:
+    if not argv or "--help" in argv or "-h" in argv or argv[0] in {"env", "paths", "inspect"}:
         return set()
     command = argv[0]
     if command == "sim" or argv[:2] == ["agent", "run"]:

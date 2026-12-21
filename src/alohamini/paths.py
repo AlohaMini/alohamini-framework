@@ -72,10 +72,6 @@ class WorkspacePaths:
         return self.root / "logs"
 
     @property
-    def device_identity(self) -> Path:
-        return self.root / "device.json"
-
-    @property
     def maps(self) -> Path:
         return self.root / "maps"
 

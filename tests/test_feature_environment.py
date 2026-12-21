@@ -18,7 +18,17 @@ def test_lightweight_locks_exclude_training_dependencies():
     for name in ("connection", "recording-linux-64", "recording-linux-aarch64", "recording-osx-arm64", "recording-win-64"):
         locked = requirements(ROOT / f"env/{name}.lock")
         assert not {"torch", "torchvision", "transformers", "torchcodec"} & locked.keys()
-    assert set(requirements(ROOT / "env/connection.lock")) == {"ifaddr", "pillow", "pyzmq", "zeroconf"}
+    assert set(requirements(ROOT / "env/connection.lock")) == {"pillow", "pyzmq"}
+
+
+def test_connection_readiness_only_imports_its_two_locked_modules(monkeypatch, capsys):
+    installed, _ = environment.read_lock(features.feature_lock(ROOT, "connection"))
+    monkeypatch.setattr(features, "installed_versions", lambda: installed)
+    imports = []
+    monkeypatch.setattr(features, "importlib", SimpleNamespace(import_module=imports.append))
+    assert environment.main(["check", "--role", "pc", "--feature", "connection", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["is_ready"]
+    assert set(imports) == {"PIL.Image", "zmq"}
 
 
 @pytest.mark.parametrize("feature", ["connection", "calibration"])

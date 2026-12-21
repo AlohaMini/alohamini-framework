@@ -177,6 +177,9 @@ class ClientConfigurationTests(unittest.TestCase):
             {"timeout_s": True},
             {"timeout_s": "1"},
             {"expected_model": 1},
+            {"expected_device_id": ""},
+            {"expected_device_id": 1},
+            {"expected_device_id": "x" * 65},
             {"prefetch_before_decode": 1},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
@@ -493,17 +496,18 @@ class ClientTransportTests(unittest.TestCase):
             raise self.errors.get()
 
     def test_selected_device_identity_is_checked_before_binding_commands(self):
-        from uuid import uuid4
-
-        device_id = str(uuid4())
+        device_id = "lab-02"
         payload = state_payload()
         payload["_device_id"] = device_id
         self.handler = lambda request: [request[0], *state_frames(request[1], payload)]
         with HostClient("127.0.0.1", port=self.port, expected_model="alohamini2pro",
                         expected_device_id=device_id, request_window=1) as client:
             self.assertEqual(client.read().payload["_device_id"], device_id)
-            for actual in (str(uuid4()), None):
-                payload["_device_id"] = actual
+            for actual in ("lab-03", None):
+                if actual is None:
+                    del payload["_device_id"]
+                else:
+                    payload["_device_id"] = actual
                 with self.assertRaisesRegex(ProtocolError, "编号"):
                     client.read()
                 self.assertIsNone(client._command_context)
