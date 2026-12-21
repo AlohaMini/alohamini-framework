@@ -4,18 +4,26 @@
 
 ## 下载与安装
 
-先按[安装指南](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/install.md#0-仓库与环境准备)准备 Git 和 Conda。只需在树莓派上克隆本分支。
+先按[安装指南](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/install.md#0-仓库与环境准备)准备 Git 和 Conda。树莓派默认从 CNB 克隆 `pi-release` 分支，后续 `git pull` 也从 CNB 拉取。
 
 ```bash
-git clone --single-branch -b pi-release https://github.com/AlohaMini/alohamini-framework.git ~/Alohamini_pi_release
+git clone --single-branch -b pi-release https://cnb.cool/emoera/Alohamini_software ~/Alohamini_pi_release
 cd ~/Alohamini_pi_release
 ```
 
 如果代理导致 HTTP/2 超时，确认目标目录为空或不存在后，用下面的命令重试。此设置只影响本次克隆。
 
 ```bash
-git -c http.version=HTTP/1.1 clone --single-branch -b pi-release https://github.com/AlohaMini/alohamini-framework.git ~/Alohamini_pi_release
+git -c http.version=HTTP/1.1 clone --single-branch -b pi-release https://cnb.cool/emoera/Alohamini_software ~/Alohamini_pi_release
 cd ~/Alohamini_pi_release
+```
+
+CNB 暂时不可用时，可将克隆命令中的仓库地址替换为 `https://github.com/AlohaMini/alohamini-framework.git`。已有从 GitHub 单独克隆的 `pi-release` 仓库，可在该目录执行以下命令切换到 CNB。不要在 PC 主仓库或与它共享 Git 配置的工作树中执行。
+
+```bash
+git remote set-url origin https://cnb.cool/emoera/Alohamini_software
+git fetch origin pi-release
+git branch --set-upstream-to=origin/pi-release pi-release
 ```
 
 ### 首次安装
