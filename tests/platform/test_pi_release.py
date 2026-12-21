@@ -1,5 +1,6 @@
 """Exercise the generated Host without relying on the development editable install."""
 
+import json
 import os
 import runpy
 import subprocess
@@ -26,6 +27,7 @@ def test_standalone_host_layout_and_environment(tmp_path, monkeypatch, capsys):
     for name in ("policies", "agents", "datasets", "rl", "learning", "monitor"):
         assert not (package / name).exists()
     assert not any(p.suffix.lower() in {".obj", ".stl"} for p in (release / "models").rglob("*"))
+    assert (release / "deploy/udev/70-alohamini-front-cameras.rules").is_file()
     for name in ("motors.py", "test_cv.py"):
         assert (release / "examples/debug" / name).is_file()
     config = runpy.run_path(str(package / "_distribution.py"))
@@ -66,3 +68,23 @@ def test_release_rejects_edited_locks_and_existing_destination(tmp_path):
     assert result.returncode and "hardware.lock" in result.stderr
     with pytest.raises(FileExistsError):
         runpy.run_path(str(ROOT / "scripts/build_pi_release.py"))["build"](release)
+
+
+def test_release_and_pc_report_same_control_identity_from_separate_processes(tmp_path):
+    release = build_release(tmp_path)
+
+    def identity(root):
+        output = subprocess.check_output(
+            [
+                sys.executable, "-S", "-c",
+                "import json; from alohamini.software_version import software_identity; "
+                "print(json.dumps(software_identity()))",
+            ],
+            cwd=root, env={**os.environ, "PYTHONPATH": str(root / "src")}, text=True,
+        )
+        return json.loads(output)
+
+    pc, host = identity(ROOT), identity(release)
+    assert host["control_sha256"] and host["control_sha256"] == pc["control_sha256"]
+    assert host["source_sha256"] and pc["source_sha256"]
+    assert host["source_sha256"] != pc["source_sha256"]
