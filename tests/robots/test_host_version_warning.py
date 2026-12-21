@@ -230,7 +230,6 @@ def test_host_publishes_one_startup_identity_without_changing_robot_metadata(mon
     first = host._payload(CycleResult((), False, status))
     second = host._payload(CycleResult((), False, status))
     assert first["_software"] == second["_software"] == identity
-    assert "_device_id" not in first
     assert first["_robot_metadata"] == metadata
     assert "_software" not in first["_robot_metadata"]
     assert identify.call_count == 1

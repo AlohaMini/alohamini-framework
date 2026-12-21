@@ -416,13 +416,8 @@ class StartupTests(unittest.TestCase):
         self.assertFalse(any(p[5:7] == b"\x28\x01" for _, p in self.writes()))
         self.assert_closed()
 
-    def test_invalid_device_id_fails_before_opening_buses(self):
-        with self.assertRaisesRegex(ValueError, "device_id"):
-            self.open(device_id=" ")
-        self.factory.assert_not_called()
-
     def test_full_startup_initializes_both_buses_and_preserves_protection_and_calibration(self):
-        host = self.open(device_id="lab-02")
+        host = self.open()
         try:
             writes = self.writes()
             first_enable = next(n for n, (_, p) in enumerate(writes) if p[5:7] == b"\x28\x01")
@@ -474,7 +469,6 @@ class StartupTests(unittest.TestCase):
             self.assertIsNone(host.control.base_lift.lift_height_m)
             result = host.step()
             payload = host._payload(result)
-            self.assertEqual(payload["_device_id"], "lab-02")
             timing = payload["_host_timing"]
             self.assertEqual(
                 timing["state_sample_started_monotonic_s"], result.feedback[0].request_started_s

@@ -5,14 +5,12 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from uuid import uuid4
 
-from alohamini._validation import identifier
 from alohamini.errors import (
     CommandRejectedError,
     ConnectionError,
@@ -187,8 +185,6 @@ class HostClient:
     not this method, is responsible for stopping a disconnected controller.
     Teleoperation opts into prefetch_before_decode; other workflows retain
     explicit prefetch so their sampling/refresh boundaries do not change.
-    An explicit expected_device_id or ALOHAMINI_EXPECTED_DEVICE_ID requires
-    a matching Host identifier before binding commands.
     """
 
     def __init__(
@@ -198,7 +194,6 @@ class HostClient:
         port: int = 5556,
         command_port: int = 5555,
         expected_model: str | None = None,
-        expected_device_id: str | None = None,
         timeout_s: float = 1.0,
         request_window: int = 3,
         prefetch_before_decode: bool = False,
@@ -227,11 +222,6 @@ class HostClient:
         self._endpoint = f"tcp://{host}:{port}"
         self._command_endpoint = f"tcp://{host}:{command_port}"
         self._expected_model = expected_model
-        if expected_device_id is None:
-            expected_device_id = os.environ.get("ALOHAMINI_EXPECTED_DEVICE_ID") or None
-        if expected_device_id is not None:
-            identifier(expected_device_id, "expected_device_id")
-        self._expected_device_id = expected_device_id
         # Capture once before the first request deadline; no filesystem or Git
         # work belongs in the observation/control loop.
         self._software = dict(software_identity())
@@ -605,11 +595,6 @@ class HostClient:
                 include_images=not token.endswith(b":state") if ordered else include_images,
             )
             snapshot = HostSnapshot(payload, images, started, received)
-            if (
-                self._expected_device_id is not None
-                and payload.get("_device_id") != self._expected_device_id
-            ):
-                raise ProtocolError("Host 未返回预期的设备编号，请核对连接地址和设备编号")
             self._bind_command_context(snapshot)
             return snapshot
         except zmq.ZMQError as exc:
