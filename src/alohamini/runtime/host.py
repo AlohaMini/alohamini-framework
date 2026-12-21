@@ -18,7 +18,13 @@ from alohamini.errors import ProtocolError
 from alohamini.kinematics import OmniBaseKinematics
 from alohamini.model import RobotModel
 from alohamini.perception.rgbd import MAX_LIFT_AGE_S, LiftSample
-from alohamini.protocol import IDLE_LEASE, command_target_keys, decode_command, encode_reply
+from alohamini.protocol import (
+    CONTROL_PROTOCOL_VERSION,
+    IDLE_LEASE,
+    command_target_keys,
+    decode_command,
+    encode_reply,
+)
 from alohamini.runtime.arm_contact import ArmJointSpec
 from alohamini.runtime.arm_control import ArmController, PositionFeedforward
 from alohamini.runtime.base_lift_control import BaseLiftController
@@ -601,7 +607,7 @@ class NativeHost:
                 "clock_id": status.host_session_id,
             },
             "_safety": {
-                "version": 1,
+                "version": CONTROL_PROTOCOL_VERSION,
                 "sampled_at_monotonic_s": time.monotonic(),
                 "phase": status.phase.value,
                 "fault": _fault_message(status),

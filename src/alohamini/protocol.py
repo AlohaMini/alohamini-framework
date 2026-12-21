@@ -24,6 +24,7 @@ MAX_FRAME_BYTES = 8 * 1024 * 1024
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 MAX_MESSAGE_FRAMES = 34  # token, JSON, and at most 16 camera/name pairs
 
+CONTROL_PROTOCOL_VERSION = 1
 CAMERA_STREAM_SCHEMA_VERSION = 1
 IDLE_LEASE = "control.idle"
 
@@ -148,6 +149,11 @@ def encode_request(request_id: str, *, include_images: bool = False) -> bytes:
     return f"{request_id}:{'full' if include_images else 'state'}".encode("ascii")
 
 
+def supports_control_protocol(status: Mapping[str, Any]) -> bool:
+    version = status.get("version")
+    return type(version) is int and version == CONTROL_PROTOCOL_VERSION
+
+
 def decode_command_context(payload: Mapping[str, Any], *, client_id: str) -> CommandIdentity | None:
     """Read session/epoch for this owner, or None if unavailable or incompatible.
 
@@ -157,7 +163,7 @@ def decode_command_context(payload: Mapping[str, Any], *, client_id: str) -> Com
     status = payload.get("_safety", {})
     if not isinstance(status, Mapping):
         return None
-    if type(status.get("version")) is not int or status["version"] != 1:
+    if not supports_control_protocol(status):
         return None
     if status.get("feedback_valid", True) is not True:
         return None

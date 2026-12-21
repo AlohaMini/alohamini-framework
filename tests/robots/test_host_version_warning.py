@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from alohamini.client import HostClient
-from alohamini.errors import ProtocolError, ResponseTimeoutError
+from alohamini.errors import CommandRejectedError, ProtocolError, ResponseTimeoutError
 from tests.support import state_frames, state_payload
 
 
@@ -283,3 +283,53 @@ def test_host_publishes_one_startup_identity_without_changing_robot_metadata(mon
     assert first["_robot_metadata"] == metadata
     assert "_software" not in first["_robot_metadata"]
     assert identify.call_count == 1
+
+
+def test_policy_changes_are_diagnostic_but_control_changes_warn(
+    local_identity, client_factory, caplog
+):
+    local_identity["control_sha256"] = "1" * 64
+    remote = {**local_identity, "source_sha256": "d" * 64}
+    changed = {**remote, "control_sha256": "2" * 64}
+    client = client_factory([payload(remote), payload(changed), payload(changed)])
+    client.read()
+    assert client.software_version["status"] == "different"
+    assert client.software_version["host"]["control_sha256"] == "1" * 64
+    assert not diagnostic_messages(caplog)
+    client.read()
+    client.read()
+    assert client._command_context is not None
+    assert len(diagnostic_messages(caplog)) == 1
+    assert "control code mismatch" in diagnostic_messages(caplog)[0]
+
+
+@pytest.mark.parametrize("version", [2, True, None])
+def test_unsupported_protocol_blocks_even_previous_command_context(
+    local_identity, client_factory, caplog, version
+):
+    incompatible = payload(local_identity)
+    incompatible["_safety"]["version"] = version
+    client = client_factory([payload(local_identity), incompatible])
+    previous = client.read()
+    assert previous._command_context is not None
+    current = client.read()
+    assert current.robot_model == previous.robot_model
+    assert "Control disabled" in diagnostic_messages(caplog)[0]
+    for snapshot in (previous, current):
+        with pytest.raises(CommandRejectedError):
+            client.send_command({"x.vel": 0.0}, based_on=snapshot)
+
+
+def test_host_command_channel_rejects_incompatible_safety_version():
+    from alohamini.runtime.host_commands import RobotCommands
+
+    channel = RobotCommands(0.25)
+    channel._client_id = "client"
+    status = payload()["_safety"]
+    status.update(
+        feedback_valid=True, lift_reference_valid=True, phase="ready",
+        command_watchdog_timeout_s=1.0, joint_holds={}, joint_hold_events=0, watchdog_events=0,
+    )
+    assert channel._validate_status(status)[0] == "host-one"
+    with pytest.raises(ValueError, match="not ready"):
+        channel._validate_status({**status, "version": 2})

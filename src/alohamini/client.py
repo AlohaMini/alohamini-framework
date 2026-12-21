@@ -18,6 +18,7 @@ from alohamini.errors import (
     ResponseTimeoutError,
 )
 from alohamini.protocol import (
+    CONTROL_PROTOCOL_VERSION,
     IDLE_LEASE,
     MAX_FRAME_BYTES,
     MAX_MESSAGE_BYTES,
@@ -28,6 +29,7 @@ from alohamini.protocol import (
     decode_reply,
     encode_command,
     encode_request,
+    supports_control_protocol,
 )
 from alohamini.schema import CommandIdentity
 from alohamini.software_version import software_identity
@@ -44,10 +46,10 @@ def _software_v1(identity):
     )
 
 
-def _source_digest(identity):
+def _source_digest(identity, field="source_sha256"):
     if not _software_v1(identity):
         return None
-    value = identity.get("source_sha256")
+    value = identity.get(field)
     if isinstance(value, str) and len(value) == 64:
         value = value.lower()
         if all(char in "0123456789abcdef" for char in value):
@@ -231,6 +233,7 @@ class HostClient:
         # work belongs in the observation/control loop.
         self._software = software_identity()
         self._local_digest = _source_digest(self._software)
+        self._local_control = _source_digest(self._software, "control_sha256")
         self._host_software: dict | None = None
         self._software_warning_key = None
         self._timeout_s = float(timeout_s)
@@ -455,6 +458,10 @@ class HostClient:
             self._host_software = {
                 "schema_version": 1,
                 "source_sha256": _source_digest(remote),
+                **(
+                    {"control_sha256": _source_digest(remote, "control_sha256")}
+                    if "control_sha256" in remote else {}
+                ),
                 **{
                     name: remote[name] if isinstance(remote[name], str) else None
                     for name in _SOFTWARE_LABELS
@@ -464,11 +471,27 @@ class HostClient:
 
         # A branch or package change updates the report without repeating a warning.
         remote_digest = self._host_software["source_sha256"] if self._host_software else None
-        key = (snapshot.payload.get("_safety", {}).get("host_session_id"), remote_digest)
+        control = self._host_software.get("control_sha256") if self._host_software else None
+        safety = snapshot.payload.get("_safety", {})
+        supported = supports_control_protocol(safety)
+        key = (safety.get("host_session_id"), remote_digest, control, supported)
         if key == self._software_warning_key:
             return
         self._software_warning_key = key
-        if self._local_digest is None or remote_digest is None:
+        if not supported:
+            logger.warning(
+                "Unsupported Host control protocol (expected version %s). Control disabled.",
+                CONTROL_PROTOCOL_VERSION,
+            )
+        elif self._local_control and control:
+            if self._local_control != control:
+                logger.warning(
+                    "PC/Host control code mismatch (PC %.12s, Host %.12s). "
+                    "Review hardware and safety changes before operating.",
+                    self._local_control,
+                    control,
+                )
+        elif self._local_digest is None or remote_digest is None:
             logger.warning(
                 "Cannot verify PC/Host code versions: PC %s; Host %s. "
                 "Use updated installations on both sides to enable this check.",

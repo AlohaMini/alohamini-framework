@@ -71,6 +71,7 @@ def test_identity_helpers_run_only_on_first_call(monkeypatch, tmp_path):
         "schema_version": 1,
         "package_version": "test-version",
         "source_sha256": "b" * 64,
+        "control_sha256": "b" * 64,
         "git_revision": None,
         "git_branch": None,
     }
@@ -78,6 +79,7 @@ def test_identity_helpers_run_only_on_first_call(monkeypatch, tmp_path):
     assert reported == expected
     reported.clear()
     assert version.software_identity() == expected
+    assert helpers.pop("_source_sha256").call_count == 2
     for helper in helpers.values():
         helper.assert_called_once()
     assert version.software_identity.cache_info().hits == 1
@@ -100,6 +102,7 @@ def test_unreadable_source_keeps_available_version_and_git_revision(tmp_path, mo
         "schema_version": 1,
         "package_version": "installed",
         "source_sha256": None,
+        "control_sha256": None,
         "git_revision": "c" * 40,
         "git_branch": None,
     }
@@ -155,6 +158,7 @@ def test_missing_package_directory_keeps_installed_version(monkeypatch, failure)
         "schema_version": 1,
         "package_version": "installed",
         "source_sha256": None,
+        "control_sha256": None,
         "git_revision": None,
         "git_branch": None,
     }
@@ -201,3 +205,16 @@ def test_identity_captures_branch_once_and_preserves_commit_after_branch_change(
     assert first["git_branch"] == "feat/macos"
     assert detached["git_branch"] is None
     assert detached["git_revision"] == first["git_revision"]
+
+
+def test_control_digest_ignores_policy_edits_but_tracks_hardware(tmp_path):
+    root = package(tmp_path)
+    for name in ("calibration", "runtime", "model", "policies"):
+        (root / name).mkdir()
+    original = version._source_sha256(root, control=True)
+    assert original
+    (root / "policies/train.py").write_bytes(b"STEPS = 2\n")
+    (root / "hardware/device.py").write_bytes(b"READY = True\r\n")
+    assert version._source_sha256(root, control=True) == original
+    (root / "hardware/device.py").write_bytes(b"READY = False\n")
+    assert version._source_sha256(root, control=True) != original

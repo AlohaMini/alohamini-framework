@@ -24,6 +24,8 @@ bash /tmp/miniconda.sh -b -p "$HOME/miniconda3"
 source "$HOME/.bashrc"
 ```
 
+For a new Raspberry Pi, skip the full clone and go to [section 2](#2-raspberry-pi).
+
 Clone the repository and enter its root directory:
 
 ```bash
@@ -80,6 +82,16 @@ python env/manage.py check --role pc --feature training
 ## 2. Raspberry Pi
 
 Supported on 64-bit ARM Linux (aarch64).
+
+With Git, curl and Conda installed, run the following command. It checks out the Host files from the GitHub `pi5` branch, creates `alohamini_host` and runs offline checks without starting motors.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AlohaMini/alohamini-framework/pi5/deploy/pi5.sh -o pi5.sh && bash pi5.sh
+```
+
+The default directory is `~/Alohamini_pi5`. The installer exits if the directory or environment exists. To fetch only the code, use `bash pi5.sh --checkout-only ~/Alohamini_pi5`. For updates, stop Host, run `git pull --ff-only` in that directory, activate the environment and run `alohamini env check --role host`.
+
+For a manual installation from an existing checkout, run in the repository root:
 
 ```bash
 conda create -n alohamini_host --file env/explicit-linux-aarch64.txt

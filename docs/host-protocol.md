@@ -94,6 +94,8 @@ Check version, read times, and valid values before using `_motor_feedback`; do n
 
 `client.software_version` returns a copy with `pc`, `host`, and `status`. Only the Python source hashes determine `matching` or `different`. Missing hashes give `unconfirmed`. Before the first reply, after a read timeout or connection failure, and after `close()`, the status is `unconfirmed` and `host` is `None`. A successful read refreshes the report. Restart each updated process to refresh its local identity.
 
+Control requires `_safety.version=1`. A missing or unsupported version allows state reads but disables commands. When both peers report `_software.control_sha256`, the client warns on differences in hardware, runtime, calibration, model loading and protocol code. Training or policy edits alone only change `status`. The digest excludes model assets and device calibration data and grants no control rights. Older peers without a control digest use the full source check.
+
 Lift parameters are in `_robot_metadata.lift_axis`: `ticks_per_revolution`, `lead_mm_per_revolution` (including gearing), and `direction_sign`. Height is `height_mm = direction_sign × (extended_ticks - zero_extended_ticks) × lead_mm_per_revolution / ticks_per_revolution`. Use continuous counts only within the same Host session and valid reference. Sampling tools must check `reference_sequence` and must not join data across reconnections.
 
 `round_trip_s` is the client request round-trip duration. PC and Host monotonic timestamps cannot be subtracted directly; start a new timeline after Host restart.

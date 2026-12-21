@@ -94,6 +94,8 @@ Host 看门狗超时为 2 秒。只有完成硬件写入的有效命令可续期
 
 `client.software_version` 返回包含 `pc`、`host` 和 `status` 的独立副本。仅根据 Python 源码摘要判断 `matching` 或 `different`，缺少摘要时为 `unconfirmed`。首次收到响应前、读取超时、连接失效或调用 `close()` 后，状态为 `unconfirmed`，`host` 为 `None`。下一次成功读取会刷新结果。更新代码后请重启对应进程以刷新本地版本信息。
 
+控制权限沿用 `_safety.version=1`。版本缺失或不支持时，客户端可读取状态，但不能发送控制命令。两端均提供 `_software.control_sha256` 时，客户端单独比较硬件、运行时、标定、模型加载与协议等 Python 源码。控制代码差异会告警，仅训练或策略源码变化只影响 `status`。摘要不包含机型资产和现场标定数据，不授予控制权限。旧端缺少控制摘要时沿用完整源码检查。
+
 升降机构参数位于 `_robot_metadata.lift_axis`：`ticks_per_revolution`、`lead_mm_per_revolution`（已含传动比）和 `direction_sign`。高度满足 `height_mm = direction_sign × (extended_ticks - zero_extended_ticks) × lead_mm_per_revolution / ticks_per_revolution`。连续计数只在同一 Host 会话、同一有效参考内使用；采样工具应检查 `reference_sequence`，不能跨重连拼接。
 
 `round_trip_s` 为客户端请求往返耗时。PC 与 Host 单调时间不能直接相减；Host 重启后须另建时间序列。

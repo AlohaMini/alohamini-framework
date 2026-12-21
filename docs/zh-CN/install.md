@@ -24,6 +24,8 @@ bash /tmp/miniconda.sh -b -p "$HOME/miniconda3"
 source "$HOME/.bashrc"
 ```
 
+树莓派首次部署可直接转到[第 2 节](#2-树莓派)，跳过完整克隆。
+
 克隆仓库，再进入仓库根目录：
 
 ```bash
@@ -80,6 +82,16 @@ python env/manage.py check --role pc --feature training
 ## 2. 树莓派
 
 适用于 64 位 ARM Linux（aarch64）。
+
+安装 Git、curl 和 Conda 后，执行以下命令。脚本从 GitHub 的 `pi5` 分支检出 Host 所需文件，创建 `alohamini_host` 环境并自检，不启动电机。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AlohaMini/alohamini-framework/pi5/deploy/pi5.sh -o pi5.sh && bash pi5.sh
+```
+
+默认目录为 `~/Alohamini_pi5`。已有目录或同名环境时，脚本会退出。只下载代码可用 `bash pi5.sh --checkout-only ~/Alohamini_pi5`。更新前停止 Host，在该目录执行 `git pull --ff-only`，然后激活环境并执行 `alohamini env check --role host`。
+
+已有源码时，可在仓库根目录手动安装：
 
 ```bash
 conda create -n alohamini_host --file env/explicit-linux-aarch64.txt

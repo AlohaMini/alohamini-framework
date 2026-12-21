@@ -24,7 +24,12 @@ def _package_version() -> str | None:
         return None
 
 
-def _source_sha256(root: Path) -> str | None:
+# Compare Host dependencies independently of training, policies and PC applications.
+_CONTROL_DIRS = {"hardware", "runtime", "model", "calibration"}
+_CONTROL_FILES = {"protocol.py", "schema.py", "_validation.py", "errors.py", "perception/rgbd.py"}
+
+
+def _source_sha256(root: Path, *, control=False) -> str | None:
     def failed(error):
         raise error
 
@@ -32,6 +37,8 @@ def _source_sha256(root: Path) -> str | None:
         files = []
         for directory, children, names in os.walk(root, onerror=failed):
             children[:] = [name for name in children if name not in _EXCLUDED]
+            if control and Path(directory) == root:
+                children[:] = [name for name in children if name in _CONTROL_DIRS | {"perception"}]
             # Never report a partial digest if a package contains an external
             # directory link that the traversal would otherwise silently skip.
             if any((Path(directory) / name).is_symlink() for name in children):
@@ -39,10 +46,20 @@ def _source_sha256(root: Path) -> str | None:
             files.extend(Path(directory) / name for name in names if name.endswith(".py"))
         if not files:
             return None
-        digest = hashlib.sha256(b"alohamini-python-source-v1\x00")
+        if control and not all((root / part).is_dir() for part in _CONTROL_DIRS):
+            return None
+        digest = hashlib.sha256(
+            b"alohamini-control-v1\x00" if control else b"alohamini-python-source-v1\x00"
+        )
         for path in sorted(files, key=lambda value: value.relative_to(root).as_posix()):
-            relative = path.relative_to(root).as_posix().encode("utf-8")
+            subpath = path.relative_to(root)
+            name = subpath.as_posix()
+            if control and name not in _CONTROL_FILES and subpath.parts[0] not in _CONTROL_DIRS:
+                continue
+            relative = name.encode("utf-8")
             content = path.read_bytes()
+            if control:
+                content = content.replace(b"\r\n", b"\n")
             for value in (relative, content):
                 digest.update(len(value).to_bytes(8, "big"))
                 digest.update(value)
@@ -106,6 +123,7 @@ def _cached_identity() -> dict:
         "schema_version": 1,
         "package_version": _package_version(),
         "source_sha256": _source_sha256(root) if root is not None else None,
+        "control_sha256": _source_sha256(root, control=True) if root is not None else None,
         "git_revision": revision,
         "git_branch": branch,
     }
