@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alohamini-platform"
+version = "0.1.0.dev0"
+description = "AlohaMini Raspberry Pi Host"
+readme = "README.md"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+host = ["pyzmq>=22", "feetech-servo-sdk==1.0.0", "pyserial==3.5", "numpy>=2,<3", "opencv-python-headless==4.13.0.92"]
+
+[project.scripts]
+alohamini = "alohamini.cli:main"
