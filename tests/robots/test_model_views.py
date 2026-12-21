@@ -114,3 +114,29 @@ def test_view_declaration_cannot_shadow_assets_or_reference_another_view(tmp_pat
         (tmp_path / "model.json").write_text(json.dumps(metadata))
         with pytest.raises(ValueError, match="view"):
             load_robot_model(tmp_path)
+
+
+def test_inertial_description_skips_only_meshes_and_checks_urdf(monkeypatch):
+    model = get_robot_model("alohamini2pro")
+    source = model.description_source_path("collision")
+    read = type(source).read_bytes
+
+    def no_mesh(path):
+        if path.suffix.lower() in {".obj", ".stl"}:
+            raise FileNotFoundError(path)
+        return read(path)
+
+    monkeypatch.setattr(type(source), "read_bytes", no_mesh)
+    with pytest.raises(FileNotFoundError):
+        Description(model)
+    description = Description(model, inertial_only=True)
+    assert description.inertials
+    with pytest.raises(ValueError, match="Inertial-only"):
+        description.mesh_path(description.tree.find(".//mesh"))
+
+    def corrupted(path):
+        return no_mesh(path) + (b" " if path == source else b"")
+
+    monkeypatch.setattr(type(source), "read_bytes", corrupted)
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        Description(model, inertial_only=True)

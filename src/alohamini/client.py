@@ -79,7 +79,10 @@ def control_feedback_valid(snapshot: HostSnapshot | None) -> bool:
     """Bound blind control by the Host watchdog, independently of dataset timing."""
     if snapshot is None:
         return False
-    timeout = snapshot.payload["_safety"].get("command_watchdog_timeout_s", 1.0)
+    safety = snapshot.payload.get("_safety")
+    if not safety:
+        return False
+    timeout = safety.get("command_watchdog_timeout_s", 1.0)
     return time.monotonic() - snapshot.request_started_s < timeout
 
 
@@ -89,7 +92,9 @@ def control_session_compatible(
     """Allow an available lease on the same calibrated Host after a watchdog stop."""
     if previous is None:
         return False
-    before, after = previous.payload["_safety"], snapshot.payload["_safety"]
+    before, after = previous.payload.get("_safety"), snapshot.payload.get("_safety")
+    if not before or not after:
+        return False
     return (
         before.get("control_owner") in (None, client_id)
         and before.get("host_session_id") == after.get("host_session_id")
@@ -561,7 +566,7 @@ class HostClient:
         now = time.monotonic()
         deadline = now + timeout_s
         request_lifetime_s = (
-            self._last_snapshot.payload["_safety"].get("command_watchdog_timeout_s", 1.0)
+            self._last_snapshot.payload.get("_safety", {}).get("command_watchdog_timeout_s", 1.0)
             if self._last_snapshot is not None
             else max(1.0, timeout_s)
         )
@@ -692,7 +697,9 @@ class HostClient:
         if not control_feedback_valid(self._last_snapshot):
             return None
         keys = self._command_keys
-        if IDLE_LEASE in targets and based_on.payload["_safety"].get("supports_idle_lease") is True:
+        if IDLE_LEASE in targets and based_on.payload.get("_safety", {}).get(
+            "supports_idle_lease"
+        ) is True:
             keys = keys | {IDLE_LEASE}
         encoded = encode_command(targets, identity, allowed_targets=keys)
         self._command_sequence = identity.sequence

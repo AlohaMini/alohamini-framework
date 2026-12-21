@@ -21,8 +21,6 @@ from alohamini.calibration.reference import (
 )
 from alohamini.calibration.servo import MotorCalibration
 from alohamini.calibration.upgrade import prepare_reference_upgrade
-from alohamini.datasets.kinematic_fields import KinematicFields, descriptor_from_reference_pose
-from alohamini.datasets.record import dataset_features
 from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
 from alohamini.hardware.leader import BimanualLeader
 from alohamini.model import ActuatorSpec
@@ -431,7 +429,7 @@ def test_host_right_arm_gravity_uses_bound_model_coordinates(tmp_path, monkeypat
     assert writes.keys() == targets.keys()
     assert writes["arm_left_shoulder_lift"] == targets["arm_left_shoulder_lift"]
     gains = {"right_shoulder_lift": 0.014048077986747438, "right_elbow_flex": 0.01604697688727017}
-    loads = GravityModel(Description(spec.model), joint_names=gains).loads(pose)
+    loads = GravityModel(Description(spec.model, inertial_only=True), joint_names=gains).loads(pose)
     for motor in ("arm_right_shoulder_lift", "arm_right_elbow_flex"):
         name, sign = bindings[motor]
         assert 0 < loads[name] < 2.21
@@ -441,6 +439,9 @@ def test_host_right_arm_gravity_uses_bound_model_coordinates(tmp_path, monkeypat
 
 
 def test_recorded_reference_uses_exact_device_ticks_and_same_physical_pose(tmp_path):
+    from alohamini.datasets.kinematic_fields import KinematicFields, descriptor_from_reference_pose
+    from alohamini.datasets.record import dataset_features
+
     spec, _, values, profile = save_robot(tmp_path)
     motors = {
         motor.name: dict(

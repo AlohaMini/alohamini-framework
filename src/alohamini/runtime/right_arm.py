@@ -24,7 +24,7 @@ def right_arm_feedforward(model, reference, encoders, pid):
     from alohamini.simulation.gravity import GravityModel
 
     specification = ModelJointSpecification.from_model(model)
-    description = Description(model)
+    description = Description(model, inertial_only=True)
     gravity = GravityModel(description, joint_names=_GRAVITY_GAIN)
     right_mapping = reference["arms"]["right"]["joints"]
     bindings = {}

@@ -333,3 +333,26 @@ def test_host_command_channel_rejects_incompatible_safety_version():
     assert channel._validate_status(status)[0] == "host-one"
     with pytest.raises(ValueError, match="not ready"):
         channel._validate_status({**status, "version": 2})
+
+
+def test_missing_safety_allows_repeated_state_reads_without_control(
+    local_identity, client_factory, caplog
+):
+    from alohamini.client import control_feedback_valid, control_session_compatible
+
+    state = payload(local_identity)
+    del state["_safety"]
+    client = client_factory([payload(local_identity), state, state, payload(local_identity)])
+    previous = client.read()
+    first = client.read()
+    second = client.read()
+    assert first.robot_model == second.robot_model == previous.robot_model
+    assert not control_feedback_valid(second)
+    assert not control_session_compatible(previous, first, client.client_id)
+    assert not control_session_compatible(first, second, client.client_id)
+    for snapshot in (previous, first, second):
+        with pytest.raises(CommandRejectedError):
+            client.send_command({"x.vel": 0.0}, based_on=snapshot)
+    assert client.read()._command_context is not None
+    assert len(diagnostic_messages(caplog)) == 1
+    assert "Control disabled" in diagnostic_messages(caplog)[0]

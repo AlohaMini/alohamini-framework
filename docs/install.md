@@ -91,6 +91,12 @@ curl -fsSL https://raw.githubusercontent.com/AlohaMini/alohamini-framework/pi5/d
 
 The default directory is `~/Alohamini_pi5`. The installer exits if the directory or environment exists. To fetch only the code, use `bash pi5.sh --checkout-only ~/Alohamini_pi5`. For updates, stop Host, run `git pull --ff-only` in that directory, activate the environment and run `alohamini env check --role host`.
 
+After updating an older sparse checkout, run `git sparse-checkout add /examples/debug/` to include motor and camera diagnostics. If Git times out over HTTP/2 behind a proxy, retry in a fresh directory with HTTP/1.1 for this installation only.
+
+```bash
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1 bash pi5.sh ~/Alohamini_pi5_retry
+```
+
 For a manual installation from an existing checkout, run in the repository root:
 
 ```bash

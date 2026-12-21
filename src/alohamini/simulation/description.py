@@ -63,7 +63,9 @@ class Joint:
 
 
 class Description:
-    def __init__(self, robot_model, *, name="collision"):
+    def __init__(self, robot_model, *, name="collision", inertial_only=False):
+        """Load the robot tree. Static gravity needs no collision or visual mesh data."""
+        self.inertial_only = inertial_only
         description_name = name
         self.robot_model = robot_model
         self.name = name
@@ -89,6 +91,8 @@ class Description:
             ):
                 raise ValueError("Invalid shared physical model manifest")
             for relative, digest in metadata["files"].items():
+                if inertial_only and Path(relative).suffix.lower() in {".obj", ".stl"}:
+                    continue
                 resource = robot_model.asset_path(relative)
                 snapshot = (
                     self.source_bytes[resource]
@@ -224,6 +228,8 @@ class Description:
                 self.home[name] = value
 
     def mesh_path(self, mesh):
+        if self.inertial_only:
+            raise ValueError("Inertial-only descriptions do not validate meshes")
         relative = mesh.get("filename", "")
         if not relative or ":" in relative or Path(relative).is_absolute():
             raise ValueError("Model mesh references must be relative paths")

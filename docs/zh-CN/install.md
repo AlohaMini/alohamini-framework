@@ -91,6 +91,12 @@ curl -fsSL https://raw.githubusercontent.com/AlohaMini/alohamini-framework/pi5/d
 
 默认目录为 `~/Alohamini_pi5`。已有目录或同名环境时，脚本会退出。只下载代码可用 `bash pi5.sh --checkout-only ~/Alohamini_pi5`。更新前停止 Host，在该目录执行 `git pull --ff-only`，然后激活环境并执行 `alohamini env check --role host`。
 
+旧版稀疏检出更新后，执行 `git sparse-checkout add /examples/debug/` 补齐舵机和相机排障脚本。若代理下出现 Git HTTP/2 超时，可在新目录重试，仅为本次安装指定 HTTP/1.1。
+
+```bash
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1 bash pi5.sh ~/Alohamini_pi5_retry
+```
+
 已有源码时，可在仓库根目录手动安装：
 
 ```bash

@@ -26,7 +26,15 @@ def _package_version() -> str | None:
 
 # Compare Host dependencies independently of training, policies and PC applications.
 _CONTROL_DIRS = {"hardware", "runtime", "model", "calibration"}
-_CONTROL_FILES = {"protocol.py", "schema.py", "_validation.py", "errors.py", "perception/rgbd.py"}
+_CONTROL_FILES = {
+    "__init__.py", "_validation.py", "client.py", "errors.py", "paths.py", "protocol.py",
+    "schema.py", "software_version.py",
+    "kinematics/__init__.py", "kinematics/base.py",
+    "perception/__init__.py", "perception/rgbd.py",
+    "simulation/__init__.py", "simulation/actuators.py", "simulation/description.py",
+    "simulation/frames.py", "simulation/gravity.py",
+}
+_CONTROL_ROOTS = _CONTROL_DIRS | {name.split("/")[0] for name in _CONTROL_FILES if "/" in name}
 
 
 def _source_sha256(root: Path, *, control=False) -> str | None:
@@ -38,7 +46,7 @@ def _source_sha256(root: Path, *, control=False) -> str | None:
         for directory, children, names in os.walk(root, onerror=failed):
             children[:] = [name for name in children if name not in _EXCLUDED]
             if control and Path(directory) == root:
-                children[:] = [name for name in children if name in _CONTROL_DIRS | {"perception"}]
+                children[:] = [name for name in children if name in _CONTROL_ROOTS]
             # Never report a partial digest if a package contains an external
             # directory link that the traversal would otherwise silently skip.
             if any((Path(directory) / name).is_symlink() for name in children):

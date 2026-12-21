@@ -218,3 +218,47 @@ def test_control_digest_ignores_policy_edits_but_tracks_hardware(tmp_path):
     assert version._source_sha256(root, control=True) == original
     (root / "hardware/device.py").write_bytes(b"READY = False\n")
     assert version._source_sha256(root, control=True) != original
+
+
+def test_control_digest_reads_host_and_client_import_closure(monkeypatch):
+    import ast
+    from importlib.util import resolve_name
+
+    root = version._package_root()
+    pending = {
+        "alohamini.runtime.host", "alohamini.runtime.startup", "alohamini.runtime.right_arm",
+        "alohamini.runtime.host_commands", "alohamini.client",
+    }
+    visited = set()
+    required = set()
+    while pending:
+        module = pending.pop()
+        if module in visited or module.split(".")[0] != "alohamini":
+            continue
+        visited.add(module)
+        path = root.parent.joinpath(*module.split("."))
+        parent = module.rpartition(".")[0]
+        package = module if path.is_dir() else parent
+        path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+        if not path.is_file():
+            continue  # Imported symbol, not a submodule.
+        required.add(path)
+        pending.add(parent)
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                pending.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                base = resolve_name("." * node.level + (node.module or ""), package)
+                pending.add(base)
+                pending.update(f"{base}.{alias.name}" for alias in node.names)
+
+    read = set()
+    original = Path.read_bytes
+
+    def track(path):
+        read.add(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", track)
+    assert version._source_sha256(root, control=True)
+    assert not sorted(str(path.relative_to(root)) for path in required - read)

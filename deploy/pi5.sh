@@ -15,7 +15,14 @@ command -v git >/dev/null || fail "Install Git first."
 
 if ! "$checkout_only"; then
     [[ $(uname -s) == Linux && $(uname -m) == aarch64 ]] || fail "Host installation requires Linux aarch64."
-    command -v conda >/dev/null || export PATH="$HOME/miniconda3/bin:$PATH"
+    if ! command -v conda >/dev/null; then
+        for prefix in miniconda3 miniforge3 mambaforge; do
+            if [[ -x "$HOME/$prefix/bin/conda" ]]; then
+                export PATH="$HOME/$prefix/bin:$PATH"
+                break
+            fi
+        done
+    fi
     command -v conda >/dev/null || fail "Install Conda first."
     environments=$(conda env list)
     if grep -Eq '(^alohamini_host[[:space:]]|/alohamini_host[[:space:]]*$)' <<<"$environments"; then
@@ -33,9 +40,10 @@ git sparse-checkout set --no-cone --stdin <<'PATTERNS'
 /env/
 /deploy/udev/
 /deploy/pi5.sh
+/examples/debug/
 /models/
 !/models/**/*.[sS][tT][lL]
-!/models/**/*.obj
+!/models/**/*.[oO][bB][jJ]
 PATTERNS
 git checkout pi5
 if "$checkout_only"; then

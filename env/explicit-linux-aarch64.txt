@@ -1,5 +1,5 @@
 # conda explicit specification; platform: linux-aarch64
-# Candidate: resolved on linux-64; not installed or tested on ARM64.
+# Raspberry Pi Host bootstrap environment used by deploy/pi5.sh.
 @EXPLICIT
 https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.7.22-hbd8a1cb_0.conda#0a0544cf95f64394fe4959286f5c71f5444ad58feb0602e53becb27448d24da6
 https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_4.conda#6d216e6dc9a158b920f6e0c1dfdd6d77575bf79420dadf85d64576298ecb4503
