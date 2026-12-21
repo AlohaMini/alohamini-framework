@@ -11,6 +11,13 @@ git clone --single-branch -b pi-release https://github.com/AlohaMini/alohamini-f
 cd ~/Alohamini_pi_release
 ```
 
+如果代理导致 HTTP/2 超时，确认目标目录为空或不存在后，用下面的命令重试。此设置只影响本次克隆。
+
+```bash
+git -c http.version=HTTP/1.1 clone --single-branch -b pi-release https://github.com/AlohaMini/alohamini-framework.git ~/Alohamini_pi_release
+cd ~/Alohamini_pi_release
+```
+
 ### 首次安装
 
 在仓库根目录执行。安装过程不会启动电机。
@@ -34,17 +41,63 @@ alohamini env check
 
 ## 首次配置
 
-将 PC 和树莓派接入同一局域网。使用网线直连时，按[有线直连说明](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/alohamini.md#有线直连linux--networkmanager)分别配置两端。通过 SSH 操作时，请使用 Wi-Fi 登录，以免切换网口后掉线。
+### 网络
 
-先停止 Host，按使用手册配置串口权限。以下命令以 `alohamini2pro` 为例，请替换为实际型号。首次标定按提示绑定左右从臂 USB 控制板，在 Home 位保持双臂静止再确认。
+PC 与树莓派已在同一局域网且能互通时，跳过本节。网线直连需要两端都使用 Linux 和 NetworkManager。配置会切换所选网口的连接，通过 SSH 操作时请先用 Wi-Fi 登录。
+
+在树莓派上先预览网卡与地址，确认无误后再执行第二条命令。
 
 ```bash
+alohamini network wired --role pi --dry-run
+alohamini network wired --role pi
+```
+
+在 PC 上执行以下命令。默认 PC 地址为 `192.168.40.6`，树莓派为 `192.168.40.4`。
+
+```bash
+conda activate alohamini
+alohamini network wired --role pc
+ping -c 3 192.168.40.4
+```
+
+多网卡或网段冲突时，按[有线直连说明](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/alohamini.md#有线直连linux--networkmanager)指定 `--interface` 或 `--subnet`。
+
+### 树莓派设备权限和从臂标定
+
+在 Ubuntu 或 Debian 上，首次使用时为当前用户添加串口和视频设备权限，退出并重新登录。
+
+```bash
+sudo usermod -aG dialout,video "$USER"
+```
+
+以下命令以 `alohamini2pro` 为例。AM 从臂标定支持 `alohamini2`、`alohamini2pro`、`alohamini2edu`，请按实际型号替换。先停止 Host 和其他串口程序，支撑双臂和升降机构。
+
+```bash
+cd ~/Alohamini_pi_release
 conda activate alohamini_host
 alohamini calibrate robot --robot_model alohamini2pro
+```
+
+按提示先后绑定左右从臂 USB 控制板，确认生成 `/dev/am_arm_follower_left` 和 `/dev/am_arm_follower_right`。需要标定时，将双臂摆到 [Home 位](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/alohamini.md#home-摆位)，保持静止后按 Enter。已有标定时可按提示复用。串口查询用 `alohamini find-port`。
+
+### 相机
+
+无相机时跳过本节，启动时加 `--cameras`。使用 USB 相机时，先停止 Host，列出可用设备。
+
+```bash
 alohamini find-cameras opencv --record-time-s 0
 ```
 
-按[相机配置](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/alohamini.md#3-相机)设置固定设备名。无相机时跳过相机检查。串口查询用 `alohamini find-port`，其他调试工具见 `examples/debug/`。
+[deploy/udev/](deploy/udev/) 中的规则只适用于使用出厂 USB 标识的 EDU 双前视相机。确认设备标识与[规则文件](deploy/udev/70-alohamini-front-cameras.rules)一致后，在仓库根目录执行以下命令，然后重新插拔相机。
+
+```bash
+sudo install -m 0644 deploy/udev/70-alohamini-front-cameras.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+```
+
+其他 USB 相机请按[相机配置](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/alohamini.md#3-相机)绑定固定名称。执行 `ls -l /dev/am_camera_*` 并用 `alohamini find-cameras opencv` 核对实际画面。默认需要前视和右腕相机，EDU 需要双前视和右腕相机。只有部分相机时，可用 `--cameras forward` 等参数指定实际启用的设备。
+
+D435i 使用序列号，按[可选 SDK 安装与序列号查询](https://github.com/AlohaMini/alohamini-framework/blob/main/docs/zh-CN/install.md#2-树莓派)配置后，启动时加入 `--cameras forward_d435i --realsense-serial <序列号>`。串口和相机调试工具见 [examples/debug/](examples/debug/)。
 
 ## 启动与连接检查
 
@@ -56,7 +109,7 @@ alohamini host --robot_model alohamini2pro
 
 无相机时在命令末尾加 `--cameras`。另开终端并激活同一环境后，可用 `alohamini inspect` 只读查看本机状态。
 
-在 PC 的 `alohamini` 环境中执行以下命令，输入树莓派实际 IP 地址。成功时会输出包含机型和设备状态的 JSON。
+在 PC 的 `alohamini` 环境中执行以下命令，输入树莓派实际 IP 地址（默认有线直连为 `192.168.40.4`）。成功时会输出包含机型和设备状态的 JSON。
 
 ```bash
 read -rp "树莓派 IP 地址 " HOST_PI
