@@ -83,16 +83,16 @@ python env/manage.py check --role pc --feature training
 
 Supported on 64-bit ARM Linux (aarch64).
 
-Install Git and Conda, then clone the standalone `pi-release` branch. The installer creates `alohamini_host` and performs offline checks without starting motors.
+Install Git and Conda, then clone the standalone `pi-release` branch from CNB. The installer creates `alohamini_host` and performs offline checks without starting motors.
 
 ```bash
-git clone --single-branch -b pi-release https://github.com/AlohaMini/alohamini-framework.git ~/Alohamini_pi_release
+git clone --single-branch -b pi-release https://cnb.cool/emoera/Alohamini_software ~/Alohamini_pi_release
 cd ~/Alohamini_pi_release
 bash install.sh
 conda activate alohamini_host
 ```
 
-Stop Host before updates. Run `git pull --ff-only` and `alohamini env check` in the checkout. If a proxy causes HTTP/2 timeouts, replace `git clone` with `git -c http.version=HTTP/1.1 clone`.
+If CNB is unavailable, use `https://github.com/AlohaMini/alohamini-framework.git` as the clone URL. Stop Host before updates. Run `git pull --ff-only` and `alohamini env check` in the checkout. If a proxy causes HTTP/2 timeouts, replace `git clone` with `git -c http.version=HTTP/1.1 clone`.
 
 For a manual installation from an existing checkout, run in the repository root:
 

@@ -80,3 +80,42 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           bash scripts/publish_pi_release.sh "$TESTED_TREE"
+  mirror:
+    name: Sync pi-release to CNB
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the complete standalone release history
+        run: |
+          git init -q
+          git fetch --no-tags "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/pi-release:refs/heads/pi-release
+      - name: Fast-forward and verify CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          : "${CNB_TOKEN:?CNB_TOKEN is required}"
+          url=https://cnb.cool/emoera/Alohamini_software
+          ref=refs/heads/pi-release
+          export GIT_ASKPASS="$RUNNER_TEMP/cnb-askpass"
+          cat > "$GIT_ASKPASS" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            Username*) printf '%s\n' cnb ;;
+            Password*) printf '%s\n' "$CNB_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$GIT_ASKPASS"
+          trap 'unlink "$GIT_ASKPASS"' EXIT
+          for attempt in 1 2 3; do
+            if git -c credential.helper= -c http.followRedirects=false push --no-follow-tags "$url" "$ref:$ref" &&
+               [[ $(git ls-remote --exit-code "$url" "$ref" | cut -f1) == "$(git rev-parse "$ref")" ]]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1

@@ -88,3 +88,18 @@ def test_release_and_pc_report_same_control_identity_from_separate_processes(tmp
     assert host["control_sha256"] and host["control_sha256"] == pc["control_sha256"]
     assert host["source_sha256"] and pc["source_sha256"]
     assert host["source_sha256"] != pc["source_sha256"]
+
+
+def test_pi_install_guides_clone_the_published_cnb_branch(tmp_path):
+    release = build_release(tmp_path)
+    url = "https://cnb.cool/emoera/Alohamini_software"
+    workflow = (ROOT / ".github/workflows/pi-release.yml").read_text(encoding="utf-8")
+    assert url in workflow
+    for guide in (release / "README.md", ROOT / "docs/install.md", ROOT / "docs/zh-CN/install.md"):
+        commands = guide.read_text(encoding="utf-8").splitlines()
+        clone = next(
+            line for line in commands if line.startswith("git clone ") and "pi-release" in line
+        )
+        assert clone.split()[2:] == [
+            "--single-branch", "-b", "pi-release", url, "~/Alohamini_pi_release"
+        ]

@@ -83,16 +83,16 @@ python env/manage.py check --role pc --feature training
 
 适用于 64 位 ARM Linux（aarch64）。
 
-安装 Git 和 Conda 后，克隆独立的 `pi-release` 分支。安装脚本创建 `alohamini_host` 环境并执行离线自检，不启动电机。
+安装 Git 和 Conda 后，默认从 CNB 克隆独立的 `pi-release` 分支。安装脚本创建 `alohamini_host` 环境并执行离线自检，不启动电机。
 
 ```bash
-git clone --single-branch -b pi-release https://github.com/AlohaMini/alohamini-framework.git ~/Alohamini_pi_release
+git clone --single-branch -b pi-release https://cnb.cool/emoera/Alohamini_software ~/Alohamini_pi_release
 cd ~/Alohamini_pi_release
 bash install.sh
 conda activate alohamini_host
 ```
 
-更新前停止 Host，在仓库目录执行 `git pull --ff-only` 和 `alohamini env check`。若代理下 Git HTTP/2 超时，可将克隆命令中的 `git clone` 换成 `git -c http.version=HTTP/1.1 clone`。
+CNB 不可用时，备用仓库地址为 `https://github.com/AlohaMini/alohamini-framework.git`。更新前停止 Host，在仓库目录执行 `git pull --ff-only` 和 `alohamini env check`。若代理下 Git HTTP/2 超时，可将克隆命令中的 `git clone` 换成 `git -c http.version=HTTP/1.1 clone`。
 
 已有源码时，可在仓库根目录手动安装：
 

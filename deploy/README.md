@@ -4,7 +4,7 @@
 
 ## 发布条件
 
-主线推送触发 [Raspberry Pi Host](../.github/workflows/pi-release.yml)。生成目录与现有分支相同时，跳过安装和发布。内容变化时，在 Linux ARM64 上安装并验证 Host。发布任务重新生成文件，确认与通过测试的 Git 树一致、主线未前移后，才快进更新分支。拉取请求只验证。需要重试时，在 GitHub Actions 中从 `main` 手动运行该工作流。
+主线推送触发 [Raspberry Pi Host](../.github/workflows/pi-release.yml)。生成目录与现有分支相同时，跳过安装和发布。内容变化时，在 Linux ARM64 上安装并验证 Host。发布任务重新生成文件，确认与通过测试的 Git 树一致、主线未前移后，才快进更新分支。发布成功后，工作流使用仓库密钥 `CNB_TOKEN` 将 GitHub 的 `pi-release` 快进推送到 [CNB](https://cnb.cool/emoera/Alohamini_software)，并核对两端的提交号。树莓派默认从 CNB 拉取。拉取请求只验证。需要重试时，在 GitHub Actions 中从 `main` 手动运行该工作流。
 
 ## 本地检查
 
