@@ -68,7 +68,11 @@ def test_generated_layout_replays_by_seed_and_ordinal():
     scene = tabletop(42, 1)
     assert scene.description() == tabletop(42, 1).description()
     assert scene.block_xy != tabletop(42, 0).block_xy
+    table = next(c for c in scene.entities if c.uid == "table")
     block = next(c for c in scene.entities if c.uid == "block")
+    top = table.init_pos[2] + table.shape.size[2] / 2
+    assert top == pytest.approx(scene.description()["table_z_m"])
+    assert block.init_pos[2] - block.shape.size[2] / 2 == pytest.approx(top)
     np.testing.assert_allclose(block.init_pos[:2], scene.block_xy)
     np.testing.assert_allclose(np.subtract(scene.goal_xy, scene.block_xy), [0.0, -0.10])
 

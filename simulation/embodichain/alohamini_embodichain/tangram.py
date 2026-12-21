@@ -22,7 +22,7 @@ from scipy.spatial import ConvexHull
 
 from . import black_studio
 from .runtime import BASE_XYZ, FPS, SETTLING_FRAMES, tabletop_initial_positions
-from .studio import TABLE_Z
+from .scene import TABLE_Z
 
 # The Shape_shorter print has a 2 mm floor and 12 mm flanges under 57 mm knobs.
 FLOOR = 0.002
@@ -31,10 +31,10 @@ GRIP_HEIGHT = 0.035
 _LIFT = 0.025
 _RELEASE_ANGLE = -0.5
 _WITHDRAWAL = 0.04
-# Median board registration relative to base_link. The simulated base is set back
-# from the origin. Keep the printed board and the slots on the same transform.
+# Keep the measured centre and align the long edge with the robot's lateral axis.
+# Both the printed mesh and the sampled layouts use this board frame.
 BOARD_XY = np.array(BASE_XYZ[:2]) + (0.276, 0.011)
-BOARD_YAW_DEG = 98.0
+BOARD_YAW_DEG = 90.0
 
 
 def _rotation(degrees):
@@ -131,8 +131,7 @@ class Piece:
 
 @dataclass(frozen=True)
 class TangramScene:
-    studio: ClassVar[bool] = True
-    environment: ClassVar = black_studio
+    studio: ClassVar = black_studio
     seed: int
     ordinal: int
     entities: tuple
@@ -142,11 +141,11 @@ class TangramScene:
 
     def description(self):
         return {
-            "recipe": "alohamini_printed_three_slot_v4",
+            "recipe": "alohamini_printed_three_slot_v5",
             "layout_index": self.layout_index,
             "board_xy_m": BOARD_XY.tolist(),
             "board_yaw_deg": BOARD_YAW_DEG,
-            "environment": black_studio.description(),
+            "environment": self.studio.description(),
             "initial_joint_positions": tabletop_initial_positions(),
             "seed": self.seed,
             "ordinal": self.ordinal,
@@ -202,7 +201,7 @@ def make_scene(asset_dir: Path | None, seed: int, ordinal: int):
     slots = _slots(kit.mesh("board"))
     contact = CollisionPropertiesCfg(contact_offset=0.0005, rest_offset=0.0)
     entities = [
-        *black_studio.furniture(),
+        *TangramScene.studio.furniture(),
         RigidObjectCfg(
             uid="board",
             body_type="static",

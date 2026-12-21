@@ -1,22 +1,33 @@
+import json
 from itertools import product
 from types import SimpleNamespace
 
 import numpy as np
 import trimesh
-from alohamini_embodichain import color_sort
+from alohamini_embodichain import agent, cli, color_sort
+from alohamini_embodichain.tangram import TangramScene
 
 
-def test_color_sort_builds_one_example_and_a_nearby_pickup_for_each_arm(monkeypatch, tmp_path):
+def test_color_sort_builds_one_example_and_a_nearby_pickup_for_each_arm(
+    monkeypatch, tmp_path, capsys
+):
     shapes = {
         "short_block": trimesh.creation.cylinder(radius=0.0225, height=0.045),
         "long_block": trimesh.creation.box(extents=[0.09, 0.045, 0.045]),
     }
     kit = SimpleNamespace(mesh=shapes.__getitem__, path=lambda n: tmp_path / n, source_hashes={})
     monkeypatch.setattr(color_sort, "load_kit", lambda *_: kit)
-    scene = color_sort.make_scene(None, 42, 0)
-    assert scene.description() == color_sort.make_scene(None, 42, 0).description()
-    assert scene.description() != color_sort.make_scene(None, 42, 1).description()
+    scene = agent.Backend("color-sort", seed=42).scene
+    assert scene.studio is TangramScene.studio
+    description = scene.description()
+    assert description["recipe"] == "alohamini_printed_color_sort_v4"
+    assert description["environment"] == TangramScene.studio.description()
+    assert cli.main(["generate", "color-sort", "--seed", "42", "--episodes", "2"]) == 0
+    first, second = json.loads(capsys.readouterr().out)
+    assert first == json.loads(json.dumps(description))
+    assert first["blocks"] != second["blocks"]
     bodies = {b.uid: b for b in scene.entities}
+    assert {obj.uid for obj in scene.studio.furniture()} <= bodies.keys()
     assert len(scene.blocks) == 4
     for side, color in (("left", "green"), ("right", "blue")):
         basket = bodies[f"{side}_basket"]

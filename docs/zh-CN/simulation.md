@@ -17,7 +17,7 @@ alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace
 
 `reach` 保持右爪的起始开度，将工具中心移到蓝色方块顶面上方 7 cm。方块相对起点移动超过 6 mm 即判定失败。`push` 要求整个方块停进橙色目标区。演示加 `--headless` 可无窗口执行同一判定。
 
-**打印件任务。** 首次使用时从原始 3MF 准备任务打印件。`color-sort` 在两个筐内各放一个颜色样例，两臂同步抓起桌上的积木，按颜色分筐。`tangram` 使用仿真包内置的黑色摄影棚，三块拼块放在底板左侧。左臂依次将它们放进对应槽位，部分回合需要旋转五边形或方块。打印件默认目录为 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`，可用 `--asset-dir` 指定其他打印件目录。
+**打印件任务。** 两个任务共用内置的黑色摄影棚 BlackStudioBooth。首次使用时从原始 3MF 准备任务打印件。`color-sort` 在两个筐内各放一个颜色样例，两臂同步抓起桌上的积木，按颜色分筐。`tangram` 的三块拼块放在底板左侧。左臂依次将它们放进对应槽位，部分回合需要旋转五边形或方块。打印件默认目录为 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`，可用 `--asset-dir` 指定其他打印件目录。
 
 从下表的 MakerWorld 链接下载 3MF。`tangram` 需要三槽底板和配套拼块，`color-sort` 需要积木和收纳框。将命令中的文件名替换为下载路径。
 

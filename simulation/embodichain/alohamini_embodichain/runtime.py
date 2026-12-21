@@ -19,7 +19,6 @@ from alohamini.calibration.joint_space import StandardJointSpace
 from alohamini.model import get_robot_model
 from alohamini.model.joint_spec import ModelJointSpecification
 
-from . import studio
 from .appearance import apply_robot_finishes
 from .scene import GOAL_HALF, TABLE_Z, box
 from .viewer import display_backend, open_task_viewer
@@ -61,7 +60,7 @@ STUDIO_CAMERA = WorkspaceCamera((640, 480), 565, (0.035, 0.0, 1.42), (0.25, 0.0,
 
 
 def workspace_camera(scene):
-    return STUDIO_CAMERA if getattr(scene, "studio", False) else TABLETOP_CAMERA
+    return STUDIO_CAMERA if getattr(scene, "studio", None) is not None else TABLETOP_CAMERA
 
 
 def _import_urdf(model, directory):
@@ -149,9 +148,11 @@ def open_world(
                 init_qpos=[pose.get(n, 0.0) for n in names],
             )
         )
-        studio_scene = getattr(scene, "studio", False)
-        # Render the printed holes in the baskets at the recorded image resolution.
-        render_cfg = RenderCfg(dlss=DLSSCfg(dlss_quality=5)) if camera and studio_scene else None
+        studio = getattr(scene, "studio", None)
+        # Render fine details of the printed parts at the recorded image resolution.
+        render_cfg = (
+            RenderCfg(dlss=DLSSCfg(dlss_quality=5)) if camera and studio is not None else None
+        )
         sim = SimulationManager(
             SimulationManagerCfg(
                 headless=True,
@@ -194,11 +195,10 @@ def open_world(
                             shape=box((2 * GOAL_HALF, 2 * GOAL_HALF, 0.001), (0.95, 0.49, 0.06)),
                         )
                     )
-            if studio_scene and sim.has_native_renderer:
+            if studio is not None and sim.has_native_renderer:
                 sim.set_ground_plane_visibility(False)
-                environment = getattr(scene, "environment", studio)
-                sim.add_visual_object(environment.floor())
-                for light in environment.lights():
+                sim.add_visual_object(studio.floor())
+                for light in studio.lights():
                     sim.add_light(light)
             sim.prepare()
             if sim.has_native_renderer:

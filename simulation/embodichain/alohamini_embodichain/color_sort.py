@@ -15,10 +15,11 @@ from embodichain.lab.sim.cfg import (
 from embodichain.lab.sim.material import VisualMaterialCfg
 from embodichain.lab.sim.shapes import MeshCfg, MeshCollisionCfg
 
+from . import black_studio
 from .manipulation import Manipulation, closing_angle, grip_offset, grip_rotation
 from .print_assets import load_kit
 from .runtime import FPS, tabletop_initial_positions
-from .studio import TABLE_Z, backdrop, table
+from .scene import TABLE_Z
 
 _COLORS = {"green": (0.16, 0.64, 0.09), "blue": (0.04, 0.20, 0.78)}
 _SIDES = {"green": "left", "blue": "right"}
@@ -50,7 +51,7 @@ class Block:
 
 @dataclass(frozen=True)
 class ColorSort:
-    studio: ClassVar[bool] = True
+    studio: ClassVar = black_studio
     entities: tuple
     blocks: tuple[Block, ...]
     seed: int
@@ -59,7 +60,8 @@ class ColorSort:
 
     def description(self):
         return {
-            "recipe": "alohamini_printed_color_sort_v3",
+            "recipe": "alohamini_printed_color_sort_v4",
+            "environment": self.studio.description(),
             "initial_joint_positions": tabletop_initial_positions(),
             "seed": self.seed,
             "ordinal": self.ordinal,
@@ -106,7 +108,7 @@ def _printed_body(kit, uid, part, xy, color, *, mass=None, z=TABLE_Z):
 def make_scene(asset_dir, seed, ordinal):
     kit = load_kit(asset_dir, "color-sort")
     rng = np.random.default_rng(np.random.SeedSequence([seed, ordinal]))
-    entities = [table(), backdrop()]
+    entities = ColorSort.studio.furniture()
     blocks = []
     for color, side in _SIDES.items():
         basket = _BASKETS[side]

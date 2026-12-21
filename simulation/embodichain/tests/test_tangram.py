@@ -74,7 +74,11 @@ def test_board_registration_and_handle_offsets_match_across_entry_points(
     args = ["tangram", "--seed", "42"]
     assert cli.main(["generate", *args]) == 0
     (description,) = json.loads(capsys.readouterr().out)
-    assert description["board_yaw_deg"] == 98
+    assert description["board_yaw_deg"] == 90
+    assert description["recipe"] == "alohamini_printed_three_slot_v5"
+    np.testing.assert_allclose(
+        [p["slot_xy_m"][0] for p in description["pieces"]], tangram.BOARD_XY[0]
+    )
     index, handles, _ = tangram._layout(np.random.default_rng(42))
     assert description["layout_index"] == index
     piece = description["pieces"][1]

@@ -19,9 +19,9 @@ from embodichain.lab.sim.shapes import CubeCfg
 from alohamini.simulation.assets.provenance import file_sha256
 
 from . import PRINTED_TASKS, TASKS, printed_task
-from .studio import TABLE_Z
 
 RECIPE = "alohamini_tabletop_v1"
+TABLE_Z = 0.75
 BLOCK_HALF = 0.03
 GOAL_HALF = 0.07
 
@@ -85,11 +85,12 @@ class Tabletop:
 
 def tabletop(seed: int, ordinal: int) -> Tabletop:
     home = (0.30, -0.18)
+    thickness = 0.05
     table = RigidObjectCfg(
         uid="table",
         body_type="static",
-        init_pos=[0.50, 0, 0.725],
-        shape=box((0.90, 0.80, 0.05), (0.20, 0.22, 0.24)),
+        init_pos=[0.50, 0, TABLE_Z - thickness / 2],
+        shape=box((0.90, 0.80, thickness), (0.20, 0.22, 0.24)),
     )
     block = RigidObjectCfg(
         uid="block",

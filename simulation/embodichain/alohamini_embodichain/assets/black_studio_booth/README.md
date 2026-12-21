@@ -2,7 +2,7 @@
 
 Photorealistic dark-curtain tabletop studio booth environment assets for **EmbodiChain / DexSim** (work desk, spherical softbox paper lantern & stand, black velvet curtains, speckled studio carpet, aluminum booth frame, and studio weights).
 
-The AlohaMini tangram demo loads the studio from the EmbodiChain package. With the tangram print kit prepared, run `alohamini sim demo tangram`. The print kit supplies the board and pieces.
+The EmbodiChain package includes this studio. After preparing the corresponding print kit, run `alohamini sim demo tangram` or `alohamini sim demo color-sort`.
 
 Studio meshes, textures and light presets were contributed by [aaaaa272 in PR #18](https://github.com/AlohaMini/alohamini-framework/pull/18).
 
@@ -33,7 +33,7 @@ simulation/embodichain/alohamini_embodichain/assets/black_studio_booth/
 └── README.md
 ```
 
-The tangram scene uses the PBR maps and three rectangular lights listed in the manifest. `tangram_intensity_scale` scales their output for the demo camera. The original baked-GI and photoreal maps are included for other render setups.
+Both tasks use the PBR maps and three rectangular lights listed in the manifest. `tangram_intensity_scale` scales their output for the demo camera. The baked-GI and photoreal maps support other render setups.
 
 ## Workspace & Coordinate System
 

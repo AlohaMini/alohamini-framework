@@ -17,7 +17,7 @@ alohamini sim collect push --seed 42 --episodes 2 --output ~/Alohamini_workspace
 
 In `reach` the right gripper holds its starting opening and moves its tool center to a target 7 cm above the blue block. The episode fails if the block moves over 6 mm from its start. In `push` the whole block must finish inside the orange square. Use `--headless` to run a demo without a window.
 
-**Printed tasks.** Prepare the task pieces once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the three pieces start to the left of the board in BlackStudioBooth. The left arm inserts them in order, rotating the pentagon or square as needed. The default print-kit directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another kit directory.
+**Printed tasks.** Both tasks use the built-in BlackStudioBooth. Prepare the pieces once from the original 3MF files. In `color-sort` each basket starts with one example block. The two arms pick up the loose blocks together and sort them by color. In `tangram` the three pieces start to the left of the board. The left arm inserts them in order, rotating the pentagon or square as needed. The default print-kit directory is `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`. Use `--asset-dir` to select another kit directory.
 
 Download the 3MF files from the MakerWorld links below. Use the three-slot board for `tangram` and the blocks and 85 mm basket for `color-sort`. Replace the example filenames with your download paths.
 
