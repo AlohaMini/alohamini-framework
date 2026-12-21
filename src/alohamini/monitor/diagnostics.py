@@ -29,7 +29,12 @@ def observations(history, key, start, stop):
 # when the multiplier is 1, or are scaled here using the saved run configuration.
 _OBJECTIVE_TERMS = {
     "act": {"loss_l1": 1, "loss_kl_weighted": 1},
-    "am_act": {"loss_l1": 1, "loss_kl_weighted": 1, "loss_classification_weighted": 1},
+    "am_act": {
+        "loss_l1": 1,
+        "loss_kl_weighted": 1,
+        "loss_classification_weighted": 1,
+        "loss_prior_reconstruction_weighted": 1,
+    },
     "cosmos3_nano": {"video_loss": "video_loss_weight", "action_loss": "action_loss_weight"},
     "fastwam": {"loss_video_weighted": 1, "loss_action_weighted": 1},
     "fineart_vla": {

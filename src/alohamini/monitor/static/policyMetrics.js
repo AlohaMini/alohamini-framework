@@ -289,8 +289,8 @@ const objectives = {
     "D: 动作重建 $L_1$ 损失，启用变分编码器时训练加计 $\\beta\\,D_{\\mathrm{KL}}$；验证阶段仅统计动作重建 $L_1$。\nW: 在动作重建精度与潜空间先验正则化之间取得平衡，保障测试时先验采样的泛化性。",
   ],
   am_act: [
-    "D: Hybrid CVAE objective $\\mathcal{L}_{\\mathrm{L1}} + \\lambda_{\\mathrm{cls}}\\,\\mathcal{L}_{\\mathrm{cls}} + \\beta\\,D_{\\mathrm{KL}}$ (validation evaluates action $L_1$ and enabled discrete terms).\nW: Jointly optimizes continuous joint trajectories, discrete actuator heads, and latent regularization.",
-    "D: 混合 CVAE 目标 $\\mathcal{L}_{\\mathrm{L1}} + \\lambda_{\\mathrm{cls}}\\,\\mathcal{L}_{\\mathrm{cls}} + \\beta\\,D_{\\mathrm{KL}}$（验证仅评估连续与离散动作项）。\nW: 协同优化连续关节轨迹、离散执行器分类头与变分潜空间正则化。",
+    "D: Continuous reconstruction and optional classification. Training can add KL and weighted reconstruction at the prior mean.\nW: Compare validation action errors separately from the training penalties.",
+    "D: 连续动作重建和可选分类损失。训练时可加入 KL 正则与先验均值重建项。\nW: 验证损失只衡量配置的推理路径在各样本上的动作误差。",
   ],
   bspline: splineDiffusion,
   cdp: cdpDiffusion,
@@ -379,6 +379,30 @@ const cosmosComponents = {
 const overrides = {
   acdit: { loss_diffusion: acditDiffusion },
   am_act: {
+    loss_kl: [
+      "D: Mean per-sample KL from the posterior to the configured prior, summed over latent coordinates before free bits or weighting.\nW: Check how much the two distributions differ alongside the two action errors.",
+      "D: 对后验与所选先验的逐维 KL 求和后按样本平均，未应用自由比特或加权。\nW: 结合先验和后验的动作误差判断分布差异。",
+    ],
+    loss_kl_weighted: [
+      "D: KL contribution after the optional per-coordinate floor and warmup.\nW: Compare the effective penalty with reconstruction during training.",
+      "D: 先应用可选的逐维下限，再乘以当前预热权重得到的 KL 项。\nW: 用于比较训练中正则项和重建项的大小。",
+    ],
+    loss_prior_reconstruction_weighted: [
+      "D: Weighted action reconstruction with the visual prior mean, including enabled classification terms.\nW: Tracks the auxiliary training contribution from the inference path.",
+      "D: 使用视觉先验均值重建动作的加权损失，含启用的分类项。\nW: 衡量先验路径对训练目标的贡献。",
+    ],
+    prior_mean_l1: [
+      "D: Validation action L1 at the prior mean in training units.\nW: Measures reconstruction using only conditions available at inference.",
+      "D: 用先验均值解码的验证集连续动作 L1，单位与训练相同。\nW: 衡量仅凭推理时可用条件重建动作的误差。",
+    ],
+    posterior_mean_l1: [
+      "D: Validation action L1 at the posterior mean with access to demonstration actions.\nW: Compare with prior mean L1 to diagnose reliance on future targets.",
+      "D: 后验读取示范动作后，以后验均值解码的验证集连续动作 L1。\nW: 与先验均值 L1 对比，检查对未来标签的依赖。",
+    ],
+    latent_eval_kl: [
+      "D: Validation KL summed over latent coordinates and averaged over samples, before regularization weights.\nW: Measures posterior and prior agreement on held-out examples.",
+      "D: 验证集逐维 KL 之和的样本平均值，未加权。\nW: 衡量留出样本上的先验与后验差异。",
+    ],
     loss_l1: [
       "D: Weighted $L_1$ reconstruction error over learned continuous action dimensions (aggregated by configured action-group weights).\nW: Tracks continuous joint-control accuracy while respecting relative group priorities.",
       "D: 参与训练的连续动作维度上的 $L_1$ 重建误差（配置动作分组时按组权重加权合并）。\nW: 衡量连续关节动作重建精度，并反映各动作分组的优化优先级。",
@@ -463,6 +487,7 @@ const aliases = {
   flow_loss: "loss_flow", fm_loss: "loss_flow", loss_flow_matching: "loss_flow",
   diffusion_loss: "loss_diffusion", fast_loss: "loss_fast", vlm_loss: "loss_vlm", text_loss: "loss_text",
   action_loss: "loss_action", video_loss: "loss_video", kld_loss: "loss_kl",
+  prior_reconstruction_weighted: "loss_prior_reconstruction_weighted",
   kld_loss_weighted: "loss_kl_weighted", l1_loss: "loss_l1",
   classification_loss: "loss_classification", classification_loss_weighted: "loss_classification_weighted",
   recon_l1_error: "loss_vq_reconstruction", vq_loss: "loss_vq_commitment",

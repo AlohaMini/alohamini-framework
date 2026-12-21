@@ -32,6 +32,7 @@ def test_registered_policy_metrics_have_bilingual_help():
     # Exercise optional heads, VQ stages and teacher losses without loading model weights.
     cfg = SimpleNamespace(
         action_feature=SimpleNamespace(shape=(3,)),
+        action_names=["arm_left_shoulder_pan.pos", "arm_left_shoulder_lift.pos", "x.vel"],
         max_action_dim=32,
         action_block=2,
         sadl_weight=.01,
@@ -50,6 +51,9 @@ def test_registered_policy_metrics_have_bilingual_help():
         use_vae=True,
         kl_weight=4,
         latent_kl_warmup_steps=5,
+        prior_reconstruction_weight=0.5,
+        latent_free_bits=0.05,
+        latent_diagnostics=True,
         objective="flow_matching",
         training_recipe="ki",
         vlm_data_path="language",
@@ -222,6 +226,21 @@ def test_weighted_loss_shares_use_the_same_optimizer_records(tmp_path):
     assert (
         monitor.diagnostics(run, 20, "loss", None)["components"]["loss_freq"]["share_pct"] is None
     )
+
+
+def test_am_act_breakdown_counts_only_weighted_prior_loss(tmp_path):
+    root = tmp_path / "runs" / "am_act"
+    write_json(root / "train.json", {"policy": "am_act"})
+    metrics = dict(
+        loss_l1=2, loss_kl=5, loss_kl_weighted=1,
+        loss_classification_weighted=1, loss_prior_reconstruction_weighted=4,
+    )
+    (root / "metrics.jsonl").write_text(json.dumps(dict(step=1, loss=8, metrics=metrics)) + "\n")
+    monitor = Monitor(root.parent, tmp_path / "logs", [])
+    run = monitor.catalog.get(monitor.catalog.discover()[0]["id"])
+    shares = monitor.summary(run)["phases"]["train"]["objective_breakdown"]
+    assert shares["loss_prior_reconstruction_weighted"]["share_pct"] == 50
+    assert "loss_kl" not in shares
 
 
 def test_history_cursors_partial_duplicate_resume_and_rotation(tmp_path, monkeypatch):
