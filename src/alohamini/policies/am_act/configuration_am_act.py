@@ -122,6 +122,10 @@ class AMACTConfig(PolicyConfig):
     latent_inference_mode: str = "zero"
     latent_refresh_mode: str = "phase"
     latent_kl_warmup_steps: int = 0
+    prior_reconstruction_weight: float = 0.0
+    latent_free_bits: float = 0.0  # KL floor in nats per sample and latent dimension.
+    latent_fixed_prior_std: bool = False
+    latent_diagnostics: bool = False
 
     # Inference.
     # Note: the value used in ACT when temporal ensembling is enabled is 0.01.
@@ -194,6 +198,21 @@ class AMACTConfig(PolicyConfig):
             raise ValueError("latent_refresh_mode must be phase or chunk")
         if type(self.latent_kl_warmup_steps) is not int or self.latent_kl_warmup_steps < 0:
             raise ValueError("latent_kl_warmup_steps must be a nonnegative integer")
+        for name in ("prior_reconstruction_weight", "latent_free_bits"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        for name in ("latent_fixed_prior_std", "latent_diagnostics"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
+        if not self.use_vae and (self.latent_free_bits or self.latent_diagnostics):
+            raise ValueError("latent_free_bits and latent_diagnostics require use_vae")
+        if self.prior_type != "conditional_gaussian" and (
+            self.prior_reconstruction_weight or self.latent_fixed_prior_std
+        ):
+            raise ValueError(
+                "prior_reconstruction_weight and latent_fixed_prior_std require conditional_gaussian"
+            )
         conditional = (
             self.posterior_condition == "image_action" or self.prior_type == "conditional_gaussian"
         )

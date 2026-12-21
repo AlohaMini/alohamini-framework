@@ -46,8 +46,9 @@ Changed data cannot use `--resume=true`. With `action_loss_groups`, include ever
 
 ## Conditional CVAE
 
-Default AM-ACT uses an action/optional-state posterior, standard Gaussian prior, and `z=0` at inference.
-Use the common example to enable image-conditioned posterior and prior:
+Default AM-ACT uses an action posterior with optional robot state, a standard Gaussian prior and
+`z=0` at inference. The [conditional example](../../../../examples/learning/am_act_cvae.json)
+uses vision only. It predicts **100 steps** and queues the first **10 steps** per prediction.
 
 ```bash
 python -m alohamini.learning.train \
@@ -56,10 +57,10 @@ python -m alohamini.learning.train \
   --dataset.eval_episodes='[1]' --eval_steps=1000 --background
 ```
 
-This example is a robot-adaptation configuration: ResNet-18, a 30-step chunk, 10 executed steps, vision only,
-4-query attention pooling, Image+Action posterior, image-conditioned Gaussian prior, KL weight 1,
-and 5000 optimizer-step warmup. The action-backbone decoder has 7 layers; backbone and posterior encoders have 4 each.
-Images use RGB/ImageNet normalization; actions use training statistics and original target units. No language input is used.
+The example uses ResNet-18 with four attention queries, an image-and-action posterior and an
+image-conditioned Gaussian prior. Both encoders have four layers and the action decoder has seven.
+The KL weight ramps to 1 over 5,000 optimizer updates. RGB images use ImageNet normalization.
+Actions use training statistics and return to recorded units at inference. Language is unused.
 
 | Configuration | Values |
 | --- | --- |
@@ -69,6 +70,43 @@ Images use RGB/ImageNet normalization; actions use training statistics and origi
 | `latent_inference_mode` | `sample` / `mean` / `zero` |
 | `latent_refresh_mode` | `phase` / `chunk` |
 
-The example caches z by phase: first sample from images, then reuse z with fresh images for later predictions.
-The task executor calls `policy.refresh_latent()` to switch phases; `reset()` at a new episode also clears the cache.
-The model does not detect phases automatically. Refreshing z also clears action queues and temporal ensembling to avoid mixing predictions from different latents.
+With `sample` and `phase`, the first prediction samples `z` from the images. Later predictions reuse
+`z` with fresh images. Call `policy.refresh_latent()` at each task phase boundary and `policy.reset()`
+at episode start. Both clear the latent, policy action queue and temporal ensemble. There is no
+automatic phase detection. Use `chunk` to resample each prediction. The `mean` and `zero` modes
+ignore the phase cache.
+
+### Train with prior-mean supervision
+
+This new run adds a second reconstruction from the image prior mean and uses that mean at inference.
+The weight of 0.25 is an example. For a baseline, use a separate output directory and set the weight to 0.
+
+```bash
+python -m alohamini.learning.train \
+  --config=examples/learning/am_act_cvae.json \
+  --dataset.root="$HOME/Alohamini_workspace/datasets/task_demo_vision" \
+  --dataset.eval_episodes='[1]' --eval_steps=1000 \
+  --policy.latent_inference_mode=mean --policy.prior_reconstruction_weight=0.25 \
+  --policy.latent_diagnostics=true \
+  --output_dir="$HOME/Alohamini_workspace/runs/am_act_prior_mean_01" --background
+```
+
+All four options require `use_vae=true`. Their defaults preserve existing checkpoint behavior.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--policy.prior_reconstruction_weight` | `0` | A positive weight adds the same masked L1 and optional classification loss at the prior mean. Requires `conditional_gaussian`. |
+| `--policy.latent_fixed_prior_std` | `false` | Fix the conditional prior standard deviation at 1 while learning its mean. Requires `conditional_gaussian`. |
+| `--policy.latent_free_bits` | `0` | Set a nonnegative KL floor in nats per sample and latent dimension before summing dimensions and averaging samples. |
+| `--policy.latent_diagnostics` | `false` | Compare prior and posterior means on validation batches. Adds validation compute only. |
+
+In `metrics.jsonl`, `loss_prior_reconstruction_weighted` includes the auxiliary weight.
+`loss_kl` is raw KL. `loss_kl_weighted` includes the floor and current warmup weight.
+With 32 dimensions and a floor of 0.05, the minimum penalty before weighting is 1.6 nats.
+Below the floor the KL gradient is zero, so raw KL can still approach zero.
+
+In `validation-metrics.jsonl`, `prior_mean_l1` and `posterior_mean_l1` use the same normalized
+continuous actions, masks and group weights. Only the posterior sees demonstrated actions.
+`latent_eval_kl` reports raw KL averaged over samples. These diagnostics leave validation loss
+unchanged. Validation applies the configured inference mode independently to each sample.
+Evaluate phase caching separately in sequential rollouts.

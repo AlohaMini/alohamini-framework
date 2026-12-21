@@ -4,14 +4,18 @@ from torch import nn
 
 
 class ConditionalGaussianPrior(nn.Module):
-    def __init__(self, dim, queries, latent_dim):
+    def __init__(self, dim, queries, latent_dim, *, fixed_std=False):
         super().__init__()
+        self.fixed_std = fixed_std
         self.net = nn.Sequential(
             nn.Linear(dim * queries, dim), nn.GELU(), nn.Linear(dim, latent_dim * 2)
         )
 
     def forward(self, visual_tokens):
         mean, logvar = self.net(visual_tokens.flatten(1)).chunk(2, dim=-1)
+        if self.fixed_std:
+            # Keep the learned-variance head shape for strict checkpoint loading.
+            return mean, logvar.new_zeros(logvar.shape)
         return mean, logvar.clamp(-20, 10)
 
 

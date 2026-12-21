@@ -234,6 +234,50 @@ def test_missing_or_invalid_metrics_fail_explicitly():
         accumulator.result()
 
 
+def test_am_act_prior_metrics_follow_the_objective_and_valid_steps():
+    recipe = algorithm("am_act")
+    model = make_policy(
+        "am_act",
+        model_options(
+            posterior_condition="image_action",
+            prior_type="conditional_gaussian",
+            latent_inference_mode="mean",
+            prior_reconstruction_weight=0.5,
+            latent_diagnostics=True,
+            latent_free_bits=0.05,
+            kl_weight=0.1,
+            fixed_action_dims=[17],
+        ),
+    )
+    specs = recipe.metric_specs(model.config)
+    data = batch()
+    counts = recipe.loss_counts(data)
+    with torch.no_grad():
+        train_loss, outputs = model(data)
+        metrics = MetricAccumulator(specs)
+        metrics.add(outputs, data, counts)
+        train = metrics.result()["metrics"]
+        assert "latent_eval_kl" not in train
+        assert train["loss_kl_weighted"] == pytest.approx(float(outputs["kld_loss_weighted"]))
+        assert float(train_loss) == pytest.approx(
+            train["loss_l1"]
+            + train["loss_kl_weighted"]
+            + train["loss_prior_reconstruction_weighted"]
+        )
+        model.eval()
+        val_loss, outputs = model(data)
+        metrics = MetricAccumulator(specs, phase="eval")
+        metrics.add(outputs, data, counts)
+        val = metrics.result()
+        assert set(val["metrics"]) == {
+            "loss_l1", "prior_mean_l1", "posterior_mean_l1", "latent_eval_kl"
+        }
+        assert val["metrics"]["prior_mean_l1"] == pytest.approx(float(val_loss))
+        assert val["metric_totals"]["prior_mean_l1"]["count"] == 5 * 17
+        assert val["metric_totals"]["posterior_mean_l1"]["count"] == 5 * 17
+        assert val["metric_totals"]["latent_eval_kl"]["count"] == 2
+
+
 def test_disabled_vae_has_no_kl_specs():
     for kind in ("act", "am_act"):
         recipe = algorithm(kind)

@@ -251,24 +251,57 @@ class AMACTPolicy(nn.Module):
             batch[ACTION] = batch[ACTION].clone()
             batch[ACTION][..., self.config.fixed_action_dims] = 0
 
-        actions_hat, (mu_hat, log_sigma_x2_hat), discrete_logits, latent_info = self.model(
-            batch, return_discrete_logits=True, return_latent_info=True
+        actions, (mu, logvar), logits, info = self.model(
+            batch,
+            return_discrete_logits=True,
+            return_latent_info=True,
+            diagnose_latent=self.config.latent_diagnostics and not self.training,
         )
+        metrics = {}
+        reconstruction = self._reconstruction(batch, actions, logits, metrics)
+        if self.training and self.config.prior_reconstruction_weight:
+            prior_loss = self._reconstruction(batch, *info["prior_reconstruction"])
+            weighted_prior = prior_loss * self.config.prior_reconstruction_weight
+            metrics["prior_reconstruction_weighted"] = weighted_prior.detach()
+            reconstruction = reconstruction + weighted_prior
+        loss = reconstruction * batch.get("_reconstruction_weight", 1.0)
+        if mu is None:
+            return loss, metrics
 
-        target_actions = batch[ACTION]
-        if self.config.fixed_action_dims:
-            actions_hat = actions_hat.clone()
-            actions_hat[..., self.config.fixed_action_dims] = 0
+        if self.config.prior_type == "conditional_gaussian":
+            per_dim_kl = gaussian_kl(mu, logvar, *info["prior"])
+        else:
+            per_dim_kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())
+        raw_kl = per_dim_kl.sum(-1).mean()
+        if not self.training:
+            # Only the supervised validation pass can request these oracle diagnostics.
+            prior_actions, posterior_actions = info["mean_actions"]
+            metrics["prior_mean_l1"] = self._l1_loss(batch, prior_actions).detach()
+            metrics["posterior_mean_l1"] = self._l1_loss(batch, posterior_actions).detach()
+            metrics["latent_eval_kl"] = raw_kl.detach()
+            return loss, metrics
 
-        abs_err = F.l1_loss(target_actions, actions_hat, reduction="none")
+        metrics["kld_loss"] = raw_kl.detach()
+        penalty = raw_kl
+        if self.config.latent_free_bits:
+            # Apply before reducing so unequal microbatch sizes do not change the objective.
+            penalty = per_dim_kl.clamp_min(self.config.latent_free_bits).sum(-1).mean()
+        beta = self.config.kl_weight
+        if self.config.latent_kl_warmup_steps:
+            beta = beta * (
+                (self.kl_updates.float() + 1) / self.config.latent_kl_warmup_steps
+            ).clamp(max=1)
+        weighted_kl = penalty * beta
+        metrics["kld_loss_weighted"] = weighted_kl.detach()
+        return loss + weighted_kl * batch.get("_kl_weight", 1.0), metrics
+
+    def _l1_loss(self, batch, actions_hat, metrics=None):
+        abs_err = F.l1_loss(batch[ACTION], actions_hat, reduction="none")
         valid_mask = ~batch["action_is_pad"].unsqueeze(-1)
-        loss_dict = {}
+        excluded_dims = set(self.config.fixed_action_dims) | set(self.config.discrete_action_dims)
         if self.config.action_loss_groups:
             weighted_losses = []
             total_weight = 0.0
-            excluded_dims = set(self.config.fixed_action_dims) | set(
-                self.config.discrete_action_dims
-            )
             for name, dims in self.config.action_loss_groups.items():
                 active_group_dims = [dim for dim in dims if dim not in excluded_dims]
                 if not active_group_dims:
@@ -278,7 +311,8 @@ class AMACTPolicy(nn.Module):
                     valid_mask.sum() * len(active_group_dims)
                 ).clamp_min(1)
                 weight = self.config.action_loss_weights.get(name, 1.0)
-                loss_dict[f"l1_loss_{name}"] = group_loss.detach()
+                if metrics is not None:
+                    metrics[f"l1_loss_{name}"] = group_loss.detach()
                 if weight > 0:
                     weighted_losses.append(group_loss * weight)
                     total_weight += weight
@@ -286,20 +320,17 @@ class AMACTPolicy(nn.Module):
                 raise ValueError(
                     "ACT action loss groups have no dimensions with a positive weight."
                 )
-            l1_loss = torch.stack(weighted_losses).sum() / total_weight
-        else:
-            excluded_dims = set(self.config.fixed_action_dims) | set(
-                self.config.discrete_action_dims
-            )
-            active_dims = [dim for dim in range(abs_err.shape[-1]) if dim not in excluded_dims]
-            if not active_dims:
-                raise ValueError("ACT has no trainable action dimensions.")
-            active_err = abs_err[..., active_dims]
-            l1_loss = (active_err * valid_mask).sum() / (
-                valid_mask.sum() * len(active_dims)
-            ).clamp_min(1)
+            return torch.stack(weighted_losses).sum() / total_weight
+        active_dims = [dim for dim in range(abs_err.shape[-1]) if dim not in excluded_dims]
+        if not active_dims:
+            raise ValueError("ACT has no trainable action dimensions.")
+        active_err = abs_err[..., active_dims]
+        return (active_err * valid_mask).sum() / (valid_mask.sum() * len(active_dims)).clamp_min(1)
 
-        loss_dict["l1_loss"] = l1_loss.detach()
+    def _reconstruction(self, batch, actions_hat, discrete_logits, metrics=None):
+        l1_loss = self._l1_loss(batch, actions_hat, metrics)
+        target_actions = batch[ACTION]
+        valid_mask = ~batch["action_is_pad"]
         discrete_losses = []
         for head_index, (dim, logits) in enumerate(
             zip(self.config.discrete_action_dims, discrete_logits, strict=True)
@@ -327,49 +358,20 @@ class AMACTPolicy(nn.Module):
                 weight=class_weights,
                 reduction="none",
             ).view_as(labels)
-            classification_loss = (
-                per_step_loss * valid_mask.squeeze(-1)
-            ).sum() / valid_mask.sum().clamp_min(1)
+            classification_loss = (per_step_loss * valid_mask).sum() / valid_mask.sum().clamp_min(1)
             discrete_losses.append(classification_loss)
-            loss_dict[f"classification_loss_dim_{dim}"] = classification_loss.detach()
-            loss_dict.update(
-                classification_metrics(logits.detach(), labels, valid_mask.squeeze(-1), dim)
-            )
+            if metrics is not None:
+                metrics[f"classification_loss_dim_{dim}"] = classification_loss.detach()
+                metrics.update(classification_metrics(logits.detach(), labels, valid_mask, dim))
         discrete_loss = (
             torch.stack(discrete_losses).mean()
             if discrete_losses
             else torch.zeros((), device=l1_loss.device)
         )
-        loss_dict["classification_loss"] = discrete_loss.detach()
-        reconstruction_loss = l1_loss + self.config.discrete_action_loss_weight * discrete_loss
-        reconstruction_loss = reconstruction_loss * batch.get("_reconstruction_weight", 1.0)
-        if self.config.use_vae and log_sigma_x2_hat is not None:
-            # Calculate Dₖₗ(latent_pdf || standard_normal). Note: After computing the KL-divergence for
-            # each dimension independently, we sum over the latent dimension to get the total
-            # KL-divergence per batch element, then take the mean over the batch.
-            # (See App. B of https://huggingface.co/papers/1312.6114 for more details).
-            if self.config.prior_type == "conditional_gaussian":
-                per_dim_kl = gaussian_kl(mu_hat, log_sigma_x2_hat, *latent_info["prior"])
-                mean_kld = per_dim_kl.sum(-1).mean()
-            else:
-                mean_kld = (
-                    (-0.5 * (1 + log_sigma_x2_hat - mu_hat.pow(2) - (log_sigma_x2_hat).exp()))
-                    .sum(-1)
-                    .mean()
-                )
-            loss_dict["kld_loss"] = mean_kld.detach()
-            beta = self.config.kl_weight
-            if self.config.latent_kl_warmup_steps:
-                beta = beta * (
-                    (self.kl_updates.float() + 1) / self.config.latent_kl_warmup_steps
-                ).clamp(max=1)
-            weighted_kl = mean_kld * beta
-            loss_dict["kld_loss_weighted"] = weighted_kl.detach()
-            loss = reconstruction_loss + weighted_kl * batch.get("_kl_weight", 1.0)
-        else:
-            loss = reconstruction_loss
-
-        return loss, loss_dict
+        if metrics is not None:
+            metrics["l1_loss"] = l1_loss.detach()
+            metrics["classification_loss"] = discrete_loss.detach()
+        return l1_loss + self.config.discrete_action_loss_weight * discrete_loss
 
 
 class ACTTemporalEnsembler:
@@ -606,7 +608,10 @@ class ACT(nn.Module):
             )
             if config.prior_type == "conditional_gaussian":
                 self.latent_prior = ConditionalGaussianPrior(
-                    config.dim_model, queries, config.latent_dim
+                    config.dim_model,
+                    queries,
+                    config.latent_dim,
+                    fixed_std=config.latent_fixed_prior_std,
                 )
 
         # Transformer decoder.
@@ -634,6 +639,7 @@ class ACT(nn.Module):
         return_discrete_logits: bool = False,
         return_latent_info: bool = False,
         latent_sample: Tensor | None = None,
+        diagnose_latent: bool = False,
     ):
         """A forward pass through the Action Chunking Transformer (with optional VAE encoder).
 
@@ -645,7 +651,7 @@ class ACT(nn.Module):
                 AND/OR
             [env_state_feature]: (B, env_dim) batch of environment states.
 
-            [action_feature] (optional, only if training with VAE): (B, chunk_size, action dim) batch of actions.
+            [action_feature] (VAE training or diagnostics): (B, chunk_size, action dim) batch of actions.
         }
 
         Returns:
@@ -653,9 +659,9 @@ class ACT(nn.Module):
             Tuple containing the latent PDF's parameters (mean, log(σ²)) both as (B, L) tensors where L is the
             latent dimension.
         """
-        if self.config.use_vae and self.training:
+        if self.config.use_vae and (self.training or diagnose_latent):
             assert ACTION in batch, (
-                "actions must be provided when using the variational objective in training mode."
+                "actions must be provided for the variational objective or latent diagnostics."
             )
 
         if OBS_IMAGES in batch:
@@ -691,7 +697,8 @@ class ACT(nn.Module):
             prior_logvar = torch.zeros_like(prior_mu)
 
         # Prepare the latent for input to the transformer encoder.
-        if self.config.use_vae and ACTION in batch and self.training:
+        mu = log_sigma_x2 = None
+        if self.config.use_vae and (self.training or diagnose_latent):
             # Prepare the input to the VAE encoder: [cls, *joint_space_configuration, *action_sequence].
             cls_embed = einops.repeat(
                 self.vae_encoder_cls_embed.weight, "1 d -> b 1 d", b=batch_size
@@ -744,10 +751,9 @@ class ACT(nn.Module):
             ):
                 log_sigma_x2 = log_sigma_x2.clamp(-20, 10)
 
-            # Sample the latent with the reparameterization trick.
+        if self.training and self.config.use_vae:
             latent_sample = mu + log_sigma_x2.div(2).exp() * torch.randn_like(mu)
         else:
-            mu = log_sigma_x2 = None
             if latent_sample is None:
                 if self.config.latent_inference_mode == "sample":
                     latent_sample = prior_mu + (prior_logvar * 0.5).exp() * torch.randn_like(
@@ -763,17 +769,17 @@ class ACT(nn.Module):
                 )
 
         # Prepare transformer encoder inputs.
-        encoder_in_tokens = [self.encoder_latent_input_proj(latent_sample)]
-        encoder_in_pos_embed = list(self.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
+        context = []
+        encoder_in_pos_embed = [self.encoder_1d_feature_pos_embed.weight.unsqueeze(1)]
         # Robot state token.
         if self.config.robot_state_feature:
             robot_state = batch[OBS_STATE]
             if self.config.observation_state_dims:
                 robot_state = robot_state[..., self.config.observation_state_dims]
-            encoder_in_tokens.append(self.encoder_robot_state_input_proj(robot_state))
+            context.append(self.encoder_robot_state_input_proj(robot_state).unsqueeze(0))
         # Environment state token.
         if self.config.env_state_feature:
-            encoder_in_tokens.append(self.encoder_env_state_input_proj(batch[OBS_ENV_STATE]))
+            context.append(self.encoder_env_state_input_proj(batch[OBS_ENV_STATE]).unsqueeze(0))
 
         for camera_index, (features, positions) in enumerate(
             zip(visual_features, visual_positions, strict=True)
@@ -784,25 +790,54 @@ class ACT(nn.Module):
                 positions = positions + self.encoder_camera_embed.weight[camera_index].to(
                     dtype=positions.dtype
                 )
-            encoder_in_tokens.extend(list(features))
-            encoder_in_pos_embed.extend(list(positions))
+            context.append(features)
+            encoder_in_pos_embed.append(positions)
 
-        # Stack all tokens along the sequence dimension.
-        encoder_in_tokens = torch.stack(encoder_in_tokens, axis=0)
-        encoder_in_pos_embed = torch.stack(encoder_in_pos_embed, axis=0)
+        positions = torch.cat(encoder_in_pos_embed, dim=0)
+        info = {"sample": latent_sample}
+        info["prior"] = (
+            (prior_mu, prior_logvar)
+            if self.config.prior_type == "standard_normal" or visual_tokens is not None
+            else None
+        )
+        if self.training and return_latent_info and self.config.prior_reconstruction_weight:
+            # z enters before the action encoder. Batch both branches, reusing each camera pass.
+            actions, logits = self._decode(context, positions, latent_sample, prior_mu)
+            info["prior_reconstruction"] = (actions[batch_size:], [x[batch_size:] for x in logits])
+            actions, logits = actions[:batch_size], [x[:batch_size] for x in logits]
+        else:
+            actions, logits = self._decode(context, positions, latent_sample)
+        if diagnose_latent:
+            # The ordinary prediction is complete before consulting either mean for comparison.
+            with torch.no_grad():
+                mean_actions, _ = self._decode(context, positions, prior_mu, mu)
+                info["mean_actions"] = mean_actions.chunk(2, dim=0)
+
+        output = (actions, (mu, log_sigma_x2))
+        if return_discrete_logits:
+            output = (*output, logits)
+        if return_latent_info:
+            output = (*output, info)
+        return output
+
+    def _decode(self, context, positions, *latents):
+        if len(latents) > 1:
+            context = [tokens.repeat(1, len(latents), 1) for tokens in context]
+            latent = torch.cat(latents, dim=0)
+        else:
+            latent = latents[0]
+        latent_token = self.encoder_latent_input_proj(latent).unsqueeze(0)
+        tokens = torch.cat((latent_token, *context), dim=0)
 
         # Forward pass through the transformer modules.
-        encoder_out = self.encoder(encoder_in_tokens, pos_embed=encoder_in_pos_embed)
-        # TODO(rcadene, alexander-soare): remove call to `device` ; precompute and use buffer
-        decoder_in = torch.zeros(
-            (self.config.chunk_size, batch_size, self.config.dim_model),
-            dtype=encoder_in_pos_embed.dtype,
-            device=encoder_in_pos_embed.device,
+        encoder_out = self.encoder(tokens, pos_embed=positions)
+        decoder_in = positions.new_zeros(
+            (self.config.chunk_size, tokens.shape[1], self.config.dim_model)
         )
         decoder_out = self.decoder(
             decoder_in,
             encoder_out,
-            encoder_pos_embed=encoder_in_pos_embed,
+            encoder_pos_embed=positions,
             decoder_pos_embed=self.decoder_pos_embed.weight.unsqueeze(1),
         )
 
@@ -834,17 +869,7 @@ class ACT(nn.Module):
                 )
                 actions[..., dim] = centers[logits.argmax(dim=-1)]
 
-        output = (actions, (mu, log_sigma_x2))
-        if return_discrete_logits:
-            output = (*output, discrete_logits)
-        if return_latent_info:
-            prior = (
-                (prior_mu, prior_logvar)
-                if self.config.prior_type == "standard_normal" or visual_tokens is not None
-                else None
-            )
-            output = (*output, {"prior": prior, "sample": latent_sample})
-        return output
+        return actions, discrete_logits
 
 
 class ACTEncoder(nn.Module):

@@ -345,7 +345,34 @@ class AMACTAlgorithm(ACTAlgorithm):
                     for prediction in range(len(config.discrete_action_values[head])):
                         key = f"classification_confusion_dim_{dim}_{actual}_{prediction}"
                         specs.append(MetricSpec(key, key, "counts", None, reduction="sum"))
-        if config.latent_kl_warmup_steps:
+        if config.prior_reconstruction_weight:
+            specs.append(
+                MetricSpec(
+                    "loss_prior_reconstruction_weighted",
+                    "prior_reconstruction_weighted",
+                    "valid_action_steps",
+                    loss_count("_reconstruction_weight"),
+                    console="prior_w",
+                    phases=("train",),
+                )
+            )
+        if config.latent_diagnostics:
+            # Compare the two means with the same masks and group weights as action L1.
+            l1 = specs[0]
+            for name in ("prior_mean_l1", "posterior_mean_l1"):
+                specs.append(
+                    MetricSpec(name, name, l1.denominator, l1.count, phases=("eval",))
+                )
+            specs.append(
+                MetricSpec(
+                    "latent_eval_kl",
+                    "latent_eval_kl",
+                    "samples",
+                    loss_count("_kl_weight"),
+                    phases=("eval",),
+                )
+            )
+        if config.latent_kl_warmup_steps or config.latent_free_bits:
             specs = [s for s in specs if s.name != "loss_kl_weighted"]
             specs.append(
                 MetricSpec(

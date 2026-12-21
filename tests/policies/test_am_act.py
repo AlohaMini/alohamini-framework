@@ -214,6 +214,131 @@ def test_shared_vision_posterior_padding_and_prior_gradients(pooling, queries):
     handle.remove()
 
 
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"prior_reconstruction_weight": -1}, "prior_reconstruction_weight"),
+        ({"latent_free_bits": float("nan")}, "latent_free_bits"),
+        ({"latent_fixed_prior_std": 1}, "boolean"),
+        ({"latent_diagnostics": "false"}, "boolean"),
+        ({"use_vae": False, "latent_diagnostics": True}, "use_vae"),
+        ({"use_vae": False, "latent_free_bits": 0.1}, "use_vae"),
+        ({"latent_fixed_prior_std": True}, "conditional_gaussian"),
+        ({"prior_reconstruction_weight": 1}, "conditional_gaussian"),
+    ],
+)
+def test_invalid_latent_training_options(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        algorithm("am_act").config_class(**model_options(**overrides))
+
+
+@pytest.mark.parametrize("weight", [0, 0.4])
+def test_prior_reconstruction_uses_shared_features_and_trains_prior(weight):
+    options = conditional_options(
+        kl_weight=0,
+        prior_reconstruction_weight=weight,
+        latent_inference_mode="mean",
+        discrete_action_dims=[14],
+        discrete_action_values=[[-1, 0, 1]],
+        discrete_action_class_weights=[[1, 3, 2]],
+        discrete_action_loss_weight=2,
+        fixed_action_dims=[17],
+        action_loss_groups={"arms": list(range(14)), "base": [14, 15, 16, 17]},
+        action_loss_weights={"base": 3},
+    )
+    stats = {"action": {"mean": [0.0] * 18, "std": [1.0] * 18}}
+    model = make_policy("am_act", options, stats)
+    data = batch(False)
+    data["action"][data["action_is_pad"]] = 10000
+    data["action"][..., 17] = -1000
+    calls = []
+    handle = model.model.backbone.register_forward_hook(lambda *args: calls.append(1))
+    loss, metrics = model({**data, "_reconstruction_weight": 0.3})
+    handle.remove()
+    assert len(calls) == 1
+    loss.backward()
+    prior_grad = model.model.latent_prior.net[-1].weight.grad
+    assert (prior_grad.abs().sum().item() > 0) == bool(weight)
+    assert ("prior_reconstruction_weighted" in metrics) == bool(weight)
+    with torch.no_grad():
+        # With dropout disabled, ordinary mean inference gives the auxiliary branch's targets.
+        prior_loss, report = model.eval()(data)
+    expected_l1 = (report["l1_loss_arms"] + 3 * report["l1_loss_base"]) / 4
+    torch.testing.assert_close(prior_loss, expected_l1 + 2 * report["classification_loss"])
+    if weight:
+        torch.testing.assert_close(metrics["prior_reconstruction_weighted"], weight * prior_loss)
+    expected = metrics["l1_loss"] + 2 * metrics["classification_loss"] + weight * prior_loss
+    torch.testing.assert_close(loss, 0.3 * expected)
+
+
+def test_latent_free_bits_and_fixed_prior_keep_raw_kl():
+    options = conditional_options(latent_dim=2, kl_weight=2)
+    model = make_policy(
+        "am_act", {**options, "latent_fixed_prior_std": True, "latent_free_bits": 0.375}
+    )
+    model.load_state_dict(make_policy("am_act", options).state_dict(), strict=True)
+    with torch.no_grad():
+        head = model.model.latent_prior.net[-1]
+        head.weight.zero_()
+        head.bias.copy_(torch.tensor([0.0, 0.0, 3.0, 3.0]))
+    # Per-sample KLs are [0, 0.5] and [2, 0]. A floor after batch averaging would differ.
+    handle = model.model.vae_encoder_latent_output_proj.register_forward_hook(
+        lambda _module, _inputs, out: out.new_tensor([[0, 1, 0, 0], [2, 0, 0, 0]])
+    )
+    data = batch(False)
+    loss, metrics = model({**data, "_kl_weight": 0.25})
+    handle.remove()
+    assert metrics["kld_loss"].item() == pytest.approx(1.25)
+    assert metrics["kld_loss_weighted"].item() == pytest.approx(2 * 1.625)
+    torch.testing.assert_close(loss, metrics["l1_loss"] + 0.25 * 2 * 1.625)
+    model.eval()
+    with torch.no_grad():
+        torch.manual_seed(23)
+        _, _, info = model.model(
+            {"observation.images": [data["observation.images.forward"]]}, return_latent_info=True
+        )
+        torch.manual_seed(23)
+        torch.testing.assert_close(info["sample"], torch.randn(2, 2))
+
+
+@pytest.mark.parametrize("prior_type", ["conditional_gaussian", "standard_normal"])
+@torch.no_grad()
+def test_latent_diagnostics_isolate_posterior_from_inference(prior_type):
+    options = conditional_options(prior_type=prior_type, latent_free_bits=1)
+    model = make_policy("am_act", options).eval()
+    data = batch(False)
+    torch.manual_seed(23)
+    original, original_metrics = model(data)
+    assert "prior_mean_l1" not in original_metrics
+    model.config.latent_diagnostics = True
+    posterior = []
+    handle = model.model.vae_encoder_latent_output_proj.register_forward_hook(
+        lambda _module, _inputs, output: posterior.append(output)
+    )
+    torch.manual_seed(23)
+    loss, metrics = model(data)
+    torch.testing.assert_close(loss, original, rtol=0, atol=0)
+    assert "kld_loss" not in metrics
+    mu, logvar = posterior[0].chunk(2, dim=-1)
+    prepared = {"observation.images": [data["observation.images.forward"]]}
+    model.config.latent_inference_mode = "mean"
+    prior_actions, _, info = model.model(prepared, return_latent_info=True)
+    posterior_actions, _ = model.model(prepared, latent_sample=mu)
+    raw = gaussian_kl(mu, logvar, *info["prior"]).sum(-1).mean()
+    torch.testing.assert_close(metrics["latent_eval_kl"], raw)
+    valid = ~data["action_is_pad"]
+    for key, actions in (
+        ("prior_mean_l1", prior_actions),
+        ("posterior_mean_l1", posterior_actions),
+    ):
+        torch.testing.assert_close(metrics[key], (actions - data["action"])[valid].abs().mean())
+    # Offline prediction batches can contain labels. They must never activate the oracle.
+    predicted = model.predict_action_chunk({**data, "action": data["action"] + 1000})
+    torch.testing.assert_close(predicted, prior_actions)
+    assert len(posterior) == 1
+    handle.remove()
+
+
 def test_phase_retains_z_but_updates_vision_and_reset_discards_queue():
     model = make_policy("am_act", conditional_options())
     data = batch(False)
