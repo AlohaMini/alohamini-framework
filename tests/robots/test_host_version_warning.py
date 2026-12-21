@@ -7,10 +7,10 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
-from tests.support import state_frames, state_payload
 
 from alohamini.client import HostClient
-from alohamini.errors import ProtocolError
+from alohamini.errors import ProtocolError, ResponseTimeoutError
+from tests.support import state_frames, state_payload
 
 
 class ReplySocket:
@@ -113,23 +113,68 @@ def test_different_source_warns_once_and_preserves_snapshot_and_command_context(
     local_identity, client_factory, caplog
 ):
     remote = {**local_identity, "source_sha256": "d" * 64}
-    client = client_factory([payload(remote)] * 3)
+    updated = dict(remote, git_branch="release", git_revision="c" * 40, package_version="1.0")
+    client = client_factory([payload(remote), payload(remote), payload(updated)])
     snapshots = [client.read() for _ in range(3)]
     messages = diagnostic_messages(caplog)
     assert client.software_version["status"] == "different"
-    assert client.software_version["host"]["source_sha256"] == remote["source_sha256"]
+    assert client.software_version["host"] == updated
     assert len(messages) == 1
     assert "pc/host code mismatch" in messages[0].lower()
-    assert all(snapshot.payload["_software"] == remote for snapshot in snapshots)
+    assert [s.payload["_software"] for s in snapshots] == [remote, remote, updated]
     assert all(snapshot.payload["_safety"]["control_epoch"] == 0 for snapshot in snapshots)
     assert client._command_context.host_session_id == "host-one"
     assert client._command_socket is None
 
 
+def test_version_reports_are_independent_of_callers_and_reply_payloads(
+    local_identity, client_factory, caplog
+):
+    client = client_factory([payload(local_identity), payload(local_identity, session="restart")])
+    assert client.software_version == {"status": "unconfirmed", "pc": local_identity, "host": None}
+    snapshot = client.read()
+    report = client.software_version
+    report["pc"].clear()
+    report["host"].clear()
+    report["status"] = "different"
+    snapshot.payload["_software"].clear()
+    assert client.software_version == {
+        "status": "matching", "pc": local_identity, "host": {**local_identity, "git_branch": None}
+    }
+    client.read()
+    assert client.software_version["status"] == "matching"
+    assert not diagnostic_messages(caplog)
+
+
+def test_timeout_and_close_clear_version_without_renewing_control_or_repeating_warnings(
+    local_identity, client_factory, caplog, monkeypatch
+):
+    remote = {**local_identity, "source_sha256": "d" * 64}
+    client = client_factory([payload(remote), payload(remote)])
+    snapshot = client.read()
+    context = client._command_context
+    assert context is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(client._socket, "poll", lambda *_: False)
+        with pytest.raises(ResponseTimeoutError):
+            client.refresh()
+    assert client.software_version["status"] == "unconfirmed"
+    assert client.software_version["host"] is None
+    assert client._command_context is context
+    assert client._last_snapshot is snapshot
+    client.read()
+    assert client.software_version["status"] == "different"
+    assert len(diagnostic_messages(caplog)) == 1
+    client.close()
+    assert client.software_version == {"status": "unconfirmed", "pc": local_identity, "host": None}
+
+
 def test_old_host_without_identity_warns_once_and_remains_readable(
     local_identity, client_factory, caplog
 ):
-    client = client_factory([payload(), payload()])
+    client = client_factory([payload(local_identity), payload(), payload()])
+    client.read()
+    assert client.software_version["status"] == "matching"
     assert client.read().robot_model == "alohamini2pro"
     assert client.read().payload["lift_axis.height_mm"] == 120.0
     messages = diagnostic_messages(caplog)
@@ -156,6 +201,7 @@ def test_unverifiable_optional_identity_does_not_become_a_protocol_requirement(
     client = client_factory([payload(remote), payload(remote)])
     for _ in range(2):
         assert client.read().payload["_software"] == remote
+        assert client.software_version["status"] == "unconfirmed"
     messages = diagnostic_messages(caplog)
     assert len(messages) == 1
     assert "cannot verify" in messages[0].lower()
@@ -201,20 +247,24 @@ def test_invalid_reply_is_rejected_before_version_diagnostics_and_next_valid_rep
     mismatch = {**local_identity, "source_sha256": "d" * 64}
     invalid = payload(mismatch)
     invalid["_robot_metadata"]["schema_version"] = 99
-    client = client_factory([invalid])
+    client = client_factory([payload(local_identity), invalid])
+    client.read()
+    assert client.software_version["status"] == "matching"
     with pytest.raises(ProtocolError, match="schema_version"):
         client.read()
+    assert client.software_version["status"] == "unconfirmed"
+    assert client.software_version["host"] is None
     assert not diagnostic_messages(caplog)
     # Protocol failure intentionally discards the transport; simulate a new one.
     client._socket = ReplySocket([payload(mismatch)])
     assert client.read().payload["_software"] == mismatch
+    assert client.software_version["status"] == "different"
     assert len(diagnostic_messages(caplog)) == 1
 
 
 def test_host_publishes_one_startup_identity_without_changing_robot_metadata(monkeypatch):
-    from tests.robots.test_host import host_fixture
-
     from alohamini.runtime.lifecycle import CycleResult, HostPhase
+    from tests.robots.test_host import host_fixture
 
     identity = {
         "schema_version": 1,

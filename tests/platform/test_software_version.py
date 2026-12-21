@@ -46,10 +46,10 @@ def test_same_git_revision_does_not_hide_source_content_or_path_changes(tmp_path
     monkeypatch.setattr(version, "_package_root", lambda: root)
     monkeypatch.setattr(version, "_package_version", lambda: "0.1.0.dev0")
     monkeypatch.setattr(version, "_git_revision", lambda _: "a" * 40)
-    first = version.software_identity().copy()
+    first = version.software_identity()
     (root / "worker.py").write_bytes(b"VALUE = 2\n")
     version.software_identity.cache_clear()
-    edited = version.software_identity().copy()
+    edited = version.software_identity()
     (root / "worker.py").rename(root / "renamed.py")
     version.software_identity.cache_clear()
     renamed = version.software_identity()
@@ -74,7 +74,9 @@ def test_identity_helpers_run_only_on_first_call(monkeypatch, tmp_path):
         "git_revision": None,
         "git_branch": None,
     }
-    assert version.software_identity() == expected
+    reported = version.software_identity()
+    assert reported == expected
+    reported.clear()
     assert version.software_identity() == expected
     for helper in helpers.values():
         helper.assert_called_once()
@@ -182,8 +184,10 @@ def test_identity_captures_branch_once_and_preserves_commit_after_branch_change(
                     "user.email=version@example.test", "commit", "-m", "初始化测试源码"],
                    check=True, capture_output=True)
     monkeypatch.setattr(version, "_package_root", lambda: root)
-    first = version.software_identity().copy()
-    revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    first = version.software_identity()
+    revision = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
     assert first["git_revision"] == revision
     untracked = repository / "copied"
     shutil.copytree(root, untracked)

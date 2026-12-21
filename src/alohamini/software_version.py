@@ -80,14 +80,17 @@ def _git_revision(root: Path) -> str | None:
         return None
 
 
-@lru_cache(maxsize=1)
 def software_identity() -> dict:
-    """Identify this installed package once; unavailable fields remain None.
+    """Return a detached copy of this process's startup identity.
 
     Source identity includes relative Python paths and bytes, independent of
-    Git, checkout location and working directory. Callers should copy this
-    cached mapping before including it in mutable protocol payloads.
+    Git, checkout location and working directory. Unavailable fields are None.
     """
+    return _cached_identity().copy()
+
+
+@lru_cache(maxsize=1)
+def _cached_identity() -> dict:
     try:
         root = _package_root()
     except (OSError, RuntimeError):
@@ -106,3 +109,8 @@ def software_identity() -> dict:
         "git_revision": revision,
         "git_branch": branch,
     }
+
+
+# Keep the existing cache controls without exposing the cached dictionary.
+software_identity.cache_clear = _cached_identity.cache_clear
+software_identity.cache_info = _cached_identity.cache_info

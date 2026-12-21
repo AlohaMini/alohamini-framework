@@ -82,7 +82,7 @@ The Host watchdog timeout is 2 seconds. Only valid commands that complete hardwa
 | `_host_timing` | Sampling times and clock domains supplied by the Host |
 | `_safety` | Host protection, command source, ownership, and session information |
 | `_motor_feedback` | Optional motor feedback; fields may be partial |
-| `_software` | Optional software identity: `schema_version=1`, installed version, Git commit, and SHA256 of actual Python sources |
+| `_software` | Optional software identity with `schema_version=1`, package version, Python source SHA256, Git commit and branch if available |
 | `*.pos` | Existing Host joint position values; units depend on motor normalization |
 | `lift_axis.height_mm` | Existing Host lift height in millimeters |
 | `lift_axis.homed` | Whether the continuous-encoder height reference is valid; does not imply a height sensor or lower limit switch |
@@ -91,6 +91,8 @@ The Host watchdog timeout is 2 seconds. Only valid commands that complete hardwa
 | `lift_axis.reference_sequence` | Number of height-reference establishments in this Host session; increments when a new reference is established |
 
 Check version, read times, and valid values before using `_motor_feedback`; do not replace missing fields with zeros.
+
+`client.software_version` returns a copy with `pc`, `host`, and `status`. Only the Python source hashes determine `matching` or `different`. Missing hashes give `unconfirmed`. Before the first reply, after a read timeout or connection failure, and after `close()`, the status is `unconfirmed` and `host` is `None`. A successful read refreshes the report. Restart each updated process to refresh its local identity.
 
 Lift parameters are in `_robot_metadata.lift_axis`: `ticks_per_revolution`, `lead_mm_per_revolution` (including gearing), and `direction_sign`. Height is `height_mm = direction_sign × (extended_ticks - zero_extended_ticks) × lead_mm_per_revolution / ticks_per_revolution`. Use continuous counts only within the same Host session and valid reference. Sampling tools must check `reference_sequence` and must not join data across reconnections.
 

@@ -33,14 +33,19 @@ from alohamini.schema import CommandIdentity
 from alohamini.software_version import software_identity
 
 logger = logging.getLogger(__name__)
+_SOFTWARE_LABELS = ("package_version", "git_revision", "git_branch")
+
+
+def _software_v1(identity):
+    return (
+        isinstance(identity, Mapping)
+        and type(identity.get("schema_version")) is int
+        and identity["schema_version"] == 1
+    )
 
 
 def _source_digest(identity):
-    if (
-        not isinstance(identity, Mapping)
-        or type(identity.get("schema_version")) is not int
-        or identity["schema_version"] != 1
-    ):
+    if not _software_v1(identity):
         return None
     value = identity.get("source_sha256")
     if isinstance(value, str) and len(value) == 64:
@@ -224,9 +229,10 @@ class HostClient:
         self._expected_model = expected_model
         # Capture once before the first request deadline; no filesystem or Git
         # work belongs in the observation/control loop.
-        self._software = dict(software_identity())
-        self._software_check_key = object()
-        self.software_version = {"status": "unconfirmed", "pc": self._software, "host": None}
+        self._software = software_identity()
+        self._local_digest = _source_digest(self._software)
+        self._host_software: dict | None = None
+        self._software_warning_key = None
         self._timeout_s = float(timeout_s)
         self._context = None
         self._socket = None
@@ -256,6 +262,24 @@ class HostClient:
     def client_id(self) -> str:
         return self._client_id
 
+    @property
+    def software_version(self) -> dict:
+        """Return an independent source comparison for the latest successful read.
+
+        A failed read or a closed connection clears the Host details. This
+        diagnostic does not establish connection health or authorize commands.
+        """
+        host = self._host_software
+        remote_digest = host["source_sha256"] if host is not None else None
+        status = "unconfirmed"
+        if self._local_digest is not None and remote_digest is not None:
+            status = "matching" if self._local_digest == remote_digest else "different"
+        return {
+            "status": status,
+            "pc": self._software.copy(),
+            "host": dict.fromkeys(_SOFTWARE_LABELS) | host if host is not None else None,
+        }
+
     def _check_thread(self) -> None:
         if self._closed:
             raise RuntimeError("Client is closed")
@@ -281,6 +305,7 @@ class HostClient:
         self._command_context = None
         self._command_keys = frozenset()
         self._last_snapshot = None
+        self._host_software = None
 
     def _discard_socket(self, *, discard_commands: bool = True) -> None:
         self._invalidate_requests()
@@ -423,33 +448,34 @@ class HostClient:
 
     def _check_software_version(self, snapshot: HostSnapshot) -> None:
         remote = snapshot.payload.get("_software")
-        remote_digest = _source_digest(remote)
-        key = (snapshot.payload.get("_safety", {}).get("host_session_id"), remote_digest)
-        if key == self._software_check_key:
-            return
-        self._software_check_key = key
-        local_digest = _source_digest(self._software)
-        # 可选版本元信息在 SDK 边界归一化，界面不再解析报文或重复比对源码。
-        self.software_version = {
-            "status": "unconfirmed" if local_digest is None or remote_digest is None
-                else "matching" if local_digest == remote_digest else "different",
-            "pc": self._software,
-            "host": {
+        # Preserve omitted fields for older Hosts so unchanged replies reuse this copy.
+        if not _software_v1(remote):
+            self._host_software = None
+        elif remote != self._host_software:
+            self._host_software = {
                 "schema_version": 1,
-                "source_sha256": remote_digest,
-                **{key: remote.get(key) if isinstance(remote.get(key), str) else None
-                   for key in ("package_version", "git_revision", "git_branch")},
-            } if isinstance(remote, Mapping) and type(remote.get("schema_version")) is int
-                and remote["schema_version"] == 1 else None,
-        }
-        if local_digest is None or remote_digest is None:
+                "source_sha256": _source_digest(remote),
+                **{
+                    name: remote[name] if isinstance(remote[name], str) else None
+                    for name in _SOFTWARE_LABELS
+                    if name in remote
+                },
+            }
+
+        # A branch or package change updates the report without repeating a warning.
+        remote_digest = self._host_software["source_sha256"] if self._host_software else None
+        key = (snapshot.payload.get("_safety", {}).get("host_session_id"), remote_digest)
+        if key == self._software_warning_key:
+            return
+        self._software_warning_key = key
+        if self._local_digest is None or remote_digest is None:
             logger.warning(
                 "Cannot verify PC/Host code versions: PC %s; Host %s. "
                 "Use updated installations on both sides to enable this check.",
                 _software_label(self._software),
                 _software_label(remote),
             )
-        elif local_digest != remote_digest:
+        elif self._local_digest != remote_digest:
             logger.warning(
                 "PC/Host code mismatch: PC %s; Host %s. "
                 "Sync both installations and restart Host and client.",
@@ -601,6 +627,7 @@ class HostClient:
             self._discard_socket()
             raise ConnectionError(f"Host transport failed: {exc}") from exc
         except ResponseTimeoutError:
+            self._host_software = None
             # Ordered recording keeps its existing cursor recovery semantics.
             # Realtime readers can consume a delayed reply on their next poll.
             if ordered:
