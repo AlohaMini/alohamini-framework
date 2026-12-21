@@ -61,9 +61,26 @@ def _ipv4_addresses():
     }
 
 
+def _profile_uuid(name, marker):
+    profiles = _run("nmcli", "-t", "-e", "no", "-f", "UUID,NAME", "connection", "show")
+    rows = [row.split(":", 1) for row in profiles.splitlines()]
+    # Older releases assigned the deterministic marker directly as the UUID.
+    matches = [uid for uid, label in rows if uid == marker or label == name]
+    if len(matches) > 1:
+        raise RuntimeError(f"有多个连接匹配 {name}，请先检查 NetworkManager 配置。")
+    if not matches:
+        return None
+    uid = matches[0]
+    if uid != marker:
+        stable = _run("nmcli", "-g", "connection.stable-id", "connection", "show", "uuid", uid)
+        if stable.strip() != marker:
+            raise RuntimeError(f"已有同名连接 {name}，请先重命名该连接。")
+    return uid
+
+
 def _apply_profile(interface, address, active_addresses):
     name = f"alohamini-wired-{interface}"
-    profile_id = str(
+    marker = str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"https://github.com/AlohaMini/alohamini-framework/{name}")
     )
     settings = {
@@ -77,10 +94,10 @@ def _apply_profile(interface, address, active_addresses):
         "ipv6.method": "disabled",
     }
     properties = [value for pair in settings.items() for value in pair]
-    profiles = _run("nmcli", "-t", "-f", "UUID", "connection", "show").splitlines()
+    profile_id = _profile_uuid(name, marker)
     autoconnect = "no"
     needs_activation = True
-    if profile_id not in profiles:
+    if profile_id is None:
         _run(
             "nmcli",
             "connection",
@@ -91,13 +108,16 @@ def _apply_profile(interface, address, active_addresses):
             interface,
             "con-name",
             name,
-            "connection.uuid",
-            profile_id,
+            "connection.stable-id",
+            marker,
             "connection.autoconnect",
             "no",
             *properties,
             privileged=True,
         )
+        profile_id = _profile_uuid(name, marker)
+        if profile_id is None:
+            raise RuntimeError(f"未找到刚创建的有线连接 {name}。")
     else:
         fields = (
             "connection.type",

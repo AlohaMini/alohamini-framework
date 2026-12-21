@@ -1,4 +1,5 @@
 import json
+import uuid
 from unittest.mock import Mock
 
 import pytest
@@ -6,6 +7,11 @@ import pytest
 from alohamini.apps import network
 from alohamini.cli import main
 
+MARKER = str(
+    uuid.uuid5(
+        uuid.NAMESPACE_URL, "https://github.com/AlohaMini/alohamini-framework/alohamini-wired-eth0"
+    )
+)
 DEVICES = "eth0:ethernet:connected\nwlan0:wifi:connected\n"
 
 
@@ -61,7 +67,10 @@ def test_wired_applies_only_the_named_profile_and_reuses_it_on_repeat(run):
         "--subnet",
         "192.168.54.0/24",
     ]
-    run.side_effect = [DEVICES, "[]", "on\n", "unrelated-profile\n", "", "", ""]
+    profile_id = str(uuid.uuid4())
+    row = f"{profile_id}:alohamini-wired-eth0\n"
+    marker = MARKER
+    run.side_effect = [DEVICES, "[]", "on\n", "other:other\n", "", row, marker, "", ""]
     assert main(argv) == 0
     add, activate, persist = [
         call.args for call in run.call_args_list if call.kwargs.get("privileged")
@@ -77,8 +86,9 @@ def test_wired_applies_only_the_named_profile_and_reuses_it_on_repeat(run):
         "con-name",
         "alohamini-wired-eth0",
     )
-    index = add.index("connection.uuid")
-    profile_id = add[index + 1]
+    assert "connection.uuid" not in add
+    index = add.index("connection.stable-id")
+    assert add[index + 1] == marker
     assert add[index + 2 : index + 4] == ("connection.autoconnect", "no")
     assert activate == (
         "nmcli",
@@ -113,7 +123,8 @@ def test_wired_applies_only_the_named_profile_and_reuses_it_on_repeat(run):
             ]
         ),
         "on\n",
-        f"{profile_id}\n",
+        row,
+        marker,
         "802-3-ethernet\neth0\nyes\n999\nmanual\n192.168.54.6/24\n\n\n\nyes\ndisabled\n",
         f"{profile_id}:eth0\n",
     ]
@@ -122,7 +133,46 @@ def test_wired_applies_only_the_named_profile_and_reuses_it_on_repeat(run):
 
 
 def test_failed_activation_does_not_enable_autoconnect(run, capsys):
-    run.side_effect = [DEVICES, "[]", "on\n", "", "", RuntimeError("activation failed")]
+    run.side_effect = [
+        DEVICES,
+        "[]",
+        "on\n",
+        "",
+        "",
+        "new:alohamini-wired-eth0\n",
+        MARKER,
+        RuntimeError("activation failed"),
+    ]
     assert main(["network", "wired", "--role", "pc"]) == 1
     assert "activation failed" in capsys.readouterr().err
-    assert run.call_count == 6
+    assert run.call_count == 8
+
+
+def test_pi_updates_legacy_profile_without_changing_uuid(run):
+    run.side_effect = [
+        DEVICES,
+        "[]",
+        "on\n",
+        f"{MARKER}:alohamini-wired-eth0\n",
+        "802-3-ethernet\neth0\nyes\n999\nmanual\n192.168.54.4/24\n\n\n\nyes\ndisabled\n",
+        "",
+        "",
+    ]
+    assert main(["network", "wired", "--role", "pi"]) == 0
+    modify, up = [call.args for call in run.call_args_list if call.kwargs.get("privileged")]
+    assert modify[2:5] == ("modify", "uuid", MARKER)
+    assert "192.168.40.4/24" in modify and "connection.uuid" not in modify
+    assert MARKER in up
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_unrelated_or_ambiguous_profile_is_never_modified(run, rows):
+    run.side_effect = [
+        DEVICES,
+        "[]",
+        "on\n",
+        "".join(f"{i}:alohamini-wired-eth0\n" for i in range(rows)),
+        "",
+    ]
+    assert main(["network", "wired", "--role", "pc"]) == 1
+    assert all(not call.kwargs for call in run.call_args_list)
