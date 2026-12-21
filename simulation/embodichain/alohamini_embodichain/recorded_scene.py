@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from alohamini.model import get_robot_model
 from alohamini.simulation.assets.provenance import file_sha256
 
 from .print_assets import asset_root
@@ -24,6 +25,23 @@ def _transform(value):
     ):
         raise ValueError("Scene transforms must be rigid and right handed")
     return matrix
+
+
+def _check_motion_reference(motion, model, table):
+    # These values travel with the hashed trajectory, independently of the scene manifest.
+    for name in ("robot_model", "model_asset_revision", "table_height_m"):
+        if name not in motion or motion[name].shape != ():
+            raise ValueError(f"Replay motion requires a scalar {name}")
+    revision = motion["model_asset_revision"].item()
+    if (
+        motion["robot_model"].item() != model.model_id
+        or type(revision) is not int
+        or revision != model.asset_revision
+    ):
+        raise ValueError("Motion and recording use different robot models or asset revisions")
+    height = motion["table_height_m"].item()
+    if type(height) not in (float, int) or not np.isclose(height, table[2, 3], rtol=0, atol=1e-6):
+        raise ValueError("Motion table height does not match T_base_from_table")
 
 
 @dataclass
@@ -45,6 +63,8 @@ class RecordedScene:
 
     @classmethod
     def load(cls, task, directory):
+        from .runtime import MODEL
+
         directory = Path(directory).expanduser().resolve()
         manifest = directory / "recording.json"
         if not manifest.is_file():
@@ -53,8 +73,21 @@ class RecordedScene:
                 f"--recording DIRECTORY, or run 'alohamini sim demo {task}' for the physics task."
             )
         spec = json.loads(manifest.read_text(encoding="utf-8"))
-        if spec.get("format") != "alohamini-tabletop-replay-v1" or spec.get("task") != task:
-            raise ValueError(f"Expected a {task} tabletop replay bundle")
+        if spec.get("format") != "alohamini-tabletop-replay-v2" or spec.get("task") != task:
+            raise ValueError(
+                f"Expected a {task} tabletop replay v2 bundle. Re-export older recordings."
+            )
+        model = get_robot_model(MODEL)
+        # A changed lift zero can leave every recorded value inside the new travel limits.
+        if (
+            spec.get("robot_model") != model.model_id
+            or type(spec.get("model_asset_revision")) is not int
+            or spec["model_asset_revision"] != model.asset_revision
+        ):
+            raise ValueError(
+                f"Replay requires robot_model={model.model_id} and "
+                f"model_asset_revision={model.asset_revision}. Re-export this recording."
+            )
 
         def asset(relative):
             path = (directory / relative).resolve(strict=True)
@@ -75,6 +108,7 @@ class RecordedScene:
             raise ValueError("Recorded camera requires valid fx, fy, cx and cy")
         meshes = {name: asset(path) for name, path in spec["objects"].items()}
         with np.load(asset(spec["motion"]), allow_pickle=False) as motion:
+            _check_motion_reference(motion, model, table)
             dataset, episode = str(motion["dataset"].item()), int(motion["episode"].item())
             if (dataset, episode) != (spec["dataset"], spec["episode"]):
                 raise ValueError("Scene and motion belong to different episodes")

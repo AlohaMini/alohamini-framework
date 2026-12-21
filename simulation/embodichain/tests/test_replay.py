@@ -125,30 +125,38 @@ def test_resampling_preserves_endpoint_and_does_not_bridge_occlusion(world):
     assert events[1][3] == pytest.approx([0.5, 0.05, -1.5])
 
 
-def test_printed_demo_loads_one_episode_and_rejects_a_mixed_bundle(tmp_path):
-    from alohamini_embodichain.cli import main
-    from alohamini_embodichain.recorded_scene import RecordedScene
+@pytest.fixture
+def replay_bundle(tmp_path):
+    from alohamini_embodichain.runtime import MODEL
 
+    from alohamini.model import get_robot_model
     from alohamini.simulation.assets.provenance import file_sha256
 
+    revision = get_robot_model(MODEL).asset_revision
     bundle = tmp_path / "color-sort" / "recording"
     bundle.mkdir(parents=True)
     for name in ["table.glb", "piece.glb"]:
         (bundle / name).write_bytes(name.encode())
-    np.savez(
-        bundle / "motion.npz",
+    motion = dict(
+        robot_model=MODEL,
+        model_asset_revision=revision,
+        table_height_m=0.718,
         dataset="example",
         episode=7,
         timestamps_s=[0, 0.1],
-        joint_names=["left_wrist_roll"],
-        qpos=[[0.1], [0.2]],
+        joint_names=Robot.joint_names,
+        qpos=[[0, 0.293, -1], [0, 0.294, -1]],
         object_names=["piece"],
-        object_poses=np.tile([0, 0, 0, 0, 0, 0, 1], (2, 1, 1)),
+        object_poses=np.tile([0, 0, 0.718, 0, 0, 0, 1], (2, 1, 1)),
         object_visible=[[True], [True]],
     )
-    identity = np.eye(4).tolist()
+    np.savez(bundle / "motion.npz", **motion)
+    table = np.eye(4)
+    table[2, 3] = motion["table_height_m"]
     spec = dict(
-        format="alohamini-tabletop-replay-v1",
+        format="alohamini-tabletop-replay-v2",
+        robot_model=MODEL,
+        model_asset_revision=revision,
         task="color-sort",
         dataset="example",
         episode=7,
@@ -156,25 +164,90 @@ def test_printed_demo_loads_one_episode_and_rejects_a_mixed_bundle(tmp_path):
         environment="table.glb",
         motion="motion.npz",
         objects={"piece": "piece.glb"},
-        T_base_from_table=identity,
+        T_base_from_table=table.tolist(),
         cameras={
             "forward": dict(
-                T_camera_from_table=identity, size=[640, 480], intrinsics=[370, 370, 320, 240]
+                T_camera_from_table=np.eye(4).tolist(),
+                size=[640, 480],
+                intrinsics=[370, 370, 320, 240],
             )
         },
         sha256={p.name: file_sha256(p) for p in bundle.iterdir()},
     )
     manifest = bundle / "recording.json"
     manifest.write_text(json.dumps(spec))
-    recording = RecordedScene.load("color-sort", bundle)
-    assert recording.episode == 7 and recording.tracks["piece"].visible.all()
+    return bundle, spec, motion
+
+
+def test_printed_demo_loads_one_episode_and_rejects_a_mixed_bundle(
+    replay_bundle, world, monkeypatch, capsys
+):
+    from alohamini_embodichain import runtime
+    from alohamini_embodichain.cli import main
+    from alohamini_embodichain.recorded_scene import RecordedScene
+
+    bundle, spec, motion = replay_bundle
+    manifest = bundle / "recording.json"
+    monkeypatch.setattr(runtime, "open_world", lambda **kwargs: nullcontext(world))
+    command = [
+        "demo",
+        "color-sort",
+        "--replay",
+        "--asset-dir",
+        str(bundle.parents[1]),
+        "--headless",
+    ]
+    assert main(command) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["episode"] == 7 and result["frames"] == 2
+    assert world.sim.get_visual_object("piece").visible
+    # A low lift position is valid in both revisions. Never infer the zero from qpos.
+    np.testing.assert_allclose([pose for _, pose in world.robot.writes], motion["qpos"])
     manifest.write_text(json.dumps(dict(spec, episode=9)))
     with pytest.raises(ValueError, match="different episodes"):
-        main(["demo", "color-sort", "--replay", "--asset-dir", str(tmp_path), "--headless"])
+        main(command)
+    assert len(world.robot.writes) == 2
     manifest.write_text(json.dumps(spec))
     (bundle / "table.glb").write_bytes(b"another layout")
     with pytest.raises(ValueError, match="does not match this episode"):
         RecordedScene.load("color-sort", bundle)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        (dict(format="alohamini-tabletop-replay-v1"), "replay v2"),
+        (dict(model_asset_revision=None), "model_asset_revision"),
+        (dict(robot_model="another-model"), "robot_model"),
+        (dict(T_base_from_table=np.eye(4).tolist()), "table height"),
+        (dict(model_asset_revision=7), "model_asset_revision"),
+    ],
+)
+def test_replay_rejects_inconsistent_manifest(replay_bundle, changes, message):
+    from alohamini_embodichain.recorded_scene import RecordedScene
+
+    bundle, spec, _ = replay_bundle
+    (bundle / "recording.json").write_text(json.dumps(dict(spec, **changes)))
+    with pytest.raises(ValueError, match=message):
+        RecordedScene.load("color-sort", bundle)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_relabeling_old_motion_cannot_shift_lift_silently(replay_bundle, legacy):
+    from alohamini_embodichain.cli import main
+
+    from alohamini.simulation.assets.provenance import file_sha256
+
+    bundle, spec, motion = replay_bundle
+    if legacy:
+        del motion["model_asset_revision"]
+    else:
+        motion["model_asset_revision"] -= 1
+    np.savez(bundle / "motion.npz", **motion)
+    spec["sha256"]["motion.npz"] = file_sha256(bundle / "motion.npz")
+    (bundle / "recording.json").write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="asset.revision"):
+        main(["demo", "color-sort", "--recording", str(bundle), "--headless"])
 
 
 @pytest.mark.parametrize("replay", [False, True])
