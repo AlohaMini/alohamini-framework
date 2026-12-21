@@ -1,6 +1,6 @@
 """Fast-RUA GRPO environment. Each simulator process owns one physical episode."""
 
-import json
+import io
 import os
 import sys
 import time
@@ -10,6 +10,9 @@ from pathlib import Path
 from fast_rua.envs.rua_harness.protocol import check_action
 from fast_rua.sim.env import EpisodeLost, StatefulEnv
 
+import alohamini
+from alohamini.agents.fast_rua import SIM_CAMERAS, load_harness
+
 
 class EmbodiChainEnv(StatefulEnv):
     SERVER_RESOURCES = {"num_cpus": 1, "resources": {"embodichain": 1}}
@@ -17,7 +20,7 @@ class EmbodiChainEnv(StatefulEnv):
     OPEN_TIMEOUT_S = 900.0
     STEP_TIMEOUT_S = 180.0
     SCHEMA = {}
-    CAMERAS = ("head",)
+    CAMERAS = SIM_CAMERAS
     ENVIRONMENT_PROMPT = ""
     LOG_KEYS = ("native_steps", "record_dir")
 
@@ -54,7 +57,9 @@ class EmbodiChainEnv(StatefulEnv):
         env.pop("PYTHONHOME", None)
         env.pop("VIRTUAL_ENV", None)
         env["PATH"] = os.pathsep.join([str(python.parent), *os.get_exec_path(env)])
-        env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(Path(__file__).parents[3])])
+        # The simulator interpreter may not have the platform installed.
+        platform_root = Path(alohamini.__file__).resolve().parent.parent
+        env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(platform_root)])
         gpu = config.get("sim_gpu") or env.get("ALOHAMINI_EMBODICHAIN_GPU")
         if gpu:
             env["CUDA_VISIBLE_DEVICES"] = str(gpu)
@@ -81,64 +86,65 @@ class EmbodiChainEnv(StatefulEnv):
         self.resources = ExitStack()
         self.terminal = False
         self.turns = 0
-        self.calls = 0
 
     def open(self):
         # The Ray driver can import this class without loading the simulator or its GPU libraries.
         from alohamini_embodichain import TASKS
         from alohamini_embodichain.agent import Backend
-        from rua_harness.runtime.episode import NUDGE, TOOLS, Settings
 
-        from alohamini.agents.cells import Cells
-        from alohamini.agents.fast_rua.adapter import prompt
-        from alohamini.agents.session import record_episode
-        from alohamini.agents.tools import RobotTools
-        from alohamini.agents.vision import Vision
+        revision = load_harness(Path(os.environ["RUA_HARNESS_ROOT"]).parent)
+
+        from alohamini.agents.fast_rua.adapter import AlohaMiniSession
+        from alohamini.agents.fast_rua.episode import RobotEpisode, RobotSettings
 
         self.limit = int(os.environ["RUA_HARNESS_RL_MAX_TURNS"])
         self.budget = float(os.environ["RUA_HARNESS_RL_BUDGET_S"])
         assets = os.environ.get("ALOHAMINI_RUA_ASSETS")
-        harness = Path(os.environ["RUA_HARNESS_ROOT"]) / "src"
         root = Path(os.environ["RUA_HARNESS_RECORDS"])
-        self.instruction = TASKS[self.task]
-        metadata = dict(
-            bench="embodichain",
-            task=self.task,
-            seed=self.seed,
-            instruction=self.instruction,
-            agent="fast_rua",
-            mode="grpo",
-            cells=0,
-            errors=0,
-            turns=0,
-            end="closed",
-        )
         with ExitStack() as stack:
-            self.session, self.record = stack.enter_context(record_episode(root, metadata))
             self.backend = stack.enter_context(
-                Backend(self.task, self.seed, asset_dir=Path(assets) if assets else None)
+                Backend(
+                    self.task,
+                    self.seed,
+                    asset_dir=Path(assets) if assets else None,
+                    cameras=self.CAMERAS,
+                )
             )
-            self.record.update(action_contract=self.backend.action_contract())
-            self.instruction = self.record["instruction"] = getattr(
-                self.backend, "instruction", self.instruction
+            self.instruction = getattr(self.backend, "instruction", TASKS[self.task])
+            self.record = dict(
+                bench="embodichain",
+                task=self.task,
+                seed=self.seed,
+                instruction=self.instruction,
+                agent="fast_rua",
+                mode="grpo",
+                harness_revision=revision,
+                infrastructure_valid=False,
+                success=None,
+                cells=0,
+                turns=0,
+                end="interrupted",
             )
-            vision = Vision(os.environ.get("RUA_HARNESS_SAM3_URL"))
-            stack.callback(vision.close)
-            self.tools = RobotTools(
-                self.backend, vision, self.instruction, observe=self.session.observe
+            self.session = AlohaMiniSession(self.backend, self.record)
+            settings = RobotSettings(
+                model="grpo",
+                max_turns=self.limit,
+                budget_s=self.budget,
+                sam3_url=os.getenv("RUA_HARNESS_SAM3_URL", ""),
+                depth=True,
             )
-            self.cells = stack.enter_context(Cells(harness, self.tools.dispatch))
-            self.tools.refresh()
-            self.prompt = prompt(self.tools)
-            state = self.backend.state()
-            self.session.start(self.prompt, self.instruction, self.tools.views, state)
-            self.steps = self.initial_step = state["step"]
+            self.episode = RobotEpisode(self.session, settings, root)
+            stack.callback(self.episode.close_rollout)
+            stack.callback(self.episode.rec.write_json, "result.json", self.record)
+            text, pictures = self.episode.open_rollout()
+            self.prompt = self.episode.conv.messages[0]["content"]
+            self.steps = self.initial_step = self.session.step
             self.deadline = time.monotonic() + self.budget
-            result = self._result("opened", self.instruction, state)
+            result = self._result("opened", text, pictures)
             result.update(
-                native_tools=TOOLS,
-                nudge_text=NUDGE,
-                nudges=Settings.nudges,
+                native_tools=self.session.tools(),
+                nudge_text=self.session.nudge_text(),
+                nudges=settings.nudges,
                 reply_limit=self.limit,
                 seconds_remaining=self.budget,
             )
@@ -164,59 +170,48 @@ class EmbodiChainEnv(StatefulEnv):
             raise EpisodeLost("EmbodiChain simulator or Python worker stopped") from exc
 
     def _apply(self, reply, action):
-        from alohamini.agents.runtime import Decision, run_cell
-
         if reply > self.limit:
-            return self._result("turn_limit", "", self.backend.state())
+            return self._result("turn_limit", "", [])
         self.turns = self.record["turns"] = reply
         if time.monotonic() >= self.deadline:
-            return self._result("time_limit", "", self.backend.state())
-        self.calls += 1
+            return self._result("time_limit", "", [])
         args = action["arguments"]
         if action["name"] == "finish":
-            self.record["finish_status"] = args["status"]
-            self.session.decision(
-                self.calls, Decision(text=args["summary"], finish=True, status=args["status"])
-            )
-            return self._result("finish", "", self.backend.state())
-        code = args["code"]
-        self.session.decision(self.calls, Decision(code=code))
-        output, error, state = run_cell(self.calls, code, self.tools, self.cells, self.session)
-        self.record["cells"] += 1
-        self.record["errors"] += int(bool(error))
-        text = "\n".join(part for part in (output, error) if part)
+            self.record["finish"] = args
+            return self._result("finish", "", [])
+        text, pictures = self.episode.rollout_cell(reply, args["code"])
+        self.record["cells"] = self.episode.cells
         outcome = "cell"
-        if not self.tools.remaining:
+        if self.session.out_of_steps:
+            outcome = "step_limit"
+        elif not self.session.remaining:
             outcome = "tool_limit"
         elif time.monotonic() >= self.deadline:
             outcome = "time_limit"
-        return self._result(outcome, text, state)
+        return self._result(outcome, text, pictures)
 
-    def _result(self, outcome, text, state):
+    def _result(self, outcome, text, pictures):
         from PIL import Image
 
-        verdict = self.backend.verdict()
+        verdict = self.session.verdict
         success = verdict["success"]
         if success:
             outcome = "success"
         self.terminal = outcome not in ("opened", "cell")
         if self.terminal:
-            self.record.update(verdict, end=outcome)
+            self.record.update(verdict, end=outcome, infrastructure_valid=True)
         before = self.steps - self.initial_step
-        self.steps = state["step"]
+        self.steps = self.session.step
         after = self.steps - self.initial_step
         actions = [{"control_step": i} for i in range(before + 1, after + 1)]
         images, content = [], []
         if not self.terminal:
-            text += f"\nState: {json.dumps(state, allow_nan=False)}"
             content.append({"type": "text", "text": text})
-            pictures = self.tools.pictures or [
-                (name, view.rgb, {}) for name, view in self.tools.views.items()
-            ]
-            for name, rgb, info in pictures:
-                image = Image.fromarray(rgb)
+            for pic in pictures:
+                with Image.open(io.BytesIO(pic.data)) as jpeg:
+                    image = jpeg.convert("RGB")
                 images.append(image)
-                caption = f"{name} {json.dumps(info)}" if info else name
+                caption = f"[picture {pic.number}: {pic.caption}]"
                 content.append({"type": "text", "text": caption})
                 content.append({"type": "image", "image": image})
         return dict(
@@ -231,7 +226,7 @@ class EmbodiChainEnv(StatefulEnv):
             native_steps=after,
             outcome=outcome,
             instruction=self.instruction,
-            record_dir=str(self.session.records.dir),
+            record_dir=str(self.episode.rec.dir),
         )
 
     def close(self):

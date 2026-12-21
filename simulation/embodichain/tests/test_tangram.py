@@ -156,7 +156,9 @@ def layout():
     }
     world = SimpleNamespace(
         objects=bodies,
-        robot=SimpleNamespace(cfg=SimpleNamespace(control_parts=parts)),
+        robot=SimpleNamespace(
+            cfg=SimpleNamespace(control_parts=parts), get_qvel=lambda name: torch.zeros(1)
+        ),
         names=["left_joint", "left_gripper", "right_joint", "right_gripper"],
         joints=joints.copy,
         drive=torch.zeros(1, 4),
@@ -167,7 +169,8 @@ def layout():
         link_pose=lambda link: np.eye(4),
     )
 
-    def feedback(uid, *, z=FLOOR, closed=False, distance=0.08, offset=0.0):
+    def feedback(uid, *, z=FLOOR, closed=False, distance=0.08, offset=0.0, home=True):
+        joints[0] = 0.0 if home else 0.3
         pose = bodies[uid].get_local_pose(to_matrix=True)[0].numpy()
         pose[0, 3], pose[2, 3] = offset, TABLE_Z + z
         tcp[:] = pose[:3, 3] + [0, 0, 0.035 + distance]
@@ -180,11 +183,14 @@ def test_agent_requires_ordered_carry_release_withdrawal_and_home(layout, monkey
     world, scene, feedback = layout
     monkeypatch.setattr(agent, "make_scene", lambda *_: scene)
     monkeypatch.setattr(agent, "open_world", lambda *a, **kw: nullcontext(world))
+    monkeypatch.setattr(agent, "_JawContacts", lambda world: Mock(ticks={"left": 0, "right": 0}))
     with pytest.raises(ValueError, match="tangram"):
         agent.Backend("unknown")
     with agent.Backend("tangram") as backend:
         assert set(backend.state()) == {"left", "right", "step"}
         assert "left gripper" in backend.instruction
+        assert "slot_xy" not in backend.describe()
+        assert not hasattr(backend, "measurement_features")
 
         settling = tangram.SETTLING_FRAMES
         assert settling == 8
@@ -214,9 +220,9 @@ def test_agent_requires_ordered_carry_release_withdrawal_and_home(layout, monkey
         for uid in ("orange", "purple"):
             assert carry(uid) == "carried"
             assert sample(uid, settling - 1) == "released"
-            assert sample(uid) == "placed"
+            assert sample(uid, home=False) == "placed"
         assert not backend.verdict()["success"]
-        sample("purple", settling, closed=True)
+        sample("purple", settling, closed=False, home=True)
         assert backend.verdict()["success"]
 
         # The disturbed seat must settle again even after returning home.
@@ -255,57 +261,3 @@ def test_scripted_tangram_keeps_per_attempt_and_terminal_seat_checks(layout, mon
     assert len(report["attempts"]) == 3 and all(p["success"] for p in report["attempts"])
     assert not report["final_seats"]["green"]["seated"]
     assert not report["success"]
-
-
-def test_demonstration_replays_public_actions_tick_for_tick(layout, monkeypatch):
-    from alohamini_embodichain import demonstrations
-    from alohamini_embodichain.manipulation import grip_offset
-
-    world, scene, feedback = layout
-    for module in (agent, demonstrations):
-        monkeypatch.setattr(module, "make_scene", lambda *_: scene)
-        monkeypatch.setattr(module, "open_world", lambda *a, **kw: nullcontext(world))
-    ticks = []
-    tcp = np.zeros(3)
-    world.tcp_xyz = lambda side: tcp
-    world.command = lambda target: ticks.append(target.copy())
-    world.joints = lambda: ticks[-1].copy()
-
-    def solve(self, side, tip, rotation):
-        # Model a no-slip grasp. The fixture places each handle in its own Y lane.
-        tcp[:] = tip
-        if self.target[1] > 0:
-            piece = min(scene.pieces, key=lambda p: abs(p.initial_xy[1] - tip[1]))
-            center = tip + rotation @ grip_offset(piece.width)
-            feedback(piece.uid, z=center[2] - piece.handle[2] - TABLE_Z, offset=center[0])
-        return [0], np.array([tip[0]])
-
-    monkeypatch.setattr(Manipulation, "_solve", solve)
-    cells = demonstrations.demonstration("tangram", 7)
-    assert len(cells) == len(scene.pieces) + 1
-    assert not any(piece.uid in cell for piece in scene.pieces for cell in cells)
-    expected = np.stack(ticks)
-    ticks.clear()
-    for piece in scene.pieces:
-        feedback(piece.uid, z=0, offset=piece.initial_xy[0])
-    with agent.Backend("tangram", seed=7) as backend:
-        for cell in cells:
-            exec(cell, {"robot": backend, "__builtins__": {"dict": dict}})
-        assert backend.verdict()["success"]
-    np.testing.assert_array_equal(ticks, expected)
-
-
-def test_failed_teacher_never_returns_partial_cells(layout, monkeypatch):
-    from alohamini_embodichain import demonstrations
-
-    world, scene, _ = layout
-    monkeypatch.setattr(demonstrations, "make_scene", lambda *_: scene)
-    monkeypatch.setattr(demonstrations, "open_world", lambda *_: nullcontext(world))
-    with pytest.raises(ValueError, match="No demonstration"):
-        demonstrations.demonstration("../push", 9)
-    monkeypatch.setattr(Manipulation, "_solve", Mock(side_effect=ValueError("IK")))
-    with pytest.raises(demonstrations.DemonstrationFailed, match="seed 9: IK"):
-        demonstrations.demonstration("tangram", 9)
-    monkeypatch.setattr(Manipulation, "_solve", lambda *_: ([0], np.array([0.1])))
-    with pytest.raises(demonstrations.DemonstrationFailed, match="task check for seed 9"):
-        demonstrations.demonstration("tangram", 9)

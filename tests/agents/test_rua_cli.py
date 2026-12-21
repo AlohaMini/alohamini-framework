@@ -40,6 +40,7 @@ def launch(tmp_path, monkeypatch):
 
 
 def test_export_then_index_with_local_processor(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALOHAMINI_FAST_RUA_SOURCE", raising=False)
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     scripts = tmp_path / "tools/Fast-RUA/sft/scripts"
     scripts.mkdir(parents=True)
@@ -84,14 +85,31 @@ assert sys.argv[sys.argv.index("--max-length") + 1] == '2048'
     export = [*train, "export", "--episodes-dir", str(a), "--seed", "13", "--episodes-dir"]
     with pytest.raises(ValueError, match="Overlapping"):
         _main([*export, str(tmp_path)])
-    with pytest.raises(ValueError, match="nonempty"):
+    with pytest.raises(ValueError, match="Missing Fast-RUA harness"):
         _main([*export, str(b)])
     assert not data.exists()
-    for episode in (a, b):
+    for seed, episode in enumerate((a, b)):
         result = episode / "result.json"
         record = json.loads(result.read_text())
         record["action_contract"] = {"gripper_open_rad": 0.9, "home_moves_gripper": True}
+        record.update(
+            task="reach",
+            seed=seed,
+            harness_revision="rev",
+            prompt_sha256="abc",
+            segmentation="sam3",
+            cameras={"head": "workspace"},
+        )
         result.write_text(json.dumps(record))
+        other = episode / "tangram"
+        other.mkdir()
+        (other / "transcript.json").write_text("[]")
+        views = {"head": "workspace", "left_wrist": "left_camera"}
+        record.update(task="tangram", cameras=views if seed == 0 else dict(reversed(views.items())))
+        (other / "result.json").write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="nonempty"):
+        _main([*export, str(b)])
+    assert not data.exists()
     assert _main([*export, str(b), "--val-ratio", "0.2"]) == 0
     assert (
         _main([*train, "index", "--model", str(tmp_path / "processor"), "--max-length", "2048"])
@@ -106,11 +124,25 @@ assert sys.argv[sys.argv.index("--max-length") + 1] == '2048'
     "change,reason",
     [
         ({"bench": "host"}, "benches"),
-        ({"seed": 42}, "Duplicate expert task and seed"),
+        ({"seed": 42}, "Duplicate teacher task and seed"),
+        ({"metrics": {"layout": {"recipe": "v4"}}}, "Different teacher scene recipes"),
+        ({"metrics": {}}, "Different teacher scene recipes"),
+        (
+            {"cameras": {"head": "workspace", "left_wrist": "left_camera"}},
+            "Different teacher cameras",
+        ),
+        ({"cameras": {"head": "other_camera"}}, "Different teacher cameras"),
+        ({"cameras": None}, "cameras mapping"),
         ({"action_contract": {"gripper_open_rad": 0.9001}}, "action_contract"),
         ({}, "action_contract"),
         ({"agent": "ora"}, "ora structured"),
         ({"agent": "neso"}, "neso structured"),
+        ({"agent": "program"}, "Platform scripts"),
+        ({"program": "example.py"}, "Platform scripts"),
+        ({"expert": True}, "Platform scripts"),
+        ({"segmentation": "none"}, "Different Fast-RUA harness"),
+        ({"prompt_sha256": "def"}, "Different Fast-RUA harness"),
+        ({"harness_revision": None}, "Missing Fast-RUA harness"),
     ],
 )
 def test_export_rejects_incompatible_actions(tmp_path, launch, change, reason):
@@ -118,7 +150,11 @@ def test_export_rejects_incompatible_actions(tmp_path, launch, change, reason):
         "agent": "fast_rua",
         "bench": "embodichain",
         "task": "tangram",
-        "expert": True,
+        "harness_revision": "rev",
+        "prompt_sha256": "abc",
+        "segmentation": "sam3",
+        "cameras": {"head": "workspace"},
+        "metrics": {"layout": {"recipe": "v5"}},
         "seed": 42,
         "success": True,
         "action_contract": {"gripper_open_rad": 0.9},
@@ -139,7 +175,44 @@ def test_export_rejects_incompatible_actions(tmp_path, launch, change, reason):
     assert not (tmp_path / "run").exists()
 
 
+def test_teacher_scene_check_reads_flat_and_nested_reports(tmp_path):
+    from alohamini.agents.fast_rua.training.sft import _check_episodes
+
+    record = dict(
+        agent="fast_rua",
+        bench="embodichain",
+        task="color-sort",
+        success=True,
+        harness_revision="rev",
+        prompt_sha256="prompt",
+        segmentation="sam3",
+        action_contract={"model_point": "pad_midpoint"},
+        cameras={"head": "workspace"},
+    )
+
+    def write(seed, metrics):
+        folder = tmp_path / str(seed)
+        folder.mkdir(exist_ok=True)
+        (folder / "transcript.json").write_text("[]")
+        (folder / "result.json").write_text(json.dumps(dict(record, seed=seed, metrics=metrics)))
+
+    scene = {"recipe": "v3", "environment": {"name": "studio", "version": "1"}}
+    write(0, scene)
+    write(1, {**scene, "recipe": "v4"})
+    with pytest.raises(ValueError, match="Different teacher scene recipes"):
+        _check_episodes([tmp_path])
+    write(1, {"layout": {**scene, "environment": {"name": "studio", "version": "2"}}})
+    with pytest.raises(ValueError, match="Different teacher scene environments"):
+        _check_episodes([tmp_path])
+    write(1, {**scene, "layout": {"recipe": "v4"}})
+    with pytest.raises(ValueError, match="Conflicting teacher scene recipe"):
+        _check_episodes([tmp_path])
+    write(1, {"layout": scene})
+    _check_episodes([tmp_path])
+
+
 def test_lora_dispatch(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("ALOHAMINI_FAST_RUA_SOURCE", raising=False)
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     calls = []
 
@@ -147,7 +220,7 @@ def test_lora_dispatch(tmp_path, monkeypatch, capsys):
         calls.append(args)
         return {"steps": args.steps}
 
-    monkeypatch.setattr("alohamini.rl.fast_rua.lora.train_lora", train)
+    monkeypatch.setattr("alohamini.agents.fast_rua.training.lora.train_lora", train)
     output = tmp_path / "run"
     args = ["train", "fast_rua", "--output_dir", str(output)]
     options = ["lora", "--dataset", "data", "--steps", "2", "--grad-accum", "3"]
@@ -161,7 +234,7 @@ def test_lora_dispatch(tmp_path, monkeypatch, capsys):
     assert config.lr == 1e-4 and config.eval_steps == 0
 
     def run(cmd, **kwargs):
-        assert cmd[:3] == ["/env/bin/python", "-m", "alohamini.rl.fast_rua.cli"]
+        assert cmd[:3] == ["/env/bin/python", "-m", "alohamini.agents.fast_rua.cli"]
         assert cmd[3:] == [*args[2:], "--python", "/env/bin/python", *options]
         return SimpleNamespace(returncode=7)
 
@@ -264,7 +337,14 @@ def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch)
     ]
     with pytest.raises(SystemExit):
         launch(*args)
-    args += ["--sim-python", sys.executable, "--sim-gpu", "3"]
+    args += [
+        "--sim-python",
+        sys.executable,
+        "--sim-gpu",
+        "3",
+        "--sam3-url",
+        "http://127.0.0.1:18300",
+    ]
     with pytest.raises(ValueError, match="disjoint"):
         launch(*args, "--val-seeds", "2-5")
     with pytest.raises(ValueError, match="server-n"):
@@ -278,7 +358,8 @@ def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch)
     assert tool["class_name"] == "fast_rua.envs.rua_harness.tool.RuaHarnessTool"
     config = tool["config"]
     assert config["native_xml"] and config["server_n"] == 4
-    assert config["env_class"] == "alohamini.rl.fast_rua.embodichain.EmbodiChainEnv"
+    assert config["sam3_url"] == "http://127.0.0.1:18300"
+    assert config["env_class"] == "alohamini.agents.fast_rua.training.embodichain.EmbodiChainEnv"
     assert config["sim_python"] == sys.executable and config["sim_gpu"] == "3"
     assert config["harness_root"] == str(tmp_path / "harness")
     for key, seeds in (("EPISODES", "0-2,9"), ("VAL_EPISODES", "3-5")):
@@ -300,6 +381,7 @@ def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch)
     ],
 )
 def test_episode_verdict(bench, task, verdict, status, code, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("ALOHAMINI_FAST_RUA_SOURCE", raising=False)
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     entry = tmp_path / "tools/Fast-RUA/harness/src/rua_harness/benches/run.py"
     entry.parent.mkdir(parents=True)

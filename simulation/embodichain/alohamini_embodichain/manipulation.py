@@ -5,6 +5,8 @@ import time
 import numpy as np
 import torch
 
+from alohamini._validation import finite_number
+
 from .runtime import FPS, SETTLING_FRAMES, SUBSTEPS
 from .viewer import task_viewer_open
 
@@ -26,13 +28,31 @@ def grip_rotation(yaw, tilt=_DEFAULT_GRIP_TILT):
     return np.column_stack([approach, width, np.cross(approach, width)])
 
 
+def _validate_width(width):
+    finite_number(width, "Grasp width")
+    if not 0.012 <= width <= 0.060:
+        raise ValueError("Object width outside the supported grasp range of 0.012–0.060 m")
+
+
 def grip_offset(width):
+    _validate_width(width)
+    return pad_offset(width)
+
+
+def pad_offset(width):
+    """Midpoint of the finger pads in the TCP frame for a measured jaw gap."""
     # The fixed pad starts 7 mm off centre, measured 10 mm behind the URDF TCP.
     return np.array([-0.010, -0.007 + width / 2 + 0.001, -0.001])
 
 
+def gap_at_pad(angle):
+    """Approximate gap at the working depth of the AlohaMini2 Pro finger pads."""
+    return max(0.0, 0.0275 - 0.073 * angle)
+
+
 def closing_angle(width, *, overtravel_m=0.004):
     # At the working depth, one radian changes the gap by about 73 mm.
+    _validate_width(width)
     return float(np.clip((0.0275 - width + overtravel_m) / 0.073, -0.60, 0.30))
 
 
@@ -85,24 +105,89 @@ class Manipulation:
             self.target[indices] = start + (goal - start) * (t * t * (3.0 - 2.0 * t))
             self._tick()
 
-    def _solve(self, side, tip, rotation):
+    def _solve(self, side, tip, rotation, *, initial=None):
         part = side + "_arm"
         robot = self.world.robot
         indices = [self.world.names.index(name) for name in robot.cfg.control_parts[part]]
         pose = torch.eye(4, dtype=torch.float32, device=robot.device)
         pose[:3, :3] = torch.as_tensor(rotation, dtype=pose.dtype, device=robot.device)
         pose[:3, 3] = torch.as_tensor(tip, dtype=pose.dtype, device=robot.device)
-        seed = torch.as_tensor(self.target[indices][None], device=robot.device)
+        seed = self.target[indices] if initial is None else initial
+        seed = torch.as_tensor(seed[None], device=robot.device, dtype=pose.dtype)
         ok, goal = robot.compute_ik(pose[None], joint_seed=seed, name=part)
         if not ok.item():
             raise ValueError(f"No {side}-arm IK solution at TCP {np.round(tip, 4).tolist()} m")
         goal = goal[0].detach().cpu().numpy()
+        if not np.all(np.isfinite(goal)):
+            raise ValueError("IK returned a nonfinite joint target")
         for i, q in zip(indices, goal, strict=True):
             joint = self.world.space.joints[self.world.names[i]]
             lo, hi = joint.position_limits
             if not lo - 1e-6 <= q <= hi + 1e-6:
                 raise ValueError(f"IK target for {joint.name} exceeds the model limits")
         return indices, goal
+
+    def plan_tcp(self, side, tip, rotation, *, path, gentle, grip):
+        """Solve and validate the whole path before commanding either the arm or the jaw."""
+        from scipy.spatial.transform import Rotation, Slerp
+
+        indices, goal = self._solve(side, tip, rotation)
+        start = self.target[indices]
+        origin = self.world.link_pose(side + "_tcp")
+        goals = [goal]
+        kind = "swing"
+        if path != "swing":
+            rotations = Rotation.from_matrix([origin[:3, :3], rotation])
+            distance = np.linalg.norm(origin[:3, 3] - tip)
+            turn = (rotations[0].inv() * rotations[1]).magnitude()
+            count = max(1, int(np.ceil(max(distance / 0.01, turn / np.deg2rad(6)))))
+            if count > 200:
+                raise ValueError("Requested TCP path exceeds the workspace")
+            times = np.linspace(0, 1, count + 1)[1:]
+            previous = start
+            line = []
+            try:
+                for t, r in zip(times, Slerp([0, 1], rotations)(times).as_matrix(), strict=True):
+                    position = origin[:3, 3] * (1 - t) + tip * t
+                    _, q = self._solve(side, position, r, initial=previous)
+                    if np.max(abs(q - previous)) > np.pi / 2:
+                        raise ValueError("Line would switch IK branch")
+                    line.append(q)
+                    previous = q
+            except ValueError:
+                if path == "line":
+                    raise
+            else:
+                goals, kind = line, "line"
+        if kind == "swing" and np.max(abs(goal - start)) > np.pi:
+            raise ValueError("Swing would change IK branch")
+        if grip is not None:
+            indices.append(self.world.names.index(side + "_gripper"))
+        samples = []
+        previous = start
+        speed = 1.0 if gentle else 2.0
+        # Round cumulative times so the number of IK waypoints cannot shorten the move.
+        ticks = np.rint(np.linspace(0, 1.2 * FPS, len(goals) + 1)).astype(int)
+        for q, duration in zip(goals, np.diff(ticks), strict=True):
+            steps = max(
+                1,
+                duration,
+                int(np.ceil(FPS * np.max(abs(q - previous)) / speed)),
+            )
+            t = np.arange(1, steps + 1)[:, None] / steps
+            samples.append(previous + t * (q - previous))
+            previous = q
+        trajectory = np.concatenate(samples)
+        if grip is not None:
+            current = self.target[indices[-1]]
+            amount = np.minimum(np.arange(1, len(trajectory) + 1) / (0.45 * FPS), 1)
+            trajectory = np.column_stack((trajectory, current + (grip - current) * amount))
+        return kind, indices, trajectory
+
+    def follow_tcp(self, indices, trajectory):
+        for target in trajectory:
+            self.target[indices] = target
+            self._tick()
 
     def _move(self, side, tip, rotation, seconds):
         indices, goal = self._solve(side, tip, rotation)
@@ -121,17 +206,17 @@ class Manipulation:
         indices = [self.world.names.index(side + "_gripper") for side in angles]
         self._ramp(indices, np.array(list(angles.values())), seconds)
 
-    def _home_joints(self, sides):
+    def _home_joints(self, sides, *, preserve_grip):
         names = [
             name
             for side in sides
-            for part in ("arm", "eef")
+            for part in (("arm",) if preserve_grip else ("arm", "eef"))
             for name in self.world.robot.cfg.control_parts[f"{side}_{part}"]
         ]
         return names, [self.world.names.index(name) for name in names]
 
-    def home_status(self, window, sides=("left", "right")):
-        names, indices = self._home_joints(sides)
+    def home_status(self, window, sides=("left", "right"), *, preserve_grip=False):
+        names, indices = self._home_joints(sides, preserve_grip=preserve_grip)
         error = np.max(np.abs(np.stack(window)[:, indices] - self.start[indices]), axis=0)
         worst = int(np.argmax(error))
         tolerance = float(np.deg2rad(2.0))
@@ -142,16 +227,16 @@ class Manipulation:
             "tolerance_rad": tolerance,
         }
 
-    def return_to_start(self, sides=("left", "right")):
-        """Drive the selected arms and grippers home and verify the measured posture."""
-        _, indices = self._home_joints(sides)
+    def return_to_start(self, sides=("left", "right"), *, preserve_grip=False):
+        """Return selected joints to their initial targets and verify measured posture."""
+        _, indices = self._home_joints(sides, preserve_grip=preserve_grip)
         self._ramp(indices, self.start[indices], 1.6)
         self.hold(0.25)
         window = []
         for _ in range(SETTLING_FRAMES):
             self.hold(1 / FPS)
             window.append(self.world.joints())
-        return self.home_status(window, sides)
+        return self.home_status(window, sides, preserve_grip=preserve_grip)
 
     def _gripper(self, side, angle, seconds):
         index = self.world.names.index(side + "_gripper")
@@ -177,8 +262,9 @@ class Manipulation:
         """
         grasp = np.asarray(grasp_xyz, dtype=float)
         release = np.asarray(release_xyz, dtype=float)
-        if not 0.012 <= width_m <= 0.060 or clearance_z <= max(grasp[2], release[2]):
-            raise ValueError("Object width or clearance outside the supported grasp range")
+        offset = grip_offset(width_m)
+        if clearance_z <= max(grasp[2], release[2]):
+            raise ValueError("Clearance outside the supported grasp range")
         body = self.world.objects[uid]
 
         def measured():
@@ -188,7 +274,6 @@ class Manipulation:
         turn = _yaw_matrix(placement_yaw)
         goal = release + turn @ (initial[:3, 3] - grasp)
         rotation = grip_rotation(yaw, tilt)
-        offset = grip_offset(width_m)
 
         def move(center, seconds):
             self._move(side, center - rotation @ offset, rotation, seconds)

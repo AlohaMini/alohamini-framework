@@ -5,7 +5,7 @@
 - [安装](install.md)：PC、树莓派、可选扩展与仿真环境。
 - [AlohaMini 使用手册](alohamini.md)：型号、接线、标定、Host、遥操与数据采集。
 - [训练与部署](training.md)：数据整理、策略、训练、评估与本地／云端推理。
-- [机器人智能体](agents.md)介绍 Fast-RUA、ORA 和 Neso 的仿真运行、Host 接入与回合记录。
+- [机器人智能体](agents.md)介绍仿真运行、Host 接入与回合记录。
 - [客户端接口参考](host-protocol.md)：Python API、通信、时间信息与控制权。
 - [ROS2](ros2.md)：环境、状态、相机、运动控制、MoveIt 与 Gazebo。
 - [EDU 导航](ros2-navigation.md)：雷达、IMU、建图、定位、导航与 ROS 录制。

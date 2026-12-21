@@ -44,7 +44,7 @@ def _invoke(agent, function, tools):
 
 def run_episode(agent, tools, cells, session, *, max_turns):
     tools.refresh()
-    state = tools.backend.state()
+    state = tools.state()
     session.start(agent.prompt(tools), tools.instruction, tools.views, state)
     result = {"success": None, "turns": 0, "end": "turn_limit", "cells": 0, "errors": 0}
     for turn in range(1, max_turns + 1):

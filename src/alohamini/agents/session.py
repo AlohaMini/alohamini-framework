@@ -1,19 +1,56 @@
 """Store only observed pictures, actions and actual outcomes in each interaction."""
 
 import json
+import re
 import time
 from contextlib import contextmanager
 from uuid import uuid4
 
 import numpy as np
 
+from alohamini.agents._transcript import Transcript
 from alohamini.datasets.experience.storage import RunLock, atomic_json
 
 
-class Session:
+class _Records:
+    def __init__(self, root, bench):
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "-", bench).strip("-")
+        self.dir = root / f"{name}-{uuid4().hex[:12]}-{time.strftime('%Y%m%dT%H%M%S')}"
+        self.dir.mkdir(parents=True)
+        for folder in ("frames", "pictures", "cells", "workspace"):
+            (self.dir / folder).mkdir()
+        self._started = time.monotonic()
+
+    def _append(self, name, entry):
+        line = json.dumps(entry, ensure_ascii=False, allow_nan=False, default=lambda v: v.tolist())
+        with (self.dir / name).open("a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+
+    def event(self, event):
+        self._append("events.jsonl", {"t": round(time.monotonic() - self._started, 3), **event})
+
+    def state(self, turn, state):
+        self._append("states.jsonl", {"turn": turn, "state": state})
+
+    def cell(self, turn, code, output, error, calls):
+        (self.dir / "cells" / f"{turn:03d}.py").write_text(code, encoding="utf-8")
+        self._append(
+            "cells.jsonl",
+            {
+                "cell": turn,
+                "t": round(time.monotonic() - self._started, 3),
+                "code": code,
+                "turn": turn,
+                "output": output,
+                "error": error,
+                "calls": calls,
+            },
+        )
+
+
+class Observations:
     def __init__(self, records):
         self.records = records
-        self.chat = None
         self.capture = 0
 
     def observe(self, views):
@@ -33,29 +70,31 @@ class Session:
         self.records.event(event)
         return self.capture
 
-    def _picture(self, cam, image, *, start=False, caption=None):
-        kind = ("start_" if start else "view_") + cam
-        pic = self.chat.picture(image, caption or cam, pinned=start, kind=kind)
-        pic.file = self.records.picture(pic.number, kind, pic.data)
-        return pic
+
+class Session(Observations):
+    def state_text(self, state):
+        return "State: " + json.dumps(state, allow_nan=False)
 
     def start(self, prompt, task, views, state):
-        from rua_harness.runtime.conversation import Conversation
+        self.chat = Transcript(self.records.dir, prompt)
+        (self.records.dir / "prompt.md").write_text(prompt, encoding="utf-8")
+        self.records.state(0, state)
+        initial = [(name, v.rgb, None) for name, v in views.items()]
+        self.chat.user(f"Task: {task}\n{self.state_text(state)}", initial, start=True)
+        self.chat.save()
 
-        self.chat = Conversation(prompt, images_max=20, images_low=14)
-        self.records.write_text("prompt.md", prompt)
-        self.records.state({"turn": 0, "state": state})
-        initial = [self._picture(name, v.rgb, start=True) for name, v in views.items()]
-        self.chat.user(f"Task: {task}\nState: {json.dumps(state, allow_nan=False)}", initial)
-        self.records.write_json("transcript.json", self.chat.for_record())
-
-    def wire(self):
+    def _trim(self):
         dropped = self.chat.trim()
         if dropped:
             self.records.event({"kind": "pictures_dropped", "numbers": dropped})
+
+    def wire(self):
+        self._trim()
         return self.chat.wire()
 
     def decision(self, turn, decision):
+        # Scripts bypass wire(). Record any evicted pictures before the next reply.
+        self._trim()
         self.records.event({"kind": "reply", "turn": turn, "finish_status": decision.status})
         self.call_id = f"call_{turn:04d}"
         calls = []
@@ -73,33 +112,26 @@ class Session:
                 }
             )
         self.chat.assistant(decision.text, calls)
-        self.records.write_json("transcript.json", self.chat.for_record())
+        self.chat.save()
 
     def retry(self):
-        self.chat.user("Use the python tool for the next action or finish to end the episode.")
+        self.chat.user("Call one of the available tools or finish the episode.")
+
+    def feedback_pictures(self, tools):
+        return tools.pictures or [(name, view.rgb, None) for name, view in tools.views.items()]
 
     def feedback(self, turn, code, output, error, tools, state):
-        self.records.cell(
-            turn, code, {"turn": turn, "output": output, "error": error, "calls": tools.calls}
-        )
-        self.records.state({"turn": turn, "state": state})
+        self.records.cell(turn, code, output, error, tools.calls)
+        self.records.state(turn, state)
         self.chat.tool(self.call_id, output + ("\n" + error if error else ""))
-        pictures = [
-            self._picture(cam, image, caption=f"{cam} {json.dumps(info)}")
-            for cam, image, info in tools.pictures
-        ]
-        if not pictures:
-            pictures = [self._picture(name, view.rgb) for name, view in tools.views.items()]
-        self.chat.user(f"State: {json.dumps(state, allow_nan=False)}", pictures)
-        self.records.write_json("transcript.json", self.chat.for_record())
+        self.chat.user(self.state_text(state), self.feedback_pictures(tools))
+        self.chat.save()
 
 
 @contextmanager
 def record_episode(root, metadata):
-    """Commit the verdict last. Never include interrupted episodes in SFT."""
-    from rua_harness.runtime.records import Records
-
-    record = Records(root, {}, name=f"{metadata['bench']}-{uuid4().hex[:12]}")
+    """Publish the verdict last so interrupted episodes remain distinguishable."""
+    record = _Records(root, metadata["bench"])
     result = {**metadata, "success": None, "infrastructure_valid": False}
     try:
         yield Session(record), result
@@ -109,7 +141,6 @@ def record_episode(root, metadata):
     else:
         result["infrastructure_valid"] = True
     finally:
-        record.close()
         atomic_json(record.dir / "result.json", result)
         print(json.dumps({"record": str(record.dir), **result}, ensure_ascii=False))
 

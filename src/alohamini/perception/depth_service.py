@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
+from ._http import discard_upload
+
 _MAX_PIXELS = 4096 * 2160
 
 
@@ -87,10 +89,10 @@ def depth_server(infer, port, *, focals=None):
                     raise ValueError("Invalid image size")
             except (ValueError, TypeError):
                 self.send_error(400)
-                return
+                return discard_upload(self, 3 * _MAX_PIXELS)
             if not guard.acquire(False):
                 self.send_error(429)
-                return
+                return discard_upload(self, 3 * _MAX_PIXELS)
             try:
                 self.connection.settimeout(2)
                 data = self.rfile.read(w * h * 3)

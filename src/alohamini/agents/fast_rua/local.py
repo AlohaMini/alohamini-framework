@@ -12,16 +12,12 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from alohamini.agents.runtime import Decision
 
-from .adapter import prompt
-
-
-def _decision(text):
+def _call(text):
     """Accept one complete Qwen XML call. Plain answers only trigger a retry."""
     prefix, marker, call = text.partition("<tool_call>")
     if not marker:
-        return Decision(text=text)
+        return text, None
     match = re.fullmatch(
         r"\s*<function=(python|finish)>\s*(.*?)\s*</function>\s*</tool_call>\s*", call, re.S
     )
@@ -35,12 +31,28 @@ def _decision(text):
             raise ValueError("Malformed or duplicate Fast-RUA parameter")
         args[parameter[1]] = parameter[2]
         body = body[parameter.end() :]
-    if name == "python" and set(args) == {"code"} and args["code"].strip():
-        return Decision(code=args["code"], text=prefix.strip())
-    if name == "finish" and set(args) == {"status", "summary"}:
-        if args["status"] in ("stuck", "no_budget", "keep_partial"):
-            return Decision(text=args["summary"], finish=True, status=args["status"])
-    raise ValueError("Expected python(code) or finish(status, summary)")
+    if name == "python":
+        if set(args) != {"code"} or not args["code"].strip():
+            raise ValueError("Expected python(code)")
+    elif set(args) != {"status", "summary"}:
+        raise ValueError("Expected finish(status, summary)")
+    return prefix.strip(), {"function": {"name": name, "arguments": args}}
+
+
+def _reply(text):
+    from rua_harness.runtime.llm import Reply
+
+    parts = text.split("<tool_call>")
+    calls = []
+    for part in parts[1:]:
+        _, call = _call("<tool_call>" + part)
+        calls.append(call)
+    return Reply(
+        text=parts[0].strip(),
+        calls=calls,
+        finish_reason="tool_calls" if calls else "stop",
+        usage={},
+    )
 
 
 def _inputs(processor, messages, tools):
@@ -100,7 +112,7 @@ def _load(path, device, quantized):
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=dtype,
             bnb_4bit_use_double_quant=True,
-            llm_int8_skip_modules=["visual", "lm_head"],
+            llm_int8_skip_modules=["model.visual", "lm_head"],
         )
     processor = AutoProcessor.from_pretrained(path, local_files_only=True)
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
@@ -114,7 +126,9 @@ def _load(path, device, quantized):
     return processor, model.eval()
 
 
-def _generate(processor, model, messages, tools, *, vision_on_cpu=False):
+def _generate(
+    processor, model, messages, tools, *, vision_on_cpu=False, temperature=1.0, top_p=0.95
+):
     import torch
 
     batch = _inputs(processor, messages, tools)
@@ -130,9 +144,15 @@ def _generate(processor, model, messages, tools, *, vision_on_cpu=False):
                 batch["mm_encoder_outputs"] = {"image": features}
         else:
             batch = batch.to(model.device)
-        tokens = model.generate(**batch, max_new_tokens=1024, do_sample=False, use_cache=True)
+        sampling = dict(temperature=temperature, top_p=top_p, top_k=0) if temperature else {}
+        limit = 8192
+        tokens = model.generate(
+            **batch, max_new_tokens=limit, do_sample=bool(temperature), use_cache=True, **sampling
+        )
     answer = tokens[0, batch["input_ids"].shape[1] :]
     text = processor.decode(answer, skip_special_tokens=False)
+    if len(answer) >= limit and not text.endswith(("<|im_end|>", "<|endoftext|>")):
+        raise ValueError("Incomplete Fast-RUA generation at token limit")
     return text.removesuffix("<|im_end|>").removesuffix("<|endoftext|>")
 
 
@@ -143,6 +163,7 @@ def _serve():
     parser.add_argument("--device", required=True)
     parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--vision-on-cpu", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     stream = sys.stdout
 
@@ -153,14 +174,15 @@ def _serve():
         try:
             if args.lora and args.load_in_4bit:
                 raise ValueError("Fast-RUA adapters require an unquantized base model")
+            import torch
+
+            torch.manual_seed(args.seed)
             processor, model = _load(args.model, args.device, args.load_in_4bit)
             if args.lora:
-                from alohamini.rl.fast_rua.lora import load_lora
+                from .lora import load_lora
 
                 model = load_lora(model, args.lora, base_model=args.model)
             if args.vision_on_cpu:
-                import torch
-
                 # Generation places continuation tokens on the first parameter's
                 # device. Register the CPU encoder after the CUDA text modules.
                 visual = model.model.visual.to("cpu")
@@ -178,6 +200,7 @@ def _serve():
                     request["messages"],
                     request["tools"],
                     vision_on_cpu=args.vision_on_cpu,
+                    **request.get("sampling", {}),
                 )
                 reply(answer=answer)
         except Exception as exc:
@@ -189,8 +212,6 @@ def _serve():
 class LocalFastRua:
     """One persistent local model process, connected only through stdin/stdout."""
 
-    prompt = staticmethod(prompt)
-
     def __init__(
         self,
         model: Path,
@@ -200,10 +221,10 @@ class LocalFastRua:
         load_in_4bit: bool,
         vision_on_cpu=False,
         lora: Path | None = None,
+        sampling: dict,
+        seed: int,
     ):
-        from rua_harness.runtime.episode import TOOLS
-
-        self.tools = TOOLS
+        self.sampling = sampling
         path = Path(model).expanduser().resolve()
         if not path.is_dir():
             raise FileNotFoundError(f"Expected a local Fast-RUA model directory: {path}")
@@ -216,14 +237,17 @@ class LocalFastRua:
             str(path),
             "--device",
             device,
+            "--seed",
+            str(seed),
         ]
         if lora:
-            from alohamini.rl.fast_rua.lora import adapter_tools
+            from .lora import read_adapter_config
 
             if load_in_4bit:
                 raise ValueError("Fast-RUA adapters require an unquantized base model")
             adapter = lora.expanduser().resolve(strict=True)
-            self.tools = adapter_tools(adapter)
+            # The SFT schema only has python. Inference must also expose finish.
+            read_adapter_config(adapter)
             command.extend(["--lora", str(adapter)])
         if load_in_4bit:
             command.append("--load-in-4bit")
@@ -254,11 +278,30 @@ class LocalFastRua:
             raise RuntimeError(f"Local Fast-RUA worker failed: {message['error']}")
         return message
 
-    def decide(self, session):
-        request = json.dumps({"messages": session.wire(), "tools": self.tools}, allow_nan=False)
+    def settings(self):
+        return {"transport": "transformers", "max_tokens": 8192, **self.sampling}
+
+    def ask(self, messages, tools, *, deadline, stop):
+        import time
+
+        from rua_harness.runtime.llm import GatewayError
+
+        if stop() or time.monotonic() >= deadline:
+            raise GatewayError("Episode ended before generation", "stopped")
+        request = json.dumps(
+            {
+                "messages": messages,
+                "tools": tools,
+                "sampling": self.sampling,
+            },
+            allow_nan=False,
+        )
         self.socket.settimeout(30)
         self.socket.sendall((request + "\n").encode())
-        return _decision(self._receive(180)["answer"])
+        reply = _reply(self._receive(max(1, deadline - time.monotonic()))["answer"])
+        if time.monotonic() >= deadline:
+            raise GatewayError("Local generation exceeded its deadline", "time")
+        return reply
 
     def close(self):
         self.reader.close()

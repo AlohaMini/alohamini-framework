@@ -1,6 +1,6 @@
 # %% Locate the top face using the visible blue pixels and aligned depth.
 # ruff: noqa: F821
-cube = robot.measure("blue")
+cube = robot.measure("blue", cams="head")
 target = [*cube.center[:2], cube.top + 0.07]
 print(target)
 

@@ -76,7 +76,7 @@ def _main(argv: list[str] | None = None) -> int:
 
         return collect_main(argv[1:])
     if argv[:2] in (["train", "fast_rua"], ["evaluate", "fast_rua"]):
-        from alohamini.rl.fast_rua.cli import main as fast_rua_main
+        from alohamini.agents.fast_rua.cli import main as fast_rua_main
 
         return fast_rua_main(argv[2:], evaluate=argv[0] == "evaluate")
     if argv[:2] in (["train", "dreamerv3"], ["evaluate", "dreamerv3"]):

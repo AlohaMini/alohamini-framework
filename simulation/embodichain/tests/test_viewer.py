@@ -89,8 +89,11 @@ def test_interactive_agent_checks_window_before_reporting_success(sim, monkeypat
     opened = Mock(return_value=nullcontext(world))
     monkeypatch.setattr(agent, "make_scene", lambda *_: scene)
     monkeypatch.setattr(agent, "open_world", opened)
+    monkeypatch.setattr(agent, "_JawContacts", Mock())
     with agent.Backend("reach", viewer=True) as backend:
-        opened.assert_called_once_with(scene, camera=True, depth=True, viewer=True, show_goal=False)
+        opened.assert_called_once_with(
+            scene, camera=True, depth=True, robot_mask=True, viewer=True, show_goal=False
+        )
         assert backend.verdict()["success"]
         steps = sim.update.call_count
         sim.sleep.side_effect = lambda _: setattr(sim, "is_viewer_open", False)

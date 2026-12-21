@@ -117,6 +117,7 @@ alohamini = "alohamini.cli:main"
 
 [tool.setuptools.package-data]
 "alohamini.agents" = ["README.md", "SOURCE.json"]
+"alohamini.agents.fast_rua" = ["README.md", "prompts/*.md", "LICENSE.fast_rua"]
 "alohamini.monitor" = ["static/*.html", "static/*.css", "static/*.js"]
 "alohamini.policies.gaussian_actor" = ["README.md", "SOURCE.json"]
 "alohamini.policies.rlt" = ["README.md"]
@@ -146,7 +147,6 @@ alohamini = "alohamini.cli:main"
 "alohamini.policies.acdit" = ["LICENSE.acdit", "LICENSE.lift3d", "SOURCE.json"]
 "alohamini.policies.gr00t_n17" = ["LICENSE.gr00t", "SOURCE.json"]
 "alohamini.policies.dpc_wam" = ["LICENSE.dpc", "NOTICE.md", "SOURCE.json", "wam_660k.json", "README.md"]
-"alohamini.rl.fast_rua" = ["README.md", "SOURCE.json"]
 "alohamini.policies.sadl" = ["LICENSE.sadl", "SOURCE.json"]
 "alohamini.policies.intact" = ["LICENSE.intact", "third_party/*.txt", "NOTICE.md", "README.md", "SOURCE.json"]
 "alohamini.policies.lewm" = ["LICENSE.lewm", "SOURCE.json"]

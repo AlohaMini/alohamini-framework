@@ -1,7 +1,7 @@
 # %% Localize the cube and pad before the right gripper covers them.
 # ruff: noqa: F821
-cube = robot.measure("blue")
-pad = robot.measure("orange")
+cube = robot.measure("blue", cams="head")
+pad = robot.measure("orange", cams="head")
 x, y = cube.center[:2]
 print(cube.center, cube.top, pad.center)
 

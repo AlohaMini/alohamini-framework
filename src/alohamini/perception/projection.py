@@ -13,12 +13,17 @@ class CameraView:
     K: np.ndarray | None = None
     world_from_camera: np.ndarray | None = None
     depth: np.ndarray | None = None
+    robot_mask: np.ndarray | None = None
 
     def __post_init__(self):
         if self.rgb.dtype != np.uint8 or self.rgb.ndim != 3 or self.rgb.shape[-1] != 3:
             raise ValueError("Expected an HWC uint8 RGB image")
         if self.depth is not None and self.depth.shape != self.rgb.shape[:2]:
             raise ValueError("Depth must be aligned with the RGB image")
+        if self.robot_mask is not None and (
+            self.robot_mask.shape != self.rgb.shape[:2] or self.robot_mask.dtype != bool
+        ):
+            raise ValueError("Expected a boolean robot mask aligned with RGB")
         if self.K is not None and (
             self.K.shape != (3, 3)
             or not np.isfinite(self.K).all()

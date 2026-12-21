@@ -6,7 +6,8 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from alohamini.rl.fast_rua import lora
+from alohamini.agents.fast_rua import lora
+from alohamini.agents.fast_rua.training import lora as trainer
 
 
 class _Decisions:
@@ -41,13 +42,13 @@ class _Decisions:
 @pytest.fixture
 def dataset(tmp_path, monkeypatch):
     modules = {"Decisions": _Decisions, "collate": lambda rows: rows[0]}
-    monkeypatch.setattr(lora, "runpy", SimpleNamespace(run_path=lambda _: modules))
+    monkeypatch.setattr(trainer, "runpy", SimpleNamespace(run_path=lambda _: modules))
     function = {"name": "python", "arguments": {"code": "print(robot.look())"}}
     turn = {"role": "assistant", "tool_calls": [{"type": "function", "function": function}]}
     for split in ("train", "val"):
         with (tmp_path / f"{split}.jsonl").open("w") as stream:
             for i in range(2):
-                row = {"id": f"{split}-{i}", "messages": [turn], "tools": lora._TOOLS}
+                row = {"id": f"{split}-{i}", "messages": [turn], "tools": lora.SFT_TOOLS}
                 print(json.dumps(row), file=stream)
     return tmp_path
 
@@ -125,7 +126,7 @@ def test_lora_trains_and_reloads_both_attention_types(dataset, monkeypatch):
         return sum(model(**rows[i], use_cache=False).loss.item() * (3 - i) for i in range(2)) / 5
 
     initial = expected_loss()
-    summary = lora.train_lora(args)
+    summary = trainer.train_lora(args)
     assert json.loads((args.output_dir / "summary.json").read_text()) == summary
     assert summary["loss"] == pytest.approx(initial)
     assert summary["tokens"] == 5 and summary["grad_norm"] > 0
@@ -133,7 +134,7 @@ def test_lora_trains_and_reloads_both_attention_types(dataset, monkeypatch):
     assert len(weights) == 12 and all(".lora_" in key for key in weights)
     assert sum(p.numel() for p in weights.values()) == summary["trainable_parameters"]
     assert all(p.count_nonzero() for key, p in weights.items() if key.endswith(".lora_B"))
-    assert lora.adapter_tools(args.output_dir) == lora._TOOLS
+    assert lora.read_adapter_config(args.output_dir)["tools"] == lora.SFT_TOOLS
     moved = args.model.rename(dataset / "moved")
     manifest = args.output_dir / "adapter_config.json"
     saved = json.loads(manifest.read_text())
@@ -153,11 +154,11 @@ def test_lora_trains_and_reloads_both_attention_types(dataset, monkeypatch):
     with pytest.raises(ValueError, match="original base"):
         lora.load_lora(model, args.output_dir, base_model=moved)
     with pytest.raises(FileExistsError, match="empty"):
-        lora.train_lora(args)
+        trainer.train_lora(args)
 
 
 def test_rejects_other_tools_and_overlong_decisions(dataset):
-    train, _ = lora._decisions(dataset, dataset, None, 7)
+    train, _ = trainer._decisions(dataset, dataset, None, 7)
     with pytest.raises(ValueError, match="tokens exceed"):
         next(iter(train))
     path = dataset / "val.jsonl"
@@ -166,8 +167,8 @@ def test_rejects_other_tools_and_overlong_decisions(dataset):
     row["messages"][-1]["tool_calls"][0]["function"]["name"] = "finish"
     path.write_text(first + "\n" + json.dumps(row))
     with pytest.raises(ValueError, match="val-1: expected a single python"):
-        lora._decisions(dataset, dataset, None, 8)
+        trainer._decisions(dataset, dataset, None, 8)
     row["tools"].append({"type": "other"})
     path.write_text(first + "\n" + json.dumps(row))
     with pytest.raises(ValueError, match="val-1: expected the Fast-RUA Python tool schema"):
-        lora._decisions(dataset, dataset, None, 8)
+        trainer._decisions(dataset, dataset, None, 8)

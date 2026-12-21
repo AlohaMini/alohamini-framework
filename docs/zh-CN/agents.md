@@ -11,38 +11,59 @@
 | 本地模型推理 | `--local-model` | Fast-RUA，无需 API |
 | 调用模型网关 | `--api-base` 和 `--model` | Fast-RUA、ORA、Neso |
 
-如已在其他目录安装 Fast-RUA，加 `--source 目录` 指定源码路径。
-
 ## EmbodiChain 仿真
+
+Fast-RUA 仿真以 30 Hz 计步。`reach` 和 `push` 每回合上限 2400 步，`color-sort` 4800 步，`tangram` 7200 步。
+
+Fast-RUA 模型默认使用 `head`、`left_wrist` 和 `right_wrist` 三路 RGB-D，单路用 `--camera head`。脚本、内置示范、ORA 和 Neso 默认仅用 `head`。指定 `--camera left_wrist` 或 `--camera right_wrist` 可选腕部相机，始终保留 `head`。
 
 ### 内置示范
 
-`--expert` 按任务运行内置示范，无需模型或 API。颜色分拣和七巧板需要先[准备打印件](simulation.md)。任选一条命令运行，回合结束后关闭窗口。
+`--expert` 支持以下三个任务，无需模型或 API。颜色分拣需先[准备打印件](simulation.md)。任选一条命令运行，回合结束后关闭窗口。
 
 ```bash
 alohamini agent run --task reach --expert --seed 42 --viewer
 alohamini agent run --task push --expert --seed 42 --viewer
 alohamini agent run --task color-sort --expert --seed 42 --viewer
-alohamini agent run --task tangram --expert --seed 42 --viewer
 ```
 
-### 批量采集
+### 脚本抓取工具（仅限 `--program`）
+
+- `robot.measure(target).protrusion` 返回圆形凸起的中心 `center` 和宽度 `width_m`（米）。RGB-D 证据不足时返回 `None`。
+- `robot.goto(arm, xyz)` 默认定位 TCP。加 `grasp_width_m=w` 后，`xyz` 指定两指接触中心，支持 0.012–0.060 m。用 `dry_run=True` 试算，不可达时可查看 `reachable_alternative`。
+- 用 `robot.gripper(arm, "close", grasp_width_m=w)` 按宽度闭合。等待夹爪稳定，确认 `robot.state()[arm].holding` 为 `True` 后，用 `robot.goto(..., require_holding=True)` 搬运。
+
+### 批量运行内置示范
 
 去掉 `--viewer` 可无窗口运行。`--episodes` 指定从 `--seed` 开始连续尝试的回合数，最后一行显示成功数。
 
 ```bash
-alohamini agent run --task tangram --expert --seed 42 --episodes 10 \
-  --output-dir ~/Alohamini_workspace/runs/agents/tangram
+alohamini agent run --task reach --expert --seed 42 --episodes 10 \
+  --output-dir ~/Alohamini_workspace/runs/agents/reach
 ```
 
-### 七巧板模型推理
+## Fast-RUA 运行参数
 
-按回合导出并[训练 LoRA](../../src/alohamini/rl/fast_rua/README.md#single-gpu-lora) 后，用原始基座加载适配器。省略 `--lora` 可单独评估基座。
+本地和网关推理都需要[安装 RuaHarness](install.md#机器人智能体)。
+
+| 后端 | `robot.goto` 控制点 | `--temperature` | `--top-p` |
+|---|---|---|---|
+| EmbodiChain | `reach` 用 TCP，其余任务用两指垫中点 | 1.0 | 0.95 |
+| Host | TCP | 0.35 | 0.9 |
+
+双臂接口的 X 轴向右、Y 轴向前、Z 轴向上。距离用米，角度用度。默认 `--max-turns 40`，每轮最多生成 8192 个 token。`--temperature 0` 使用贪心解码。
+
+`robot.find` 需要 [SAM3](#启动-sam3)，`robot.measure` 还需要标定后的 RGB-D 实测深度。未传 `--sam3-url` 时可用 `robot.look()` 查看图像。
+
+### 启动 SAM3
+
+[安装并下载权重](install.md#sam3-分割服务可选)后，在 SAM3 环境中运行。服务仅监听本机，按 Ctrl+C 停止。
 
 ```bash
-alohamini agent run --task tangram --seed 100 --local-model 4B \
-  --lora ~/Alohamini_workspace/runs/fast_rua/tangram-lora --viewer
+alohamini perception sam3
 ```
+
+另开终端，激活 `alohamini`，在 `agent run` 后加 `--sam3-url http://127.0.0.1:18300`。跨机使用时，在 PC 保持 `ssh -N -L 18300:127.0.0.1:18300 USER@SERVER` 连接。
 
 ## Fast-RUA 本地推理
 
@@ -56,29 +77,41 @@ alohamini agent run --task tangram --seed 100 --local-model 4B \
 
 也可写完整版本名，如 `9B-SFT`。同名本地目录需写成 `./9B`。`27B-Real` 不会切换后端或使能真机。
 
-用 4B 模型将右臂末端移到蓝色方块顶面中心上方 7 cm。
+[启动 SAM3](#启动-sam3) 后，用 4B 模型将右臂 TCP 悬停在蓝色方块顶面中心上方 7 cm。
 
 ```bash
-alohamini agent run --task reach --seed 7 \
-  --local-model 4B \
-  --load-in-4bit --vision-on-cpu --max-turns 5 \
-  --instruction "Measure the blue block with robot.measure('blue'). Move the right TCP 7 cm above its top centre with pitch=0, yaw=-90, roll=180. Wait 8 ticks."
+alohamini agent run --task reach --seed 7 --local-model 4B \
+  --sam3-url http://127.0.0.1:18300
 ```
+
+加载[微调适配器](#fast-rua-训练与评估)时加 `--lora 路径`，相机和工具配置须与训练保持一致。不可与 `--load-in-4bit` 同用。
 
 默认使用 `alohamini` 运行模型。仅在使用独立模型环境时指定 `--model-python`。`--load-in-4bit` 和 `--vision-on-cpu` 可降低显存占用，后者把视觉编码器放到 CPU。模型仅用 CPU 时，去掉这两个参数并加 `--device cpu`。EmbodiChain 的 RGB 渲染仍需要 CUDA。
 
+### 七巧板零样本推理
+
+[准备打印件](simulation.md)并[启动 SAM3](#启动-sam3) 后运行。
+
+```bash
+alohamini agent run --task tangram --seed 100 --local-model 4B \
+  --sam3-url http://127.0.0.1:18300 --viewer
+```
+
 ## 模型网关
 
-将 `MODEL` 替换为网关提供的模型名。网关需兼容 OpenAI Chat Completions 的图像输入和工具调用。需要鉴权时设置 `ALOHAMINI_AGENT_API_KEY`。任务指令、图像和机器人状态会发送至网关。
+网关需支持 OpenAI Chat Completions 的图像输入和工具调用。需要鉴权时设置 `ALOHAMINI_AGENT_API_KEY`。指令、图像和机器人状态会发送至网关。
+
+以下示例需要[启动 SAM3](#启动-sam3)。将 `MODEL` 换成服务端模型名。网关拒绝 `chat_template_kwargs` 时，加 `--no-chat-template-kwargs`，由服务端控制思考模式。
 
 ```bash
 alohamini agent run --task reach \
-  --agent fast_rua --api-base http://127.0.0.1:48710/v1 --model MODEL
+  --agent fast_rua --api-base http://127.0.0.1:48710/v1 --model MODEL \
+  --sam3-url http://127.0.0.1:18300
 ```
 
 | `--agent` | 可用操作 |
 |---|---|
-| `fast_rua` | 每轮执行一段 Python 或结束回合。可按颜色、像素或框选取目标，使用 [SAM3](https://github.com/roboterax/Fast-RUA/tree/ff50c03655fc18ed111396f810a199d93b56a0b9/examples/eval) 时加 `--sam3-url URL`。 |
+| `fast_rua` | 每轮调用一次 `python` 或 `finish`，使用[双臂接口](#fast-rua-运行参数)。 |
 | `ora` | 观测、位姿、平移、夹爪、回位、等待和结束。使用 AlohaMini TCP 位姿和 xyzw 四元数，不含 ORA 运动规划器。 |
 | `neso` | 双臂观测、绝对或相对运动和夹爪控制。使用固定轴 XYZ 角度和世界坐标系增量，无需启动 Codex 或 MCP 服务。 |
 
@@ -92,7 +125,7 @@ alohamini agent run --backend host \
   --task inspect --program examples/agents/observe.py
 ```
 
-`--camera 角色=相机名` 可重复指定，必须包含 `head`。额外相机需先在 Host 启用。
+`--camera 角色=相机名` 可重复指定，必须包含 `head`。额外相机需先在 Host 启用。用 Fast-RUA 只读观察时，将 `--program examples/agents/observe.py` 换成 `--local-model 4B --instruction "Describe the scene."`。
 
 ### 相机标定与策略调用
 
@@ -106,9 +139,9 @@ cameras:
     extrinsics: extrinsics/forward.yaml
 ```
 
-`--allow-motion` 仅开放手臂控制。需完成 Host 参考标定，并在 YAML 顶层填入实测的 `table_z_m`、`workspace_min_m`、`workspace_max_m`。后两项是 `base_link` 下的 XYZ 边界，单位为米。双臂均须在范围内。控制器检查关节和 TCP 限位，不提供碰撞规划。回位时 Host 保持夹爪开度，仿真会重置夹爪。
+`--allow-motion` 仅开放手臂控制。需完成 Host 参考标定，并在 YAML 顶层填入实测的 `table_z_m`、`workspace_min_m`、`workspace_max_m`。后两项是 `base_link` 下的 XYZ 边界，单位为米。双臂均须在范围内。控制器检查关节和 TCP 限位，不提供碰撞规划。回位时保持夹爪开度。
 
-在已启用控制的 Host 回合中，加 `--skills skills.json` 可允许 Fast-RUA 调用 `robot.run_policy("pick")`。checkpoint 路径相对于 JSON 文件，执行时沿用其 FPS 并严格校验标定。以下配置每回合限调用一次。
+仅脚本、ORA 和 Neso 支持 `--skills skills.json`。启用 Host 控制后，脚本可调用 `robot.run_policy("pick")`。checkpoint 路径相对于 JSON 文件，执行时沿用其 FPS 并校验标定。以下配置每回合限调用一次。
 
 ```json
 {"pick":{"path":"checkpoints/pick","task":"Pick the blue block","duration_s":3,"max_calls":1}}
@@ -122,7 +155,7 @@ cameras:
 alohamini perception depth --model metric3d
 ```
 
-在仿真或只读 Host 的 `agent run` 命令中加 `--metric3d-url http://127.0.0.1:18644`。Host 相机需标定。Fast-RUA 可按像素或目标估计三维位置。
+仅脚本、ORA 和 Neso 支持 `--metric3d-url http://127.0.0.1:18644`，可用于仿真或只读 Host。Host 相机需标定。脚本可按像素或目标估计三维位置。
 
 ```python
 robot.estimate_3d("head", xy=[160, 120])
@@ -135,10 +168,25 @@ robot.estimate_3d("head", target="blue")
 
 默认保存到 `~/Alohamini_workspace/runs/agents/`，可用 `--output-dir` 修改。输出的 `record` 指向本次回合目录，包含对话、图像、传感器帧、工具调用、状态和 `result.json`。
 
-仿真自动判定结果。已完成的 Host 控制回合由操作员评分一次，将 `EPISODE` 换成回合目录，结果选 `success` 或 `failure`。只读回合不能评分。
+仿真自动判定结果。Host 上的 `finish(status="done", ...)` 仅表示模型已结束操作。由操作员对已完成的控制回合评分一次，将 `EPISODE` 换成回合目录，结果选 `success` 或 `failure`。只读回合不能评分。
 
 ```bash
 alohamini agent score EPISODE --outcome success
 ```
 
-监督微调至少需要两个成功的 Fast-RUA 回合，使用同一后端并核对 `action_contract` 中的夹爪范围等设置一致。导出、SFT、在线 GRPO 和基准评估见 [Fast-RUA 训练与评估](../../src/alohamini/rl/fast_rua/README.md)。
+## Fast-RUA 训练与评估
+
+[单卡 LoRA 微调](../../src/alohamini/agents/fast_rua/README.md#single-gpu-lora)需支持 BF16 的 CUDA 显卡和本地 4B 模型。在 [reach 示例](#fast-rua-本地推理)中加 `--output-dir ~/Alohamini_workspace/runs/agents/teacher`，更换种子采集至少两个成功回合。预留种子 1000 用于评估。
+
+```bash
+w=~/Alohamini_workspace
+data="$w/datasets/fast_rua_actions"
+adapter="$w/runs/fast_rua/actions-lora"
+alohamini train fast_rua --output_dir "$data" export --episodes-dir "$w/runs/agents/teacher"
+alohamini train fast_rua --output_dir "$data" index --model 4B --max-length 16384
+alohamini train fast_rua --output_dir "$adapter" lora --model 4B --dataset "$data"
+alohamini agent run --task reach --seed 1000 --local-model 4B --lora "$adapter" \
+  --sam3-url http://127.0.0.1:18300
+```
+
+[官方基准评估](../../src/alohamini/agents/fast_rua/README.md#official-benchmarks)使用 `alohamini evaluate fast_rua`。其他训练方式见 [SFT](../../src/alohamini/agents/fast_rua/README.md#supervised-fine-tuning) 和 [在线 GRPO](../../src/alohamini/agents/fast_rua/README.md#online-grpo)。

@@ -1,12 +1,12 @@
 """Gateway agents whose actions are data, with no Python execution."""
 
 import json
-import math
 
 import numpy as np
 
 from alohamini.agents.gateway import GatewayAgent
 from alohamini.agents.runtime import Decision
+from alohamini.agents.types import euler as euler
 
 ARMS = ("left", "right")
 XYZ = {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
@@ -32,20 +32,6 @@ def tool(name, description, parameters=None):
             "parameters": parameters or fields(),
         },
     }
-
-
-def euler(rotation):
-    """Inverse of Rz(yaw) Ry(pitch) Rx(roll). Fix roll at zero at gimbal lock."""
-    if rotation is None:
-        raise ValueError("Calibrated TCP orientation required")
-    r = np.asarray(rotation, float)
-    horizontal = math.hypot(r[0, 0], r[1, 0])
-    pitch = math.atan2(-r[2, 0], horizontal)
-    if horizontal < 1e-7:
-        roll, yaw = 0.0, math.atan2(-r[0, 1], r[1, 1])
-    else:
-        roll, yaw = math.atan2(r[2, 1], r[2, 2]), math.atan2(r[1, 0], r[0, 0])
-    return np.rad2deg([roll, pitch, yaw]).tolist()
 
 
 def target(xyz, rotation):

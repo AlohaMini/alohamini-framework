@@ -1,8 +1,10 @@
-# Fast-RUA
+# Fast-RUA training and evaluation
 
-Follow the [agent setup](../../../../docs/install.md#robot-agents) for the Fast-RUA checkout and [single-GPU LoRA](#single-gpu-lora). Use `--source PATH` to select another checkout. For the [official environments](https://github.com/roboterax/Fast-RUA/blob/ff50c03655fc18ed111396f810a199d93b56a0b9/docs/getting_started/installation.md) at revision `ff50c03`, use the harness interpreter for evaluation and GRPO and the SFT interpreter for full language model training.
+Use the [pinned checkout and dependencies](../../../../docs/install.md#robot-agents). Pass `--source PATH` before the training stage to select an existing checkout. For EmbodiChain and Host inference, use [`alohamini agent run`](../../../../docs/agents.md).
 
-## Simulation
+In the [official environments](https://github.com/roboterax/Fast-RUA/blob/ff50c03655fc18ed111396f810a199d93b56a0b9/docs/getting_started/installation.md), use the harness interpreter for benchmarks and GRPO and the SFT interpreter for full language model training.
+
+## Official benchmarks
 
 Start the [model gateway and SAM3](https://github.com/roboterax/Fast-RUA/blob/ff50c03655fc18ed111396f810a199d93b56a0b9/examples/eval/README.md). Set `FAST_RUA_API_KEY` for an authenticated gateway. The harness runs generated Python in the selected simulator.
 
@@ -19,7 +21,7 @@ Use `--bench libero|robocasa|robotwin|robolab` with the matching simulator inter
 
 Export at least two successful episodes recorded by [`alohamini agent run`](../../../../docs/agents.md#episode-records) or RuaHarness. Use a new dataset directory. Repeat `--episodes-dir` for separate episode roots.
 
-For AlohaMini, use Fast-RUA episodes from one backend with identical `action_contract` values. Keep legacy episodes without this field separate. ORA and Neso actions cannot be exported as Python decisions.
+For AlohaMini, use Fast-RUA model episodes with the same backend, `action_contract`, harness revision, system prompt and segmentation mode. Keep camera mappings consistent within each task. In simulation, keep the scene recipe and environment version fixed and vary the seed per task. Exclude `--expert`, `--program`, ORA, Neso and records missing the required fields.
 
 ```bash
 alohamini train fast_rua --python /env/sft/bin/python \
@@ -39,16 +41,12 @@ Use `--size 4B|9B` for Qwen3.5 or `--size 27B` (default) for Qwen3.8. Optional a
 
 ### Single-GPU LoRA
 
-Use the `alohamini` environment, a BF16-capable CUDA GPU and the local `4B` model. Collect [tangram demonstrations](../../../../docs/agents.md#batch-collection) with distinct seeds. Use fresh dataset and adapter directories.
+Follow the [single-GPU example](../../../../docs/agents.md#fast-rua-training-and-evaluation) to record episodes, export the dataset and build the index. Use the same `--max-length` for indexing and training. To override the training settings, run the final stage with a fresh adapter directory.
 
 ```bash
 w=~/Alohamini_workspace
-data="$w/datasets/fast_rua_tangram"
-alohamini train fast_rua --output_dir "$data" export \
-  --episodes-dir "$w/runs/agents/tangram" --val-ratio 0.1 --seed 42
-alohamini train fast_rua --output_dir "$data" index --model 4B --max-length 16384
-alohamini train fast_rua --output_dir "$w/runs/fast_rua/tangram-lora" lora \
-  --model 4B --dataset "$data" --steps 100 --grad-accum 8 \
+alohamini train fast_rua --output_dir "$w/runs/fast_rua/actions-lora" lora \
+  --model 4B --dataset "$w/datasets/fast_rua_actions" --steps 100 --grad-accum 8 \
   --lr 1e-4 --rank 16 --alpha 32 --max-length 16384
 ```
 
@@ -70,6 +68,8 @@ Choose `--bench libero|libero_robotiq` or supply an upstream `--config FILE`. Se
 
 ### EmbodiChain
 
+GRPO uses the same six-section prompt, robot API and tool responses as Fast-RUA inference with `head`, `left_wrist` and `right_wrist`. Set `--sam3-url` to enable `robot.find` and `robot.measure`.
+
 Activate the [PC environment](../../../../docs/install.md#1-pc) for simulation and install AlohaMini in the verl environment. Provide the same paths on all nodes. Advertise Ray resource `embodichain` on simulator nodes and reserve a separate rendering GPU with `--sim-gpu` or per-node `ALOHAMINI_EMBODICHAIN_GPU`.
 
 ```bash
@@ -79,4 +79,4 @@ alohamini train fast_rua --python /env/harness/bin/python \
   --tasks reach push color-sort --train-seeds 0-99 --val-seeds 100-109 --server-n 8 --dry-run
 ```
 
-Use `--tasks tangram` for the three-piece board. The launcher writes task and tool configurations under `embodichain/`. Seed ranges are inclusive and must be disjoint. Set `--server-n` between the GRPO group size (`N`, default 8) and available simulator slots. Use `--asset-dir` for custom assets and `--sam3-url` for SAM3. Set `TRAINER_NNODES`, `ROLLOUT_NNODES` and `BATCH` to override the upstream defaults of 2 trainer nodes, 3 rollout nodes and 128 groups per step.
+Use `--tasks tangram` for the three-piece board and `--asset-dir` for custom assets. The launcher writes task and tool configurations under `embodichain/`. Seed ranges are inclusive and must be disjoint. Set `--server-n` between the GRPO group size (`N`, default 8) and available simulator slots. Set `TRAINER_NNODES`, `ROLLOUT_NNODES` and `BATCH` to override the upstream defaults of 2 trainer nodes, 3 rollout nodes and 128 groups per step.

@@ -1,7 +1,6 @@
 """In-memory Host only. No hardware or network transport."""
 
 import json
-import os
 from copy import deepcopy
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -12,7 +11,7 @@ import numpy as np
 import pytest
 import yaml
 
-from alohamini.agents import cli
+from alohamini.agents import cells, cli
 from alohamini.agents.backends import _cameras, host
 from alohamini.agents.skills import PolicySkills
 from alohamini.agents.tools import RobotTools
@@ -156,7 +155,11 @@ def test_readonly_dry_run_and_state(fake):
         view = tools.view("head")
         assert view.K is None and view.rgb[0, 0, 0] > 220
         offset = (np.array(TARGET) - state["left"]["xyz"]).tolist()
-        plan = tools.dispatch("goto", ["left"], dict(by=offset, dry_run=True))
+        kept = tools.dispatch("goto", ["left"], dict(by=offset, dry_run=True))
+        assert not kept["reachable"] and not kept["executed"]
+        plan = tools.dispatch(
+            "goto", ["left"], dict(by=offset, dry_run=True, pitch=90, yaw=0, roll=0)
+        )
         assert plan["reachable"] and not plan["executed"] and plan["duration_s"] > 1
         with pytest.raises(PermissionError):
             robot.goto("left", TARGET)
@@ -169,16 +172,11 @@ def test_readonly_dry_run_and_state(fake):
     assert fake.closed and not fake.connected and not fake.sent
 
 
-@pytest.mark.skipif(
-    not os.getenv("ALOHAMINI_FAST_RUA_SOURCE"), reason="requires the Fast-RUA harness"
-)
 def test_host_cli_records_the_action_contract(fake, tmp_path):
     program = tmp_path / "inspect.py"
     program.write_text("print(robot.goto('left',[.33,.19,.55],dry_run=True).executed)")
     args = [
         "run",
-        "--source",
-        os.environ["ALOHAMINI_FAST_RUA_SOURCE"],
         "--backend",
         "host",
         "--host",
@@ -258,7 +256,15 @@ def test_arm_tools_with_measured_feedback(fake, config):
     with backend(config, motion=True) as robot:
         tools = RobotTools(robot, Vision(), "pick")
         initial = robot.state()
-        moved = tools.dispatch("goto", ["left", TARGET], {})
+        with pytest.raises(ValueError, match="calibrated"):
+            tools.goto("left", TARGET, grasp_width_m=0.025)
+        with pytest.raises(ValueError, match="calibrated"):
+            tools.gripper("left", "close", grasp_width_m=0.025)
+        with pytest.raises(cells.NotExecuted, match="workspace"):
+            tools.goto("left", [0.3, 0.1, 0.1])
+        assert not fake.sent
+        moved = tools.dispatch("goto", ["left", TARGET], dict(pitch=90, yaw=0, roll=0))
+        assert moved["ok"] and moved["at"] == moved["xyz"] and not moved["blocked"]
         assert moved["xyz"] == pytest.approx(TARGET, abs=0.003)
         np.testing.assert_allclose(moved["rotation"], host.tcp_rotation(90, 0, 0), atol=0.003)
         assert robot.state()["right"] == initial["right"]
@@ -283,6 +289,23 @@ def test_no_false_success_without_motion_and_ack(fake, config, cause, error):
     with backend(config, motion=True) as robot, pytest.raises(error):
         robot.gripper("left", 0.5)
     assert fake.sent and fake.sent[-1]["theta.vel"] == 0
+
+
+@pytest.mark.parametrize("idle", [False, True])
+def test_host_validation_after_command_is_not_an_ik_refusal(fake, config, monkeypatch, idle):
+    send = host._Control.send_command
+
+    def reject_after_motion(control, targets, *, based_on):
+        if fake.sent and (targets == {IDLE_LEASE: 1}) == idle:
+            raise ValueError("Invalid joint feedback")
+        return send(control, targets, based_on=based_on)
+
+    monkeypatch.setattr(host._Control, "send_command", reject_after_motion)
+    with backend(config, motion=True) as robot:
+        tools = RobotTools(robot, Vision(), "move")
+        with pytest.raises(RuntimeError, match="Invalid joint feedback"):
+            tools.goto("left", TARGET, pitch=90, yaw=0, roll=0)
+    assert len(fake.sent) >= 2 and fake.sent[-1]["theta.vel"] == 0
 
 
 def test_policy_uses_evaluator_and_checks_commands(fake, config):

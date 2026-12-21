@@ -11,7 +11,6 @@
 | 记录普通策略的完整交互与评分 | `alohamini collect scored` | 生成含执行回执和奖励的 v3 数据集 |
 | 从评分回合训练动作块价值函数 | `alohamini train qplanning` | [Q-Planning](../../src/alohamini/rl/qplanning/README.md) |
 | 使用世界模型进行在线连续控制 | `alohamini train dreamerv3` | [DreamerV3](../../src/alohamini/rl/dreamerv3/README.md) |
-| 对 Fast-RUA 进行监督微调或在线 GRPO 训练 | `alohamini train fast_rua` | [记录回合](agents.md#回合记录) · [Fast-RUA 训练](../../src/alohamini/rl/fast_rua/README.md) |
 | 在连续控制环境边交互边训练 | `alohamini train sac` | 从在线回放更新 SAC，再用 `alohamini evaluate sac` 评估 |
 
 ## DAgger 纠错与微调

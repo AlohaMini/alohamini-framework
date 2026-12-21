@@ -28,12 +28,32 @@ def main(argv=None):
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     add_depth_options(depth, port=18644)
+    sam = commands.add_parser(
+        "sam3",
+        help="启动 SAM3 图像分割服务",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    sam.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=WorkspacePaths().pretrained / "sam3" / "sam3.pt",
+        help="SAM3 权重文件",
+    )
+    sam.add_argument("--port", type=int, default=18300, help="本地服务端口")
+    sam.add_argument("--cache-images", type=int, default=4, help="保留图像特征的最大帧数")
     args = parser.parse_args(argv)
     try:
-        from .depth_service import serve
+        if args.command == "sam3":
+            from .sam3_service import serve
+        else:
+            from .depth_service import serve
 
         serve(args)
     except ImportError as exc:
+        if args.command == "sam3":
+            raise RuntimeError(
+                f"SAM3 服务依赖加载失败（{exc}）。请在安装了 SAM3 和平台 agents 依赖的环境运行。"
+            ) from exc
         raise RuntimeError(
             f"深度服务依赖加载失败（{exc}）。请在 PC 环境运行 "
             "python -m pip install --no-build-isolation -e '.[depth]'"

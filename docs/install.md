@@ -164,7 +164,15 @@ python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 
 ### Robot agents
 
-Activate `alohamini` on a Linux PC and run from the repository root. All agents require the Fast-RUA checkout. Running Python cells also requires Landlock and seccomp.
+Activate `alohamini` on the Linux PC and run from the repository root. Install `agents` for scripts and gateways. For local models, install `fast-rua` below instead.
+
+```bash
+python -m pip install --no-build-isolation -e '.[agents]'
+```
+
+Python cells require Linux on x86-64 or AArch64 with Landlock and libseccomp 2. On Ubuntu, install the runtime with `sudo apt install libseccomp2`.
+
+Local and gateway Fast-RUA inference and training use the same RuaHarness revision. Skip this step for scripts, built-in demonstrations, ORA and Neso.
 
 ```bash
 RUA="${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/tools/Fast-RUA"
@@ -172,7 +180,9 @@ git clone https://github.com/roboterax/Fast-RUA.git "$RUA"
 git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 ```
 
-For [local Fast-RUA inference](agents.md#local-fast-rua-inference) on the PC, choose one of `4B-SFT`, `9B-SFT`, `27B-SFT`, `27B-RL` or `27B-Real`. Skip this step for scripts and model gateways.
+The checkout root is resolved in order from `--source PATH`, `ALOHAMINI_FAST_RUA_SOURCE` and the workspace's `tools/Fast-RUA/`. You can point to an existing checkout at the same revision.
+
+For [local inference](agents.md#local-fast-rua-inference), set `MODEL` to the full variant name and download the weights.
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'
@@ -182,6 +192,19 @@ hf download "Haodong082399/Fast-RUA-$MODEL" \
 ```
 
 Keep each model's weights, processor and tokenizer in its own directory. To pin a version, add `--revision` and the [matching commit hash](../src/alohamini/agents/SOURCE.json) to `hf download`.
+
+#### SAM3 segmentation service (optional)
+
+[Install SAM3](https://github.com/facebookresearch/sam3/tree/a922b94a49a24e442a452361d1cc661bd969d2f4#installation) in a separate environment on the server. Request access to [facebook/sam3](https://huggingface.co/facebook/sam3), then run these commands from the AlohaMini repository root once approved.
+
+```bash
+python -m pip install -e '.[agents]' 'opencv-python-headless<4.12' 'setuptools<81' einops pycocotools psutil
+hf auth login
+hf download facebook/sam3 sam3.pt \
+  --local-dir "${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/pretrained/sam3"
+```
+
+See [Start SAM3](agents.md#start-sam3).
 
 ### Vision-language navigation
 

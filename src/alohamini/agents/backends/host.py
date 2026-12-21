@@ -10,7 +10,7 @@ import numpy as np
 import yaml
 
 from alohamini._validation import finite_number
-from alohamini.agents.types import tcp_rotation
+from alohamini.agents.types import arm_status, move_feedback, tcp_rotation
 from alohamini.apps.evaluation import run_evaluation
 from alohamini.apps.replay import ReplayGuard, TargetRanges
 from alohamini.apps.teleoperation import stop_owned_robot
@@ -61,6 +61,8 @@ def _arm(arm):
 
 
 class Backend:
+    control_fps = 1 / _PERIOD
+
     def __init__(
         self,
         host,
@@ -235,7 +237,9 @@ class Backend:
                     if k.endswith(".pos")
                 },
                 **{
-                    side: dict(xyz=None, rotation=None, opening=None, gripper_rad=None, joints=None)
+                    side: arm_status(
+                        dict(xyz=None, rotation=None, opening=None, gripper_rad=None, joints=None)
+                    )
                     for side in _SIDES
                 },
             }
@@ -244,14 +248,16 @@ class Backend:
         state = {"frame": "base_link", "lift_m": q["vertical_move"], "read_only": not self._motion}
         for side, chain in self.chains.items():
             grip = f"{side}_gripper"
-            state[side] = {
-                "xyz": poses[f"{side}_tcp"][:3, 3].tolist(),
-                "rotation": poses[f"{side}_tcp"][:3, :3].tolist(),
-                "joints": [q[name] for name in chain.joint_names],
-                "opening": self.space.standard.joints[grip].encode(q[grip]),
-                "gripper_rad": q[grip],
-                "contact": f"arm_{grip}" in holds,
-            }
+            state[side] = arm_status(
+                {
+                    "xyz": poses[f"{side}_tcp"][:3, 3].tolist(),
+                    "rotation": poses[f"{side}_tcp"][:3, :3].tolist(),
+                    "joints": [q[name] for name in chain.joint_names],
+                    "opening": self.space.standard.joints[grip].encode(q[grip]),
+                    "gripper_rad": q[grip],
+                    "contact": f"arm_{grip}" in holds,
+                }
+            )
         return state
 
     def state(self):
@@ -340,13 +346,16 @@ class Backend:
         result = self._move(
             q, dict(zip(chain.joint_names, joints.tolist(), strict=True)), dry_run=dry_run
         )
-        return result if dry_run else result[arm]
+        if dry_run:
+            return result
+        return move_feedback(result[arm], goal[:3, 3], goal[:3, :3], steps=None, path="joint")
 
     def gripper(self, arm, opening):
         self._writable()
         joint = f"{_arm(arm)}_gripper"
         target = self.space.standard.joints[joint].decode(opening)
-        return self._move(self._feedback(self.client.refresh()), {joint: target})[arm]
+        state = self._move(self._feedback(self.client.refresh()), {joint: target})[arm]
+        return dict(state, goal=opening)
 
     def home(self, arm="both"):
         self._writable()
@@ -503,7 +512,7 @@ class _Control:
             time.sleep(0.005)
         raise TimeoutError("Host did not confirm command")
 
-    def __exit__(self, kind, *exc):
+    def __exit__(self, kind, error, traceback):
         if self.identity is None:
             return
         idle_confirmed = False
@@ -512,6 +521,12 @@ class _Control:
                 self.send_command({IDLE_LEASE: 1}, based_on=self.confirm())
                 self.confirm(idle=True)
                 idle_confirmed = True
+        except (TypeError, ValueError) as exc:
+            error = exc
         finally:
             if not idle_confirmed:
                 stop_owned_robot(self.client, self.backend.robot_model, self.identity)
+        # Once a command was queued, a validation failure during motion or handoff
+        # must not be reported as a refusal with no motion.
+        if isinstance(error, (TypeError, ValueError)):
+            raise RuntimeError(f"Host motion interrupted: {error}") from error

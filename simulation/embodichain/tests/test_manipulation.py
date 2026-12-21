@@ -25,6 +25,21 @@ def test_bimanual_targets_share_each_tick_and_reject_a_wrist_wrap(monkeypatch):
     np.testing.assert_allclose(motion.target, samples[-1])
 
 
+def test_line_clock_does_not_round_each_waypoint_independently(monkeypatch):
+    world = SimpleNamespace(drive=torch.zeros(1, 1), indices=[0], link_pose=lambda name: np.eye(4))
+    motion = Manipulation(world)
+    monkeypatch.setattr(
+        motion, "_solve", lambda side, tip, rotation, **kwargs: ([0], np.array([tip[0]]))
+    )
+    # Fifteen segments share 36 ticks at 30 Hz. Joint speed limits are not active.
+    _, _, path = motion.plan_tcp(
+        "right", np.array([0.149, 0, 0]), np.eye(3), path="line", gentle=False, grip=None
+    )
+    assert path.shape == (36, 1)
+    assert path[-1, 0] == pytest.approx(0.149)
+    assert np.max(np.diff(path[:, 0])) <= 2 / 30
+
+
 def test_return_verifies_both_arms_and_grippers_throughout_the_settling_window(monkeypatch):
     names = [
         "right_gripper",

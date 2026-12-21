@@ -3,11 +3,13 @@
 import json
 import os
 import re
+import subprocess
 from itertools import pairwise
 
+from alohamini.agents.fast_rua import MAX_TURNS, upstream_entry
 from alohamini.datasets.experience.storage import atomic_json
 
-ENV_CLASS = "alohamini.rl.fast_rua.embodichain.EmbodiChainEnv"
+ENV_CLASS = f"{__package__}.embodichain.EmbodiChainEnv"
 
 
 def _seeds(spec):
@@ -55,7 +57,7 @@ def prepare_embodichain(args, root, out, env):
         "env_class": ENV_CLASS,
         "log_dir": "${oc.env:FAST_RUA_LOG_DIR}",
         "server_n": servers,
-        "max_turns": 40,
+        "max_turns": MAX_TURNS,
         "budget_s": 1800,
         "sim_python": str(args.sim_python.expanduser().absolute()),
         "sim_gpu": args.sim_gpu,
@@ -96,3 +98,36 @@ def prepare_embodichain(args, root, out, env):
         "trainer.v1.sampler.initial_state_sampling.recovery_groups=1",
         "trainer.v1.sampler.initial_state_sampling.recovery_min_failures=2",
     ]
+
+
+def launch_grpo(args, root, python, out, env):
+    """Let the upstream launcher own Ray, checkpoints and optimizer state."""
+    if args.dry_run:
+        launcher = upstream_entry(root, "grpo_launcher")
+        if 'if [ "${DRY_RUN:-0}" = 1 ]' not in launcher.read_text(encoding="utf-8"):
+            raise ValueError("Fast-RUA launcher lacks the expected DRY_RUN guard")
+        env["DRY_RUN"] = "1"
+    env.update(
+        MODEL=str(args.model.expanduser().resolve()),
+        RUN=str(out),
+        WORK_DIR=str(args.work_dir.expanduser().resolve()),
+        RUA_HARNESS_PYTHON=str(python),
+        YAML_PYTHON=str(python),
+    )
+    if args.gpu:
+        env["GPU"] = args.gpu
+    if args.sam3_url:
+        env["RUA_HARNESS_SAM3_URL"] = args.sam3_url
+    if args.bench == "embodichain":
+        entry = upstream_entry(root, "grpo_launcher")
+        cmd = ["bash", str(entry), *prepare_embodichain(args, root, out, env)]
+    else:
+        entry = upstream_entry(root, "grpo")
+        if args.config:
+            env["CONFIG"] = str(args.config.expanduser().resolve())
+            env.pop("RUA_HARNESS_BENCH", None)
+        else:
+            env.pop("CONFIG", None)
+            env["RUA_HARNESS_BENCH"] = args.bench or "libero"
+        cmd = ["bash", str(entry)]
+    return subprocess.run(cmd, cwd=root, env=env, check=False).returncode

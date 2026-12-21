@@ -4,12 +4,13 @@ import json
 import subprocess
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-from alohamini.agents import cells, cli, runtime, session
+from alohamini.agents import cells, cli, session
 from alohamini.agents.fast_rua import local
 
 CALL = """<tool_call>
@@ -23,26 +24,24 @@ if x < 2:
 </tool_call>"""
 
 
-def test_only_one_explicit_tool_can_produce_code():
-    assert local._decision("robot.look()").code is None
-    reply = local._decision("Inspect the scene.\n" + CALL)
-    assert reply.code == "x = 1\nif x < 2:\n    robot.look()"
-    assert reply.text == "Inspect the scene."
+def test_local_decodes_only_complete_xml_calls():
+    assert local._call("robot.look()") == ("robot.look()", None)
+    text, call = local._call("Inspect the scene.\n" + CALL)
+    assert call["function"]["arguments"]["code"] == "x = 1\nif x < 2:\n    robot.look()"
+    assert text == "Inspect the scene."
     for malformed in (
-        CALL + CALL,
         CALL.replace("python", "shell"),
         CALL.replace("<parameter=code>", "<parameter=script>"),
         CALL.removesuffix("</tool_call>"),
         CALL + "robot.home()",
     ):
         with pytest.raises(ValueError):
-            local._decision(malformed)
-    finish = local._decision(
+            local._call(malformed)
+    _, finish = local._call(
         "<tool_call><function=finish><parameter=status>stuck</parameter>"
         "<parameter=summary>Occluded</parameter></function></tool_call>"
     )
-    assert finish.finish and finish.code is None and finish.text == "Occluded"
-    assert finish.status == "stuck"
+    assert finish["function"]["arguments"] == {"status": "stuck", "summary": "Occluded"}
 
 
 def test_inline_images_and_previous_calls_use_training_template():
@@ -110,20 +109,17 @@ def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch, 
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
     variant = "4B-SFT" if with_lora else "27B-RL"
     checkpoint = tmp_path / "pretrained" / f"Fast-RUA-{variant}"
-    entry = tmp_path / "harness/src/rua_harness/kernel/worker.py"
-    entry.parent.mkdir(parents=True)
-    entry.touch()
-    monkeypatch.setitem(
-        sys.modules, "rua_harness.runtime.episode", SimpleNamespace(TOOLS=["python"])
-    )
-    tools = ["python"]
+    harness = pytest.importorskip("rua_harness")
+    from rua_harness.runtime.episode import TOOLS
+
+    source = Path(harness.__file__).resolve().parents[3]
+
     if with_lora:
-        from alohamini.rl.fast_rua import lora
+        from alohamini.agents.fast_rua import lora
 
         adapter = tmp_path / "adapter"
         adapter.mkdir()
-        tools = lora._TOOLS
-        config = {"format": lora._FORMAT, "targets": lora._TARGETS, "tools": tools}
+        config = {"format": lora._FORMAT, "targets": lora._TARGETS, "tools": lora.SFT_TOOLS}
         (adapter / "adapter_config.json").write_text(json.dumps(config))
 
     def inspect_result():
@@ -153,37 +149,54 @@ def test_local_cli_spawns_offline_worker_and_releases_it(tmp_path, monkeypatch, 
             assert command[command.index("--lora") + 1] == str(adapter)
         else:
             assert "--lora" not in command
+            assert "--load-in-4bit" in command
         assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
         script = f"""
 import json, sys
 print(json.dumps(dict(ready=True)), flush=True)
 for line in sys.stdin:
-    assert json.loads(line) == dict(messages=['picture'], tools={tools!r})
+    assert json.loads(line) == dict(
+        messages=['picture'], tools={TOOLS!r}, sampling=dict(temperature=1.0,top_p=0.95)
+    )
     print(json.dumps(dict(answer={CALL!r})), flush=True)
 """
         worker = popen([sys.executable, "-I", "-c", script], **kwargs)
         processes.append(worker)
         return worker
 
-    def run(agent, *args, **kwargs):
-        response = agent.decide(SimpleNamespace(wire=lambda: ["picture"]))
-        assert response.code.endswith("robot.look()")
-        return {"success": True}
+    def run(episode):
+        import time
+
+        assert episode._settings_record()["sent"] == {
+            "transport": "transformers",
+            "max_tokens": 8192,
+            "temperature": 1.0,
+            "top_p": 0.95,
+        }
+        response = episode.transport.ask(
+            ["picture"], TOOLS, deadline=time.monotonic() + 30, stop=lambda: False
+        )
+        assert response.calls[0]["function"]["arguments"]["code"].endswith("robot.look()")
+        episode.end = "episode_over"
+        episode.rec.write_json("result.json", dict(success=True, end="episode_over", errors=[]))
+        episode.rec.close()
 
     monkeypatch.setattr(subprocess, "Popen", start)
-    monkeypatch.setattr(runtime, "run_episode", run)
+    monkeypatch.setattr("alohamini.agents.fast_rua.episode.RobotEpisode.run", run)
     args = [
         "run",
-        "--source",
-        str(tmp_path),
         "--task",
         "check",
         "--local-model",
         variant,
         "--viewer",
+        "--source",
+        str(source),
     ]
     if with_lora:
         args.extend(["--lora", str(adapter)])
+    else:
+        args.append("--load-in-4bit")
     with pytest.raises(FileNotFoundError, match=checkpoint.name):
         cli.main(args, in_simulator=True)
     assert not processes
@@ -193,8 +206,34 @@ for line in sys.stdin:
     assert len(processes) == 1 and processes[0].returncode == 0
 
 
+def test_4bit_keeps_vision_and_output_in_the_compute_dtype(monkeypatch):
+    import torch
+    from transformers.quantizers.quantizers_utils import should_convert_module
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda index: None)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    processor = SimpleNamespace(from_pretrained=lambda *args, **kwargs: None)
+    model = SimpleNamespace(
+        from_pretrained=lambda path, **kwargs: SimpleNamespace(eval=lambda: kwargs)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(
+            AutoProcessor=processor,
+            Qwen3_5ForConditionalGeneration=model,
+            BitsAndBytesConfig=SimpleNamespace,
+        ),
+    )
+    _, options = local._load("fixture", "cuda", quantized=True)
+    skip = options["quantization_config"].llm_int8_skip_modules
+    assert not should_convert_module("model.visual.blocks.0.attn.qkv", skip)
+    assert not should_convert_module("lm_head", skip)
+    assert should_convert_module("model.language_model.layers.0.mlp.down_proj", skip)
+
+
 def test_worker_uses_adapter_before_generation(tmp_path, monkeypatch, capsys):
-    from alohamini.rl.fast_rua import lora
+    from alohamini.agents.fast_rua import lora
 
     model, adapter = tmp_path / "base", tmp_path / "adapter"
     argv = ["local", "--model", str(model), "--lora", str(adapter), "--device", "cpu"]
@@ -282,7 +321,12 @@ def test_worker_generates_only_the_new_tokens(monkeypatch, capsys, offload):
             return self
 
         def generate(self, *, use_cache, do_sample, **kwargs):
-            assert use_cache and not do_sample
+            assert use_cache and do_sample
+            assert (kwargs["temperature"], kwargs["top_p"], kwargs["max_new_tokens"]) == (
+                1,
+                0.95,
+                8192,
+            )
             if offload:
                 assert kwargs["mm_encoder_outputs"] == {"image": 5}
                 assert "pixel_values" not in kwargs
@@ -309,3 +353,11 @@ def test_worker_generates_only_the_new_tokens(monkeypatch, capsys, offload):
         {"ready": True},
         {"answer": CALL},
     ]
+    model = Model()
+    model.device = torch.device("cpu")
+    model.generate = lambda **kwargs: torch.ones(
+        (1, kwargs["max_new_tokens"] + 2), dtype=torch.long
+    )
+    monkeypatch.setattr(Processor, "decode", lambda *args, **kwargs: CALL)
+    with pytest.raises(ValueError, match="Incomplete Fast-RUA"):
+        local._generate(Processor(), model, [], [])

@@ -5,6 +5,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
+import pytest
 import trimesh
 from alohamini_embodichain.scene import TABLE_Z
 from alohamini_embodichain.tangram import TangramScene
@@ -12,6 +13,11 @@ from alohamini_embodichain.tangram import TangramScene
 
 def test_wheel_ships_studio_and_demonstration_assets(tmp_path):
     from alohamini_embodichain.demonstrations import demonstration
+
+    with pytest.raises(ValueError, match="No demonstration"):
+        demonstration("../push")
+    with pytest.raises(ValueError, match="No demonstration"):
+        demonstration("tangram")
 
     package = Path(__file__).resolve().parents[1]
     source = tmp_path / "source"
@@ -51,7 +57,7 @@ def test_wheel_ships_studio_and_demonstration_assets(tmp_path):
             ("push", "push.py"),
             ("color-sort", "color_sort.py"),
         ]:
-            program = demonstration(task, 42)
+            program = demonstration(task)
             assert program.name == name
             assert (
                 wheel.read(f"alohamini_embodichain/assets/experts/{name}") == program.read_bytes()

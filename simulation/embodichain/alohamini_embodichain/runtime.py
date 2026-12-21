@@ -18,6 +18,7 @@ from embodichain.lab.sim.sensors import CameraCfg
 from alohamini.calibration.joint_space import StandardJointSpace
 from alohamini.model import get_robot_model
 from alohamini.model.joint_spec import ModelJointSpecification
+from alohamini.perception.projection import CameraView
 
 from .appearance import apply_robot_finishes
 from .scene import GOAL_HALF, TABLE_Z, box
@@ -101,6 +102,51 @@ class World:
         self.camera.update()
         return self.camera.get_data()["color"][0, :, :, :3].cpu().numpy().copy()
 
+    def wrist_camera(self, role, link):
+        # The optical axis is local +Z. The lens protrudes 19.1 mm from the link.
+        focal = 120 / np.tan(np.deg2rad(30))
+        sensor = self.sim.add_sensor(
+            CameraCfg(
+                uid=role,
+                width=320,
+                height=240,
+                intrinsics=(focal, focal, 160.0, 120.0),
+                extrinsics=CameraCfg.ExtrinsicsCfg(
+                    parent=link, eye=(0.0, 0.0, 0.020), target=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)
+                ),
+                enable_depth=True,
+                enable_mask=self.camera.cfg.enable_mask,
+            )
+        )
+        if not sensor.is_attached:
+            raise RuntimeError(f"Camera {role} failed to attach to {link}")
+        return sensor
+
+    def camera_views(self, wrists):
+        """Capture aligned RGB-D and optical poses at one physics step."""
+        sensors = {"head": self.camera, **wrists}
+        self.sim.render_camera_group([g for s in sensors.values() for g in s.group_ids])
+        robot_ids = None
+        views = {}
+        for name, sensor in sensors.items():
+            sensor.update(fetch_only=True)
+            data = sensor.get_data()
+            rgb = data["color"][0, :, :, :3].cpu().numpy().copy()
+            depth = data["depth"][0].cpu().numpy().copy()
+            intrinsics = sensor.get_intrinsics()[0].cpu().numpy().copy()
+            # DexSim samples at (column + .5, row + .5), CameraView at integer centres.
+            intrinsics[:2, 2] -= 0.5
+            pose = sensor.get_arena_pose(to_matrix=True)[0].cpu().numpy().copy()
+            pose[:3, 1:3] *= -1  # OpenGL to OpenCV optical axes.
+            robot_mask = None
+            if "mask" in data:
+                # Only self-occlusion leaves the simulator. Scene instance IDs stay private.
+                if robot_ids is None:
+                    robot_ids = self.robot.get_user_ids()[0].cpu().numpy()
+                robot_mask = np.isin(data["mask"][0].cpu().numpy(), robot_ids)
+            views[name] = CameraView(rgb, intrinsics, pose, depth, robot_mask=robot_mask)
+        return views
+
     def link_pose(self, link):
         return self.robot.get_link_pose(link, to_matrix=True)[0].cpu().numpy().copy()
 
@@ -117,6 +163,7 @@ def open_world(
     *,
     camera=False,
     depth=False,
+    robot_mask=False,
     viewer=False,
     initial=None,
     show_goal=False,
@@ -218,7 +265,7 @@ def open_world(
                         intrinsics=intrinsics,
                         enable_color=True,
                         enable_depth=depth,
-                        enable_mask=False,
+                        enable_mask=robot_mask,
                         enable_normal=False,
                     )
                 )

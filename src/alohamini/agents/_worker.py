@@ -1,23 +1,41 @@
-"""Isolated Fast-RUA Python worker. Only JSON requests may reach the controller."""
+"""Persistent code cells. The controller and the worker only exchange JSON."""
 
+import ast
 import base64
+import io
 import json
-import resource
+import math
+import signal
 import socket
 import sys
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import numpy as np
 
+# -I ignores PYTHONPATH and the script directory. Import the exact package
+# of the controller even when it was launched from a source checkout.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-class Result(dict):
-    """Allow both arm.xyz and arm["xyz"] in a cell."""
+from alohamini.agents._cell_robot import ERRORS, Result, Robot, RobotError, cell_help, feedback
+from alohamini.agents.cells import _MESSAGE_LIMIT
+from alohamini.agents.sandbox import confine
 
-    def __getattr__(self, key):
-        try:
-            return self[key]
-        except KeyError as exc:
-            raise AttributeError(key) from exc
+
+class CellTimeout(BaseException):
+    """The code exceeded its CPU budget."""
+
+
+class _Output(io.StringIO):
+    """Bound memory during execution, even for millions of tiny writes."""
+
+    def write(self, value):
+        available = 16_000 - self.tell()
+        if available > 0:
+            super().write(value[:available])
+        return len(value)
 
 
 def _convert(value):
@@ -28,57 +46,108 @@ def _convert(value):
     raise TypeError("Tool arguments must be JSON values")
 
 
+def _send(channel, message):
+    raw = (json.dumps(message, default=_convert, allow_nan=False) + "\n").encode()
+    if len(raw) > _MESSAGE_LIMIT:
+        raise ValueError("Cell request exceeds the message limit")
+    channel.sendall(raw)
+
+
+def _call(channel, stream, name, *args, **kwargs):
+    # Keep the stream synchronized if the CPU timer fires during computation.
+    remaining, _ = signal.setitimer(signal.ITIMER_PROF, 0)
+    try:
+        _send(channel, {"call": name, "args": args, "kwargs": kwargs})
+        response = json.loads(stream.readline(), object_hook=Result)
+    finally:
+        if remaining:
+            signal.setitimer(signal.ITIMER_PROF, remaining)
+    if "error" in response:
+        raise ERRORS.get(response.get("error_type"), RobotError)(response.error)
+    if "array" in response:
+        raw = base64.b64decode(response.array)
+        return np.frombuffer(raw, dtype=response.dtype).reshape(response.shape).copy()
+    return feedback(name, response.value)
+
+
+def _timeout(*_):
+    raise CellTimeout("Cell exceeded 10 s of CPU time")
+
+
+def _failure(exc, source):
+    """Keep the model's cell transcript stable without exposing host frames."""
+    if isinstance(exc, CellTimeout):
+        return (
+            "CellTimeout: the cell used more than 10 s of computing time and was stopped "
+            "(robot calls do not count). Variables defined so far are kept."
+        )
+    if isinstance(exc, KeyboardInterrupt):
+        return "Interrupted: the cell was idle too long (sleeping or waiting) and was stopped."
+    if isinstance(exc, SyntaxError):
+        return "".join(traceback.format_exception_only(type(exc), exc)).rstrip()
+    frames = []
+    for frame, number in traceback.walk_tb(exc.__traceback__):
+        name = frame.f_code.co_filename
+        lines = source.get(name, ())
+        if number and 1 <= number <= len(lines):
+            line = lines[number - 1].strip()
+            frames.append(f"  line {number}:" + (f"  {line}" if line else ""))
+    summary = type(exc).__name__
+    if detail := str(exc):
+        summary += f": {detail}"
+    if not frames:
+        return summary
+    return "\n".join(["Traceback (cell lines):", *frames[-6:], summary])
+
+
+def _execute(code, namespace, source):
+    filename = f"<cell {len(source) + 1}>"
+    source[filename] = code.splitlines()
+    output = _Output()
+    error = None
+    with redirect_stdout(output), redirect_stderr(output):
+        signal.setitimer(signal.ITIMER_PROF, 10)
+        try:
+            tree = ast.parse(code, filename)
+            expression = None
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                expression = ast.Expression(tree.body.pop().value)
+            exec(compile(tree, filename, "exec"), namespace)
+            if expression:
+                value = eval(compile(expression, filename, "eval"), namespace)
+                if value is not None:
+                    print(repr(value))
+        except BaseException as exc:
+            error = _failure(exc, source)[:4000]
+        finally:
+            signal.setitimer(signal.ITIMER_PROF, 0)
+    return {"output": output.getvalue()[:16000], "error": error}
+
+
 def main():
-    fd, harness = sys.argv[1:]
-    sys.path.insert(0, harness)
-    import cv2  # noqa: F401 - initialise native libraries before filesystem isolation
-    from rua_harness.kernel.sandbox import landlock, seccomp_lockdown
-    from rua_harness.kernel.worker import Worker
-    from rua_harness.robot.proxy import RobotError
-
-    channel = socket.socket(fileno=int(fd))
-    stream = channel.makefile("rb")
-
-    def send(message):
-        channel.sendall((json.dumps(message, default=_convert, allow_nan=False) + "\n").encode())
-
-    class RobotWorker(Worker):
-        def _rpc(self, name, args, kwargs):
-            send({"call": name, "args": args, "kwargs": kwargs})
-            response = json.loads(stream.readline(), object_hook=Result)
-            if "error" in response:
-                raise RobotError(response.error)
-            if "array" in response:
-                raw = base64.b64decode(response.array)
-                return np.frombuffer(raw, dtype=response.dtype).reshape(response.shape).copy()
-            return response.value
-
-    root = Path.cwd()
-    worker = RobotWorker(None, root, cpu_s=10.0)
-    robot = worker.ns["robot"]
-
-    def method(name):
-        return lambda *args, **kwargs: worker._rpc(name, args, kwargs)
-
-    for name in ("run_policy", "move_arms", "set_grippers", "depth", "estimate_3d"):
-        setattr(robot, name, method(name))
-
-    resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
-    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
-    guard = landlock(
-        [sys.prefix, sys.base_prefix, harness, "/usr", "/lib", "/lib64", "/etc/ld.so.cache"],
-        [str(root)],
-    )
-    filter_status = seccomp_lockdown()
-    if not guard.startswith("landlock ABI ") or "no network" not in filter_status:
-        send({"error": f"Cell isolation unavailable: {guard}, {filter_status}"})
-        return
-    send({"ready": True})
-    for line in stream:
-        code = json.loads(line)
-        output, error, _ = worker.run_cell(code)
-        send({"output": output[:16000], "error": error[:4000] if error else None})
+    channel = socket.socket(fileno=int(sys.argv[1]))
+    with channel, channel.makefile("rb") as stream:
+        try:
+            signal.signal(signal.SIGPROF, _timeout)
+            scope = confine()
+        except Exception as exc:
+            _send(channel, {"error": f"Cell isolation unavailable: {exc}"})
+            return 1
+        scope["help"] = cell_help
+        namespace = dict(
+            ERRORS,
+            __name__="__cell__",
+            __builtins__=scope,
+            robot=Robot(lambda *a, **kw: _call(channel, stream, *a, **kw)),
+            np=np,
+            math=math,
+        )
+        _send(channel, {"ready": True})
+        source = {}
+        for line in stream:
+            _send(channel, _execute(json.loads(line), namespace, source))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

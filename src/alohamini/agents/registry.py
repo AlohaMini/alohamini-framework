@@ -1,7 +1,7 @@
-"""Agent drivers accept the same observation and produce a single decision."""
+"""Structured agents use the common loop. Fast-RUA owns its episode."""
 
-from alohamini.agents.fast_rua.adapter import FastRua
+from alohamini.agents import fast_rua
 from alohamini.agents.neso import Neso
 from alohamini.agents.ora import Ora
 
-AGENTS = {"fast_rua": FastRua, "ora": Ora, "neso": Neso}
+AGENTS = {"fast_rua": fast_rua, "ora": Ora, "neso": Neso}

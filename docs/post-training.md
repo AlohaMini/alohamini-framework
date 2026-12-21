@@ -11,7 +11,6 @@ Activate the `alohamini` environment. For robot collection, prepare a native che
 | Record complete, scored interactions from a native policy | `alohamini collect scored` | Publish a v3 dataset with command receipts and rewards |
 | Score candidate action chunks from rewarded episodes | `alohamini train qplanning` | [Q-Planning](../src/alohamini/rl/qplanning/README.md) |
 | Learn continuous control with a world model | `alohamini train dreamerv3` | [DreamerV3](../src/alohamini/rl/dreamerv3/README.md) |
-| Fine-tune Fast-RUA with SFT or online GRPO | `alohamini train fast_rua` | [Record episodes](agents.md#episode-records) · [Fast-RUA training](../src/alohamini/rl/fast_rua/README.md) |
 | Learn online in a continuous control environment | `alohamini train sac` | Update SAC from replay and evaluate with `alohamini evaluate sac` |
 
 ## DAgger corrections and fine-tuning

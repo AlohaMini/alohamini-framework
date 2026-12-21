@@ -81,4 +81,10 @@ def colour_segments(view: CameraView, *, text=None, points=None, labels=None, bo
     if points is not None:
         x, y = np.rint(points).astype(int).T
         candidates = [i for i in candidates if np.array_equal(components[y, x] == i, labels)]
+    elif text and candidates:
+        # Suppress colour specks only when tiny relative to the main region
+        # and smaller than nine pixels. Respect explicit point and box queries.
+        area = stats[:, cv2.CC_STAT_AREA]
+        minimum = min(9, 0.01 * area[candidates[0]])
+        candidates = [i for i in candidates if area[i] >= minimum]
     return [(components == i, 1.0) for i in candidates[:8]]

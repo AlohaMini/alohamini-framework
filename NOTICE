@@ -608,3 +608,11 @@ lerobot_alohamini repository (https://github.com/liyiteng/lerobot_alohamini)
 at d78dd5c0ee563566266d118538f77ba5bbe5c7c9. Changes add LingBot-Map 2.0
 inference, portable runtime paths, and an optional robot reference in Isaac
 scene assembly. LingBot-Map 2.0 and its checkpoints are external dependencies.
+
+AlohaMini adapts the RoboTwin prompt chapters and training tool definitions
+from Fast-RUA, Copyright 2026 RobotEra Team, Apache License 2.0.
+Source: https://github.com/roboterax/Fast-RUA at ff50c03655fc18ed111396f810a199d93b56a0b9.
+Fast-RUA incorporates PEAR (https://github.com/mit-han-lab/pear) and HexaShell
+(https://github.com/HexaFuture/HexaShell), both Apache License 2.0.
+AlohaMini supplies the robot adapters and prompt changes for its hardware.
+The Fast-RUA runtime and model weights are installed separately.

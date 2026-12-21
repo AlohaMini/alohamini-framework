@@ -164,7 +164,15 @@ python -m ipykernel install --user --name alohamini --display-name 'AlohaMini'
 
 ### 机器人智能体
 
-在 Linux PC 上激活 `alohamini`，进入仓库根目录。所有智能体均需 Fast-RUA 源码，执行 Python 代码还需内核支持 Landlock 和 seccomp。
+在 Linux PC 上激活 `alohamini`，进入仓库根目录。运行脚本或通过模型网关推理时安装 `agents`。本地模型直接安装下方的 `fast-rua`。
+
+```bash
+python -m pip install --no-build-isolation -e '.[agents]'
+```
+
+执行 Python 代码需 Linux x86-64 或 AArch64、Landlock 和 libseccomp 2。Ubuntu 可用 `sudo apt install libseccomp2` 安装运行库。
+
+Fast-RUA 本地推理、网关推理和训练共用以下版本的 RuaHarness。脚本、内置示范、ORA 和 Neso 可跳过此步。
 
 ```bash
 RUA="${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/tools/Fast-RUA"
@@ -172,7 +180,9 @@ git clone https://github.com/roboterax/Fast-RUA.git "$RUA"
 git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 ```
 
-在 PC 上运行 [Fast-RUA 本地推理](agents.md#fast-rua-本地推理) 时，任选一个版本下载。可选 `4B-SFT`、`9B-SFT`、`27B-SFT`、`27B-RL`、`27B-Real`。脚本示例与模型网关可跳过此步。
+源码目录依次读取 `--source PATH`、`ALOHAMINI_FAST_RUA_SOURCE` 和工作区的 `tools/Fast-RUA/`。已有对应版本的仓库可直接指定其根目录。
+
+仅[本地推理](agents.md#fast-rua-本地推理)需要下载权重。将 `MODEL` 设为所选型号的完整名称。
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'
@@ -182,6 +192,19 @@ hf download "Haodong082399/Fast-RUA-$MODEL" \
 ```
 
 每个版本单独保存权重、处理器和分词器。固定版本时，在 `hf download` 中加 `--revision` 和 [对应的提交哈希](../../src/alohamini/agents/SOURCE.json)。
+
+#### SAM3 分割服务（可选）
+
+在服务端的独立环境中[安装 SAM3](https://github.com/facebookresearch/sam3/tree/a922b94a49a24e442a452361d1cc661bd969d2f4#installation)。申请 [facebook/sam3](https://huggingface.co/facebook/sam3) 访问权限，获批后在 AlohaMini 仓库根目录运行。
+
+```bash
+python -m pip install -e '.[agents]' 'opencv-python-headless<4.12' 'setuptools<81' einops pycocotools psutil
+hf auth login
+hf download facebook/sam3 sam3.pt \
+  --local-dir "${ALOHAMINI_WORKSPACE:-$HOME/Alohamini_workspace}/pretrained/sam3"
+```
+
+见[启动 SAM3](agents.md#启动-sam3)。
 
 ### 视觉语言导航
 

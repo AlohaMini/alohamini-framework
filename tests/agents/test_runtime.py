@@ -1,8 +1,6 @@
 import json
-import os
 import sys
 from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,7 +10,6 @@ import pytest
 from alohamini import cli
 from alohamini.agents import cells
 from alohamini.agents import cli as agent_cli
-from alohamini.agents.fast_rua.adapter import FastRua
 from alohamini.agents.runtime import Decision, run_episode
 from alohamini.agents.tools import RobotTools
 from alohamini.agents.types import CameraView
@@ -45,7 +42,7 @@ def test_agent_dispatch_preserves_native_model_python(monkeypatch):
     monkeypatch.setenv("ALOHAMINI_EMBODICHAIN_PYTHON", sys.executable)
     runner = Mock(return_value=SimpleNamespace(returncode=2))
     monkeypatch.setattr("alohamini.simulation.cli.subprocess.run", runner)
-    args = ["run", "--source", "repo", "--task", "reach", "--local-model", "4B", "--viewer"]
+    args = ["run", "--task", "reach", "--local-model", "4B", "--viewer"]
     assert cli._main(["agent", *args]) == 2
     assert runner.call_args.args[0] == [
         sys.executable,
@@ -58,23 +55,55 @@ def test_agent_dispatch_preserves_native_model_python(monkeypatch):
     ]
 
 
-def test_agent_checkout_uses_workspace_and_allows_override(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "mode",
+    [["--local-model", "4B"], ["--agent", "ora", "--model", "demo", "--api-base", "http://fake"]],
+)
+def test_chat_template_switch_requires_fast_rua_gateway(mode, capsys):
+    with pytest.raises(SystemExit):
+        agent_cli.main(
+            ["run", "--task", "reach", *mode, "--no-chat-template-kwargs"], in_simulator=True
+        )
+    assert "requires a Fast-RUA gateway" in capsys.readouterr().err
+
+
+def test_model_requires_pinned_harness_before_starting_backend(tmp_path, monkeypatch):
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
-    args = ["run", "--task", "reach", "--program", "demo.py"]
-    checkout = tmp_path / "tools" / "Fast-RUA"
-    with pytest.raises(ValueError, match="--source") as error:
+    monkeypatch.setitem(sys.modules, "rua_harness", None)
+    args = ["run", "--task", "reach", "--local-model", "4B"]
+    with pytest.raises(FileNotFoundError, match="Fast-RUA-4B-SFT"):
         agent_cli.main(args, in_simulator=True)
-    assert str(checkout) in str(error.value)
-    monkeypatch.setattr(agent_cli, "_run", lambda opts: opts.source)
-    assert agent_cli.main(args, in_simulator=True) == checkout
-    override = tmp_path / "custom"
-    assert agent_cli.main([*args, "--source", str(override)], in_simulator=True) == override
+    assert not (tmp_path / "tools").exists()
+    (tmp_path / "pretrained/Fast-RUA-4B-SFT").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="Fast-RUA harness unavailable"):
+        agent_cli.main([*args, "--source", str(tmp_path)], in_simulator=True)
+    fake = tmp_path / "harness/src/rua_harness/runtime/episode.py"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("raise AssertionError()")
+    with pytest.raises(ValueError, match="Unexpected Fast-RUA"):
+        agent_cli.main([*args, "--source", str(tmp_path)], in_simulator=True)
+
+
+def test_simulation_wrist_roles_keep_the_head_view(monkeypatch):
+    run = ["run", "--task", "tangram", "--program", "demo.py"]
+    backend = Mock()
+    monkeypatch.setitem(
+        sys.modules, "alohamini_embodichain.agent", SimpleNamespace(Backend=backend)
+    )
+    monkeypatch.setattr(agent_cli, "_run", agent_cli._backend)
+    agent_cli.main(run, in_simulator=True)
+    assert backend.call_args.kwargs["cameras"] == ("head",)
+    agent_cli.main([*run, "--camera", "left_wrist", "--camera", "right_wrist"], in_simulator=True)
+    assert backend.call_args.kwargs["cameras"] == ("head", "left_wrist", "right_wrist")
+    for options in (["head=forward"], ["wrist_left"], ["left_wrist", "--camera", "left_wrist"]):
+        with pytest.raises(SystemExit):
+            agent_cli.main([*run, "--camera", *options], in_simulator=True)
 
 
 def test_expert_replays_distinct_seeds_and_reports_failed_attempts(tmp_path, monkeypatch, capsys):
     from alohamini.agents import runtime, session
 
-    args = ["run", "--task", "tangram", "--source", str(tmp_path), "--seed", "42"]
+    args = ["run", "--task", "reach", "--seed", "42"]
     for extra in (
         ["--expert", "--backend", "host"],
         ["--expert", "--agent", "ora"],
@@ -85,43 +114,39 @@ def test_expert_replays_distinct_seeds_and_reports_failed_attempts(tmp_path, mon
     ):
         with pytest.raises(SystemExit):
             agent_cli.main([*args, *extra], in_simulator=True)
-    entry = tmp_path / "harness/src/rua_harness/kernel/worker.py"
-    entry.parent.mkdir(parents=True)
-    entry.touch()
-    attempts = []
+    program = tmp_path / "reach.py"
+    program.write_text("# %% locate\nrobot.measure('blue')\n# %%\nrobot.home()\n")
+    demonstrate = Mock(return_value=program)
     recordings = []
-
-    def demonstrate(task, seed, asset_dir):
-        assert task == "tangram" and asset_dir is None
-        attempts.append(seed)
-        if seed == 43:
-            raise RuntimeError("teacher failed")
-        return [f"robot.wait({seed})", "robot.home()"]
 
     def record(root, meta):
         recordings.append(meta)
         return nullcontext((SimpleNamespace(observe=None), meta))
 
     def replay(agent, *args, **kwargs):
-        seed = recordings[-1]["seed"]
-        assert agent.decide(None).code == f"robot.wait({seed})"
+        assert agent.decide(None).code == "robot.measure('blue')"
         assert agent.decide(None).code == "robot.home()"
         assert agent.decide(None) is None
-        return {"success": seed == 42}
+        return {"success": recordings[-1]["seed"] != 43}
 
     monkeypatch.setitem(
         sys.modules,
         "alohamini_embodichain.demonstrations",
-        SimpleNamespace(DemonstrationFailed=RuntimeError, demonstration=demonstrate),
+        SimpleNamespace(demonstration=demonstrate),
     )
     monkeypatch.setattr(agent_cli, "_backend", lambda args: nullcontext(Robot()))
     monkeypatch.setattr(cells, "Cells", lambda *args: nullcontext())
     monkeypatch.setattr(session, "record_episode", record)
     monkeypatch.setattr(runtime, "run_episode", replay)
     assert agent_cli.main([*args, "--expert", "--episodes", "3"], in_simulator=True) == 2
-    assert attempts == [42, 43, 44]
-    assert [item["seed"] for item in recordings if item["expert"]] == [42, 44]
-    assert json.loads(capsys.readouterr().out) == {"attempted": 3, "successful": 1}
+    demonstrate.assert_called_once_with("reach")
+    assert all(item["expert"] and item["program"] == program.name for item in recordings)
+    assert [(item["seed"], item["success"]) for item in recordings] == [
+        (42, True),
+        (43, False),
+        (44, True),
+    ]
+    assert json.loads(capsys.readouterr().out) == {"attempted": 3, "successful": 2}
     assert agent_cli.main([*args, "--expert"], in_simulator=True) == 0
     assert json.loads(capsys.readouterr().out) == {"attempted": 1, "successful": 1}
 
@@ -135,8 +160,6 @@ def test_host_roles_and_read_only_default(monkeypatch):
     args = [
         "agent",
         "run",
-        "--source",
-        "repo",
         "--task",
         "inspect",
         "--program",
@@ -186,34 +209,43 @@ def test_tools_validate_dispatch_and_limit():
         tools.dispatch("state", [], {})
 
 
-def test_gateway_uses_only_explicit_calls(monkeypatch):
-    gateway = Mock()
-    monkeypatch.setitem(
-        sys.modules, "rua_harness.runtime.episode", SimpleNamespace(TOOLS=["tools"])
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "rua_harness.runtime.llm",
-        SimpleNamespace(Gateway=lambda *a, **kw: gateway, GatewayError=RuntimeError),
-    )
-    agent = FastRua("http://example.invalid", "demo")
+def test_carry_requires_positive_feedback_and_does_not_block_recovery():
+    robot = Robot()
+    tools = RobotTools(robot, Vision(), "carry")
+    target = [0.3, 0, 0.8]
+    for state in ({"holding": None}, {"holding": False}, {}, None):
+        robot.state = Mock(return_value={"right": state})
+        with pytest.raises(cells.NotExecuted, match="holding"):
+            tools.dispatch("goto", ["right", target], {"require_holding": True})
+    with pytest.raises(ValueError, match="grasp_width_m"):
+        tools.goto("right", target, grasp_width_m=0.02)
+    with pytest.raises(ValueError, match="grasp_width_m"):
+        tools.gripper("right", "close", grasp_width_m=0.02)
+    with pytest.raises(ValueError, match="require_holding"):
+        tools.goto("right", target, require_holding=True, grip="open")
+    assert not robot.moves
+    tools.goto("right", target)
+    robot.state = Mock(return_value={"right": {"holding": True}})
+    tools.goto("right", target, require_holding=True)
+    assert robot.moves == [("right", target)] * 2
 
-    def reply(name, **arguments):
-        return {"function": {"name": name, "arguments": json.dumps(arguments)}}
 
-    gateway.ask.return_value = SimpleNamespace(text="robot.home()", calls=[])
-    assert agent.decide(Mock()).code is None
-    move = reply("python", code="robot.state()")
-    gateway.ask.return_value = SimpleNamespace(text="", calls=[move, move])
+def test_gateway_uses_only_explicit_calls():
+    from alohamini.agents.gateway import _message
+
+    message = {"content": "robot.home()"}
+    choice = {"message": message}
+    response = {"choices": [choice]}
+    assert _message(response) == ("robot.home()", None, None)
+    call = {"function": {"name": "observe", "arguments": "{}"}}
+    message["tool_calls"] = [call, call]
     with pytest.raises(ValueError, match="one tool"):
-        agent.decide(Mock())
-    gateway.ask.return_value = SimpleNamespace(text="", calls=[move])
-    assert agent.decide(Mock()).code == "robot.state()"
-    finish = reply("finish", status="stuck", summary="No route")
-    gateway.ask.return_value = SimpleNamespace(text="", calls=[finish])
-    assert agent.decide(Mock()) == Decision(text="No route", finish=True, status="stuck")
-    agent.close()
-    gateway.close.assert_called_once()
+        _message(response)
+    message["tool_calls"] = [call]
+    assert _message(response) == ("robot.home()", "observe", {})
+    choice["finish_reason"] = "length"
+    with pytest.raises(ValueError, match="incomplete"):
+        _message(response)
 
 
 def test_session_retries_and_only_backend_scores():
@@ -263,7 +295,9 @@ def test_unreachable_dry_run_returns_a_receipt_without_changing_angles():
     robot.goto = Mock(side_effect=ValueError("No IK solution"))
     tools = RobotTools(robot, Vision(), "demo")
     result = tools.dispatch("goto", ["right", [1, 0, 1]], {"dry_run": True, "pitch": 30})
-    assert result == {"executed": False, "reachable": False, "reason": "No IK solution"}
+    assert result["reason"] == "No IK solution" and result["dry_run"]
+    assert not any(result[k] for k in ("executed", "reachable", "reached", "ok", "moved"))
+    assert result["target"] == [1, 0, 1] and result["target_angles"][0] == 30
     assert not tools.angles
     with pytest.raises(ValueError, match="No IK"):
         tools.dispatch("goto", ["right", [1, 0, 1]], {})
@@ -290,17 +324,22 @@ def test_only_completed_control_sessions_can_be_scored_once(tmp_path):
         cli._main(args)
 
 
-@pytest.mark.skipif(
-    not os.getenv("ALOHAMINI_FAST_RUA_SOURCE"), reason="requires the Fast-RUA harness"
-)
 @pytest.mark.parametrize("expert", [False, True])
-def test_real_harness_isolated_episode(monkeypatch, tmp_path, expert):
+def test_native_isolated_episode(monkeypatch, tmp_path, expert):
     from alohamini.perception.depth_service import Metric3DClient
 
-    source = Path(os.environ["ALOHAMINI_FAST_RUA_SOURCE"])
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "rua_harness", None)
     robot = Robot()
     image = robot.cameras()["head"].rgb
-    robot.cameras = lambda: {"head": CameraView(image, np.eye(3), np.eye(4))}
+    views = {"head": CameraView(image, np.eye(3), np.eye(4))}
+    robot.camera_sources = {"head": "workspace"}
+    if expert:
+        robot.camera_sources["left_wrist"] = "left_camera"
+        views["left_wrist"] = CameraView(
+            image.copy(), np.eye(3), np.eye(4), np.ones(image.shape[:2], dtype=np.float32)
+        )
+    robot.cameras = lambda: views
     requests = []
 
     def predict(client, rgb, fx):
@@ -323,13 +362,11 @@ robot.goto("right",target)
         monkeypatch.setitem(
             sys.modules,
             "alohamini_embodichain.demonstrations",
-            SimpleNamespace(demonstration=lambda *_: program, DemonstrationFailed=RuntimeError),
+            SimpleNamespace(demonstration=lambda task: program),
         )
     args = [
         "agent",
         "run",
-        "--source",
-        str(source),
         "--task",
         "reach",
         "--output-dir",
@@ -337,11 +374,13 @@ robot.goto("right",target)
         "--metric3d-url",
         "http://127.0.0.1:18644",
     ]
-    args.extend(["--expert"] if expert else ["--program", str(program)])
+    args.extend(["--expert", "--camera", "left_wrist"] if expert else ["--program", str(program)])
     assert cli._main(args) == 0
     (record,) = tmp_path.glob("*/result.json")
     result = json.loads(record.read_text())
+    assert result["agent"] == "program"
     assert result["program"] == program.name and result.get("expert", False) is expert
+    assert result["cameras"] == robot.camera_sources
     assert result["success"] and result["turns"] == 2 and result["infrastructure_valid"]
     entries = [json.loads(row) for row in (record.parent / "cells.jsonl").read_text().splitlines()]
     assert requests == [("http://127.0.0.1:18644/metric3d", 1)]
@@ -352,6 +391,10 @@ robot.goto("right",target)
     with np.load(record.parent / f"frames/{capture:05d}_0.npz") as sample:
         assert np.array_equal(sample["rgb"], robot.cameras()["head"].rgb)
         assert "depth" not in sample
-    with cells.Cells(source / "harness" / "src", Mock()) as worker:
+    if expert:
+        assert (record.parent / "pictures/002_start_left_wrist.jpg").is_file()
+        with np.load(record.parent / f"frames/{capture:05d}_1.npz") as sample:
+            np.testing.assert_array_equal(sample["depth"], views["left_wrist"].depth)
+    with cells.Cells(Mock()) as worker:
         _, error = worker.run("open(" + repr(str(program)) + ").read()")
         assert error and "target=robot.state" not in error

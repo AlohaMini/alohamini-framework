@@ -3,6 +3,26 @@
     "source": "https://github.com/roboterax/Fast-RUA",
     "revision": "ff50c03655fc18ed111396f810a199d93b56a0b9",
     "interface": "harness/src/rua_harness/runtime/episode.py",
+    "license": "Apache-2.0",
+    "harness_sha256": "942524d4ccb3198516b8fa28862accb68dd85336bdaf861db37dc4c31a60aced",
+    "prompts": "fast_rua/prompts/*.md",
+    "template": "harness/prompts/robotwin",
+    "proxy": "rua_harness.benches.robotwin.proxy",
+    "perception": "rua_harness.vision.rgbd.DepthScene",
+    "grpo_model": "Haodong082399/Fast-RUA-27B-RL",
+    "entries": {
+      "sft": "sft/scripts/run_sft_qwen27b.sh",
+      "sft_small": "sft/scripts/run_sft_qwen35.sh",
+      "sft_export": "sft/scripts/export_episodes_to_sft.py",
+      "sft_index": "sft/action_index.py",
+      "grpo": "rl/scripts/run_rl_libero.sh",
+      "grpo_launcher": "rl/scripts/_launch_grpo.sh",
+      "grpo_recipe": "rl/configs/libero_qwen27b.yaml",
+      "grpo_environment": "src/fast_rua/sim/env.py",
+      "grpo_tool": "src/fast_rua/envs/rua_harness/tool.py",
+      "grpo_episodes": "src/fast_rua/agent_loop/dataset.py",
+      "evaluation": "harness/src/rua_harness/benches/run.py"
+    },
     "checkpoints": {
       "Haodong082399/Fast-RUA-4B-SFT": {
         "revision": "80e4eac50d9a9a63e3c828af3ab6b6ec41c4d101",

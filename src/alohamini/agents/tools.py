@@ -5,6 +5,8 @@ import time
 import numpy as np
 
 from alohamini._validation import finite_number
+from alohamini.agents.cells import NotExecuted, RobotError
+from alohamini.agents.types import tcp_angles
 from alohamini.simulation.frames import vector
 
 
@@ -20,18 +22,21 @@ class RobotTools:
         self.views = {}
         self.calls = []
         self.pictures = []
-        self.measured = []
         self.angles = {}
+        self.start = None
+        self.handlers = {}
+        if vision is None:
+            return  # The agent supplies its own camera model and tool dispatch.
         self.handlers = {
-            "state": backend.state,
-            "task": lambda: {"instruction": self.instruction},
+            "state": self.state,
+            "task": self.task,
             "camera": self.camera,
             "image": lambda cam="head": self.view(cam).rgb,
             "depth": self.depth,
             "look": self.look,
             "find": vision.find,
             "measure": self.measure,
-            "things": lambda: self.measured,
+            "things": vision.things,
             "to_world": vision.to_world,
             "to_pixel": vision.to_pixel,
             "goto": self.goto,
@@ -47,59 +52,56 @@ class RobotTools:
         if skills is not None:
             self.handlers["run_policy"] = skills.run
 
+    def state(self):
+        state = self.backend.state()
+        if self.start is None:
+            self.start = {
+                side: [state[side]["xyz"], state[side].get("angles")]
+                for side in ("left", "right")
+                if state.get(side, {}).get("xyz") is not None
+            }
+        return state
+
+    def task(self):
+        state = self.state()
+        return dict(
+            instruction=self.instruction,
+            start=self.start,
+            step=state.get("step"),
+            step_limit=None,
+            steps_left=None,
+            point="TCP",
+        )
+
     def describe(self):
-        views = ", ".join(
-            f"{name} ({v.rgb.shape[1]}x{v.rgb.shape[0]}, "
-            f"{'RGB-D' if v.depth is not None else 'RGB'})"
-            for name, v in self.views.items()
-        )
-        text = (
-            f"{self.backend.describe()}\n"
-            f"Cameras: {views}. Coordinates in metres, angles in degrees. "
-            "pitch=90 points down, yaw=0 closes along X. "
-            "Use robot.state().right.xyz or .left.xyz. "
-            "robot.look('head') shows a new picture. robot.image(cam) is RGB. "
-            "robot.find('head',text='blue block') returns masks with .center in pixels. "
-            "robot.measure(mask) or robot.measure('blue') returns .center [x,y,z], .top (Z), "
-            ".size [x,y,z] in metres using aligned depth or calibrated views. "
-            "robot.to_world(cam,[x,y],z=height).xyz projects onto a horizontal plane. "
-            "Omit z to read aligned depth or use pair=(other_cam,[u,v]). "
-            "robot.to_pixel(xyz,cam) projects a point. "
-            "robot.goto(arm,xyz,pitch=90,yaw=0,roll=0,dry_run=False) moves one arm, "
-            "by=[dx,dy,dz] for offsets. robot.gripper(arm,opening) uses 0 closed to 1 open. "
-            "robot.home(arm='both'), robot.wait(n)."
-        )
-        if "estimate_3d" in self.handlers:
-            text += (
-                " robot.estimate_3d('head', xy=[x,y]) or robot.estimate_3d('head', target='blue') "
-                "uses monocular RGB for approximate 3D only. Its scale can be inaccurate."
-            )
-        if "move_arms" in self.handlers:
-            text += (
-                " robot.move_arms({'left':{'xyz':[x,y,z],'pitch':90,'yaw':0,'roll':0},"
-                "'right':{...}},seconds=1.0) moves both simultaneously. "
-                "robot.set_grippers({'left':1,'right':1},seconds=0.45)."
-            )
-        if self.skills is not None:
-            text += " " + self.skills.describe()
-        return text
+        text = self.backend.describe()
+        return text + " " + self.skills.describe() if self.skills else text
 
     def refresh(self):
         self.views = self.backend.cameras()
         if not self.views:
             raise RuntimeError("No camera frames available")
-        self.vision.set_views(self.views)
+        if self.vision is not None:
+            self.vision.set_views(self.views)
         if self.observe:
             self.capture = self.observe(self.views)
 
     def view(self, cam):
-        if cam not in self.views:
-            raise ValueError(f"Unknown camera {cam!r}")
-        return self.views[cam]
+        return self.views[self.vision.camera_name(cam)]
 
     def camera(self, cam="head"):
+        cam = self.vision.camera_name(cam)
         view = self.view(cam)
+        pose = view.world_from_camera
+        k = view.K
         return {
+            "name": cam,
+            "position": pose[:3, 3].tolist() if pose is not None else None,
+            "rotation": (pose[:3, :3] * [1, -1, -1]).tolist() if pose is not None else None,
+            "focal_px": float(k[0, 0]) if k is not None else None,
+            "fy_px": float(k[1, 1]) if k is not None else None,
+            "center_px": k[:2, 2].tolist() if k is not None else None,
+            "k": k.tolist() if k is not None else None,
             "K": view.K.tolist() if view.K is not None else None,
             "world_from_camera": view.world_from_camera.tolist()
             if view.world_from_camera is not None
@@ -127,8 +129,7 @@ class RobotTools:
         tile=False,
         note=None,
     ):
-        from rua_harness.errors import Refused
-        from rua_harness.vision.overlay import render, side_by_side
+        from alohamini.perception.overlay import render, side_by_side
 
         if not masks or not self.views:
             self.refresh()
@@ -143,21 +144,19 @@ class RobotTools:
             masks = [masks]
         pictures = []
         for name in names:
+            name = self.vision.camera_name(name)
             view = self.view(name)
             outlines = self.vision.outlines(name, masks or [])
-            try:
-                image, notes = render(
-                    view.rgb,
-                    cam=name,
-                    grid=grid,
-                    marks=marks,
-                    outlines=outlines,
-                    crop=crop,
-                    zoom=zoom,
-                    project=lambda xyz, cam=name: self.vision.to_pixel(xyz, cam),
-                )
-            except Refused as exc:
-                raise ValueError(str(exc)) from exc
+            image, notes = render(
+                view.rgb,
+                cam=name,
+                grid=grid,
+                marks=marks,
+                outlines=outlines,
+                crop=crop,
+                zoom=zoom,
+                project=lambda xyz, cam=name: self.vision.to_pixel(xyz, cam),
+            )
             pictures.append((name, image, {"note": note, "overlays": notes, "crop": crop}))
         if tile:
             self.pictures.append(
@@ -172,9 +171,7 @@ class RobotTools:
         return names
 
     def measure(self, target, *, cams="auto"):
-        value = self.vision.measure(target, cams=cams)
-        self.measured.append(value)
-        return value
+        return self.vision.measure(target, cams=cams)
 
     @staticmethod
     def _arm(arm):
@@ -195,18 +192,63 @@ class RobotTools:
         path="auto",
         contact=False,
         gentle=False,
+        grasp_width_m=None,
+        require_holding=False,
+        _pivot_offset=None,
     ):
         self._arm(arm)
+        if type(require_holding) is not bool or (require_holding and grip is not None):
+            raise ValueError("require_holding must be boolean and cannot be combined with grip")
+        if path not in ("auto", "line", "swing") or any(
+            type(option) is not bool for option in (dry_run, contact, gentle)
+        ):
+            raise ValueError("Choose path auto, line or swing and boolean dry_run, contact, gentle")
+        options = {}
         if path != "auto" or contact or gentle or grip is not None:
-            raise ValueError("Use path='auto' and a separate robot.gripper call")
-        if type(dry_run) is not bool or (xyz is None and by is None):
-            raise ValueError("Specify xyz or by and a boolean dry_run")
+            if not getattr(self.backend, "supports_path_options", False):
+                raise ValueError(
+                    "Use path='auto' and a separate robot.gripper call on this backend"
+                )
+            options = dict(
+                path=path,
+                contact=contact,
+                gentle=gentle,
+                grip=self._opening(grip) if grip is not None else None,
+            )
+        if grasp_width_m is not None:
+            if not getattr(self.backend, "supports_grasp_center", False):
+                raise ValueError("grasp_width_m requires calibrated finger pad geometry")
+            if xyz is None:
+                raise ValueError("Specify an absolute xyz for the intended grasp center")
+            options["grasp_width_m"] = grasp_width_m
+        if _pivot_offset is not None:
+            options["_pivot_offset"] = vector(_pivot_offset, 3, "TCP pivot offset").tolist()
+        if xyz is None and by is None and all(a is None for a in (pitch, yaw, roll)):
+            raise ValueError("Specify xyz, by or an orientation")
+        previous = self.angles.get(arm)
+        state = None
+        if require_holding and not dry_run:
+            state = self.backend.state().get(arm)
+            held = state.get("holding") if state else None
+            if held is not True:
+                raise NotExecuted(
+                    f"{arm} holding={held}. Wait for feedback or reopen and remeasure."
+                )
         if xyz is None:
-            xyz = self.backend.state()[arm]["xyz"]
-        target = vector(xyz, 3, "TCP target")
+            if state is None:
+                state = self.backend.state()[arm]
+            xyz = state["xyz"]
+        target = vector(xyz, 3, "TCP target").copy()
         if by is not None:
             target += vector(by, 3, "TCP offset")
-        previous = self.angles.get(arm, (90.0, 0.0, 0.0))
+        if previous is None:
+            if state is None and any(a is None for a in (pitch, yaw, roll)):
+                state = self.backend.state()[arm]
+            previous = (
+                tcp_angles(state["rotation"])
+                if state and state.get("rotation") is not None
+                else (90.0, 0.0, 0.0)
+            )
         angles = [
             a if a is not None else b for a, b in zip((pitch, yaw, roll), previous, strict=True)
         ]
@@ -220,23 +262,56 @@ class RobotTools:
                 yaw=angles[1],
                 roll=angles[2],
                 dry_run=dry_run,
+                **options,
             )
+        except RobotError:
+            if not dry_run:
+                self.angles.pop(arm, None)
+            raise
         except ValueError as exc:
             if not dry_run:
-                raise
-            return {"reachable": False, "executed": False, "reason": str(exc)}
-        if not dry_run:
-            self.angles[arm] = angles
+                raise NotExecuted(str(exc)) from exc
+            result = {"reachable": False, "executed": False, "reason": str(exc)}
+        result = dict(result, arm=arm, target_angles=angles)
+        result.setdefault("target", target.tolist())
+        if "reachable_alternative" in result:
+            alternative = result["reachable_alternative"]
+            alternative.update(options)
+            if require_holding:
+                alternative["require_holding"] = True
+        if dry_run:
+            reachable = result.get("reachable", False)
+            return dict(
+                result,
+                dry_run=True,
+                executed=False,
+                moved=False,
+                ok=reachable,
+                reached=reachable,
+                blocked=False,
+            )
+        self.angles[arm] = angles
         return result
 
-    def gripper(self, arm, opening):
-        self._arm(arm)
+    @staticmethod
+    def _opening(opening):
         if isinstance(opening, str):
             opening = {"open": 1.0, "close": 0.0}.get(opening)
         finite_number(opening, "gripper opening")
         if not 0 <= opening <= 1:
             raise ValueError("Gripper opening must be in [0,1]")
-        return self.backend.gripper(arm, opening)
+        return opening
+
+    def gripper(self, arm, opening, *, grasp_width_m=None):
+        self._arm(arm)
+        value = self._opening(opening)
+        options = {}
+        if grasp_width_m is not None:
+            if value != 0 or not getattr(self.backend, "supports_grasp_center", False):
+                raise ValueError("grasp_width_m requires a calibrated gripper and 'close'")
+            options["grasp_width_m"] = grasp_width_m
+        result = self.backend.gripper(arm, value, **options)
+        return dict(result, arm=arm) if isinstance(result, dict) else result
 
     def home(self, arm="both"):
         if arm != "both":

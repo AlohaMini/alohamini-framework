@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 from alohamini_embodichain.collection import collect
-from alohamini_embodichain.runtime import MODEL, _import_urdf
+from alohamini_embodichain.runtime import FPS, MODEL, _import_urdf
 from alohamini_embodichain.scene import tabletop
 from alohamini_embodichain.validation import read_trace
 
@@ -142,13 +142,218 @@ def test_reach_rejects_a_block_lifted_then_returned_to_its_start(monkeypatch):
         tasks.rollout(world, SimpleNamespace(description=dict), "reach", viewer=True)
 
 
+def test_grasp_center_is_preserved_when_the_planner_suggests_a_new_pitch():
+    from alohamini_embodichain.agent import Backend
+    from alohamini_embodichain.manipulation import grip_offset
+
+    from alohamini.agents.cells import NotExecuted
+    from alohamini.agents.tools import RobotTools
+    from alohamini.agents.types import tcp_rotation
+    from alohamini.agents.vision import Vision
+
+    backend = Backend("reach")
+    backend.state = lambda: {"left": {}}
+    tools = RobotTools(backend, Vision(), backend.instruction)
+    center = [0.22, 0.11, 0.79]
+    width = 0.018
+    tips = []
+
+    def plan(arm, tip, rotation, **kwargs):
+        np.testing.assert_allclose(tip + rotation @ grip_offset(width), center)
+        tips.append(tip)
+        if not np.allclose(rotation, tcp_rotation(60, -90, 180)):
+            raise ValueError("No solution")
+        return "line", [0], [[0]]
+
+    backend.motion = SimpleNamespace(plan_tcp=plan, frames=0)
+    for invalid in (0, 0.1, float("nan"), True):
+        assert not tools.goto("left", center, grasp_width_m=invalid, dry_run=True)["reachable"]
+        with pytest.raises(ValueError):
+            tools.goto("left", center, grasp_width_m=invalid)
+        with pytest.raises(ValueError):
+            tools.gripper("left", "close", grasp_width_m=invalid)
+    with pytest.raises(ValueError, match="close"):
+        tools.gripper("left", "open", grasp_width_m=width)
+    with pytest.raises(ValueError, match="xyz"):
+        tools.goto("left", by=[0, 0, 0.02], grasp_width_m=width)
+    assert not tips
+    refusal = tools.goto(
+        "left",
+        center,
+        pitch=90,
+        yaw=0,
+        roll=0,
+        grasp_width_m=width,
+        require_holding=True,
+        dry_run=True,
+    )
+    alternate = refusal["reachable_alternative"]
+    assert alternate["xyz"] == center and alternate["grasp_width_m"] == width
+    with pytest.raises(NotExecuted, match="holding"):
+        tools.goto(**alternate)
+    assert not np.allclose(tips[0], tips[-1])
+    planned_tip = tips[-1]
+    preview = tools.goto(**alternate, dry_run=True)
+    assert preview["reachable"] and not preview["executed"]
+    np.testing.assert_allclose(preview["target"], planned_tip)
+    assert preview["grasp_center"] == center
+
+
+@pytest.mark.parametrize("pitch,opening", [(75, 0.35), (90, 1.0)])
+def test_alternative_pitch_preserves_the_requested_pad_midpoint(pitch, opening):
+    from alohamini_embodichain.agent import Backend
+
+    from alohamini.agents.tools import RobotTools
+    from alohamini.agents.types import tcp_rotation
+
+    backend = Backend("push")
+    backend.state = lambda: {"left": {"opening": 0.0}}
+    tools = RobotTools(backend, None, backend.instruction)
+    center = np.array([0.342, 0.165, 0.88])
+    offset = backend.grasp_offset("left", opening)
+    tip = center - tcp_rotation(pitch, -90, 180) @ offset
+    attempts = []
+
+    def plan(arm, xyz, rotation, *, grip, **kwargs):
+        assert grip == backend._gripper_target(opening)
+        np.testing.assert_allclose(xyz + rotation @ offset, center, atol=1e-12, rtol=0)
+        attempts.append(xyz)
+        if any(np.allclose(rotation, tcp_rotation(p, -90, 180)) for p in (45, 60)):
+            return "line", [0], [[0]]
+        raise ValueError("No solution")
+
+    backend.motion = SimpleNamespace(plan_tcp=plan)
+    refusal = tools.goto(
+        "left",
+        tip,
+        pitch=pitch,
+        yaw=-90,
+        roll=180,
+        grip=opening,
+        _pivot_offset=offset,
+        dry_run=True,
+    )
+    alternative = refusal["reachable_alternative"]
+    assert alternative["pitch"] == 60 and len(attempts) == 2
+    np.testing.assert_array_equal(alternative["xyz"], attempts[-1])
+    assert tools.goto(**alternative, dry_run=True)["reachable"]
+    np.testing.assert_array_equal(attempts[-1], attempts[-2])
+    with pytest.raises(ValueError, match="grasp_width_m"):
+        backend.goto("left", tip, grasp_width_m=0.018, _pivot_offset=offset)
+    assert len(attempts) == 3
+
+
+def test_jaw_contact_requires_opposing_pressure_and_ignores_invalid_rows():
+    from alohamini_embodichain.agent import _JawContacts
+
+    # Reversing the contact order reverses its normal. Only the left arm is loaded.
+    data = dict(
+        user_ids=torch.tensor([[[1, 9], [9, 2], [3, 4], [9, 4]]]),
+        normal=torch.tensor([[[0, 1, 0], [0, 1, 0], [0, 1, 0], [0, 1, 0]]]),
+        is_valid=torch.tensor([[True, True, True, False]]),
+        impulse_valid=torch.ones(1, 4, dtype=torch.bool),
+        impulse=torch.ones(1, 4),
+    )
+    sensor = SimpleNamespace(
+        get_actor_ids=lambda uid, links: torch.tensor([[1, 2, 3, 4]]),
+        update=lambda: None,
+        get_data=lambda: data,
+    )
+    world = SimpleNamespace(
+        sim=SimpleNamespace(add_sensor=lambda cfg: sensor),
+        robot=SimpleNamespace(uid="robot"),
+        link_pose=lambda link: np.eye(4),
+    )
+    contacts = _JawContacts(world)
+    for _ in range(3):
+        contacts.update(world)
+    assert contacts.ticks == {"left": 3, "right": 0}
+    data["impulse"][0, 1] = 0
+    contacts.update(world)
+    assert contacts.ticks["left"] == 0
+    data["impulse"][0, 1] = 1
+    data["normal"][0, 1, 1] = -1
+    contacts.update(world)
+    assert contacts.ticks["left"] == 0
+
+
+def test_carry_reports_a_lost_grasp_even_when_the_close_command_is_repeated():
+    from alohamini_embodichain.agent import Backend
+
+    from alohamini.agents.cells import Dropped
+    from alohamini.agents.types import tcp_rotation
+
+    robot = Backend("reach")
+    robot.motion = SimpleNamespace(
+        plan_tcp=lambda *a, **kw: ("line", [0], [[0]]), follow_tcp=lambda *a: None
+    )
+    target = [0.2, 0.1, 0.8]
+
+    def carry(grip, contact=False):
+        final = dict(holding=False, xyz=target, rotation=tcp_rotation(90, 0, 0), goal=grip)
+        states = iter([dict(step=1, left=dict(holding=True)), dict(step=2, left=final)])
+        robot.state = lambda: next(states)
+        return robot.goto("left", target, grip=grip, contact=contact)
+
+    for close in (None, 0, 0.02):
+        with pytest.raises(Dropped):
+            carry(close)
+    failed = carry(None, contact=True)
+    assert failed["dropped"] and not failed["ok"]
+    assert not carry(1.0)["dropped"]
+
+
+@pytest.mark.parametrize("reachable_pitch", [45, 60, 90, None])
+def test_goto_suggests_a_planned_pose_without_moving(reachable_pitch):
+    from alohamini_embodichain.agent import Backend
+
+    from alohamini.agents.cells import NotExecuted
+    from alohamini.agents.tools import RobotTools
+    from alohamini.agents.types import tcp_rotation
+    from alohamini.agents.vision import Vision
+
+    backend = Backend("reach")
+    backend.state = lambda: {"left": {}}
+    tools = RobotTools(backend, Vision(), backend.instruction)
+    target = [0.194, 0.164, 0.845]
+    requested = dict(arm="left", xyz=target, pitch=0, yaw=-90, roll=-180)
+    options = dict(path="line", gentle=True, grip=0.5)
+    attempts = []
+
+    def plan(arm, tip, rotation, *, path, gentle, grip):
+        assert arm == "left" and path == "line" and gentle
+        assert grip == backend._gripper_target(0.5)
+        np.testing.assert_array_equal(tip, target)
+        assert not any(np.allclose(rotation, previous) for previous in attempts)
+        attempts.append(rotation)
+        if reachable_pitch and np.allclose(rotation, tcp_rotation(reachable_pitch, -90, -180)):
+            return "line", [0], [[0]]
+        raise ValueError("original refusal" if len(attempts) == 1 else "line unavailable")
+
+    backend.motion = SimpleNamespace(plan_tcp=plan)
+    refusal = tools.goto(**requested, **options, dry_run=True)
+    assert refusal["reason"] == "original refusal" and not refusal["executed"]
+    attempts.clear()
+    if reachable_pitch is None:
+        assert "reachable_alternative" not in refusal
+    else:
+        alternative = refusal["reachable_alternative"]
+        assert alternative["pitch"] == reachable_pitch
+        assert alternative["gentle"] and alternative["grip"] == 0.5
+        assert tools.goto(**alternative, dry_run=True)["reachable"]
+        attempts.clear()
+    with pytest.raises(NotExecuted, match="original refusal"):
+        tools.goto(**requested, **options)
+    assert not tools.angles
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native RGB-D capture uses CUDA")
 def test_interactive_reach_uses_optical_depth_and_measured_motion():
     from alohamini_embodichain.agent import Backend
 
     from alohamini.agents.vision import Vision
 
-    with Backend("reach", seed=42) as backend:
+    with Backend("reach", seed=42, cameras=("head", "left_wrist", "right_wrist")) as backend:
         before = backend.state()
         assert backend.action_contract() == {
             "robot_model": "alohamini2pro",
@@ -157,7 +362,7 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
             "physics_hz": 300,
             "gripper_closed_rad": 0.32,
             "gripper_open_rad": -0.75,
-            "home_moves_gripper": True,
+            "home_moves_gripper": False,
         }
         assert set(before) == {"left", "right", "step"}
         for arm in ("left", "right"):
@@ -166,21 +371,53 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
             np.testing.assert_allclose(before[arm]["xyz"], backend.world.tcp_xyz(arm))
         assert not backend.verdict()["success"]
         views = backend.cameras()
+        assert tuple(views) == ("head", "left_wrist", "right_wrist")
+        assert backend.state() == before
+
+        def check_mounts(frames):
+            for arm in ("left", "right"):
+                mounted = frames[arm + "_wrist"]
+                assert mounted.rgb.shape == (240, 320, 3)
+                assert mounted.depth.shape == (240, 320)
+                assert np.any(np.isfinite(mounted.depth) & (mounted.depth > 0))
+                native = backend.wrists[arm + "_wrist"].get_data()["mask"][0].cpu().numpy()
+                jaw_id = backend.world.robot.get_user_ids(arm + "_Fixed_Jaw").item()
+                jaw = native == jaw_id
+                assert jaw.any() and mounted.robot_mask[jaw].all()
+                np.testing.assert_allclose(mounted.K[:2, 2], [159.5, 119.5])
+                expected = backend.world.link_pose(arm + "_camera")
+                expected[:3, 3] += 0.020 * expected[:3, 2]
+                np.testing.assert_allclose(mounted.world_from_camera, expected, atol=1e-5)
+
+        check_mounts(views)
         view = views["head"]
         assert view.rgb.shape == (240, 320, 3) and view.depth.shape == (240, 320)
+        assert view.robot_mask.dtype == bool and view.robot_mask.any()
+        labels = backend.world.camera.get_data()["mask"][0].cpu().numpy()
+        for obj in (backend.world.block, backend.world.objects["table"]):
+            visible = np.isin(labels, obj.get_render_ids()[0].cpu().numpy())
+            assert visible.any() and not view.robot_mask[visible].any()
 
         # A point on the top face must project to a blue pixel at the same optical depth.
         vision = Vision()
         vision.set_views(views)
         top = backend.world.block_xyz() + [0, 0, 0.03]
+        # Check against the rendered geometry, independently of projection round trips.
+        native = backend.world.camera.get_intrinsics()[0].cpu().numpy()
+        np.testing.assert_allclose(view.K[:2, 2], native[:2, 2] - 0.5)
+        observed = vision.measure("blue", cams="head")
+        np.testing.assert_allclose(observed["center"][:2], top[:2], atol=0.001)
+        assert observed["top"] == pytest.approx(top[2], abs=0.0005)
         pixel = np.rint(vision.to_pixel(top)).astype(int)
+        assert not view.robot_mask[pixel[1], pixel[0]]
         red, green, blue = view.rgb[pixel[1], pixel[0]].astype(float)
         assert blue > 1.3 * max(red, green)
         measured = np.array(vision.to_world("head", pixel)["xyz"])
         np.testing.assert_allclose(measured, top, atol=0.005)
         target = measured + [0, 0, 0.07]
         pose = dict(xyz=target, pitch=0, yaw=-90, roll=180)
-        assert backend.goto("right", **pose, dry_run=True)["executed"] is False
+        preview = backend.goto("right", **pose, dry_run=True)
+        assert preview["executed"] is False
         refusal = backend.goto("right", target, pitch=90, yaw=0, roll=0, dry_run=True)
         assert not refusal["reachable"] and not refusal["executed"]
         assert backend.goto(**refusal["reachable_alternative"], dry_run=True)["reachable"]
@@ -189,20 +426,76 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
         with pytest.raises(ValueError, match="opening"):
             backend.set_grippers({"left": 1.0, "right": -1})
         assert backend.state() == before
-        backend.goto("right", **pose)
+        result = backend.goto("right", **pose)
+        assert result["ok"] and result["reached"] and not result["blocked"]
+        assert preview["steps"] == result["steps"] == backend.state()["step"] - before["step"]
+        assert result["at"] == result["xyz"]
         backend.wait(8)
+        after = backend.cameras()
+        check_mounts(after)
+        assert not np.array_equal(view.robot_mask, after["head"].robot_mask)
+        np.testing.assert_allclose(after["head"].world_from_camera, view.world_from_camera)
+        assert not np.allclose(
+            views["right_wrist"].world_from_camera, after["right_wrist"].world_from_camera
+        )
+        assert not np.array_equal(views["right_wrist"].rgb, after["right_wrist"].rgb)
         assert backend.verdict()["success"]
+        from alohamini.agents.tools import RobotTools
+
+        tools = RobotTools(backend, vision, backend.instruction)
+        up = dict(path="line", by=[0, 0, 0.015], grip="open", gentle=True)
+        current = backend.state()
+        plan = tools.dispatch("goto", ["right"], dict(up, dry_run=True))
+        assert plan["reachable"] and not plan["executed"] and plan["path"] == "line"
+        assert backend.state() == current
+        move = tools.dispatch("goto", ["right"], up)
+        assert move["steps"] == plan["steps"] == backend.state()["step"] - current["step"]
+        assert move["ok"] and move["path"] == "line" and move["opening"] > 0.95
+        assert move["at"] == pytest.approx(plan["target"], abs=0.003)
+        step = backend.state()["step"]
+        closing = tools.dispatch("gripper", ["right", "close"], {})
+        # A full stroke is speed limited to 2 rad/s. No extra settling ticks.
+        assert closing["steps"] == backend.state()["step"] - step == int(np.ceil(FPS * 1.07 / 2))
+        assert closing["holding"] is not True
+        settled = tools.dispatch("wait", [5], {})
+        assert settled["step"] == step + closing["steps"] + 5
+        assert settled["right"]["holding"] is False
+        from alohamini.agents.cells import NotExecuted
+
+        tools.gripper("right", "open")
+        measured = tools.gripper("right", "close", grasp_width_m=0.025)
+        assert 0 < measured["goal"] < 1 and measured["holding"] is not True
+        assert tools.wait(16)["right"]["holding"] is False
+        with pytest.raises(NotExecuted, match="holding"):
+            tools.goto("right", by=[0, 0, 0.02], require_holding=True)
+        restored = backend.move_arms({"right": pose})
+        assert restored["right"]["at"] == pytest.approx(target, abs=0.003)
         backend.home("right")
         assert not backend.verdict()["success"]
         feedback = backend.gripper("right", 1)
-        assert feedback["opening"] > before["right"]["opening"]
+        assert feedback["goal"] == pytest.approx(1) and feedback["holding"] is False
+        assert feedback["width_m"] > before["right"]["width_m"]
         assert feedback["gripper_rad"] == pytest.approx(
             backend.world.joints()[backend.world.names.index("right_gripper")]
         )
+        opened = backend.wait(5)["right"]
+        assert opened["opening"] > 0.95
         assert backend.home("right")["reached"]
         assert backend.state()["right"]["gripper_rad"] == pytest.approx(
-            before["right"]["gripper_rad"], abs=np.deg2rad(2)
+            opened["gripper_rad"], abs=np.deg2rad(2)
         )
+        step = backend.state()["step"]
+        both = tools.dispatch("set_grippers", [{"left": 1, "right": 0}, 1.0], {})
+        assert both["step"] == backend.state()["step"] == step + FPS
+        assert both["left"]["opening"] > 0.95 and both["right"]["opening"] < 0.05
+        from alohamini.agents.types import ControlStepLimit
+
+        backend.enable_step_budget()
+        assert backend.state()["step_limit"] == 80 * FPS
+        backend.step_limit = both["step"] + 2
+        with pytest.raises(ControlStepLimit):
+            backend.wait(10)
+        assert backend.state()["step"] == backend.step_limit
 
 
 def test_trace_rejects_discontinuous_or_faulted_feedback(tmp_path):

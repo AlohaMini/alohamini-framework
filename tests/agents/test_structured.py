@@ -1,5 +1,4 @@
 import json
-import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -39,6 +38,17 @@ def agent_with_replies(name, *calls):
     driver = AGENTS[name].__new__(AGENTS[name])
     driver.ask = Mock(side_effect=[("", name, args) for name, args in calls])
     return driver
+
+
+@pytest.mark.parametrize("name", ["ora", "neso"])
+def test_structured_gateways_do_not_inherit_fast_rua_credentials(monkeypatch, name):
+    monkeypatch.delenv("ALOHAMINI_AGENT_API_KEY", raising=False)
+    monkeypatch.setenv("FAST_RUA_API_KEY", "rua-only")
+    agent = AGENTS[name]("http://127.0.0.1:1/v1", "demo")
+    try:
+        assert agent.gateway.headers["Authorization"] == "Bearer local"
+    finally:
+        agent.close()
 
 
 def test_neso_world_delta_left_multiplies_current_orientation():
@@ -115,7 +125,6 @@ def test_structured_actions_respect_read_only_and_report_rejection():
     assert session.feedback.call_args_list[0].args[3] == "read only"
 
 
-@pytest.mark.skipif(not os.getenv("ALOHAMINI_FAST_RUA_SOURCE"), reason="requires Fast-RUA")
 def test_cli_structured_skill_only_uses_the_operator_config(monkeypatch, tmp_path):
     backend = scene().backend
     backend.run_policy = Mock(return_value={"submitted": 3})
@@ -147,8 +156,6 @@ def test_cli_structured_skill_only_uses_the_operator_config(monkeypatch, tmp_pat
         "pick",
         "--output-dir",
         str(tmp_path),
-        "--source",
-        os.environ["ALOHAMINI_FAST_RUA_SOURCE"],
         "--skills",
         str(config),
     ]

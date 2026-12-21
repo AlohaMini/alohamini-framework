@@ -7,128 +7,12 @@ import time
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 
+from alohamini.agents.fast_rua.lora import SFT_TOOLS, build_adapter_config, inject_lora
 from alohamini.datasets.experience.storage import atomic_json, digest_file
-from alohamini.learning.weights import resolve_weights
-from alohamini.policies.lora import LoRALinear
-
-_FORMAT = "alohamini.fast_rua.lora.v1"
-_TARGETS = {
-    "full_attention": ["self_attn." + name for name in ("q_proj", "k_proj", "v_proj", "o_proj")],
-    "linear_attention": ["linear_attn.in_proj_qkv", "linear_attn.out_proj"],
-}
-# Fast-RUA ff50c03 sft/scripts/export_episodes_to_sft.py. Keep the deployment prompt
-# independent of the checkout and reject unrecognized tool descriptions at load time.
-_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "python",
-            "description": (
-                "Run a Python cell in the persistent robot session where `robot`, "
-                "`np`, and `math` are defined."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "code": {
-                        "type": "string",
-                        "description": "Python code to execute in the persistent session.",
-                    }
-                },
-                "required": ["code"],
-            },
-        },
-    }
-]
-
-
-def _base_files(root):
-    # A checkpoint may be moved between the collection and training PCs.
-    root = Path(root).expanduser()
-    files = [file for file, _ in resolve_weights(root).files]
-    files.extend(
-        root / name
-        for name in (
-            "config.json",
-            "model.safetensors.index.json",
-            "preprocessor_config.json",
-            "processor_config.json",
-            "tokenizer_config.json",
-            "tokenizer.json",
-            "chat_template.jinja",
-        )
-        if (root / name).is_file()
-    )
-    return {path.name: digest_file(path) for path in files}
-
-
-def _adapter_config(directory):
-    config = json.loads((Path(directory) / "adapter_config.json").read_text())
-    if config.get("format") != _FORMAT or config.get("targets") != _TARGETS:
-        raise ValueError("Unsupported Fast-RUA adapter format or attention projections")
-    if config.get("tools") != _TOOLS:
-        raise ValueError("Expected the Fast-RUA Python tool schema")
-    return config
-
-
-def adapter_tools(adapter_dir):
-    """Return the decision-tool schema used during supervised fine-tuning."""
-    return _adapter_config(adapter_dir)["tools"]
-
-
-def _inject(model, rank, alpha, state=None):
-    if getattr(model, "is_quantized", False) or model.config.model_type != "qwen3_5":
-        raise ValueError("Fast-RUA LoRA requires an unquantized Qwen3.5 model")
-    if type(rank) is not int or rank < 1 or not math.isfinite(alpha) or alpha <= 0:
-        raise ValueError("Expected positive LoRA rank and alpha")
-    layers = model.config.text_config.layer_types
-    targets = {}
-    for i, kind in enumerate(layers):
-        for projection in _TARGETS[kind]:
-            name = f"model.language_model.layers.{i}.{projection}"
-            base = model.get_submodule(name)
-            if type(base) is not torch.nn.Linear or rank > min(base.weight.shape):
-                raise ValueError(f"Invalid LoRA projection or rank for {name}")
-            targets[name] = base
-    if state is not None:
-        expected = {}
-        for name, base in targets.items():
-            expected[name + ".lora_A"] = (rank, base.in_features)
-            expected[name + ".lora_B"] = (base.out_features, rank)
-        if state.keys() != expected.keys() or any(
-            t.shape != expected[key] or t.dtype != torch.float32 or not torch.isfinite(t).all()
-            for key, t in state.items()
-        ):
-            raise ValueError("Invalid Fast-RUA LoRA tensors")
-    model.requires_grad_(False)
-    adapters = {}
-    for name, base in targets.items():
-        layer = LoRALinear(base, rank, alpha)
-        model.set_submodule(name, layer)
-        for key in ("lora_A", "lora_B"):
-            param = getattr(layer, key)
-            full_name = name + "." + key
-            if state is not None:
-                param.requires_grad_(False).copy_(state[full_name])
-            adapters[full_name] = param
-    return adapters
-
-
-def load_lora(model, adapter_dir, *, base_model=None):
-    """Validate the local base and every residual tensor before replacing projections."""
-    config = _adapter_config(adapter_dir)
-    root = base_model or model.name_or_path
-    if not root or _base_files(root) != config.get("base_sha256"):
-        raise ValueError("Fast-RUA adapter requires its original base model and processor")
-    path = Path(adapter_dir) / "adapter.safetensors"
-    if digest_file(path) != config["adapter_sha256"]:
-        raise ValueError("Fast-RUA adapter checksum mismatch")
-    _inject(model, config["rank"], config["alpha"], load_file(path))
-    return model.eval()
 
 
 def _decisions(source, dataset, processor, max_length):
@@ -140,7 +24,7 @@ def _decisions(source, dataset, processor, max_length):
         rows = decisions(dataset / f"{split}.jsonl", processor, max_length)
         for index in range(len(rows)):
             row = rows.row(index)
-            if row.get("tools") != _TOOLS:
+            if row.get("tools") != SFT_TOOLS:
                 raise ValueError(f"{row['id']}: expected the Fast-RUA Python tool schema")
             target = row["messages"][-1]
             calls = target.get("tool_calls") or []
@@ -222,15 +106,7 @@ def train_lora(args):
         raise FileExistsError(f"Use an empty LoRA output directory: {output}")
     processor = AutoProcessor.from_pretrained(base, local_files_only=True)
     train, val = _decisions(args.source, dataset, processor, args.max_length)
-    config = {
-        "format": _FORMAT,
-        "base_model": base.name,
-        "base_sha256": _base_files(base),
-        "rank": args.rank,
-        "alpha": args.alpha,
-        "targets": _TARGETS,
-        "tools": _TOOLS,
-    }
+    config = build_adapter_config(base, args.rank, args.alpha)
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
         base,
         local_files_only=True,
@@ -239,7 +115,7 @@ def train_lora(args):
         device_map={"": device},
         attn_implementation="sdpa",
     )
-    adapters = _inject(model, args.rank, args.alpha)
+    adapters = inject_lora(model, args.rank, args.alpha)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     params = list(adapters.values())
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0)
