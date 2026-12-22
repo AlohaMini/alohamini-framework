@@ -14,6 +14,7 @@ from uuid import uuid4
 from alohamini._validation import identifier
 from alohamini.errors import CommandRejectedError
 from alohamini.hardware.feedback import FeedbackBatch
+from alohamini.hardware.feetech import format_servo_error
 from alohamini.model import ActuatorSpec
 from alohamini.runtime.command_owner import CommandOwner
 from alohamini.runtime.current_protection import CurrentProtection, CurrentTrip
@@ -371,7 +372,13 @@ class HostSupervisor:
             if unexpected:
                 details.append(f"unexpected={sorted(unexpected)}")
             if batch.failures:
-                details.append(f"failed={dict(sorted(batch.failures.items()))}")
+                grouped: dict[str, list[str]] = {}
+                for motor_name, reason in sorted(batch.failures.items()):
+                    grouped.setdefault(reason, []).append(motor_name)
+                formatted = "; ".join(
+                    f"{', '.join(names)}: {reason}" for reason, names in grouped.items()
+                )
+                details.append(f"failed={formatted}")
             raise ValueError(
                 f"Feedback validation failed for source={source!r}: {'; '.join(details)}"
             )
@@ -382,8 +389,14 @@ class HostSupervisor:
                     reasons.append("servo fault")
                 if sample.current_a is None:
                     reasons.append("current unavailable")
+                packet_detail = f"packet_error=0x{sample.packet_error:02x}"
+                if sample.packet_error:
+                    decoded = format_servo_error(
+                        sample.packet_error, voltage_raw=sample.registers.get("voltage_raw")
+                    )
+                    packet_detail += f" ({decoded})"
                 details = (
-                    f"{' and '.join(reasons)}; packet_error=0x{sample.packet_error:02x}; "
+                    f"{' and '.join(reasons)}; {packet_detail}; "
                     f"current_a={sample.current_a!r}"
                 )
                 if sample.field_errors:

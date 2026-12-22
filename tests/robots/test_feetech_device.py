@@ -450,6 +450,17 @@ class FeetechDeviceTests(unittest.TestCase):
             self.assertIn("attempts=1", message)
             self.assertEqual([(p[4], p[5]) for p in self.serial.requests], [(3, address)])
 
+    def test_combined_servo_error_reports_all_flags_without_transport_zero(self):
+        self.connect()
+        self.serial.errors[(1, 3, 41)] = 0x21
+        with self.assertRaises(ConnectionError) as caught:
+            self.device._write_register("joint", 41, 1, 100)
+        message = str(caught.exception)
+        self.assertIn("servo_error=0x21", message)
+        self.assertIn("Input voltage error", message)
+        self.assertIn("Overload error", message)
+        self.assertNotIn("transport=0", message)
+
     def test_passive_calibration_keeps_position_and_fault_validation(self):
         device = self.new_device(position_calibrations={}, velocity_limits={})
         device.connect("calibration")

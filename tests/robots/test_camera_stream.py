@@ -526,12 +526,30 @@ class CameraStreamTests(unittest.TestCase):
     def test_stale_frames_are_not_published_and_new_frames_recover(self):
         reader = self.subscriber()
         self.wait_for(self.front.enabled.is_set)
-        with self.assertLogs(level="WARNING"):
+        with self.assertLogs(level="INFO") as logs:
             self.front.update(time.monotonic() - 2)
             self.wait_for(lambda: self.publisher.stats()["errors"] > 0)
-        self.assertFalse(reader.poll(20))
-        self.front.update()
-        self.receive(reader)
+            self.assertFalse(reader.poll(20))
+            self.front.update()
+            self.receive(reader)
+            self.wait_for(lambda: any("recovered" in line for line in logs.output))
+        self.assertTrue(any("WARNING" in line and "unavailable" in line for line in logs.output))
+        self.assertTrue(any("INFO" in line and "recovered" in line for line in logs.output))
+
+    def test_error_backoff_suppresses_repeated_warnings_until_interval_elapses(self):
+        from alohamini.runtime.camera_stream import _WarningBackoff
+
+        backoff = _WarningBackoff(initial_s=1.0, max_s=30.0)
+        self.assertEqual(backoff.record("forward", 10.0), (True, 0))
+        # Suppressed while within 1.0 s window.
+        self.assertEqual(backoff.record("forward", 10.5), (False, 0))
+        self.assertEqual(backoff.record("forward", 10.9), (False, 0))
+        # Fires at >= 11.0 s with 2 suppressed errors; next interval doubles to 2.0 s.
+        self.assertEqual(backoff.record("forward", 11.0), (True, 2))
+        self.assertEqual(backoff.record("forward", 12.5), (False, 0))
+        self.assertEqual(backoff.record("forward", 13.0), (True, 1))
+        self.assertEqual(backoff.clear("forward"), 6)
+        self.assertEqual(backoff.clear("forward"), 0)
 
     def test_slow_subscriber_cannot_block_shutdown(self):
         reader = self.subscriber()

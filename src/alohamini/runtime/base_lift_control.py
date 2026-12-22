@@ -317,7 +317,10 @@ class BaseLiftController:
                     self._lift_spec.actuator.name
                 )
                 self._homing.confirm_release(time.monotonic())
-                logger.info("Disable torque output (motor will be released)")
+                logger.info(
+                    "Lift homing settling: releasing %s torque output",
+                    self._lift_spec.actuator.name,
+                )
                 self._homing_stop_confirmed = True
                 self._sent.update({motor.name: 0 for motor in self._actuators})
         elif self._lift_stop_pending or self._lift_settling:

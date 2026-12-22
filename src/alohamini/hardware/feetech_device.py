@@ -19,13 +19,13 @@ from alohamini.calibration.servo import MotorCalibration
 from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
 from alohamini.hardware.feetech import (
     _FIELDS,
-    _INPUT_VOLTAGE_HINT,
     _IO_BUDGET_S,
     _SERIAL_WRITE_TIMEOUT_HINT,
     _START,
     FeetechFeedbackReader,
     _PacketPort,
     decode_current_a,
+    format_servo_error,
 )
 from alohamini.hardware.motors_bus import MotorsBus
 from alohamini.model import ActuatorSpec
@@ -44,10 +44,32 @@ _FEEDBACK_FIELDS = {name: (offset + _START, width, sign) for name, offset, width
 # explicitly bounded fallback retain their shorter deadlines.
 _REGISTER_IO_BUDGET_S = 0.050
 _REGISTER_ATTEMPTS = 4  # Source driver: initial attempt plus three transport retries.
+# Feetech STS control table register addresses.
+_FIRMWARE_MAJOR = 0
+_FIRMWARE_MINOR = 1
+_MODEL_NUMBER = 3
+_RETURN_DELAY_TIME = 7
+_MIN_POSITION_LIMIT = 9
+_MAX_POSITION_LIMIT = 11
+_MAX_VOLTAGE_LIMIT = 14
+_MIN_VOLTAGE_LIMIT = 15
+_MAX_TORQUE_LIMIT = 16
+_PHASE = 18
+_P_COEFFICIENT = 21
+_D_COEFFICIENT = 22
+_I_COEFFICIENT = 23
+_INTEGRAL_LIMIT = 25
+_HOMING_OFFSET = 31
+_OPERATING_MODE = 33
+_TORQUE_ENABLE = 40
+_ACCELERATION = 41
 _GOAL_POSITION = 42
+_GOAL_TIME = 44
 _GOAL_VELOCITY = 46
 _OUTPUT_LIMIT = 48
-_TORQUE_ENABLE = 40
+_LOCK = 55
+_PRESENT_VOLTAGE = 62
+_MAXIMUM_ACCELERATION = 85
 logger = logging.getLogger(__name__)
 
 
@@ -87,8 +109,17 @@ class PositionPID:
     @property
     def registers(self) -> tuple[tuple[int, int, int], ...]:
         if self.integral_limit is None:
-            return ((21, 1, self.p), (23, 1, self.i), (22, 1, self.d))
-        return ((25, 1, self.integral_limit), (21, 1, self.p), (22, 1, self.d), (23, 1, self.i))
+            return (
+                (_P_COEFFICIENT, 1, self.p),
+                (_I_COEFFICIENT, 1, self.i),
+                (_D_COEFFICIENT, 1, self.d),
+            )
+        return (
+            (_INTEGRAL_LIMIT, 1, self.integral_limit),
+            (_P_COEFFICIENT, 1, self.p),
+            (_D_COEFFICIENT, 1, self.d),
+            (_I_COEFFICIENT, 1, self.i),
+        )
 
 
 _DEFAULT_POSITION_PID = PositionPID()
@@ -307,12 +338,19 @@ class FeetechBusDevice(MotorsBus):
         # repeat EEPROM, EEPROM lock, torque enable, or calibration commands.
         repeatable = (
             value is None
-            or address in (41, 42, 44, 46, _OUTPUT_LIMIT, 85)
+            or address in (
+                _ACCELERATION,
+                _GOAL_POSITION,
+                _GOAL_TIME,
+                _GOAL_VELOCITY,
+                _OUTPUT_LIMIT,
+                _MAXIMUM_ACCELERATION,
+            )
             or (address == _TORQUE_ENABLE and value == 0)
         )
         attempts = _REGISTER_ATTEMPTS if deadline is None and repeatable else 1
         operation = f"Read {address}" if value is None else f"Write {address}={value}"
-        if value is None and address == 3:
+        if value is None and address == _MODEL_NUMBER:
             operation += " (model number register)"
         context = f"{self._path} {name} (ID {self._ids[name]}): {operation}"
         for attempt in range(attempts):
@@ -352,23 +390,24 @@ class FeetechBusDevice(MotorsBus):
                     # (the SDK readTxRx otherwise slices its checksum as data).
                     if len(packet) == expected + 6 and packet[3] == expected + 2:
                         return bytes(packet[5:-1])
-                reason = f"transport={result}, servo_error=0x{error:02x}"
-                description = {
-                    COMM_RX_TIMEOUT: (
-                        "No valid reply from servo before timeout"
-                        if value is None
-                        else "No acknowledgement from servo; command acceptance is unknown"
-                    )
-                    + ". Check motor power supply, bus cable, servo ID, and baud rate",
-                    COMM_RX_CORRUPT: "Invalid servo reply (corrupt data or checksum error)",
-                    COMM_TX_FAIL: "Failed to send servo request; check USB/serial connection",
-                }.get(result)
-                if description is not None:
-                    reason = f"{description}; {reason}"
-                if error:
-                    reason += f" ({self._handler.getRxPacketError(error)})"
-                    if error & 0x01:
-                        reason += f"; {_INPUT_VOLTAGE_HINT}"
+                if result == 0 and error:
+                    reason = f"servo_error=0x{error:02x} ({format_servo_error(error)})"
+                else:
+                    reason = f"transport={result}, servo_error=0x{error:02x}"
+                    description = {
+                        COMM_RX_TIMEOUT: (
+                            "No valid reply from servo before timeout"
+                            if value is None
+                            else "No acknowledgement from servo; command acceptance is unknown"
+                        )
+                        + ". Check motor power supply, bus cable, servo ID, and baud rate",
+                        COMM_RX_CORRUPT: "Invalid servo reply (corrupt data or checksum error)",
+                        COMM_TX_FAIL: (
+                            "Failed to send servo request; check USB/serial connection"
+                        ),
+                    }.get(result)
+                    if description is not None:
+                        reason = f"{description}; {reason}"
                 retry = not error and result in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT, COMM_TX_FAIL)
             except OSError as exc:
                 if deadline is not None and not port.write_started:
@@ -435,13 +474,13 @@ class FeetechBusDevice(MotorsBus):
             profile_valid = True
             for motor in self._actuators:
                 name = motor.name
-                if self._read_register(name, 3, 2) != _MODEL_NUMBERS[motor.motor_model]:
+                if self._read_register(name, _MODEL_NUMBER, 2) != _MODEL_NUMBERS[motor.motor_model]:
                     raise ConnectionError(f"Motor model mismatch: {name}")
                 self._verified.add(name)
                 if passive or (not self._positions and not self._velocities):
                     continue  # Passive/unconfigured access has no motion readiness.
                 mode = 0 if name in self._positions else 1
-                if self._read_register(name, 33, 1) == mode:
+                if self._read_register(name, _OPERATING_MODE, 1) == mode:
                     self._modes.add(name)
                 else:
                     continue
@@ -449,15 +488,18 @@ class FeetechBusDevice(MotorsBus):
                     profile = self._position_profiles[name]
                     pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
                     for address, width, expected in (
-                        (46, 2, profile.goal_velocity),
-                        (41, 1, profile.acceleration),
+                        (_GOAL_VELOCITY, 2, profile.goal_velocity),
+                        (_ACCELERATION, 1, profile.acceleration),
                         *pid.registers,
                     ):
                         if self._read_register(name, address, width) != expected:
                             profile_valid = False
             # Source Feetech handshake applies to followers and calibration too.
             versions = {
-                name: (self._read_register(name, 0, 1), self._read_register(name, 1, 1))
+                name: (
+                    self._read_register(name, _FIRMWARE_MAJOR, 1),
+                    self._read_register(name, _FIRMWARE_MINOR, 1),
+                )
                 for name in self._ids
             }
             if len(set(versions.values())) != 1:
@@ -578,9 +620,9 @@ class FeetechBusDevice(MotorsBus):
                     f"(ID {self._ids[name]}), register 40 raw={torque}; startup aborted"
                 )
             for address, expected in (
-                (31, calibration.offset_register),
-                (9, calibration.range_min),
-                (11, calibration.range_max),
+                (_HOMING_OFFSET, calibration.offset_register),
+                (_MIN_POSITION_LIMIT, calibration.range_min),
+                (_MAX_POSITION_LIMIT, calibration.range_max),
             ):
                 actual = self._read_register(name, address, 2)
                 if actual != expected:
@@ -602,16 +644,16 @@ class FeetechBusDevice(MotorsBus):
         self._modes.clear()
         for motor in self._actuators:
             name = motor.name
-            settings = [(7, 1, 0), (33, 1, 0)]
+            settings = [(_RETURN_DELAY_TIME, 1, 0), (_OPERATING_MODE, 1, 0)]
             if motor.motor_model == "sts3215":
-                settings.append((18, 1, self._read_register(name, 18, 1) & ~0x10))
+                settings.append((_PHASE, 1, self._read_register(name, _PHASE, 1) & ~0x10))
             changed = [s for s in settings if self._read_register(name, s[0], s[1]) != s[2]]
             if changed:
                 self._calibration_write(name, changed)
             # Match SOLeader.configure_motors: check the write ACK for these
             # passive-arm Profile fields, without an additional register read.
-            self._write_register(name, 85, 1, 254)
-            self._write_register(name, 41, 1, 254)
+            self._write_register(name, _MAXIMUM_ACCELERATION, 1, 254)
+            self._write_register(name, _ACCELERATION, 1, 254)
             self._modes.add(name)
         self._passive = True
 
@@ -695,8 +737,17 @@ class FeetechBusDevice(MotorsBus):
                 failures.setdefault(name, "Missing leader feedback")
                 continue
             values = sample.registers
-            if sample.packet_error or values.get("status_raw", -1) != 0:
-                failures[name] = "Leader voltage, temperature, current or servo alarm"
+            status_raw = values.get("status_raw", -1)
+            if sample.packet_error or status_raw != 0:
+                reasons = []
+                if sample.packet_error:
+                    detail = format_servo_error(
+                        sample.packet_error, voltage_raw=values.get("voltage_raw")
+                    )
+                    reasons.append(f"servo_error=0x{sample.packet_error:02x} ({detail})")
+                if status_raw != 0:
+                    reasons.append(f"status_raw={status_raw}")
+                failures[name] = f"Leader servo alarm: {'; '.join(reasons)}"
                 continue
             raw = values.get("position_raw")
             if type(raw) is not int or not 0 <= raw < 4096:
@@ -732,13 +783,16 @@ class FeetechBusDevice(MotorsBus):
             return
         if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
             raise RuntimeError("Leader must be unloaded before latching a hold")
-        minimum = self._read_register(name, 15, 1)
-        maximum = self._read_register(name, 14, 1)
-        voltage = self._read_register(name, 62, 1)
+        minimum = self._read_register(name, _MIN_VOLTAGE_LIMIT, 1)
+        maximum = self._read_register(name, _MAX_VOLTAGE_LIMIT, 1)
+        voltage = self._read_register(name, _PRESENT_VOLTAGE, 1)
         if not 0 < minimum < maximum or not minimum <= voltage <= maximum:
-            raise RuntimeError("Leader voltage is outside its configured protection limits")
+            raise RuntimeError(
+                f"Leader voltage {voltage / 10:.1f}V is outside its configured protection "
+                f"limits [{minimum / 10:.1f}V, {maximum / 10:.1f}V]"
+            )
         ceiling = self._read_register(name, _OUTPUT_LIMIT, 2)
-        persistent = self._read_register(name, 16, 2)
+        persistent = self._read_register(name, _MAX_TORQUE_LIMIT, 2)
         if not 0 < ceiling <= 1000 or not 0 < persistent <= 1000:
             raise RuntimeError("Invalid leader output ceiling")
         # Register the attempt before I/O, so even a lost torque-enable ACK is
@@ -784,8 +838,8 @@ class FeetechBusDevice(MotorsBus):
             raise ConnectionError("Verify every motor before inspecting leader modes")
         return all(
             motor.motor_model == "sts3215"
-            and self._read_register(motor.name, 33, 1) == 0
-            and not self._read_register(motor.name, 18, 1) & 0x10
+            and self._read_register(motor.name, _OPERATING_MODE, 1) == 0
+            and not self._read_register(motor.name, _PHASE, 1) & 0x10
             for motor in self.actuators
         )
 
@@ -800,7 +854,7 @@ class FeetechBusDevice(MotorsBus):
             raise ConnectionError("Connect and verify every motor before reading calibration")
         result = {}
         for name, motor_id in self._ids.items():
-            raw_offset = self._read_register(name, 31, 2)
+            raw_offset = self._read_register(name, _HOMING_OFFSET, 2)
             if raw_offset & ~0xFFF:
                 raise ValueError(f"Invalid STS homing offset: {name}")
             offset = raw_offset & 0x7FF
@@ -808,8 +862,8 @@ class FeetechBusDevice(MotorsBus):
                 motor_id,
                 0,
                 -offset if raw_offset & 0x800 else offset,
-                self._read_register(name, 9, 2),
-                self._read_register(name, 11, 2),
+                self._read_register(name, _MIN_POSITION_LIMIT, 2),
+                self._read_register(name, _MAX_POSITION_LIMIT, 2),
             )
         return result
 
@@ -819,13 +873,13 @@ class FeetechBusDevice(MotorsBus):
         relock = True
         try:
             changed = [s for s in settings if self._read_register(name, s[0], s[1]) != s[2]]
-            if not changed and self._read_register(name, 55, 1) == 1:
+            if not changed and self._read_register(name, _LOCK, 1) == 1:
                 relock = False
             if changed:
                 # A missing ACK can still mean that the write took effect.
                 if self._calibration_touched is not None:
                     self._calibration_touched.add(name)
-                self._write_verified(name, 55, 1, 0)
+                self._write_verified(name, _LOCK, 1, 0)
                 for address, width, value in changed:
                     self._write_verified(name, address, width, value)
         except BaseException as exc:
@@ -836,7 +890,7 @@ class FeetechBusDevice(MotorsBus):
                 if self._calibration_touched is not None:
                     self._calibration_touched.add(name)
                 try:
-                    self._write_verified(name, 55, 1, 1)
+                    self._write_verified(name, _LOCK, 1, 1)
                 except Exception as exc:
                     if primary is None:
                         raise
@@ -875,7 +929,14 @@ class FeetechBusDevice(MotorsBus):
             raise RuntimeError("Calibration transaction already active")
         if self._verified != self._ids.keys():
             raise ConnectionError("Verify every motor before calibration")
-        fields = ((7, 1), (9, 2), (11, 2), (18, 1), (31, 2), (33, 1))
+        fields = (
+            (_RETURN_DELAY_TIME, 1),
+            (_MIN_POSITION_LIMIT, 2),
+            (_MAX_POSITION_LIMIT, 2),
+            (_PHASE, 1),
+            (_HOMING_OFFSET, 2),
+            (_OPERATING_MODE, 1),
+        )
         original = {}
         for name in self._ids:
             if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
@@ -916,9 +977,12 @@ class FeetechBusDevice(MotorsBus):
         for motor in self._actuators:
             if preserve_other_motors and motor.name not in names:
                 continue
-            settings = [(7, 1, 0), (33, 1, 0 if motor.name in names else 1)]
+            settings = [
+                (_RETURN_DELAY_TIME, 1, 0),
+                (_OPERATING_MODE, 1, 0 if motor.name in names else 1),
+            ]
             if motor.motor_model == "sts3215":
-                settings.append((18, 1, self._read_register(motor.name, 18, 1) & ~0x10))
+                settings.append((_PHASE, 1, self._read_register(motor.name, _PHASE, 1) & ~0x10))
             self._calibration_write(motor.name, settings)
 
     def write_calibration(self, calibrations: Mapping[str, MotorCalibration]) -> None:
@@ -933,7 +997,11 @@ class FeetechBusDevice(MotorsBus):
         for name, entry in calibrations.items():
             self._calibration_write(
                 name,
-                [(31, 2, entry.offset_register), (9, 2, entry.range_min), (11, 2, entry.range_max)],
+                [
+                    (_HOMING_OFFSET, 2, entry.offset_register),
+                    (_MIN_POSITION_LIMIT, 2, entry.range_min),
+                    (_MAX_POSITION_LIMIT, 2, entry.range_max),
+                ],
             )
 
     def set_half_turn_homings(self, names: Sequence[str]) -> dict[str, int]:
@@ -964,30 +1032,35 @@ class FeetechBusDevice(MotorsBus):
         for motor in self._actuators:
             name = motor.name
             position = name in self._positions
-            settings = [(7, 0), (33, 0 if position else 1)]
+            settings = [(_RETURN_DELAY_TIME, 0), (_OPERATING_MODE, 0 if position else 1)]
             if motor.motor_model == "sts3215":
-                settings.append((18, self._read_register(name, 18, 1) & ~0x10))
+                settings.append((_PHASE, self._read_register(name, _PHASE, 1) & ~0x10))
             registers = [(address, 1, value) for address, value in settings]
             if position:
                 pid = self._position_pid.get(name, _DEFAULT_POSITION_PID)
                 if (
                     pid.integral_limit is not None
-                    and self._read_register(name, 25, 1) != pid.integral_limit
-                    and self._read_register(name, 23, 1) != 0
+                    and self._read_register(name, _INTEGRAL_LIMIT, 1) != pid.integral_limit
+                    and self._read_register(name, _I_COEFFICIENT, 1) != 0
                 ):
-                    self._calibration_write(name, [(23, 1, 0)])
+                    self._calibration_write(name, [(_I_COEFFICIENT, 1, 0)])
                 registers.extend(pid.registers)
             self._calibration_write(name, registers)
             self._modes.add(name)
-            self._write_verified(name, 85, 1, 254)
+            self._write_verified(name, _MAXIMUM_ACCELERATION, 1, 254)
             self._write_verified(
-                name, 41, 1, self._position_profiles[name].acceleration if position else 254
+                name,
+                _ACCELERATION,
+                1,
+                self._position_profiles[name].acceleration if position else 254,
             )
             self._write_verified(
-                name, _GOAL_VELOCITY, 2,
+                name,
+                _GOAL_VELOCITY,
+                2,
                 self._position_profiles[name].goal_velocity if position else 0,
             )
-            self._write_verified(name, 44, 2, 0)
+            self._write_verified(name, _GOAL_TIME, 2, 0)
         # Configuration is not complete until every motor is confirmed unloaded
         # after all mode/Profile writes. Keep readiness false on any failure.
         for name in self._ids:
@@ -1011,13 +1084,13 @@ class FeetechBusDevice(MotorsBus):
         for name in self._positions:
             if self._read_register(name, _TORQUE_ENABLE, 1) != 0:
                 raise ConnectionError(f"Position reference check requires torque OFF: {name}")
-            if self._read_register(name, 55, 1) != 1:
+            if self._read_register(name, _LOCK, 1) != 1:
                 raise ConnectionError(f"Position reference check requires EEPROM locked: {name}")
-            phase = self._read_register(name, 18, 1)
+            phase = self._read_register(name, _PHASE, 1)
             primary = None
             try:
                 if not phase & 0x10:
-                    self._write_verified(name, 18, 1, phase | 0x10)
+                    self._write_verified(name, _PHASE, 1, phase | 0x10)
                     time.sleep(0.02)  # Let firmware refresh the feedback representation.
                 raw = self._read_register(name, _START, 2)
                 position = -(raw & 0x7FFF) if raw & 0x8000 else raw
@@ -1029,7 +1102,7 @@ class FeetechBusDevice(MotorsBus):
             finally:
                 if not phase & 0x10:
                     try:
-                        self._write_verified(name, 18, 1, phase)
+                        self._write_verified(name, _PHASE, 1, phase)
                         time.sleep(0.02)
                     except Exception as exc:
                         if primary is None:
@@ -1049,9 +1122,23 @@ class FeetechBusDevice(MotorsBus):
         FEETECH magnetic-encoder protocol manual, section 1.3.9: RESET 0x0A.
         No broadcast, retry, mode switch, factory reset or torque-enable fallback.
         """
-        fields = ((9, 2), (11, 2), (18, 1), (31, 2), (33, 1), (40, 1), (42, 2), (55, 1))
+        fields = (
+            (_MIN_POSITION_LIMIT, 2),
+            (_MAX_POSITION_LIMIT, 2),
+            (_PHASE, 1),
+            (_HOMING_OFFSET, 2),
+            (_OPERATING_MODE, 1),
+            (_TORQUE_ENABLE, 1),
+            (_GOAL_POSITION, 2),
+            (_LOCK, 1),
+        )
         before = {address: self._read_register(name, address, width) for address, width in fields}
-        if before[40] != 0 or before[33] != 0 or before[55] != 1 or not before[18] & 0x10:
+        if (
+            before[_TORQUE_ENABLE] != 0
+            or before[_OPERATING_MODE] != 0
+            or before[_LOCK] != 1
+            or not before[_PHASE] & 0x10
+        ):
             raise ConnectionError(f"Unsafe turn-reset state: {name}; startup aborted")
         port = self._packet_port(register=True)
         motor_id = self._ids[name]
@@ -1065,7 +1152,8 @@ class FeetechBusDevice(MotorsBus):
                 if packet[2] != motor_id or len(packet) != 6:
                     continue
                 if packet[4]:
-                    raise ConnectionError(f"RESET servo_error=0x{packet[4]:02x}")
+                    detail = format_servo_error(packet[4])
+                    raise ConnectionError(f"RESET servo_error=0x{packet[4]:02x} ({detail})")
                 break
             if result:
                 raise ConnectionError(f"RESET transport={result}")
@@ -1258,7 +1346,7 @@ class FeetechBusDevice(MotorsBus):
                 )
         baselines, actual = {}, {}
         for name in encoded:
-            baseline = self._read_register(name, 16, 2)
+            baseline = self._read_register(name, _MAX_TORQUE_LIMIT, 2)
             current = self._read_register(name, _OUTPUT_LIMIT, 2)
             if not 0 <= baseline <= 1000:
                 raise ConnectionError(f"Invalid STS maximum output limit: {name}, raw={baseline}")

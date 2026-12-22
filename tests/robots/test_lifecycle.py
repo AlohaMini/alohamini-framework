@@ -500,7 +500,7 @@ class HostLifecycleTests(unittest.TestCase):
         self.assertIn("source='right'", result.status.fault)
         self.assertIn("missing=['right_motor']", result.status.fault)
         self.assertIn("unexpected=['unexpected_motor']", result.status.fault)
-        self.assertIn(f"failed={{'right_motor': {reason!r}}}", result.status.fault)
+        self.assertIn(f"failed=right_motor: {reason}", result.status.fault)
         self.assertEqual(result.status.phase, HostPhase.FAULT)
         self.assertFalse(result.command_applied)
         poll.assert_not_called()
@@ -520,7 +520,17 @@ class HostLifecycleTests(unittest.TestCase):
         result = self.host.cycle(self.command())
         self.assertIn("source='left'", result.status.fault)
         self.assertIn("missing=['left_elbow', 'left_motor']", result.status.fault)
-        self.assertIn(f"failed={dict(sorted(failures.items()))}", result.status.fault)
+        self.assertIn(
+            "failed=left_elbow, left_motor: "
+            "Critical feedback unavailable: shared transaction deadline exceeded",
+            result.status.fault,
+        )
+        self.assertEqual(
+            result.status.fault.count(
+                "Critical feedback unavailable: shared transaction deadline exceeded"
+            ),
+            1,
+        )
         self.assertNotIn("servo fault", result.status.fault)
         self.assertEqual(result.status.phase, HostPhase.FAULT)
         self.assertFalse(result.command_applied)
@@ -562,8 +572,35 @@ class HostLifecycleTests(unittest.TestCase):
         result = self.host.cycle(self.command())
         self.assertIn("left_motor", result.feedback[0].samples)
         self.assertIn("source='left'", result.status.fault)
-        self.assertIn("failed={'left_motor': 'fault'}", result.status.fault)
+        self.assertIn("failed=left_motor: fault", result.status.fault)
         self.assertNotIn("missing=", result.status.fault)
+
+    def test_multi_bit_servo_fault_decodes_all_flags_and_voltage_in_host_fault(self):
+        self.host = HostSupervisor(self.devices, self.actuators)
+        self.start()
+        sample = MotorFeedback(
+            {"voltage_raw": 118},
+            packet_error=0x25,
+            current_a=0.1,
+        )
+        self.devices["right"].transform = lambda b: replace(b, samples={"right_motor": sample})
+        result = self.host.cycle()
+        self.assertIn("packet_error=0x25", result.status.fault)
+        self.assertIn("Input voltage error", result.status.fault)
+        self.assertIn("Overheat error", result.status.fault)
+        self.assertIn("Overload error", result.status.fault)
+        self.assertIn("11.8V", result.status.fault)
+
+        # Distinct reasons in one batch are grouped separately without dropping any motor.
+        self.host = HostSupervisor(
+            self.devices,
+            [*self.actuators, ActuatorSpec("left_elbow", "left", 2, "sts3250")],
+        )
+        self.start()
+        mixed = {"left_motor": "timeout", "left_elbow": "corrupt"}
+        self.devices["left"].transform = lambda b: replace(b, samples={}, failures=mixed)
+        mixed_result = self.host.cycle()
+        self.assertIn("left_elbow: corrupt; left_motor: timeout", mixed_result.status.fault)
         self.assertFalse(result.command_applied)
         self.assertEqual(result.status.phase, HostPhase.FAULT)
         self.assert_cleanup(stop="stop_velocity")

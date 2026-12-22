@@ -8,7 +8,7 @@ import sys
 import time
 from collections import namedtuple
 
-from alohamini.hardware.feetech import _PacketPort
+from alohamini.hardware.feetech import _PacketPort, format_servo_error
 from alohamini.hardware.feetech_device import _MODEL_NUMBERS
 
 DEFAULT_PORT = "/dev/ttyACM0"
@@ -94,7 +94,9 @@ class MotorMaintenance(MotorStateReader):
     def checked_read(self, motor_id, register):
         value, error = self.read(motor_id, register)
         if error:
-            raise OSError(f"ID={motor_id} {register}: servo_error=0x{error:02x}")
+            raise OSError(
+                f"ID={motor_id} {register}: servo_error=0x{error:02x} ({format_servo_error(error)})"
+            )
         return value
 
     def identify(self, motor_id):
@@ -125,7 +127,8 @@ class MotorMaintenance(MotorStateReader):
                 port.is_using = False
             if error:
                 raise OSError(
-                    f"ID={motor_id} {register}: transport={result}, servo_error=0x{error:02x}"
+                    f"ID={motor_id} {register}: servo_error=0x{error:02x} "
+                    f"({format_servo_error(error)})"
                 )
             return
 
@@ -234,7 +237,10 @@ def reset_motors_torque(port, motor_id=None):
                     raise OSError(f"ID={current_id}: torque-off unconfirmed: {write_error}")
                 print(f"------- motor_{current_id} reset torque complete!------")
                 if flags:
-                    print(f"ID={current_id}: servo_error=0x{flags:02x} remains set")
+                    print(
+                        f"ID={current_id}: servo_error=0x{flags:02x} ({format_servo_error(flags)}) "
+                        "remains set"
+                    )
             except (OSError, ValueError) as exc:
                 errors.append(str(exc))
         if errors:
@@ -254,7 +260,7 @@ def probe_scan_ids(bus):
             print(f"ID={motor_id}: unsupported model {number}; skipping STS register reads")
             continue
         if error:
-            print(f"ID={motor_id}: servo_error=0x{error:02x}")
+            print(f"ID={motor_id}: servo_error=0x{error:02x} ({format_servo_error(error)})")
         found[f"motor_{motor_id}"] = Motor(motor_id, models[number])
     return found
 
@@ -290,7 +296,8 @@ def collect_states(bus, motors):
             None if position is None else round(_motor_angle_from_position(position), 1)
         )
         if flags:
-            errors.append(f"{name}: servo_error=0x{flags:02x}")
+            detail = format_servo_error(flags, voltage_raw=state.get("Voltage"))
+            errors.append(f"{name}: servo_error=0x{flags:02x} ({detail})")
         rows.append((name, state))
     return rows, errors
 
