@@ -394,9 +394,17 @@ class Backend:
             and self.space.standard.joints[name].encode(value)
             < self.space.standard.joints[name].encode(q[name])
         }
+        start_positions = dict(
+            self.space.project_positions(
+                {k: self.spec.joints[k].project_feedback(q[k]) for k in goal},
+                robot_metadata=self.metadata,
+            ).positions
+        )
         resource = TrajectoryResource("agent", goal, 0.12, 0.01, 1.0, 0.0)
         start = time.monotonic()
-        handle = resource.activate(goal, [TrajectorySample(duration, goal)], q, start)
+        handle = resource.activate(
+            goal, [TrajectorySample(duration, goal)], start_positions, start
+        )
         with _Control(self) as control:
             submitted = False
             while True:

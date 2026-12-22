@@ -511,6 +511,10 @@ class HostLifecycleTests(unittest.TestCase):
         self.assertAlmostEqual(sample.age_s, 0.016)
         self.assertIsNone(host._lift_at_capture(9.99))
         self.assertIsNone(host._lift_at_capture(10.08))
+        host._rgbd_heights.append((10.03, -0.131 / 4096))
+        one_tick = host._lift_at_capture(10.032)
+        self.assertIsNotNone(one_tick)
+        self.assertAlmostEqual(one_tick.height_m, -0.131 / 4096)
         host._rgbd_heights.append((10.035, -0.01))
         self.assertIsNone(host._lift_at_capture(10.036))
 

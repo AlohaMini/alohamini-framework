@@ -1112,6 +1112,39 @@ class TeleoperationTests(unittest.TestCase):
         self.assertEqual(targets["x.vel"], 0)
         self.assertEqual(targets["lift_axis.height_mm"], 100)
 
+    def test_stop_projects_one_tick_lift_bounce_and_falls_back_to_lift_stop_on_overrun(self):
+        from alohamini.runtime.handover import measured_hold_targets
+
+        # One-tick negative bounce at home projects cleanly to 0.0 mm.
+        client = Mock(client_id="client")
+        first, confirmed = snapshot(), snapshot()
+        first.payload["lift_axis.height_mm"] = -131.0 / 4096.0
+        first.payload["_safety"]["control_owner"] = "client"
+        confirmed.payload["_safety"]["command"] = {"client_id": "client", "sequence": 8}
+        client.read.side_effect = [first, confirmed]
+        client.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        targets = client.send_command.call_args.args[0]
+        self.assertEqual(targets["lift_axis.height_mm"], 0.0)
+        self.assertEqual(targets["x.vel"], 0.0)
+
+        # Genuine overrun beyond 1 mm is rejected by measured_hold_targets, while
+        # stop_owned_robot still halts the arms/base and issues lift_axis.stop=1.0.
+        overrun = snapshot()
+        overrun.payload["lift_axis.height_mm"] = -5.0
+        overrun.payload["_safety"]["control_owner"] = "client"
+        with self.assertRaises(ValueError):
+            measured_hold_targets(overrun, ["arm_left_gripper.pos", "lift_axis.height_mm"])
+        client2 = Mock(client_id="client")
+        client2.read.side_effect = [overrun, confirmed]
+        client2.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client2, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        fallback = client2.send_command.call_args.args[0]
+        self.assertNotIn("lift_axis.height_mm", fallback)
+        self.assertEqual(fallback["lift_axis.stop"], 1.0)
+        self.assertEqual(fallback["arm_left_gripper.pos"], 50.0)
+        self.assertEqual(fallback["x.vel"], 0.0)
+
     def test_stop_supersedes_inflight_first_command_on_same_lease(self):
         client = Mock(client_id="client")
         idle, confirmed = snapshot(), snapshot()

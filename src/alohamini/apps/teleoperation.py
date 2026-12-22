@@ -271,7 +271,13 @@ def stop_owned_robot(client, robot_model, identity):
         units = ready_units(snapshot, robot_model, client.client_id)
         if units is None:
             return
-        targets = measured_hold_targets(snapshot, [*units, "lift_axis.height_mm"])
+        try:
+            targets = measured_hold_targets(snapshot, [*units, "lift_axis.height_mm"])
+        except ValueError:
+            # If the lift overran past feedback tolerance, stop it explicitly
+            # without driving it back while still holding the arms and base.
+            targets = measured_hold_targets(snapshot, units)
+            targets["lift_axis.stop"] = 1.0
         stopped = client.send_command(targets, based_on=snapshot)
         if stopped is None:
             logger.warning("停止目标未发送；Host watchdog 将在命令超时后停止运动。")

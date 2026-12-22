@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict
 
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
 from alohamini.calibration.servo import MotorCalibration
 from alohamini.errors import ProtocolError
 from alohamini.kinematics import OmniBaseKinematics
@@ -527,7 +528,12 @@ class NativeHost:
         lo, hi = limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000
         for received, height in reversed(tuple(self._rgbd_heights)):
             if received <= stamp:
-                if stamp - received <= MAX_LIFT_AGE_S and lo <= height <= hi:
+                if (
+                    stamp - received <= MAX_LIFT_AGE_S
+                    and lo - LIFT_FEEDBACK_TOLERANCE_M - 1e-12
+                    <= height
+                    <= hi + LIFT_FEEDBACK_TOLERANCE_M + 1e-12
+                ):
                     return LiftSample(self.model.model_id, height, lo, hi, stamp - received)
                 break
         return None

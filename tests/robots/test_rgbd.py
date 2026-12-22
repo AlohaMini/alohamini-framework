@@ -207,6 +207,10 @@ def test_fixed_camera_publication_needs_capture_time_lift_feedback():
     message = json.loads(pub.send_string.call_args.args[0])
     assert message["lift"] == dataclasses.asdict(sample) and message["frame_id"] == "base_link"
     assert message["sequence"] == 2
+    one_tick = LiftSample("alohamini2pro", -0.131 / 4096, 0.0, 0.6, 0.013)
+    assert one_tick.height_m == pytest.approx(-0.131 / 4096)
+    with pytest.raises(ValueError, match="physical range"):
+        LiftSample("alohamini2pro", -0.01, 0.0, 0.6, 0.013)
     with pytest.raises(ValueError, match="synchronized"):
         dataclasses.replace(sample, age_s=0.1)
 

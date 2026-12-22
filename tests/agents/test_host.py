@@ -94,6 +94,16 @@ class FakeClient:
             )
             if not idle and not self.stuck:
                 self.data.update(targets)
+                feedback = self.data.get("_motor_feedback", {}).get("motors")
+                if feedback:
+                    motors = self.data["_robot_metadata"]["motors"]
+                    for key, value in targets.items():
+                        if key.endswith(".pos"):
+                            name = key.removesuffix(".pos")
+                            m = motors[name]
+                            fields = ("normalization", "range_min", "range_max", "drive_mode")
+                            units = HostPositionUnits(**{k: m[k] for k in fields})
+                            feedback[name]["position_raw"] = units.to_tick(value)
         return identity
 
 
@@ -411,3 +421,47 @@ def test_rgbd_session_and_alignment(fake, monkeypatch):
         with pytest.raises(RuntimeError, match="session"):
             robot.cameras()
     assert not fake.connected
+
+
+def test_one_tick_lift_and_gripper_boundary_jitter_allows_backend_and_cameras(fake, config):
+    import math
+
+    # Reproduces real-robot homing jitter: tick 1301 -> 1302 yields -131/4096 mm.
+    one_tick_mm = -131.0 / 4096.0
+    fake.data["lift_axis.height_mm"] = one_tick_mm
+    ticks = dict(fake.data["_robot_metadata"]["reference_calibration"]["reference_ticks"])
+    # Closed right gripper (direction -1) bounced one encoder tick past closed_rad=0.32.
+    ticks["arm_right_gripper"] = (ticks["arm_right_gripper"] - 1) % 4096
+    fake.data["_motor_feedback"] = {
+        "version": 1,
+        "motors": {k: {"position_raw": v} for k, v in ticks.items()},
+    }
+    with backend() as robot:
+        state = robot.state()
+        assert state["lift_m"] == pytest.approx(one_tick_mm / 1000.0)
+        assert state["right"]["gripper_rad"] > 0.32
+        view = robot.cameras()["head"]
+        assert view.rgb.shape == (8, 12, 3)
+
+    # A closed gripper resting 1 tick past closed_rad and an arm joint +0.5 deg past
+    # its limit can still move inward without failing tick-0 target encoding.
+    with backend(config, motion=True) as robot:
+        moved = robot.gripper("right", 0.5)
+        assert moved["opening"] == pytest.approx(0.5, abs=0.01)
+        encoder = robot.space.encoders["right_wrist_flex"]
+        over_pos = robot.spec.joints["right_wrist_flex"].lower - math.radians(0.5)
+        over_tick = round(
+            encoder.reference_tick
+            + encoder.direction * (over_pos - encoder.reference_position_rad) * 4096 / math.tau
+        ) % 4096
+        fake.data["_motor_feedback"]["motors"]["arm_right_wrist_flex"]["position_raw"] = over_tick
+        q = robot._feedback(robot.client.refresh())
+        assert q["right_wrist_flex"] < robot.spec.joints["right_wrist_flex"].lower
+        escaped = robot._move(q, {"right_wrist_flex": 0.0})
+        wrist_idx = robot.chains["right"].joint_names.index("right_wrist_flex")
+        assert escaped["right"]["joints"][wrist_idx] == pytest.approx(0.0, abs=0.02)
+
+    # Genuine overrun beyond feedback tolerance remains rejected.
+    fake.data["lift_axis.height_mm"] = -2.0
+    with pytest.raises(RuntimeError, match="vertical_move"), backend():
+        pass

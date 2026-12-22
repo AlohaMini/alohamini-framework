@@ -332,7 +332,7 @@ def test_offline_moveit_plans_without_publishing_hardware_state(ros, tmp_path, j
                     lift = dict(robot_model="alohamini2pro", height_m=0.5, minimum_m=0.1,
                                 maximum_m=0.55, age_s=0.012)
                     point = in_base[:3, 3].tolist()
-                    lower, _ = _arm_coordinates(
+                    lower, _, _ = _arm_coordinates(
                         validator, "right_Base", point, {**lift, "height_m": 0.4}
                     )
                     assert lower == pytest.approx(goal[:3, 3] + [0, 0, 0.1])
@@ -376,3 +376,28 @@ def test_offline_moveit_plans_without_publishing_hardware_state(ros, tmp_path, j
                 listener_node.destroy_node()
                 node.destroy_node()
     assert process.returncode == 0, log_path.read_text()
+
+
+def test_validate_target_projects_one_tick_homed_lift_for_moveit_start_state():
+    model = get_robot_model("alohamini2pro")
+    node = SimpleNamespace(description_xml=model.description_xml("collision"))
+    one_tick_m = -0.131 / 4096
+    sample = dict(
+        robot_model="alohamini2pro",
+        height_m=one_tick_m,
+        minimum_m=0.0,
+        maximum_m=0.6,
+        age_s=0.01,
+    )
+    xyz_at_bounce, raw_position, planning_position = _arm_coordinates(
+        node, "right_Base", [0.4, 0.0, 0.5], sample
+    )
+    xyz_at_zero, zero_raw, _ = _arm_coordinates(
+        node, "right_Base", [0.4, 0.0, 0.5], {**sample, "height_m": 0.0}
+    )
+    assert raw_position == pytest.approx(one_tick_m)
+    assert zero_raw == 0.0
+    assert planning_position == 0.0
+    assert xyz_at_bounce[2] == pytest.approx(xyz_at_zero[2] - one_tick_m, abs=1e-7)
+    with pytest.raises(ValueError, match="physical range"):
+        _arm_coordinates(node, "right_Base", [0.4, 0.0, 0.5], {**sample, "height_m": -0.01})

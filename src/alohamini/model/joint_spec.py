@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from alohamini._validation import finite_number
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
 from alohamini.model import RobotModel, get_robot_model
 from alohamini.model.loader import _read_json
 from alohamini.model.reference_signature import arm_signature, canonical_arm_signature
@@ -65,6 +66,12 @@ class JointSpecification:
             return "inside"
         excess = max(self.lower - position, position - self.upper)
         return "boundary_tolerance" if excess <= self.feedback_tolerance + 1e-12 else "outside"
+
+    def project_feedback(self, position):
+        """Project boundary-tolerance feedback into [lower, upper]; reject outside."""
+        if self.feedback_status(position) == "outside":
+            raise ValueError(f"{self.name}: feedback outside model limits ({position})")
+        return min(self.upper, max(self.lower, position))
 
 
 class ModelJointSpecification:
@@ -159,8 +166,14 @@ class ModelJointSpecification:
                 max(closed, opened),
                 closed,
                 grip["direction"],
+                0.0,
+                math.radians(policy["feedback_tolerance_deg"]),
             )
         lower, upper = data["lift"]["limits_m"]
+        lift_tolerance = data["lift"].get("feedback_tolerance_m", LIFT_FEEDBACK_TOLERANCE_M)
+        finite_number(lift_tolerance, "lift feedback_tolerance_m")
+        if not 0 <= lift_tolerance <= 0.002:
+            raise ValueError("Lift feedback tolerance must lie in [0, 0.002] m")
         joints["vertical_move"] = JointSpecification(
             "vertical_move",
             "lift_axis.height_mm",
@@ -169,6 +182,8 @@ class ModelJointSpecification:
             upper,
             lower,
             None,
+            0.0,
+            lift_tolerance,
         )
         expected = {motor.name for motor in model.actuators if motor.name.startswith("arm_")}
         if {

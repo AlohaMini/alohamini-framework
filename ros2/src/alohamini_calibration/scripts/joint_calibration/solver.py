@@ -6,6 +6,7 @@ from itertools import pairwise
 import cv2
 import numpy as np
 
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
 from alohamini.runtime.joint_trajectory import RIGHT_ARM_JOINTS as ARM
 from alohamini.simulation.frames import rigid_transform
 
@@ -137,8 +138,11 @@ def solve(model, samples, center):
         raise ValueError(f"Need {MIN_FIT} calibration and {MIN_CHECK} independent check poses.")
     for sample in samples:
         rigid_transform(sample.camera_board)
-        for name in (*ARM, "vertical_move"):
+        for name in ARM:
             model.joints[name].check_position(sample.joints[name])
+        model.joints["vertical_move"].check_position(
+            sample.joints["vertical_move"], tolerance=LIFT_FEEDBACK_TOLERANCE_M
+        )
     if np.ptp([s.joints["vertical_move"] for s in samples]) > 0.002:
         raise ValueError("Lift moved. Restart with a fixed lift height.")
     q = np.array([[s.joints[n] for n in ARM] for s in train])

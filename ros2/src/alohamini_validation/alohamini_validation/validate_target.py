@@ -56,8 +56,9 @@ def _arm_coordinates(node, frame, xyz, lift):
         raise ValueError("MoveIt lift coordinates differ from the current model")
     conversion = LiftCalibration.from_joint(joint, sample.minimum_m, sample.maximum_m)
     position = conversion.height_to_position(sample.height_m)
+    planning_position = joint.project_feedback(position)
     base_from_arm = UrdfKinematics(description).fk("base_link", frame, {"vertical_move": position})
-    return np.linalg.solve(base_from_arm, [*xyz, 1.0])[:3], position
+    return np.linalg.solve(base_from_arm, [*xyz, 1.0])[:3], position, planning_position
 
 
 def plan_target(node, planner, message, *, arm, camera, serial, class_id, quaternion, offset):
@@ -77,7 +78,9 @@ def plan_target(node, planner, message, *, arm, camera, serial, class_id, quater
         now=time.time(),
     )
     if fixed:
-        xyz, lift_position = _arm_coordinates(node, frame, xyz, message.get("lift"))
+        xyz, lift_position, planning_lift_position = _arm_coordinates(
+            node, frame, xyz, message.get("lift")
+        )
     pose = Pose()
     pose.position.x, pose.position.y, pose.position.z = map(float, np.add(xyz, offset))
     pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = map(
@@ -103,7 +106,7 @@ def plan_target(node, planner, message, *, arm, camera, serial, class_id, quater
     goal.start_state.is_diff = True
     if fixed:
         goal.start_state.joint_state.name = ["vertical_move"]
-        goal.start_state.joint_state.position = [lift_position]
+        goal.start_state.joint_state.position = [planning_lift_position]
     goal.goal_constraints = [
         Constraints(position_constraints=[position], orientation_constraints=[orientation])
     ]

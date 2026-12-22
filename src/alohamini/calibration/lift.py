@@ -7,6 +7,33 @@ from dataclasses import dataclass
 
 from alohamini._validation import finite_number
 
+# One-tick quantization noise at homed zero (0.131/4096 m ~= 0.032 mm) and
+# homing settling span (<= 10 ticks ~= 0.32 mm) stay well within the 1 mm
+# lift controller deadband; genuine slip/overrun beyond 1 mm remains rejected.
+LIFT_FEEDBACK_TOLERANCE_M = 0.001
+
+
+def project_lift_feedback(
+    value: float,
+    minimum: float,
+    maximum: float,
+    *,
+    tolerance: float = LIFT_FEEDBACK_TOLERANCE_M,
+) -> float:
+    """Project endpoint feedback noise within tolerance into [minimum, maximum]."""
+    for item, label in (
+        (value, "lift feedback"),
+        (minimum, "lift minimum"),
+        (maximum, "lift maximum"),
+        (tolerance, "lift feedback tolerance"),
+    ):
+        finite_number(item, label)
+    if minimum >= maximum or tolerance < 0:
+        raise ValueError("Invalid lift range or feedback tolerance")
+    if value < minimum - tolerance - 1e-12 or value > maximum + tolerance + 1e-12:
+        raise ValueError("Lift feedback is outside the installed lift range")
+    return min(maximum, max(minimum, value))
+
 
 @dataclass(frozen=True)
 class LiftCalibration:

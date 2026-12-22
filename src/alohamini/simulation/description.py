@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
+from alohamini._validation import finite_number
+
 from .frames import rigid_transform, rotation_axis, transform, vector
 
 
@@ -55,9 +57,12 @@ class Joint:
             raise ValueError(f"Fixed joint {self.name} has a nonzero position")
         return value
 
-    def check_position(self, value):
-        if not math.isfinite(value) or (
-            self.lower is not None and not self.lower <= value <= self.upper
+    def check_position(self, value, *, tolerance: float = 0.0):
+        finite_number(value, self.name)
+        finite_number(tolerance, "tolerance")
+        if tolerance < 0.0 or (
+            self.lower is not None
+            and not self.lower - tolerance - 1e-12 <= value <= self.upper + tolerance + 1e-12
         ):
             raise ValueError(f"Position outside URDF limits: {self.name}={value}")
 

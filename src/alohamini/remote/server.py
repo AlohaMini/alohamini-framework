@@ -90,7 +90,7 @@ class NativePlanPolicy:
     def initialize(self, snapshot, client_id, fps, *, fixed=None):
         from alohamini.apps.teleoperation import ready_units
         from alohamini.datasets.record import state_names
-        from alohamini.fixed import VELOCITIES, validate
+        from alohamini.fixed import captured_target, validate
 
         self.fps = fps  # Control cadence is separate from the checkpoint's data FPS.
         if list(self.names) != state_names(snapshot.robot_model):
@@ -107,7 +107,7 @@ class NativePlanPolicy:
         # Age was checked by capture() on the Pi. Check the transmitted values
         # against that exact snapshot without comparing unrelated machine clocks.
         for name, value in captured.items():
-            expected = 0.0 if name in VELOCITIES else snapshot.payload[name]
+            expected = captured_target(snapshot, name)
             if value != expected:
                 raise ValueError(
                     f"Pi fixed target differs from its initialization snapshot: {name}"
