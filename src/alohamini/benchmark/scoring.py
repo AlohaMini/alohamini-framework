@@ -79,6 +79,10 @@ class EpisodeOutcome:
     effective_fps: float | None = None
     p95_inference_ms: float | None = None
     joint_hold_events: int = 0
+    frame_count: int | None = None
+    frame_duration_s: float | None = None
+    timing_source: str = "wall_clock"
+    grasp_attempts: int | None = None
     episode_index: int | None = None
     dataset_root: str | None = None
     source: str = "real"
@@ -118,13 +122,18 @@ class EpisodeScore:
     dataset_root: str | None
     source: str
     notes: str
+    frame_count: int | None = None
+    frame_duration_s: float | None = None
+    timing_source: str = "unknown"
+    grasp_attempts: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict) -> EpisodeScore:
-        return cls(**data)
+        allowed = set(cls.__dataclass_fields__.keys())
+        return cls(**{k: v for k, v in data.items() if k in allowed})
 
 
 def _finite_nonneg(value: float, name: str) -> float:
@@ -197,6 +206,10 @@ def score_episode(
             effective_fps=outcome.effective_fps,
             p95_inference_ms=outcome.p95_inference_ms,
             joint_hold_events=int(outcome.joint_hold_events),
+            frame_count=outcome.frame_count,
+            frame_duration_s=outcome.frame_duration_s,
+            timing_source=outcome.timing_source,
+            grasp_attempts=outcome.grasp_attempts,
             episode_index=outcome.episode_index,
             dataset_root=outcome.dataset_root,
             source=outcome.source,
@@ -256,6 +269,10 @@ def score_episode(
             effective_fps=outcome.effective_fps,
             p95_inference_ms=outcome.p95_inference_ms,
             joint_hold_events=int(outcome.joint_hold_events),
+            frame_count=outcome.frame_count,
+            frame_duration_s=outcome.frame_duration_s,
+            timing_source=outcome.timing_source,
+            grasp_attempts=outcome.grasp_attempts,
             episode_index=outcome.episode_index,
             dataset_root=outcome.dataset_root,
             source=outcome.source,
@@ -319,6 +336,7 @@ def parse_operator_tag(
     *,
     default_total_items: int = 1,
     auto_clearance: float | None = None,
+    auto_retries: int | None = None,
 ) -> dict:
     """Parse concise operator input such as 's4', 's3 v=1', 's2 k=2/3 r=1', 'x' (safety)."""
     cleaned = text.strip()
@@ -331,7 +349,7 @@ def parse_operator_tag(
     completed: int | None = None
     total_items = max(1, int(default_total_items))
     clearance = auto_clearance
-    retries = 0
+    retries = int(auto_retries) if auto_retries is not None else 0
     notes_parts: list[str] = []
 
     for token in tokens:

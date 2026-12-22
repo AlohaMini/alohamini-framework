@@ -163,6 +163,16 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
             help="重复轮次顺序：card（默认，同一题卡连续跑完 K 次减少换道具）或 round（整轮交错）",
         )
         bench.add_argument(
+            "--auto-reset",
+            dest="benchmark_auto_reset",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "下一卡推理前自动将双臂和升降平滑复位回初始待机姿态"
+                "（默认开启，可用 --no-auto-reset 关闭）"
+            ),
+        )
+        bench.add_argument(
             "--benchmark-refs",
             help="可选自定义 demo_refs.json 覆盖；默认已自动加载仓库内置官方基线",
         )
@@ -208,6 +218,7 @@ def run_policy(options, *, dagger=None):
         "desktop_only": bool(options.pop("benchmark_desktop_only", False)),
         "repeats": options.pop("benchmark_repeats", 1),
         "order": options.pop("benchmark_order", "card"),
+        "auto_reset": bool(options.pop("benchmark_auto_reset", True)),
         "refs_path": options.pop("benchmark_refs", None),
         "output_dir": options.pop("benchmark_output", None),
         "whiteboard_camera": options.pop("whiteboard_camera", None),

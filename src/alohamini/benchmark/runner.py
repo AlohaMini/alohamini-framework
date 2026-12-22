@@ -17,6 +17,7 @@ from .dataset_metrics import (
     load_builtin_demo_refs,
     load_demo_refs,
 )
+from .excel_export import write_summary_xlsx
 from .scoring import (
     EpisodeOutcome,
     EpisodeScore,
@@ -271,6 +272,50 @@ def _capture_live_camera_bgr(client, camera: str | None) -> tuple | None:
     return None
 
 
+def _capture_initial_reset_targets(snapshot, robot_model: str) -> dict[str, float]:
+    """Capture arm joints + lift height from initial snapshot for smooth pre-inference reset."""
+    from alohamini.datasets.record import state_names
+
+    targets: dict[str, float] = {}
+    payload = snapshot.payload
+    for name in state_names(robot_model):
+        if name in ("x.vel", "y.vel", "theta.vel"):
+            continue
+        val = payload.get(name)
+        if isinstance(val, (int, float)):
+            targets[name] = float(val)
+    return targets
+
+
+def _reset_robot_to_initial(
+    client, robot_model: str, targets: Mapping[str, float], expected_metadata: Mapping
+) -> bool:
+    """Smoothly restore arms and lift to recorded initial ready pose via fixed.restore."""
+    if not targets:
+        return False
+    from alohamini.apps.teleoperation import stop_owned_robot
+    from alohamini.fixed import restore
+
+    identity = None
+    try:
+        identity = restore(
+            client,
+            robot_model,
+            dict(targets),
+            timeout_s=20.0,
+            expected_metadata=expected_metadata,
+        )
+        return True
+    except Exception as exc:
+        print(f"[RESET] 自动平滑复位未完成（{exc}），请手动确认机械臂回到起始位。", file=sys.stderr)
+        return False
+    finally:
+        try:
+            stop_owned_robot(client, robot_model, identity)
+        except Exception:
+            pass
+
+
 def run_benchmark2pro(
     host: str,
     robot_model: str,
@@ -288,6 +333,7 @@ def run_benchmark2pro(
     desktop_only: bool = False,
     repeats: int = 1,
     order: str = "card",
+    auto_reset: bool = True,
     refs_path: str | Path | None = None,
     output_dir: str | Path | None = None,
     whiteboard_camera: str | None = None,
@@ -410,6 +456,8 @@ def run_benchmark2pro(
         _bind_calibration(policy, initial)
         check_calibration(policy.robot_metadata, initial)
         _capture_current_targets(policy, initial, client.client_id)
+        initial_reset_targets = _capture_initial_reset_targets(initial, robot_model)
+        live_metadata = initial.payload["_robot_metadata"]
         fixed_config = getattr(policy, "fixed_dimensions", None)
         if not isinstance(fixed_config, Mapping):
             fixed_config = None
@@ -419,7 +467,7 @@ def run_benchmark2pro(
             ds_path,
             fps=fps,
             task=selected_cards[0].prompt,
-            robot_metadata=initial.payload["_robot_metadata"],
+            robot_metadata=live_metadata,
             **({"fixed_dimensions": fixed_config} if fixed_config else {}),
         )
         cleanup.enter_context(preserve_dataset(dataset))
@@ -434,6 +482,7 @@ def run_benchmark2pro(
 
         stop_requested = False
         prev_task_id: str | None = None
+        episodes_executed = 0
         for card, round_idx in schedule:
             if stop_requested:
                 break
@@ -456,6 +505,11 @@ def run_benchmark2pro(
             prev_task_id = card.task_id
 
             while True:
+                if auto_reset and episodes_executed > 0:
+                    print("[RESET] 正在将双臂与升降平滑复位至初始待机位...", flush=True)
+                    _reset_robot_to_initial(
+                        client, robot_model, initial_reset_targets, live_metadata
+                    )
                 ref = refs.get(card.task_id)
                 l_demo = ref.median_l_demo if ref is not None else None
                 l_demo_label = f"{l_demo:.2f}" if l_demo is not None else "待标定(保守回退)"
@@ -469,7 +523,7 @@ def run_benchmark2pro(
                 )
                 if not non_interactive:
                     ready = (
-                        input_fn("摆好场景并复位机械臂后按 Enter 开始（s 跳过本卡，q 保存退出）: ")
+                        input_fn("摆好场景并确认安全后按 Enter 开始（s 跳过本卡，q 保存退出）: ")
                         .strip()
                         .lower()
                     )
@@ -512,7 +566,8 @@ def run_benchmark2pro(
                         early_reason = "done"
                     else:
                         early_reason = watcher.reason
-                wall_elapsed = time.monotonic() - wall_start
+                wall_elapsed = max(0.0, time.monotonic() - wall_start)
+                episodes_executed += 1
                 dataset.save_episode()
                 stop_tag = (
                     "人工提前完赛停表"
@@ -521,23 +576,54 @@ def run_benchmark2pro(
                 )
                 print(
                     f"[BENCH] Episode {episode_index:06d} 结束（{stop_tag}）: "
-                    f"{count} commands, wall={wall_elapsed:.1f}s",
+                    f"{count} commands, real_time={wall_elapsed:.2f}s",
                     flush=True,
                 )
 
-                # Extract objective trajectory & timing metrics from saved Parquet.
+                # Extract Parquet trajectory, frame count, and automatic gripper retries.
                 metrics = None
                 try:
                     metrics = extract_episode_metrics(
                         ds_path,
                         episode_index,
                         task_id=card.task_id,
+                        target_count=card.target_count,
                         robot_model=robot_model,
                     )
                 except Exception:
                     metrics = None
-                t_actual = metrics.duration_s if metrics is not None else round(wall_elapsed, 3)
+
+                # Drop-frame-proof live timing: use real monotonic wall clock (clamped to H_max).
+                t_actual = round(min(card.h_max_s, wall_elapsed), 3)
+                frame_count = None if metrics is None else metrics.frame_count
+                frame_dur = None if metrics is None else metrics.frame_duration_s
+                eff_fps = (
+                    round(frame_count / wall_elapsed, 2)
+                    if frame_count is not None and wall_elapsed > 0.05
+                    else (None if metrics is None else metrics.effective_fps)
+                )
+                if frame_dur is not None and wall_elapsed > 1.0 and frame_dur < 0.85 * wall_elapsed:
+                    print(
+                        f"[WARN] 检测到录制掉帧（实测 {wall_elapsed:.2f}s，"
+                        f"录制 {frame_count} 帧≈{frame_dur:.2f}s），"
+                        f"已按真实耗时 {t_actual:.2f}s 计分。",
+                        flush=True,
+                    )
                 l_actual = metrics.path_length if metrics is not None else None
+                auto_retries = None if metrics is None else metrics.auto_retries
+                grasp_attempts = None if metrics is None else metrics.grasp_attempts
+                if auto_retries is not None:
+                    print(
+                        f"[AUTO] 夹爪周期检测：有效抓取 {grasp_attempts} 次，"
+                        f"自动估算重试 N_retry = {auto_retries}（判定时可用 r= 覆盖）",
+                        flush=True,
+                    )
+
+                # On T2 whiteboard with auto_reset, retract arm first so camera sees clean board.
+                if card.requires_whiteboard_cv and auto_reset:
+                    _reset_robot_to_initial(
+                        client, robot_model, initial_reset_targets, live_metadata
+                    )
 
                 # Objective CV whiteboard clearance for T2 (optional live after-frame).
                 auto_clearance: float | None = None
@@ -593,7 +679,7 @@ def run_benchmark2pro(
                         "completed_items": card.target_count if card.target_count > 1 else None,
                         "total_items": card.target_count,
                         "clearance_ratio": auto_clearance,
-                        "retries": 0,
+                        "retries": int(auto_retries or 0),
                         "notes": "non-interactive",
                     }
                     redo_requested = False
@@ -619,6 +705,7 @@ def run_benchmark2pro(
                                 raw_tag,
                                 default_total_items=card.target_count,
                                 auto_clearance=auto_clearance,
+                                auto_retries=auto_retries,
                             )
                             break
                         except ValueError as exc:
@@ -654,9 +741,13 @@ def run_benchmark2pro(
                     total_items=parsed["total_items"],
                     clearance_ratio=parsed["clearance_ratio"],
                     retries=parsed["retries"],
-                    effective_fps=None if metrics is None else metrics.effective_fps,
+                    effective_fps=eff_fps,
                     p95_inference_ms=None if metrics is None else metrics.p95_inference_ms,
                     joint_hold_events=0 if metrics is None else metrics.joint_hold_events,
+                    frame_count=frame_count,
+                    frame_duration_s=frame_dur,
+                    timing_source="wall_clock",
+                    grasp_attempts=grasp_attempts,
                     episode_index=episode_index,
                     dataset_root=str(ds_path),
                     source="real",
@@ -678,17 +769,19 @@ def run_benchmark2pro(
                     f"[SCORE] {scored.card_id} (R{round_idx}): SR={scored.sr} | "
                     f"Score={scored.score:.1f} | "
                     f"Prog={scored.progress_pct:.1f}% | T={scored.t_actual_s:.1f}s | "
-                    f"L={scored.l_actual if scored.l_actual is not None else '-'}",
+                    f"L={scored.l_actual if scored.l_actual is not None else '-'} | "
+                    f"Retry={scored.retries}",
                     flush=True,
                 )
 
-                # Flush crash-safe artifacts after every trial.
+                # Flush crash-safe artifacts (JSONL, CSV, MD, and zero-dep Excel) after every trial.
                 write_results_jsonl(records, results_path)
                 write_summary_csv(records, out_root / "summary.csv")
                 summary = aggregate_results(records, cards=cards)
                 (out_root / "summary.md").write_text(
                     render_summary_markdown(summary), encoding="utf-8"
                 )
+                write_summary_xlsx(records, out_root / "summary.xlsx", cards=cards)
                 if non_interactive and reset_time_s > 0:
                     time.sleep(reset_time_s)
                 break
@@ -713,14 +806,130 @@ def run_benchmark2pro(
     summary = aggregate_results(records, cards=cards)
     md = render_summary_markdown(summary)
     (out_root / "summary.md").write_text(md, encoding="utf-8")
+    xlsx_path = write_summary_xlsx(records, out_root / "summary.xlsx", cards=cards)
     return {
         "output_dir": str(out_root),
         "dataset_root": str(ds_path),
         "results_jsonl": str(results_path),
         "summary_csv": str(out_root / "summary.csv"),
         "summary_md": str(out_root / "summary.md"),
+        "summary_xlsx": str(xlsx_path),
         "trial_count": len(records),
         "summary": summary,
+    }
+
+
+def backfill_result(
+    output_dir: str | Path,
+    *,
+    model_name: str,
+    card_id: str,
+    stage: str,
+    round_index: int = 1,
+    t_actual_s: float | None = None,
+    l_actual: float | None = None,
+    safety_violation: int = 0,
+    task_violations: int = 0,
+    completed_items: int | None = None,
+    clearance_ratio: float | None = None,
+    retries: int | None = None,
+    notes: str = "",
+    dataset_root: str | Path | None = None,
+    episode_index: int | None = None,
+    suite_path: str | Path | None = None,
+    refs_path: str | Path | None = None,
+    robot_model: str = "alohamini2pro",
+    source: str = "real",
+) -> dict:
+    """Backfill or update a single scored card in output_dir and refresh CSV/MD/XLSX."""
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    cards = load_suite(suite_path) if suite_path is not None else default_cards()
+    card = get_card(card_id, cards)
+    refs = _merge_demo_refs(refs_path)
+    ref = refs.get(card.task_id)
+    l_demo = ref.median_l_demo if ref is not None else None
+
+    metrics = None
+    ds_str = None
+    if dataset_root is not None and episode_index is not None:
+        ds_path = Path(dataset_root).expanduser().resolve()
+        ds_str = str(ds_path)
+        metrics = extract_episode_metrics(
+            ds_path,
+            episode_index,
+            task_id=card.task_id,
+            target_count=card.target_count,
+            robot_model=robot_model,
+        )
+        if clearance_ratio is None and card.requires_whiteboard_cv:
+            try:
+                wb = compute_dataset_whiteboard_clearance(ds_path, episode_index)
+                clearance_ratio = wb.clearance_ratio
+            except Exception:
+                clearance_ratio = None
+
+    final_t = (
+        t_actual_s
+        if t_actual_s is not None
+        else (metrics.duration_s if metrics is not None else card.h_max_s)
+    )
+    final_l = (
+        l_actual if l_actual is not None else (None if metrics is None else metrics.path_length)
+    )
+    final_retries = (
+        retries
+        if retries is not None
+        else (int(metrics.auto_retries) if metrics and metrics.auto_retries is not None else 0)
+    )
+    outcome = EpisodeOutcome(
+        card_id=card.card_id,
+        task_id=card.task_id,
+        tier=card.tier,
+        model_name=model_name,
+        round_index=int(round_index),
+        stage=stage,
+        t_actual_s=float(final_t),
+        safety_violation=int(safety_violation),
+        task_violations=int(task_violations),
+        l_actual=None if final_l is None else float(final_l),
+        l_demo=l_demo,
+        completed_items=completed_items,
+        total_items=card.target_count,
+        clearance_ratio=clearance_ratio,
+        retries=int(final_retries),
+        effective_fps=None if metrics is None else metrics.effective_fps,
+        p95_inference_ms=None if metrics is None else metrics.p95_inference_ms,
+        joint_hold_events=0 if metrics is None else metrics.joint_hold_events,
+        frame_count=None if metrics is None else metrics.frame_count,
+        frame_duration_s=None if metrics is None else metrics.frame_duration_s,
+        timing_source="manual"
+        if t_actual_s is not None
+        else (metrics.timing_source if metrics is not None else "manual"),
+        grasp_attempts=None if metrics is None else metrics.grasp_attempts,
+        episode_index=episode_index,
+        dataset_root=ds_str,
+        source=source,
+        notes=notes,
+    )
+    scored = score_episode(outcome, card=card)
+
+    results_path = out_root / "results.jsonl"
+    existing = load_results_jsonl(results_path) if results_path.is_file() else []
+    records = _upsert_record(existing, scored)
+    write_results_jsonl(records, results_path)
+    csv_path = write_summary_csv(records, out_root / "summary.csv")
+    summary = aggregate_results(records, cards=cards)
+    md_path = out_root / "summary.md"
+    md_path.write_text(render_summary_markdown(summary), encoding="utf-8")
+    xlsx_path = write_summary_xlsx(records, out_root / "summary.xlsx", cards=cards)
+    return {
+        "scored": scored,
+        "results_jsonl": str(results_path),
+        "summary_csv": str(csv_path),
+        "summary_md": str(md_path),
+        "summary_xlsx": str(xlsx_path),
+        "trial_count": len(records),
     }
 
 
@@ -761,12 +970,22 @@ def score_saved_dataset(
         ep_idx = int(item["episode_index"])
         card = get_card(str(item["card_id"]), cards)
         metrics = extract_episode_metrics(
-            root, ep_idx, task_id=card.task_id, robot_model=robot_model
+            root,
+            ep_idx,
+            task_id=card.task_id,
+            target_count=card.target_count,
+            robot_model=robot_model,
         )
         t_actual = float(item.get("t_actual_s", metrics.duration_s))
         l_actual = item.get("l_actual", metrics.path_length)
         ref = refs.get(card.task_id)
         l_demo = item.get("l_demo", None if ref is None else ref.median_l_demo)
+        auto_retries = metrics.auto_retries
+        retries_val = int(
+            item["retries"]
+            if "retries" in item and item["retries"] is not None
+            else (auto_retries if auto_retries is not None else 0)
+        )
 
         clearance = item.get("clearance_ratio")
         if clearance is None and auto_whiteboard_cv and card.requires_whiteboard_cv:
@@ -793,10 +1012,14 @@ def score_saved_dataset(
             completed_items=item.get("completed_items"),
             total_items=int(item.get("total_items", card.target_count)),
             clearance_ratio=None if clearance is None else float(clearance),
-            retries=int(item.get("retries", 0)),
+            retries=retries_val,
             effective_fps=metrics.effective_fps,
             p95_inference_ms=metrics.p95_inference_ms,
             joint_hold_events=metrics.joint_hold_events,
+            frame_count=metrics.frame_count,
+            frame_duration_s=metrics.frame_duration_s,
+            timing_source="annotation" if "t_actual_s" in item else metrics.timing_source,
+            grasp_attempts=metrics.grasp_attempts,
             episode_index=ep_idx,
             dataset_root=str(root),
             source=str(item.get("source", source)),
@@ -809,11 +1032,13 @@ def score_saved_dataset(
     summary = aggregate_results(scored_records, cards=cards)
     md_path = out_root / "summary.md"
     md_path.write_text(render_summary_markdown(summary), encoding="utf-8")
+    xlsx_path = write_summary_xlsx(scored_records, out_root / "summary.xlsx", cards=cards)
     return {
         "output_dir": str(out_root),
         "results_jsonl": str(results_path),
         "summary_csv": str(csv_path),
         "summary_md": str(md_path),
+        "summary_xlsx": str(xlsx_path),
         "trial_count": len(scored_records),
         "summary": summary,
     }

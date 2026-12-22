@@ -930,3 +930,171 @@ def test_minimal_cli_and_suite_imports_stay_stdlib_only():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_drop_frame_monotonic_timing_and_gripper_retry_estimation(tmp_path):
+    from alohamini.benchmark import estimate_gripper_retries
+
+    # 30 Hz nominal, 60 frames = 2.0 s of frame_duration_s,
+    # but real safety.jsonl monotonic clock spans 4.0 s (50% dropped frames!).
+    n = 60
+    ep = np.zeros((n, 18), dtype=np.float32)
+    # Gripper left (idx 6): closed (10) -> open (80) -> close (20) -> open (80) -> close (15) -> 2!
+    # re-opens (80) for 10 frames, closes again (15) for 10 frames, opens (85) -> 2 grasp cycles!
+    ep[:, 6] = 10.0
+    ep[5:15, 6] = 80.0
+    ep[15:25, 6] = 20.0
+    ep[25:35, 6] = 80.0
+    ep[35:45, 6] = 15.0
+    ep[45:60, 6] = 85.0
+
+    ds_dir = _write_synthetic_alohamini_dataset(tmp_path / "drop_ds", [ep], fps=30)
+    # Overwrite safety.jsonl with real wall timestamps spanning 4.0 s despite only 60 frames!
+    ep_dir = ds_dir / "episodes" / "episode_000000"
+    safety_lines = []
+    for i in range(n):
+        t_real = 1000.0 + (4.0 * i) / (n - 1)
+        safety_lines.append(
+            json.dumps(
+                {
+                    "episode_index": 0,
+                    "frame_index": i,
+                    "host_timing": {"state_sample_monotonic_s": t_real},
+                    "safety": {"joint_hold_events": 0},
+                }
+            )
+        )
+    (ep_dir / "safety.jsonl").write_text("\n".join(safety_lines) + "\n", encoding="utf-8")
+
+    m = extract_episode_metrics(ds_dir, 0, task_id="T1", target_count=1)
+    assert m.timing_source == "safety_monotonic"
+    assert m.duration_s == pytest.approx(4.0, abs=0.02)
+    assert m.frame_duration_s == pytest.approx(2.0, abs=0.02)
+    assert m.grasp_attempts == 2
+    assert m.auto_retries == 1
+
+    # T2 whiteboard returns (None, None) for gripper retries.
+    names = state_names("alohamini2pro")
+    assert estimate_gripper_retries(ep, names, [None] * 18, 30.0, task_id="T2") == (None, None)
+
+
+def test_stdlib_xlsx_export_and_add_result_backfill(tmp_path):
+    import zipfile
+
+    out_dir = tmp_path / "backfill_out"
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc1 = main(
+            [
+                "benchmark",
+                "add-result",
+                str(out_dir),
+                "--model-name",
+                "SmolVLA",
+                "--card",
+                "T1-L0-01",
+                "--round",
+                "1",
+                "--stage",
+                "S4",
+                "--time",
+                "8.5",
+                "--path-length",
+                "3.5",
+                "--retries",
+                "0",
+            ]
+        )
+        rc2 = main(
+            [
+                "benchmark",
+                "add-result",
+                str(out_dir),
+                "--model-name",
+                "SmolVLA",
+                "--card",
+                "T3-L0-01",
+                "--round",
+                "1",
+                "--stage",
+                "S3",
+                "--time",
+                "65.0",
+                "--completed-items",
+                "2",
+            ]
+        )
+    assert rc1 == 0 and rc2 == 0
+    recs = load_results_jsonl(out_dir / "results.jsonl")
+    assert len(recs) == 2
+    assert recs[0].sr == 1 and recs[0].l_demo == pytest.approx(3.1473, abs=1e-4)
+    assert recs[1].sr == 0 and recs[1].score == 45.0
+
+    xlsx = out_dir / "summary.xlsx"
+    assert xlsx.is_file()
+    with zipfile.ZipFile(xlsx) as zf:
+        names = set(zf.namelist())
+        assert {
+            "[Content_Types].xml",
+            "xl/workbook.xml",
+            "xl/styles.xml",
+            "xl/worksheets/sheet1.xml",
+            "xl/worksheets/sheet2.xml",
+            "xl/worksheets/sheet3.xml",
+        }.issubset(names)
+        s2_xml = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
+        assert "T1-L0-01" in s2_xml and "T3-L0-01" in s2_xml
+
+    # Report --xlsx-output also writes valid xlsx cleanly.
+    merged_xlsx = tmp_path / "merged.xlsx"
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc3 = main(
+            [
+                "benchmark",
+                "report",
+                str(out_dir / "results.jsonl"),
+                "--xlsx-output",
+                str(merged_xlsx),
+            ]
+        )
+    assert rc3 == 0 and merged_xlsx.is_file()
+
+
+def test_auto_reset_invokes_fixed_restore_before_next_episode(tmp_path, monkeypatch):
+    from alohamini.benchmark.runner import run_benchmark2pro
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+    policy = Mock()
+    policy.task = "init"
+    policy.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+    policy.select_action.side_effect = lambda snap: {name: snap.payload[name] for name in names}
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+    out_dir = tmp_path / "reset_out"
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=5),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        patch("alohamini.fixed.restore", return_value=None) as mock_restore,
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        res = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy,
+            dataset_name="auto_reset_ds",
+            model_name="ACT",
+            card_ids=["T1-L0-01", "T1-L0-02"],
+            auto_reset=True,
+            output_dir=out_dir,
+            non_interactive=True,
+        )
+    assert res["trial_count"] == 2
+    assert Path(res["summary_xlsx"]).is_file()
+    # Episode 1 runs without pre-reset; Episode 2 triggers auto-reset via fixed.restore!
+    mock_restore.assert_called_once()
+    targets = mock_restore.call_args.args[2]
+    assert "arm_left_shoulder_pan.pos" in targets
+    assert "lift_axis.height_mm" in targets
+    assert "x.vel" not in targets and "y.vel" not in targets and "theta.vel" not in targets

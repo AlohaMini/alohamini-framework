@@ -39,7 +39,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DemoReference": (".dataset_metrics", "DemoReference"),
     "EpisodeMetrics": (".dataset_metrics", "EpisodeMetrics"),
     "calibrate_demo_reference": (".dataset_metrics", "calibrate_demo_reference"),
+    "estimate_gripper_retries": (".dataset_metrics", "estimate_gripper_retries"),
     "extract_episode_metrics": (".dataset_metrics", "extract_episode_metrics"),
+    "write_summary_xlsx": (".excel_export", "write_summary_xlsx"),
     "list_dataset_episode_ids": (".dataset_metrics", "list_dataset_episode_ids"),
     "load_builtin_demo_refs": (".dataset_metrics", "load_builtin_demo_refs"),
     "load_demo_refs": (".dataset_metrics", "load_demo_refs"),
@@ -83,6 +85,7 @@ __all__ = [
     "compute_episode_whiteboard_clearance",
     "compute_whiteboard_clearance",
     "default_cards",
+    "estimate_gripper_retries",
     "extract_episode_metrics",
     "filter_cards",
     "get_card",
@@ -100,4 +103,5 @@ __all__ = [
     "score_episode",
     "write_results_jsonl",
     "write_summary_csv",
+    "write_summary_xlsx",
 ]

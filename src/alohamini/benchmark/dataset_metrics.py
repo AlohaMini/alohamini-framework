@@ -37,6 +37,10 @@ class EpisodeMetrics:
     joint_hold_events: int
     active_dimensions: tuple[str, ...]
     dataset_format: str
+    frame_duration_s: float | None = None
+    timing_source: str = "parquet_timestamp"
+    grasp_attempts: int | None = None
+    auto_retries: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -216,14 +220,15 @@ def _dimensionless_deltas(
     return np.column_stack(cols)
 
 
-def _read_safety_jsonl(episode_dir: Path) -> tuple[float | None, int]:
+def _read_safety_jsonl(episode_dir: Path) -> tuple[float | None, int, float | None]:
     import numpy as np
 
     safety_path = episode_dir / "safety.jsonl"
     if not safety_path.is_file():
-        return None, 0
+        return None, 0, None
     latencies_ms: list[float] = []
     hold_counts: list[int] = []
+    mono_stamps: list[float] = []
     for line in safety_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
@@ -231,12 +236,21 @@ def _read_safety_jsonl(episode_dir: Path) -> tuple[float | None, int]:
         item = json.loads(line)
         if not isinstance(item, dict):
             continue
+        ht = item.get("host_timing")
+        if isinstance(ht, dict):
+            sm = ht.get("state_sample_monotonic_s")
+            if isinstance(sm, (int, float)) and math.isfinite(sm):
+                mono_stamps.append(float(sm))
         ct = item.get("client_timing")
         if isinstance(ct, dict):
             s = ct.get("action_sample_started_monotonic_s")
             e = ct.get("action_sample_finished_monotonic_s")
             if isinstance(s, (int, float)) and isinstance(e, (int, float)) and e >= s:
                 latencies_ms.append((e - s) * 1000.0)
+            if not isinstance(ht, dict) or "state_sample_monotonic_s" not in ht:
+                obs_t = ct.get("observation_received_monotonic_s")
+                if isinstance(obs_t, (int, float)) and math.isfinite(obs_t):
+                    mono_stamps.append(float(obs_t))
         sf = item.get("safety")
         if isinstance(sf, dict):
             ev = sf.get("joint_hold_events")
@@ -244,7 +258,97 @@ def _read_safety_jsonl(episode_dir: Path) -> tuple[float | None, int]:
                 hold_counts.append(ev)
     p95 = float(np.percentile(latencies_ms, 95)) if latencies_ms else None
     hold_delta = (max(hold_counts) - min(hold_counts)) if hold_counts else 0
-    return (None if p95 is None else round(p95, 2)), int(hold_delta)
+    real_dur = None
+    if len(mono_stamps) >= 2 and mono_stamps[-1] > mono_stamps[0]:
+        real_dur = float(mono_stamps[-1] - mono_stamps[0])
+    return (None if p95 is None else round(p95, 2)), int(hold_delta), real_dur
+
+
+def estimate_gripper_retries(
+    states: np.ndarray,
+    names: Sequence[str],
+    units: Sequence[str | None],
+    fps: float,
+    *,
+    task_id: str | None = None,
+    target_count: int = 1,
+    robot_model: str = "alohamini2pro",
+    close_threshold: float = 0.35,
+    open_threshold: float = 0.55,
+    min_close_s: float = 0.25,
+    min_open_s: float = 0.20,
+) -> tuple[int | None, int | None]:
+    """Count distinct open->closed grasp cycles on gripper channels with hysteresis debounce.
+
+    Returns (grasp_attempts, retries = max(0, grasp_attempts - target_count)).
+    Returns (None, None) for non-grasping tasks (e.g., T2 whiteboard wiping).
+    """
+    if task_id == "T2" or states.shape[0] < 2 or fps <= 0:
+        return None, None
+    gripper_indices = [i for i, n in enumerate(names) if "gripper" in n.lower()]
+    if not gripper_indices:
+        return None, None
+
+    spans = _standard_joint_spans(robot_model)
+    min_close_frames = max(1, int(round(min_close_s * fps)))
+    min_open_frames = max(1, int(round(min_open_s * fps)))
+    total_attempts = 0
+
+    for idx in gripper_indices:
+        name = names[idx]
+        unit = units[idx]
+        raw = states[:, idx].astype(float)
+        if unit == "rad" and name in spans:
+            try:
+                from alohamini.calibration.joint_space import StandardJointSpace
+
+                spec = StandardJointSpace.from_model(robot_model)
+                coord = next(
+                    (c for k, c in spec.joints.items() if k == name or c.host_field == name), None
+                )
+                if coord is not None:
+                    lo, hi = coord.position_limits
+                    norm = (raw - lo) / max(abs(hi - lo), 1e-6)
+                else:
+                    norm = raw
+            except Exception:
+                norm = raw
+        elif unit in ("standard", "normalized", "unitless"):
+            norm = raw
+        else:
+            # Host gripper format is [0, 100] (0=closed, 100=open).
+            norm = raw / 100.0
+
+        # State machine: "init" -> wait for sustained OPEN -> wait for sustained CLOSED (+1 attempt)
+        # -> wait for sustained OPEN before next attempt can trigger.
+        state = "init"
+        open_run = 0
+        close_run = 0
+        for val in norm:
+            if not math.isfinite(val):
+                continue
+            if state in ("init", "closed"):
+                if val >= open_threshold:
+                    open_run += 1
+                    if open_run >= min_open_frames:
+                        state = "open"
+                        open_run = 0
+                        close_run = 0
+                else:
+                    open_run = 0
+            elif state == "open":
+                if val <= close_threshold:
+                    close_run += 1
+                    if close_run >= min_close_frames:
+                        total_attempts += 1
+                        state = "closed"
+                        close_run = 0
+                        open_run = 0
+                else:
+                    close_run = 0
+
+    retries = max(0, total_attempts - max(1, int(target_count)))
+    return int(total_attempts), int(retries)
 
 
 def list_dataset_episode_ids(dataset_root: str | Path) -> list[int]:
@@ -278,7 +382,7 @@ def list_dataset_episode_ids(dataset_root: str | Path) -> list[int]:
 
 def _load_episode_arrays(
     root: Path, info: dict, fmt: str, episode_index: int
-) -> tuple[np.ndarray, np.ndarray | None, float | None, int]:
+) -> tuple[np.ndarray, np.ndarray | None, float | None, int, float | None]:
     import numpy as np
     import pyarrow.dataset as ds
     import pyarrow.parquet as pq
@@ -299,8 +403,8 @@ def _load_episode_arrays(
             if "timestamp" in cols
             else None
         )
-        p95_ms, holds = _read_safety_jsonl(ep_dir)
-        return states, timestamps, p95_ms, holds
+        p95_ms, holds, real_dur = _read_safety_jsonl(ep_dir)
+        return states, timestamps, p95_ms, holds, real_dur
 
     # LeRobot v3
     paths: list[Path] = []
@@ -341,7 +445,7 @@ def _load_episode_arrays(
         if "timestamp" in avail
         else None
     )
-    return states, timestamps, None, 0
+    return states, timestamps, None, 0, None
 
 
 def extract_episode_metrics(
@@ -350,9 +454,10 @@ def extract_episode_metrics(
     *,
     task_id: str | None = None,
     active_groups: Sequence[str] | None = None,
+    target_count: int = 1,
     robot_model: str = "alohamini2pro",
 ) -> EpisodeMetrics:
-    """Extract duration_s, dimensionless active-joint path_length, fps, latency, and holds."""
+    """Extract duration_s (real-clock preferred), dimensionless path_length, retries, and holds."""
     import numpy as np
 
     root = Path(dataset_root).expanduser()
@@ -371,22 +476,34 @@ def extract_episode_metrics(
     if not active_idx:
         active_idx = list(range(len(names)))
 
-    states, timestamps, p95_ms, holds = _load_episode_arrays(root, info, fmt, episode_index)
+    states, timestamps, p95_ms, holds, safety_dur = _load_episode_arrays(
+        root, info, fmt, episode_index
+    )
     n_frames = int(states.shape[0])
     if n_frames == 0:
         raise ValueError(f"Episode {episode_index} in {root} contains 0 frames")
 
-    if (
+    frame_duration_s = n_frames / fps if fps > 0 else 0.0
+    if safety_dur is not None and safety_dur > 0:
+        duration_s = safety_dur
+        timing_source = "safety_monotonic"
+        eff_fps = (n_frames - 1) / duration_s if n_frames >= 2 else None
+        dt_steps = np.full(
+            max(0, n_frames - 1), duration_s / max(1, n_frames - 1), dtype=np.float64
+        )
+    elif (
         timestamps is not None
         and n_frames >= 2
         and np.all(np.isfinite(timestamps))
         and float(timestamps[-1] - timestamps[0]) > 0
     ):
         duration_s = float(timestamps[-1] - timestamps[0])
+        timing_source = "parquet_timestamp"
         dt_steps = np.clip(np.diff(timestamps), 1e-4, 2.0)
         eff_fps = (n_frames - 1) / duration_s
     else:
-        duration_s = max(0.0, (n_frames - 1) / fps)
+        duration_s = frame_duration_s
+        timing_source = "frame_count"
         dt_steps = np.full(max(0, n_frames - 1), 1.0 / fps, dtype=np.float64)
         eff_fps = fps if n_frames >= 2 else None
 
@@ -400,6 +517,16 @@ def extract_episode_metrics(
     else:
         path_length = 0.0
 
+    grasp_attempts, auto_retries = estimate_gripper_retries(
+        states,
+        names,
+        units,
+        eff_fps or fps,
+        task_id=task_id,
+        target_count=target_count,
+        robot_model=robot_model,
+    )
+
     return EpisodeMetrics(
         episode_index=int(episode_index),
         frame_count=n_frames,
@@ -410,6 +537,10 @@ def extract_episode_metrics(
         joint_hold_events=int(holds),
         active_dimensions=tuple(names[i] for i in active_idx),
         dataset_format=fmt,
+        frame_duration_s=round(frame_duration_s, 3),
+        timing_source=timing_source,
+        grasp_attempts=grasp_attempts,
+        auto_retries=auto_retries,
     )
 
 

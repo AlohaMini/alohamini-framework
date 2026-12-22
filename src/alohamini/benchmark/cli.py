@@ -90,10 +90,39 @@ def _build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--whiteboard-camera", help="T2 视觉相机名")
     sc.add_argument("--whiteboard-roi", help="T2 视觉裁剪区 x,y,w,h")
 
-    rep = sub.add_parser("report", help="合并多个模型的 results.jsonl 生成标准 Markdown 主表")
+    rep = sub.add_parser(
+        "report", help="合并多个模型的 results.jsonl 生成标准 Markdown 与 Excel 主表"
+    )
     rep.add_argument("results", nargs="+", help="一个或多个 results.jsonl 文件")
     rep.add_argument("--output", help="可选保存 Markdown 汇总路径")
+    rep.add_argument("--xlsx-output", help="可选保存标准三表 Excel (.xlsx) 路径")
     rep.add_argument("--json-output", help="可选保存完整 JSON 汇总路径")
+
+    add_r = sub.add_parser(
+        "add-result",
+        help=(
+            "单卡补录或修正一条评测记录，并自动刷新 "
+            "results.jsonl / summary.csv / summary.md / summary.xlsx"
+        ),
+    )
+    add_r.add_argument("output_dir", help="结果目录（已有 results.jsonl 将自动合并保留旧任务）")
+    add_r.add_argument("--model-name", required=True, help="策略名称（如 SmolVLA / ACT）")
+    add_r.add_argument("--card", required=True, help="题卡编号（如 T1-L0-01）")
+    add_r.add_argument("--stage", required=True, choices=("S0", "S1", "S2", "S3", "S4"))
+    add_r.add_argument("--round", dest="round_index", type=int, default=1)
+    add_r.add_argument("--time", dest="t_actual_s", type=float, default=None, help="实测真实秒数")
+    add_r.add_argument("--path-length", dest="l_actual", type=float, default=None)
+    add_r.add_argument("--safety-violation", type=int, default=0)
+    add_r.add_argument("--task-violations", type=int, default=0)
+    add_r.add_argument("--completed-items", type=int, default=None)
+    add_r.add_argument("--clearance", dest="clearance_ratio", type=float, default=None)
+    add_r.add_argument("--retries", type=int, default=None)
+    add_r.add_argument(
+        "--dataset", dest="dataset_root", help="可选关联已录制数据集以自动算路程与重试"
+    )
+    add_r.add_argument("--episode", dest="episode_index", type=int, default=None)
+    add_r.add_argument("--source", choices=("real", "sim"), default="real")
+    add_r.add_argument("--notes", default="")
     return parser
 
 
@@ -231,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.operation == "report":
+        from .excel_export import write_summary_xlsx
+
         records = load_results_jsonl(args.results)
         summary = aggregate_results(records)
         md = render_summary_markdown(summary)
@@ -238,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
             out_path = Path(args.output).expanduser()
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(md, encoding="utf-8")
+        if args.xlsx_output:
+            write_summary_xlsx(records, args.xlsx_output)
         if args.json_output:
             jp = Path(args.json_output).expanduser()
             jp.parent.mkdir(parents=True, exist_ok=True)
@@ -245,6 +278,35 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
         print(md)
+        return 0
+
+    if args.operation == "add-result":
+        from .runner import backfill_result
+
+        res = backfill_result(
+            args.output_dir,
+            model_name=args.model_name,
+            card_id=args.card,
+            stage=args.stage,
+            round_index=args.round_index,
+            t_actual_s=args.t_actual_s,
+            l_actual=args.l_actual,
+            safety_violation=args.safety_violation,
+            task_violations=args.task_violations,
+            completed_items=args.completed_items,
+            clearance_ratio=args.clearance_ratio,
+            retries=args.retries,
+            notes=args.notes,
+            dataset_root=args.dataset_root,
+            episode_index=args.episode_index,
+            source=args.source,
+        )
+        sc = res["scored"]
+        print(
+            f"已写入 {sc.model_name} {sc.card_id} (R{sc.round_index}): "
+            f"SR={sc.sr}, Score={sc.score:.1f}, Prog={sc.progress_pct:.1f}% -> "
+            f"{res['summary_xlsx']}"
+        )
         return 0
 
     raise ValueError(f"Unsupported benchmark operation: {args.operation}")
