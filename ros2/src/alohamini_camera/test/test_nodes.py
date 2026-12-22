@@ -288,6 +288,13 @@ def test_realsense_stream_keeps_its_own_optical_frame_and_intrinsics(ros, publis
     assert node.received["forward"] == 0
 
 
+def test_camera_yaml_config_declares_forward_d435i():
+    config_path = Path(__file__).resolve().parents[1] / "config/camera.yaml"
+    params = yaml.safe_load(config_path.read_text())["alohamini_camera"]["ros__parameters"]
+    assert params["forward_d435i"]["namespace"] == "/alohamini/cameras/forward_d435i"
+    assert params["forward_d435i"]["frame_id"] == "forward_d435i_camera_optical"
+
+
 def extrinsic_document():
     return {
         "status": "accepted_hand_eye",

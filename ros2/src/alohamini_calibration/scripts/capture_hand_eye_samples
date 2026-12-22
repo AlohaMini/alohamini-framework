@@ -27,6 +27,16 @@ from rclpy.time import Time
 from sensor_msgs.msg import CompressedImage
 from tf2_ros import Buffer, TransformListener
 
+detect_board = None
+
+
+def _get_detect_board():
+    if detect_board is not None:
+        return detect_board
+    from camera_board import detect_board as board_detector
+
+    return board_detector
+
 
 def quaternion_angle(a: list[float], b: list[float]) -> float:
     dot = abs(sum(x * y for x, y in zip(a, b, strict=True)))
@@ -83,6 +93,7 @@ class HandEyeCapture(Node):
         self.stable_since_ns = None
         self.fixed_mount_reference = None
         self.last_mount_warning_monotonic = 0.0
+        self.last_board_warning_monotonic = 0.0
         self.stop_requested = False
         self.last_capture_ns = 0
         self.image_frame = None
@@ -147,6 +158,8 @@ class HandEyeCapture(Node):
                 "minimum_translation_delta_m": args.min_translation_m,
                 "minimum_rotation_delta_deg": args.min_rotation_deg,
             }
+        elif getattr(args, "board_config", None) is not None:
+            manifest["board"] = "board.yaml"
         save_manifest(args.output, manifest)
 
     def show_preview(self, jpeg: bytes) -> None:
@@ -290,6 +303,30 @@ class HandEyeCapture(Node):
             if not diverse:
                 self.preview_status = "move at least translation/rotation threshold"
                 return
+        board_config = getattr(self.args, "board_config", None)
+        detection = None
+        if board_config is not None:
+            cv2_mod = getattr(self.args, "cv2", None)
+            np_mod = getattr(self.args, "np", None)
+            if cv2_mod is None or np_mod is None:
+                import cv2 as cv2_mod
+                import numpy as np_mod
+            decoded = cv2_mod.imdecode(
+                np_mod.frombuffer(jpeg, dtype=np_mod.uint8), cv2_mod.IMREAD_COLOR
+            )
+            if decoded is None:
+                self.preview_status = "JPEG decode failed; sample skipped"
+                return
+            detection = _get_detect_board()(decoded, board_config)
+            if detection is None:
+                now = time.monotonic()
+                if now - getattr(self, "last_board_warning_monotonic", 0.0) >= 1.0:
+                    self.get_logger().warning(
+                        "Rejected hand-eye sample because the calibration target is not visible"
+                    )
+                    self.last_board_warning_monotonic = now
+                self.preview_status = "calibration target not visible; sample skipped"
+                return
         index = len(self.samples)
         filename = f"{self.args.camera}_{index:04d}.jpg"
         (self.args.output / filename).write_bytes(jpeg)
@@ -299,6 +336,7 @@ class HandEyeCapture(Node):
                 "sha256": hashlib.sha256(jpeg).hexdigest(),
                 "capture_unix_ns": capture_unix_ns,
                 "stationary_duration_sec": stable_duration_sec,
+                **({"detected_points": detection.point_count} if detection is not None else {}),
                 "T_base_from_gripper": gripper,
                 "T_base_from_mount": mount,
             }
@@ -322,6 +360,7 @@ def main() -> int:
     parser.add_argument("--gripper-frame", required=True)
     parser.add_argument("--mount-link", required=True)
     parser.add_argument("--optical-frame")
+    parser.add_argument("--board", type=Path, help="optional board YAML to gate target visibility")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--count", type=int, default=25)
     parser.add_argument("--min-translation-m", type=float, default=0.015)
@@ -347,6 +386,7 @@ def main() -> int:
             "gripper_frame": "gripper_frame",
             "mount_link": "mount_link",
             "optical_frame": "optical_frame",
+            "board": "board",
             "count": "minimum_samples",
             "min_translation_m": "minimum_translation_delta_m",
             "min_rotation_deg": "minimum_rotation_delta_deg",
@@ -383,27 +423,36 @@ def main() -> int:
         )
     ):
         raise ValueError("invalid hand-eye capture thresholds")
+    needs_board = args.board is not None or bool(args.preset_document)
     if not args.no_preview:
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             raise RuntimeError(
                 "preview requested but no graphical display is available; "
                 "run on the desktop or pass --no-preview"
             )
+    if not args.no_preview or needs_board:
         try:
             import cv2
             import numpy as np
         except ImportError as error:
+            purpose = "OpenCV preview or board detection" if needs_board else "OpenCV preview"
             raise RuntimeError(
-                "OpenCV preview requires the ROS Python dependency python3-opencv; "
-                "install it or pass --no-preview"
+                f"{purpose} requires the ROS Python dependency python3-opencv; "
+                "install it or pass --no-preview without --board/--preset"
             ) from error
         args.cv2 = cv2
         args.np = np
     board = None
-    if args.preset_document:
+    if needs_board:
         from camera_board import load_board
 
-        board = load_board(Path(args.preset_document["board"]))
+        board_path = (
+            Path(args.board).expanduser()
+            if args.board is not None
+            else Path(args.preset_document["board"])
+        )
+        board = load_board(board_path)
+    args.board_config = board
     args.output = capture_path(args.camera, "hand_eye", args.output)
     if board is not None:
         write_result(args.output / "board.yaml", board)

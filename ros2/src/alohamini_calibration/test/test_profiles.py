@@ -42,6 +42,9 @@ def test_packaged_presets_resolve_board_and_explicit_overrides(camera, monkeypat
     assert args.preset_document["calibration_type"] == (
         "eye_in_hand" if camera.startswith("wrist") else "eye_to_hand"
     )
+    assert args.preset_document["minimum_samples"] >= 15
+    assert args.preset_document["minimum_translation_delta_m"] > 0.0
+    assert args.preset_document["minimum_rotation_delta_deg"] > 0.0
 
 
 def test_capture_uses_preset_and_saves_effective_configuration(tmp_path, monkeypatch):
@@ -108,6 +111,28 @@ def test_capture_uses_preset_and_saves_effective_configuration(tmp_path, monkeyp
     assert manifest["hand_eye_preset"]["capture_count"] == 31
     assert manifest["hand_eye_preset"]["board"] == "board.yaml"
     assert (args.output / "board.yaml").is_file()
+
+    # Passing --board alongside --preset overrides the preset board in board.yaml.
+    checkerboard = PACKAGE / "config/cameras/boards/checkerboard_9x6_25mm.yaml"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "capture",
+            "--preset",
+            "wrist_right",
+            "--board",
+            str(checkerboard),
+            "--no-preview",
+            "--output",
+            str(tmp_path / "override"),
+        ],
+    )
+    assert main() == 0
+    overridden = yaml.safe_load((tmp_path / "override/board.yaml").read_text())
+    assert overridden["target_type"] == "checkerboard"
+    # Module import itself must not eagerly require OpenCV (for --no-preview without board).
+    assert "cv2" not in env
 
 
 def test_import_preserves_bytes_status_and_never_overwrites(tmp_path):
