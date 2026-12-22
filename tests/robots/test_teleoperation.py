@@ -115,6 +115,66 @@ class GripperMonitorTests(unittest.TestCase):
         self.assertIn("joint_holds=0 gripper_holds=1", output.getvalue())
         self.assertIn("current=+0.0mA grip_phase=holding output_limit=5.0%", output.getvalue())
 
+    def test_monitor_suppresses_output_while_lift_entry_is_active_and_resumes_after(self):
+        payload = snapshot().payload
+        entry = LiftHeightEntry()
+        entry.target(0.0, 600.0, manual=False)
+        with patch("time.perf_counter", return_value=0.0):
+            monitor = TeleopMonitor()
+
+        # Activate interactive lift entry with "h" and partial digits.
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("h")
+            entry.press("3")
+            entry.press("0")
+        self.assertTrue(entry.active)
+        with (
+            patch("time.perf_counter", return_value=1.2),
+            contextlib.redirect_stdout(io.StringIO()) as suppressed,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertEqual(suppressed.getvalue(), "")
+
+        # Completing entry via Enter resumes TeleopMonitor output on the next cycle.
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("enter")
+        self.assertFalse(entry.active)
+        with (
+            patch("time.perf_counter", return_value=1.3),
+            contextlib.redirect_stdout(io.StringIO()) as resumed,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertIn("[TELEOP]", resumed.getvalue())
+
+        # Canceling entry via Space also resumes TeleopMonitor output.
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("h")
+            entry.press("4")
+        self.assertTrue(entry.active)
+        with (
+            patch("time.perf_counter", return_value=2.5),
+            contextlib.redirect_stdout(io.StringIO()) as suppressed_again,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertEqual(suppressed_again.getvalue(), "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("space")
+        self.assertFalse(entry.active)
+        with (
+            patch("time.perf_counter", return_value=2.6),
+            contextlib.redirect_stdout(io.StringIO()) as resumed_again,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertIn("[TELEOP]", resumed_again.getvalue())
+
 
 @unittest.skipUnless(importlib.util.find_spec("scservo_sdk"), "optional STS SDK not installed")
 class LeaderTests(unittest.TestCase):
@@ -249,15 +309,28 @@ class LeaderTests(unittest.TestCase):
 
     def test_passive_acceleration_write_alarms_still_abort_and_close_both_ports(self):
         for address in (85, 41):
-            with self.subTest(address=address):
+            with self.subTest(address=address, error=0x01):
                 self.prepare_model("alohamini2pro")
                 self.factory.side_effect = iter(self.serials.values())
                 self.serials["right"].errors[(7, 3, address)] = 0x01
+                with self.assertLogs("alohamini.hardware.feetech_device", level="INFO") as logs:
+                    with self.leader() as leader:
+                        self.assertEqual(
+                            len(leader.read(ready_units(snapshot(), "alohamini2pro", "client"))),
+                            14,
+                        )
+                self.assertEqual(
+                    sum("servo_error=0x01" in r.getMessage() for r in logs.records), 1
+                )
+            with self.subTest(address=address, error=0x21):
+                self.prepare_model("alohamini2pro")
+                self.factory.side_effect = iter(self.serials.values())
+                self.serials["right"].errors[(7, 3, address)] = 0x21
                 with self.assertRaisesRegex(
-                    ConnectionError, f"gripper.*Write {address}=254.*servo_error=0x01"
+                    ConnectionError, f"gripper.*Write {address}=254.*servo_error=0x21"
                 ):
                     with self.leader():
-                        self.fail("Faulted write must not establish a leader connection")
+                        self.fail("Combined faulted write must not establish a leader connection")
                 self.assertFalse(any(s.is_open for s in self.serials.values()))
                 for serial in self.serials.values():
                     for motor_id in serial.registers:
@@ -273,15 +346,29 @@ class LeaderTests(unittest.TestCase):
 
     def test_startup_voltage_alarm_on_firmware_and_phase_remains_explicit(self):
         for address in (1, 18):
-            with self.subTest(address=address):
+            with self.subTest(address=address, error=0x01):
                 self.prepare_model("alohamini2pro")
                 self.factory.side_effect = iter(self.serials.values())
                 self.serials["right"].errors[(7, 2, address)] = 0x01
+                with self.assertLogs("alohamini.hardware.feetech_device", level="INFO") as logs:
+                    with self.leader() as leader:
+                        self.assertEqual(
+                            len(leader.read(ready_units(snapshot(), "alohamini2pro", "client"))),
+                            14,
+                        )
+                self.assertEqual(
+                    sum("servo_error=0x01" in r.getMessage() for r in logs.records), 1
+                )
+                self.assertFalse(any(s.is_open for s in self.serials.values()))
+            with self.subTest(address=address, error=0x21):
+                self.prepare_model("alohamini2pro")
+                self.factory.side_effect = iter(self.serials.values())
+                self.serials["right"].errors[(7, 2, address)] = 0x21
                 with self.assertRaisesRegex(
-                    ConnectionError, f"gripper.*Read {address}.*Input voltage error"
+                    ConnectionError, f"gripper.*Read {address}.*Input voltage error.*Overload"
                 ):
                     with self.leader():
-                        self.fail("A startup register alarm must not be hidden")
+                        self.fail("A combined startup register alarm must not be hidden")
                 self.assertFalse(any(s.is_open for s in self.serials.values()))
 
     def test_voltage_only_torque_off_readback_allows_passive_leader_connection(self):
@@ -1394,3 +1481,42 @@ class TeleoperationTests(unittest.TestCase):
                 main(["teleoperate", "--host", "127.0.0.1", "--robot_model", "alohamini2pro"]), 1
             )
         self.assertIn("calibration", errors.getvalue())
+
+    def test_run_loop_suppresses_monitor_while_lift_entry_is_active(self):
+        from types import SimpleNamespace
+
+        clock = SimulatedClock()
+        entry = LiftHeightEntry()
+        client, keyboard = Mock(client_id="client"), Mock()
+        client.read.side_effect = lambda: snapshot()
+        keyboard.read.return_value = set()
+        step = 0
+        output = io.StringIO()
+
+        def send(_action, *, based_on):
+            nonlocal step
+            step += 1
+            if step == 1:
+                entry.press("h")
+                entry.press("2")
+            elif step == 3:
+                entry.press("enter")
+            return CommandIdentity("client", step, "session", 0)
+
+        def wait(_duration):
+            clock.now += 1.2
+
+        stop = SimpleNamespace(is_set=lambda: step >= 4, wait=wait)
+        client.send_command.side_effect = send
+        with (
+            patch("time.perf_counter", side_effect=clock),
+            patch("alohamini.apps.teleoperation.stop_owned_robot"),
+            contextlib.redirect_stdout(output),
+        ):
+            run_loop(client, "alohamini2pro", None, keyboard, stop_event=stop, lift_entry=entry)
+        text = output.getvalue()
+        # No [TELEOP] output should appear between the active prompt and completion.
+        prompt_index = text.index("Lift height (mm): 2")
+        done_index = text.index("Lift target: 2 mm")
+        self.assertNotIn("[TELEOP]", text[prompt_index:done_index])
+        self.assertIn("[TELEOP]", text[done_index:])

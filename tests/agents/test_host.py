@@ -461,7 +461,98 @@ def test_one_tick_lift_and_gripper_boundary_jitter_allows_backend_and_cameras(fa
         wrist_idx = robot.chains["right"].joint_names.index("right_wrist_flex")
         assert escaped["right"]["joints"][wrist_idx] == pytest.approx(0.0, abs=0.02)
 
-    # Genuine overrun beyond feedback tolerance remains rejected.
+    # Genuine overrun beyond feedback tolerance remains rejected for motion and IK,
+    # while read-only camera inspection stays available.
     fake.data["lift_axis.height_mm"] = -2.0
-    with pytest.raises(RuntimeError, match="vertical_move"), backend():
+    with pytest.raises(RuntimeError, match="vertical_move"), backend(config, motion=True):
         pass
+    with backend() as robot:
+        assert robot.cameras()["head"].rgb.shape == (8, 12, 3)
+        state = robot.state()
+        assert state["left"]["xyz"] is None
+        assert "vertical_move" in state["feedback_warning"]
+        with pytest.raises(RuntimeError, match="vertical_move"):
+            robot.goto("left", TARGET, dry_run=True)
+
+
+def test_readonly_cameras_open_despite_out_of_range_joint_or_raw_warning(
+    fake, config, monkeypatch
+):
+    import math
+
+    lens = Intrinsics(12, 8, 12, 12, 6, 4, "none", (0,) * 5)
+    calibration = Calibration(
+        "S1", 0.001, lens, lens, tuple(np.eye(3).ravel().tolist()), (0, 0, 0)
+    )
+    depth = DepthFrame(calibration, np.full((8, 12), 700, "<u2").tobytes(), "test", 1, 1)
+
+    def rgbd_packet():
+        snap = JpegSnapshot(fake.clock.now, jpeg([10, 25, 240]), 12, 8, depth)
+        return encode_camera_stream_message(
+            "forward_d435i", snap, 1, host_session_id="session", rgbd=True
+        )
+
+    ticks = dict(fake.data["_robot_metadata"]["reference_calibration"]["reference_ticks"])
+    fake.data["_motor_feedback"] = {
+        "version": 1,
+        "motors": {k: {"position_raw": v} for k, v in ticks.items()},
+    }
+    monkeypatch.setattr(_cameras, "default_camera_transform", lambda *a, **kwargs: np.eye(4))
+
+    # Case 1: non-fatal raw motor warning (e.g. packet_error=1) allows read-only RGB-D cameras.
+    fake.data["_motor_feedback"]["motors"]["arm_left_shoulder_pan"]["packet_error"] = 1
+    with patch("zmq.Context") as context, backend(camera="forward_d435i") as robot:
+        sub = context.return_value.__enter__.return_value.socket.return_value.__enter__.return_value
+        sub.connect.assert_called_once_with("tcp://fake:5557")
+        sub.recv_multipart.side_effect = rgbd_packet
+        view = robot.cameras()["head"]
+        assert view.rgb.shape == (8, 12, 3)
+        np.testing.assert_allclose(view.depth, 0.7, atol=1e-6)
+        state = robot.state()
+        assert state["read_only"] is True
+        assert state["left"]["xyz"] is None
+        assert "raw feedback" in state["feedback_warning"]
+        with pytest.raises(RuntimeError, match="raw feedback"):
+            robot.goto("left", TARGET, dry_run=True)
+    assert not fake.connected and not fake.sent
+    with pytest.raises(RuntimeError, match="raw feedback"), backend(config, motion=True):
+        pass
+
+    # Case 2: arm joint far outside model limits still allows read-only RGB cameras.
+    fake.connected = False
+    fake.data["_motor_feedback"]["motors"]["arm_left_shoulder_pan"]["packet_error"] = 0
+    with backend() as probe:
+        encoder = probe.space.encoders["right_wrist_flex"]
+        over_pos = probe.spec.joints["right_wrist_flex"].lower - math.radians(15.0)
+        over_tick = round(
+            encoder.reference_tick
+            + encoder.direction * (over_pos - encoder.reference_position_rad) * 4096 / math.tau
+        ) % 4096
+    fake.data["_motor_feedback"]["motors"]["arm_right_wrist_flex"]["position_raw"] = over_tick
+    with backend() as robot:
+        assert robot.cameras()["head"].rgb.shape == (8, 12, 3)
+        state = robot.state()
+        assert state["read_only"] is True
+        assert state["right"]["xyz"] is None
+        assert "right_wrist_flex" in state["feedback_warning"]
+        with pytest.raises(RuntimeError, match="right_wrist_flex"):
+            robot.goto("left", TARGET, dry_run=True)
+    assert not fake.connected and not fake.sent
+    with pytest.raises(RuntimeError, match="right_wrist_flex"), backend(config, motion=True):
+        pass
+
+    # Case 3: out-of-range raw encoder tick (e.g. negative) still allows read-only cameras.
+    fake.connected = False
+    fake.data["_motor_feedback"]["motors"]["arm_right_wrist_flex"]["position_raw"] = -5
+    with backend() as robot:
+        assert robot.cameras()["head"].rgb.shape == (8, 12, 3)
+        state = robot.state()
+        assert state["read_only"] is True
+        assert state["right"]["xyz"] is None
+        assert "raw feedback" in state["feedback_warning"]
+        with pytest.raises(RuntimeError, match="raw feedback"):
+            robot.goto("left", TARGET, dry_run=True)
+    assert not fake.connected and not fake.sent
+    with pytest.raises(RuntimeError, match="raw feedback"), backend(config, motion=True):
+        pass
+    assert not fake.sent

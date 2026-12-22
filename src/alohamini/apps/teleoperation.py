@@ -1,6 +1,6 @@
 # Copyright 2024-2026 The HuggingFace Inc. team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from teleoperate_bi.py, AlohaMiniClient keyboard mapping and teleop_monitor.py.
+# Bimanual leader and keyboard teleoperation loop with low-rate terminal monitor.
 """Leader/keyboard teleoperation in Host command units."""
 
 import logging
@@ -35,6 +35,12 @@ class LiftHeightEntry:
     def reset(self):
         with self._lock:
             self._limits = self._text = self._target = None
+
+    @property
+    def active(self) -> bool:
+        """Whether an interactive height prompt is currently awaiting digits."""
+        with self._lock:
+            return self._text is not None
 
     def target(self, lower, upper, *, manual):
         with self._lock:
@@ -418,9 +424,9 @@ def run_loop(
                 )
                 context = current_context
             previous = snapshot
-            # Source AlohaMiniClient replenishes before local input processing.
-            # Refill the bounded window if transport backpressure delayed a send.
-            # The real client already replenishes before decoding the response.
+            # Refill the bounded request window before local input processing if
+            # transport backpressure delayed a send (HostClient also prefetches
+            # before decoding replies).
             client.prefetch()
             sent = False
             if units is None:
@@ -432,7 +438,13 @@ def run_loop(
                     break
                 if not control_feedback_valid(snapshot):
                     mapper.reset()
-                    monitor.update(snapshot.payload, sent=False, fresh=False, permitted=False)
+                    monitor.update(
+                        snapshot.payload,
+                        sent=False,
+                        fresh=False,
+                        permitted=False,
+                        suppress_output=bool(lift_entry is not None and lift_entry.active),
+                    )
                     stop.wait(max(1.0 / fps - (time.perf_counter() - t0), 0.0))
                     continue
                 action.update(mapper.targets(keys, snapshot.payload, now=time.monotonic()))
@@ -452,6 +464,7 @@ def run_loop(
                     and safety.get("lift_reference_valid") is True
                 ),
                 permitted=units is not None,
+                suppress_output=bool(lift_entry is not None and lift_entry.active),
             )
             if sent and on_frame is not None:
                 on_frame(snapshot, action)

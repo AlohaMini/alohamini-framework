@@ -62,12 +62,14 @@ class TeleopMonitor:
         self._cycles = 0
         self._sent = 0
 
-    def update(self, payload, *, sent: bool, fresh: bool, permitted: bool):
+    def update(
+        self, payload, *, sent: bool, fresh: bool, permitted: bool, suppress_output: bool = False
+    ):
         self._cycles += 1
         self._sent += int(sent)
         now = time.perf_counter()
         elapsed = now - self._started_at
-        if elapsed < 1.0:
+        if elapsed < 1.0 or suppress_output:
             return
         safety = payload.get("_safety", {})
         state = (

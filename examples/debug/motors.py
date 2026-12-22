@@ -302,6 +302,11 @@ def collect_states(bus, motors):
     return rows, errors
 
 
+def _voltage_warning_motor(message: str) -> str | None:
+    prefix, sep, _ = message.partition(": servo_error=0x01 (")
+    return prefix if sep else None
+
+
 def get_motors_states(port):
     """
     Display the original live motor table, using online IDs in [SCAN_START, SCAN_END].
@@ -367,8 +372,36 @@ def get_motors_states(port):
             print(f"Online IDs: [{ids_str}] on {port}")
             printed_lines = 0
             interval_s = 0.1
+            last_voltage_motors: tuple[str, ...] = ()
             while True:
                 rows, errors = collect_states(bus, motors)
+                voltage_warnings = []
+                voltage_motors = []
+                other_errors = []
+                for err in errors:
+                    motor_name = _voltage_warning_motor(err)
+                    if motor_name is not None:
+                        voltage_warnings.append(err)
+                        voltage_motors.append(motor_name)
+                    else:
+                        other_errors.append(err)
+                voltage_key = tuple(sorted(voltage_motors))
+                if voltage_key != last_voltage_motors:
+                    if printed_lines > 0:
+                        _move_up(printed_lines)
+                        for _ in range(printed_lines):
+                            _clear_line()
+                            sys.stdout.write("\n")
+                        _move_up(printed_lines)
+                        printed_lines = 0
+                    if voltage_warnings:
+                        for warning in voltage_warnings:
+                            _clear_line()
+                            sys.stdout.write(warning + "\n")
+                    else:
+                        _clear_line()
+                        sys.stdout.write("Input voltage warning cleared.\n")
+                    last_voltage_motors = voltage_key
                 maxw = _term_width()
                 sep = "-" * min(maxw, 140)
                 header = (
@@ -377,10 +410,11 @@ def get_motors_states(port):
                     f"{'ACC':>6} | {'VOLT':>4} | {'CURR(MA)':>8} | {'TEMP':>4} | {'PHASE':>5}"
                 )
                 header = header[:maxw] if len(header) > maxw else header
+                status_line = f"Updated: {time.strftime('%H:%M:%S')}   (Ctrl+C to exit)"
                 frame_lines = (
                     [sep, header]
                     + [_format_row(n, s, maxw) for (n, s) in rows]
-                    + [sep, f"Updated: {time.strftime('%H:%M:%S')}   (Ctrl+C 退出)", *errors]
+                    + [sep, status_line, *other_errors]
                 )
 
                 _move_up(printed_lines)

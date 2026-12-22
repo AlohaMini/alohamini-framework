@@ -2,6 +2,7 @@ import contextlib
 import copy
 import io
 import json
+import logging
 import sys
 import tempfile
 from pathlib import Path
@@ -424,7 +425,7 @@ def test_expired_inference_waits_for_fresh_policy_cameras_on_recovery(setup, rec
     assert "discarded action" in caplog.text and "inference 2.550s" in caplog.text
 
 
-def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):
+def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup, caplog):
     clock, client, policy, _ = setup
     read = client.read
 
@@ -435,7 +436,7 @@ def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):
         return read(**kwargs)
 
     client.read = intermittent
-    with patch("builtins.input") as prompt:
+    with caplog.at_level(logging.INFO), patch("builtins.input") as prompt:
         assert run_evaluation(client, policy, "alohamini2pro", duration_s=1.8) > 1
     assert client.sent[0][0] < 0.1
     # Brief loss can reuse bounded feedback; prolonged loss pauses sending.
@@ -443,6 +444,8 @@ def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):
     assert not any(1.0 <= sent_at < 1.5 for sent_at, _, _ in client.sent)
     assert policy.reset.call_count >= 2
     prompt.assert_not_called()
+    resumed = [r for r in caplog.records if "Evaluation resumed sending actions." in r.message]
+    assert resumed and all(r.levelno == logging.INFO for r in resumed)
 
 
 def test_joint_hold_and_release_keep_policy_running_without_confirmation(setup):
@@ -891,20 +894,18 @@ def test_contact_warning_and_release_do_not_pause_evaluation(setup, caplog):
         return read(**kwargs)
 
     client.read = protected
-    assert run_evaluation(client, policy, "alohamini2pro", duration_s=0.2) > 0
+    with caplog.at_level(logging.INFO):
+        assert run_evaluation(client, policy, "alohamini2pro", duration_s=0.2) > 0
     assert client.sent[0][0] < 0.1
     policy.reset.assert_called_once()
-    assert (
-        len(
-            [
-                r
-                for r in caplog.records
-                if "Host reported joint hold: arm_left_elbow_flex" in r.message
-            ]
-        )
-        == 1
-    )
-    assert any("Host joint hold report cleared" in r.message for r in caplog.records)
+    hold_warnings = [
+        r
+        for r in caplog.records
+        if "Host reported joint hold: arm_left_elbow_flex" in r.message
+    ]
+    assert len(hold_warnings) == 1 and hold_warnings[0].levelno == logging.WARNING
+    cleared = [r for r in caplog.records if "Host joint hold report cleared" in r.message]
+    assert len(cleared) == 1 and cleared[0].levelno == logging.INFO
     assert not any("pausing action" in r.message for r in caplog.records)
 
 
@@ -1196,3 +1197,40 @@ def test_save_failure_during_policy_failure_does_not_hide_original_error(setup):
                 )
     dataset.close.assert_called_once()
     connection.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "argv,target",
+    [
+        (
+            [
+                "replay",
+                "--dataset",
+                "demo",
+                "--host",
+                "127.0.0.1",
+                "--robot_model",
+                "alohamini2pro",
+            ],
+            "alohamini.apps.replay.replay",
+        ),
+        (
+            [
+                "record",
+                "--dataset",
+                "demo",
+                "--host",
+                "127.0.0.1",
+                "--robot_model",
+                "alohamini2pro",
+                "--task",
+                "pick",
+            ],
+            "alohamini.apps.recording.record",
+        ),
+    ],
+)
+def test_cli_replay_and_record_configure_info_logging(argv, target):
+    with patch(target), patch("alohamini.cli.logging.basicConfig") as basic_config:
+        assert main(argv) == 0
+    basic_config.assert_called_once_with(level=logging.INFO, format="%(message)s")

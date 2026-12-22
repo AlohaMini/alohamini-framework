@@ -111,7 +111,7 @@ class EvaluationGuard:
             )
             self._last_hold_warning = now
         elif not holds and (self._held_joints or events != self._hold_events):
-            logging.warning(
+            logging.info(
                 "Host joint hold report cleared (%d total); evaluation continues.", events
             )
         self._held_joints, self._hold_events = holds, events
@@ -270,7 +270,7 @@ def run_evaluation(
         nonlocal wait_reason
         if reason != wait_reason:
             if reason is None:
-                logging.warning("Evaluation resumed sending actions.")
+                logging.info("Evaluation resumed sending actions.")
             else:
                 logging.warning("%s; pausing action transmission until recovery.", reason)
             wait_reason = reason

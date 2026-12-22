@@ -70,6 +70,25 @@ _OUTPUT_LIMIT = 48
 _LOCK = 55
 _PRESENT_VOLTAGE = 62
 _MAXIMUM_ACCELERATION = 85
+_PASSIVE_VOLTAGE_WARNING_READ_REGISTERS = frozenset(
+    {
+        _FIRMWARE_MAJOR,
+        _FIRMWARE_MINOR,
+        _MODEL_NUMBER,
+        _RETURN_DELAY_TIME,
+        _MIN_POSITION_LIMIT,
+        _MAX_POSITION_LIMIT,
+        _PHASE,
+        _HOMING_OFFSET,
+        _OPERATING_MODE,
+    }
+)
+_PASSIVE_VOLTAGE_WARNING_WRITE_REGISTERS = frozenset(
+    {
+        _ACCELERATION,
+        _MAXIMUM_ACCELERATION,
+    }
+)
 logger = logging.getLogger(__name__)
 
 
@@ -265,6 +284,8 @@ class FeetechBusDevice(MotorsBus):
         self._calibrating = False
         self._calibration_touched: set[str] | None = None
         self._passive = False
+        self._passive_bus = False
+        self._passive_voltage_warning_logged = False
         self._passive_holds: dict[str, tuple[int, int]] = {}
         self._released_velocities: set[str] = set()
         self._output_limit_baselines: dict[str, int] = {}
@@ -311,6 +332,31 @@ class FeetechBusDevice(MotorsBus):
             self._serial,
             limit if deadline is None else min(limit, deadline),
             write_timeout_s=budget if register else None,
+        )
+
+    def _allow_passive_voltage_warning(
+        self, address: int, width: int, value: int | None
+    ) -> bool:
+        """Pure 0x01 input-voltage warnings are non-fatal on torque-OFF passive leaders."""
+        if not self._passive_bus or self._passive_holds or self._calibrating:
+            return False
+        if value is None:
+            return address in _PASSIVE_VOLTAGE_WARNING_READ_REGISTERS
+        if address == _TORQUE_ENABLE:
+            return width == 1 and value == 0
+        return address in _PASSIVE_VOLTAGE_WARNING_WRITE_REGISTERS
+
+    def _note_passive_voltage_warning(self, name: str) -> None:
+        if self._passive_voltage_warning_logged:
+            return
+        self._passive_voltage_warning_logged = True
+        logger.info(
+            "%s [%s]: Passive leader servo %s (ID %d) reported input voltage warning "
+            "(servo_error=0x01); continuing with torque OFF.",
+            self._path,
+            self._actuators[0].bus,
+            name,
+            self._ids[name],
         )
 
     def _read_register(
@@ -373,7 +419,8 @@ class FeetechBusDevice(MotorsBus):
                     error = packet[4]
                     # A voltage-only alarm does not invalidate proof that torque
                     # is OFF. Accept only a complete one-byte zero readback;
-                    # torque ON, other registers and combined faults stay strict.
+                    # torque ON, active/follower registers, EEPROM writes and
+                    # combined faults stay strict.
                     if (
                         error == 0x01
                         and value is None
@@ -383,7 +430,17 @@ class FeetechBusDevice(MotorsBus):
                         and packet[3] == 3
                         and packet[5] == 0
                     ):
+                        if self._passive_bus:
+                            self._note_passive_voltage_warning(name)
                         return b"\x00"
+                    if (
+                        error == 0x01
+                        and len(packet) == expected + 6
+                        and packet[3] == expected + 2
+                        and self._allow_passive_voltage_warning(address, width, value)
+                    ):
+                        self._note_passive_voltage_warning(name)
+                        return bytes(packet[5:-1])
                     if error:
                         break
                     # An old write ACK must not be decoded as a one-byte read
@@ -450,6 +507,7 @@ class FeetechBusDevice(MotorsBus):
         if self._used:
             raise RuntimeError("Create a new bus device for each Host session")
         self._used = True
+        self._passive_bus = passive
         from scservo_sdk.protocol_packet_handler import protocol_packet_handler
         from serial import Serial
 
@@ -516,11 +574,11 @@ class FeetechBusDevice(MotorsBus):
     def read_feedback(self) -> FeedbackBatch:
         """Retain healthy blocks; retry failed optional telemetry with backoff.
 
-        Adapted from AlohaMini._read_current_feedback: a failed full block must
-        not make temperature/load availability a condition for control. Missing
-        blocks use fresh critical-register reads, never cached values. Servo
-        error flags remain fatal and cannot be cleared by a successful fallback.
-        Retry a missing full block once before treating it as persistently unavailable.
+        A failed full block must not make optional telemetry (temperature/load)
+        a condition for control. Missing blocks use fresh critical-register
+        reads, never cached values. Servo error flags remain fatal and cannot
+        be cleared by a successful fallback. Retry a missing full block once
+        before treating it as persistently unavailable.
         """
         self._check_thread()
         if self._reader is None or self._verified != self._ids.keys():
@@ -632,7 +690,7 @@ class FeetechBusDevice(MotorsBus):
                     )
 
     def prepare_passive(self, calibrations: Mapping[str, MotorCalibration]) -> None:
-        """Restore SOLeader sampling configuration, preserving installed calibration.
+        """Restore passive leader sampling configuration, preserving installed calibration.
 
         Both leaders must have torque disabled first. Changed return delay,
         single-turn Phase and mode fields are written and relocked; offsets,
@@ -650,8 +708,8 @@ class FeetechBusDevice(MotorsBus):
             changed = [s for s in settings if self._read_register(name, s[0], s[1]) != s[2]]
             if changed:
                 self._calibration_write(name, changed)
-            # Match SOLeader.configure_motors: check the write ACK for these
-            # passive-arm Profile fields, without an additional register read.
+            # Require only the write ACK for these passive-arm acceleration
+            # fields, without an additional register readback.
             self._write_register(name, _MAXIMUM_ACCELERATION, 1, 254)
             self._write_register(name, _ACCELERATION, 1, 254)
             self._modes.add(name)
@@ -672,9 +730,9 @@ class FeetechBusDevice(MotorsBus):
         if len(set(selected)) != len(selected) or not set(selected) <= self._ids.keys():
             raise ValueError("Position selection must contain distinct configured motors")
         passive = self._calibrating or (self._passive and not self._passive_holds)
-        # SOLeader.get_action used sync_read's 50 ms allowance and three retries.
-        # Only torque-off leader/calibration reads use that policy. Host feedback
-        # and position holds retain their separate, shorter cyclic budgets.
+        # Torque-off leader/calibration reads use the 50 ms register budget and
+        # up to three retries. Host feedback and position holds retain their
+        # separate, shorter cyclic budgets.
         timeout = _REGISTER_IO_BUDGET_S if passive else self._position_io_budget_s
         attempts = _REGISTER_ATTEMPTS if passive else 1
         context = (
@@ -716,6 +774,8 @@ class FeetechBusDevice(MotorsBus):
                 or not 0 <= value < 4096
             ):
                 raise ConnectionError(f"Missing or invalid position: {name}")
+            if self._passive_bus and sample.packet_error == 0x01:
+                self._note_passive_voltage_warning(name)
             positions[name] = value
         return positions
 
@@ -1027,6 +1087,10 @@ class FeetechBusDevice(MotorsBus):
         EEPROM writes are limited to changed mode/PID/return-delay settings;
         current, overload and unloading protections are left untouched.
         """
+        if self._passive_bus:
+            raise RuntimeError(
+                "Active motion preparation requires connect(), not connect_passive()"
+            )
         self.verify_calibration(calibrations)
         self._modes.clear()
         for motor in self._actuators:
@@ -1385,11 +1449,11 @@ class FeetechBusDevice(MotorsBus):
         return {name: self._output_limits[name] for name in encoded}
 
     def stop_motion(self, feedback: FeedbackBatch) -> None:
-        """Watchdog: source-cycle arm hold, grouped base zero and lift zero.
+        """Watchdog stop: hold measured arm positions and zero base/lift velocity.
 
-        Mirrors alohamini_host.py hold_action / AlohaMini.stop_motion. This is
-        not the maintenance stop/readback used for startup and fault cleanup.
-        Group writes confirm transmission, not servo acceptance or standstill.
+        Fast cyclic stop path distinct from the acknowledged stop/readback used
+        for startup and fault cleanup. Group writes confirm transmission, not
+        servo acceptance or standstill.
         """
         self._check_thread()
         if self._modes != self._ids.keys() or feedback.source_id != self._actuators[0].bus:

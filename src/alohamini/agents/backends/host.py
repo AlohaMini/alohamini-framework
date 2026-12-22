@@ -147,6 +147,7 @@ class Backend:
             self.guard.check(initial)
             self.context = self.guard.context
             self.last_feedback = initial.received_s
+            self.feedback_warning = None
             self.initial = self._feedback(initial)
             if self._motion and initial.payload["_safety"].get("supports_idle_lease") is not True:
                 raise ValueError("Host must support supervised idle between tool calls")
@@ -158,7 +159,8 @@ class Backend:
     def __exit__(self, *exc):
         self.stack.close()
 
-    def _feedback(self, snapshot):
+    def _feedback(self, snapshot, *, strict: bool | None = None):
+        strict = self._motion if strict is None else strict
         payload = snapshot.payload
         safety = payload["_safety"]
         if not control_feedback_valid(snapshot):
@@ -176,40 +178,56 @@ class Backend:
             "_robot_metadata"
         ] != self.metadata:
             raise RuntimeError("Host session, calibration or protection event changed")
-        if (
+        if strict and (
             payload.get("lift_axis.reference_sequence") != self.reference
             or abs(payload[_LIFT] - self.lift) > 1.0
         ):
             raise RuntimeError("Lift reference or height changed")
         if self.space is None:
+            self.feedback_warning = None
             return None
         if snapshot.received_s - self.last_feedback > 0.25:
             self.space.reset()
         self.last_feedback = snapshot.received_s
         raw = payload.get("_motor_feedback")
         if self.expect_raw and not isinstance(raw, dict):
-            raise RuntimeError("Host stopped returning raw motor feedback")
+            if strict:
+                raise RuntimeError("Host stopped returning raw motor feedback")
+            self.space.reset()
+            self.feedback_warning = "Host stopped returning raw motor feedback"
+            return None
         ticks = None
         if raw is not None:
             ticks = {}
             for field, joint in self.fields.items():
                 entry = raw.get("motors", {}).get(field.removesuffix(".pos"), {})
+                position_raw = entry.get("position_raw")
                 if (
                     raw.get("version") != 1
-                    or type(entry.get("position_raw")) is not int
+                    or type(position_raw) is not int
+                    or not 0 <= position_raw < 4096
                     or entry.get("packet_error")
                     or entry.get("field_errors", {}).get("position_raw")
                 ):
-                    raise RuntimeError(f"Invalid raw feedback for {joint}")
-                ticks[joint] = entry["position_raw"]
+                    if strict:
+                        raise RuntimeError(f"Invalid raw feedback for {joint}")
+                    self.space.reset()
+                    self.feedback_warning = f"Invalid raw feedback for {joint}"
+                    return None
+                ticks[joint] = position_raw
         q = self.space.positions_from_observation(
             payload, robot_metadata=self.metadata, post_offset_ticks=ticks
         )
         for name, value in q.items():
             if self.spec.joints[name].feedback_status(value) == "outside":
-                raise RuntimeError(f"Joint feedback outside model limits: {name}")
+                if strict:
+                    raise RuntimeError(f"Joint feedback outside model limits: {name}")
+                self.space.reset()
+                self.feedback_warning = f"Joint feedback outside model limits: {name}"
+                return None
         if self._motion:
             self._tcp(q)
+        self.feedback_warning = None
         return q
 
     def _check_xyz(self, xyz):
@@ -227,7 +245,7 @@ class Backend:
     def _state(self, snapshot):
         q = self._feedback(snapshot)
         if q is None:
-            return {
+            state = {
                 "read_only": True,
                 "frame": "base_link",
                 "lift_m": snapshot.payload[_LIFT] / 1000,
@@ -243,6 +261,9 @@ class Backend:
                     for side in _SIDES
                 },
             }
+            if self.feedback_warning is not None:
+                state["feedback_warning"] = self.feedback_warning
+            return state
         poses = self.robot.forward(q)
         holds = snapshot.payload["_safety"].get("gripper_holds", {})
         state = {"frame": "base_link", "lift_m": q["vertical_move"], "read_only": not self._motion}
@@ -338,7 +359,7 @@ class Backend:
         goal[:3, 3] = vector(xyz, 3, "TCP target")
         self._check_xyz(goal[:3, 3])
         goal[:3, :3] = tcp_rotation(pitch, yaw, roll)
-        q = self._feedback(self.client.refresh())
+        q = self._feedback(self.client.refresh(), strict=True)
         base = self.robot.forward(q)[chain.frame]
         joints = chain.inverse(
             np.linalg.inv(base) @ goal, [q[k] for k in chain.joint_names], backend="dls"
@@ -354,14 +375,16 @@ class Backend:
         self._writable()
         joint = f"{_arm(arm)}_gripper"
         target = self.space.standard.joints[joint].decode(opening)
-        state = self._move(self._feedback(self.client.refresh()), {joint: target})[arm]
+        state = self._move(self._feedback(self.client.refresh(), strict=True), {joint: target})[
+            arm
+        ]
         return dict(state, goal=opening)
 
     def home(self, arm="both"):
         self._writable()
         sides = _SIDES if arm == "both" else (_arm(arm),)
         target = {k: self.initial[k] for side in sides for k in self.chains[side].joint_names}
-        return self._move(self._feedback(self.client.refresh()), target)
+        return self._move(self._feedback(self.client.refresh(), strict=True), target)
 
     def _move(self, q, goal, *, dry_run=False):
         # Check the full joint interpolation before issuing the first command.
@@ -453,7 +476,7 @@ class _Control:
     def refresh(self, **kwargs):
         snapshot = self.client.refresh(**kwargs)
         self.guard.check(snapshot)
-        self.q = self.backend._feedback(snapshot)
+        self.q = self.backend._feedback(snapshot, strict=True)
         self.snapshot = snapshot
         return snapshot
 
