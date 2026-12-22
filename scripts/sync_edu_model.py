@@ -33,7 +33,10 @@ def main():
     for source in PRO.rglob("*"):
         if not source.is_file() or source.name in ("model.json", "provenance.json"):
             continue
-        target = EDU / str(source.relative_to(PRO)).replace("alohamini2pro", "alohamini2edu")
+        relative = source.relative_to(PRO)
+        if relative.parts[:2] in (("config", "navigation"), ("config", "actuators")):
+            continue
+        target = EDU / str(relative).replace("alohamini2pro", "alohamini2edu")
         target.parent.mkdir(parents=True, exist_ok=True)
         content = source.read_bytes()
         try:
@@ -95,8 +98,19 @@ def main():
     ET.indent(srdf, space="  ")
     srdf.write(srdf_path, encoding="unicode")
 
+    existing = json.loads((EDU / "model.json").read_text())
     data = json.loads((PRO / "model.json").read_text().replace("alohamini2pro", "alohamini2edu"))
-    data["asset_revision"] = max(7, data["asset_revision"] + 1)
+    data["asset_revision"] = max(existing.get("asset_revision", 7), data["asset_revision"] + 1)
+    if "default_cameras" in existing:
+        data = {
+            **{k: data[k] for k in ("schema_version", "asset_revision", "model_id")},
+            "default_cameras": existing["default_cameras"],
+            **{
+                k: v
+                for k, v in data.items()
+                if k not in ("schema_version", "asset_revision", "model_id", "default_cameras")
+            },
+        }
     data["description_views"].update(
         navigation={"source": "collision"},
         base={"source": "collision", "exclude_joints": ["vertical_move"]},

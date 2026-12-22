@@ -15,7 +15,13 @@ from env.dependencies import ROOT, requirements
 
 
 def test_lightweight_locks_exclude_training_dependencies():
-    for name in ("connection", "recording-linux-64", "recording-linux-aarch64", "recording-osx-arm64", "recording-win-64"):
+    for name in (
+        "connection",
+        "recording-linux-64",
+        "recording-linux-aarch64",
+        "recording-osx-arm64",
+        "recording-win-64",
+    ):
         locked = requirements(ROOT / f"env/{name}.lock")
         assert not {"torch", "torchvision", "transformers", "torchcodec"} & locked.keys()
     assert set(requirements(ROOT / "env/connection.lock")) == {"pillow", "pyzmq"}
@@ -133,13 +139,18 @@ def test_training_feature_plans_only_the_pc_training_lock(monkeypatch, extra):
         plans.append([lock.name for lock in files.locks])
 
     monkeypatch.setattr(features, "sync_environment", plan)
-    assert environment.main(["sync", "--role", "pc", "--feature", "training", "--dry-run", *extra]) == 0
+    cmd = ["sync", "--role", "pc", "--feature", "training", "--dry-run", *extra]
+    assert environment.main(cmd) == 0
     assert plans == [["pc-linux-64.lock"]]
 
 
 @pytest.mark.parametrize(("operation", "role"), [("sync", "host"), ("check", "ascend")])
-def test_feature_refuses_non_pc_role_before_inspection_or_install(operation, role, monkeypatch, capsys):
-    monkeypatch.setattr(environment, "checkout", lambda: pytest.fail("unexpected environment access"))
+def test_feature_refuses_non_pc_role_before_inspection_or_install(
+    operation, role, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        environment, "checkout", lambda: pytest.fail("unexpected environment access")
+    )
     with pytest.raises(SystemExit) as stopped:
         environment.main([operation, "--role", role, "--feature", "training"])
     assert stopped.value.code == 2
@@ -302,7 +313,9 @@ def test_version_check_preserves_explicit_build_variants(installed, expected, ma
     assert environment.version_matches(installed, expected) == matches
 
 
-def test_multiple_tasks_can_share_environment_but_install_requires_exclusive_access(tmp_path, monkeypatch):
+def test_multiple_tasks_can_share_environment_but_install_requires_exclusive_access(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     with environment.environment_lock(), environment.environment_lock():
         with pytest.raises(RuntimeError, match="环境正在使用"):
