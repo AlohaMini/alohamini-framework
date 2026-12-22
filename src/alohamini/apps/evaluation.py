@@ -216,7 +216,15 @@ def _confirm_first_action(observation, current, fixed_targets, metadata):
 
 
 def run_evaluation(
-    client, policy, robot_model, *, fps=30, duration_s=60, dataset=None, intervention=None
+    client,
+    policy,
+    robot_model,
+    *,
+    fps=30,
+    duration_s=60,
+    dataset=None,
+    intervention=None,
+    stop_event=None,
 ):
     """Run one episode. The caller owns the client, policy and optional open dataset.
 
@@ -343,6 +351,8 @@ def run_evaluation(
         first_action_deadline = started + budgets.startup_timeout_s
 
         def episode_ended():
+            if stop_event is not None and stop_event.is_set():
+                return True
             now = time.monotonic()
             if now >= deadline:
                 return True

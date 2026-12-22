@@ -7,7 +7,7 @@ import logging
 from alohamini.model import robot_models
 
 
-def add_policy_arguments(parser, *, dataset_required=False):
+def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=False):
     from alohamini.cli import _HOST_ADDRESS_HELP, _ensemble_coefficient
     from alohamini.rl.qplanning.configuration import add_planner_options
 
@@ -101,6 +101,95 @@ def add_policy_arguments(parser, *, dataset_required=False):
         "--dataset", dest="dataset_name", required=dataset_required, help="本地数据集名称"
     )
     parser.add_argument("--task", default="robot task")
+    if benchmark_options:
+        from alohamini.benchmark.suite import TASKS, VALID_TIERS
+
+        bench = parser.add_argument_group(
+            "benchmark2pro",
+            "AlohaMini-Bench 36+4 标准化评测模式（复用于真机录制与后续仿真统一计分）",
+        )
+        bench.add_argument(
+            "--benchmark2pro",
+            action="store_true",
+            default=False,
+            help="启用 AlohaMini-Bench benchmark2pro 逐卡评测、轨迹提取与自动汇总",
+        )
+        bench.add_argument(
+            "--model-name",
+            dest="benchmark_model_name",
+            default=None,
+            help="报告中展示的策略名称（默认取 checkpoint 目录名或 policy）",
+        )
+        bench.add_argument("--benchmark-suite", help="可选自定义题卡 YAML/JSON 路径")
+        bench.add_argument(
+            "--benchmark-tasks",
+            nargs="+",
+            choices=sorted(TASKS),
+            help="仅评测指定任务（如 T1 T3 T5）",
+        )
+        bench.add_argument(
+            "--benchmark-tiers",
+            nargs="+",
+            choices=list(VALID_TIERS),
+            help="仅评测指定难度档位（L0 / L1 / L2 / S）",
+        )
+        bench.add_argument(
+            "--benchmark-cards",
+            nargs="+",
+            help="仅评测指定题卡编号（如 T1-L0-01 T2-L1-01）",
+        )
+        bench.add_argument(
+            "--benchmark-no-semantic",
+            action="store_true",
+            default=False,
+            help="跳过仅限语言策略的语义 S 题卡（例如评测无语言 ACT）",
+        )
+        bench.add_argument(
+            "--benchmark-desktop-only",
+            action="store_true",
+            default=False,
+            help="仅评测桌面 3 任务（T1 / T3 / T5）",
+        )
+        bench.add_argument(
+            "--benchmark-repeats",
+            type=int,
+            default=1,
+            help="每张题卡重复轮数 K（筛选用 1，正式论文 Mean±SD 建议 2 或 3）",
+        )
+        bench.add_argument(
+            "--benchmark-order",
+            choices=("card", "round"),
+            default="card",
+            help="重复轮次顺序：card（默认，同一题卡连续跑完 K 次减少换道具）或 round（整轮交错）",
+        )
+        bench.add_argument(
+            "--benchmark-refs",
+            help="可选自定义 demo_refs.json 覆盖；默认已自动加载仓库内置官方基线",
+        )
+        bench.add_argument(
+            "--benchmark-output",
+            help="评测结果输出目录（results.jsonl / summary.csv / summary.md）",
+        )
+        bench.add_argument(
+            "--whiteboard-camera",
+            help="T2 白板视觉清除率计算使用的相机名称（默认自动选择前视相机）",
+        )
+        bench.add_argument(
+            "--whiteboard-roi",
+            help="T2 白板裁剪区域 x,y,w,h（可选）",
+        )
+        bench.add_argument(
+            "--benchmark-resume",
+            action="store_true",
+            default=False,
+            help="断点续测：跳过 output/results.jsonl 中已完成的 (round, card_id)",
+        )
+        bench.add_argument(
+            "--benchmark-non-interactive",
+            action="store_true",
+            default=False,
+            help="非交互模式（自动跑完所选题卡，供脚本或仿真联调使用）",
+        )
 
 
 def run_policy(options, *, dagger=None):
@@ -108,6 +197,26 @@ def run_policy(options, *, dagger=None):
 
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
     options.pop("command")
+    benchmark2pro = bool(options.pop("benchmark2pro", False))
+    benchmark_kwargs = {
+        "model_name": options.pop("benchmark_model_name", None),
+        "suite_path": options.pop("benchmark_suite", None),
+        "tasks": options.pop("benchmark_tasks", None),
+        "tiers": options.pop("benchmark_tiers", None),
+        "card_ids": options.pop("benchmark_cards", None),
+        "include_semantic": not bool(options.pop("benchmark_no_semantic", False)),
+        "desktop_only": bool(options.pop("benchmark_desktop_only", False)),
+        "repeats": options.pop("benchmark_repeats", 1),
+        "order": options.pop("benchmark_order", "card"),
+        "refs_path": options.pop("benchmark_refs", None),
+        "output_dir": options.pop("benchmark_output", None),
+        "whiteboard_camera": options.pop("whiteboard_camera", None),
+        "whiteboard_roi": options.pop("whiteboard_roi", None),
+        "resume": bool(options.pop("benchmark_resume", False)),
+        "non_interactive": bool(options.pop("benchmark_non_interactive", False)),
+    }
+    if benchmark2pro and dagger is not None:
+        raise ValueError("--benchmark2pro cannot be combined with DAgger collection")
     if dagger is not None:
         options["dagger"] = dagger
     checkpoint = options.pop("checkpoint")
@@ -179,5 +288,27 @@ def run_policy(options, *, dagger=None):
         options["policy_factory"] = load_checkpoint
     elif qplanner_path or device is not None or overrides or execution != type(execution)():
         raise ValueError("Checkpoint options require --policy.path, not --policy")
+    if benchmark2pro:
+        from pathlib import Path
+
+        from alohamini.benchmark.runner import run_benchmark2pro
+
+        inferred_model = benchmark_kwargs.pop("model_name")
+        if inferred_model is None:
+            if checkpoint is not None:
+                inferred_model = Path(checkpoint).expanduser().resolve().name
+            else:
+                inferred_model = "policy"
+        run_benchmark2pro(
+            options["host"],
+            options["robot_model"],
+            policy_factory=options["policy_factory"],
+            fps=options["fps"],
+            reset_time_s=options["reset_time_s"],
+            dataset_name=options.get("dataset_name"),
+            model_name=inferred_model,
+            **benchmark_kwargs,
+        )
+        return 0
     evaluate(**options)
     return 0
