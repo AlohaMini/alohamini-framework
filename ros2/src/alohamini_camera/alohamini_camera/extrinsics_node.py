@@ -8,8 +8,28 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 
-from alohamini.calibration.camera_extrinsics import load_extrinsic
+from alohamini.calibration.camera_extrinsics import load_extrinsic, resolve_extrinsic_path
 from alohamini.paths import WorkspacePaths
+
+
+def resolve_extrinsic_entry(configured: str, calibration_dir: Path) -> Path:
+    """Resolve an absolute file path, relative extrinsics path, or bare camera name."""
+    path = Path(configured).expanduser()
+    if path.is_absolute():
+        return path
+    if len(path.parts) == 1 and path.suffix.lower() not in (".yaml", ".yml"):
+        resolved = resolve_extrinsic_path(calibration_dir, configured)
+        if resolved is None:
+            raise FileNotFoundError(
+                f"Missing camera extrinsic for {configured!r} under "
+                f"{calibration_dir / 'extrinsics'}"
+            )
+        return resolved
+    extrinsics_root = (calibration_dir / "extrinsics").resolve()
+    candidate = (extrinsics_root / path).resolve()
+    if not candidate.is_relative_to(extrinsics_root):
+        raise ValueError(f"Relative extrinsic path escapes calibration_dir: {configured}")
+    return candidate
 
 
 class CameraExtrinsicsNode(Node):
@@ -31,9 +51,7 @@ class CameraExtrinsicsNode(Node):
         transforms = []
         parents = {}
         for configured in paths:
-            path = Path(configured).expanduser()
-            if not path.is_absolute():
-                path = calibration_dir / "extrinsics" / path
+            path = resolve_extrinsic_entry(configured, calibration_dir)
             parent, child, xyz, quaternion = load_extrinsic(path, allow_candidate=allow_candidate)
             if child in parents:
                 raise ValueError(f"duplicate optical TF child: {child}")

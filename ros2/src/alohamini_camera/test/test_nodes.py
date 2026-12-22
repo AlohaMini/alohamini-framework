@@ -354,3 +354,61 @@ def test_duplicate_tf_children_are_rejected_before_publishing(ros, tmp_path):
         with pytest.raises(ValueError, match="duplicate"):
             ros(CameraExtrinsicsNode, extrinsics_csv=f"{path},{path}")
         broadcaster.return_value.sendTransform.assert_not_called()
+
+
+def test_extrinsics_node_resolves_camera_name_relative_path_and_validates_matrix(ros, tmp_path):
+    ext_dir = tmp_path / "extrinsics"
+    ext_dir.mkdir()
+    (ext_dir / "forward.yaml").write_text(yaml.safe_dump(extrinsic_document()))
+    d435i_dir = ext_dir / "forward_d435i"
+    d435i_dir.mkdir()
+    d435i_doc = {
+        **extrinsic_document(),
+        "camera_name": "forward_d435i",
+        "optical_frame": "forward_d435i_camera_optical",
+    }
+    (d435i_dir / "12345.yaml").write_text(yaml.safe_dump(d435i_doc))
+
+    with patch("alohamini_camera.extrinsics_node.StaticTransformBroadcaster") as broadcaster:
+        ros(
+            CameraExtrinsicsNode,
+            calibration_dir=str(tmp_path),
+            extrinsics_csv="forward,forward_d435i/12345.yaml",
+        )
+    published = broadcaster.return_value.sendTransform.call_args.args[0]
+    assert [m.child_frame_id for m in published] == [
+        "forward_camera_optical",
+        "forward_d435i_camera_optical",
+    ]
+
+    with patch("alohamini_camera.extrinsics_node.StaticTransformBroadcaster"):
+        with pytest.raises(FileNotFoundError):
+            ros(CameraExtrinsicsNode, calibration_dir=str(tmp_path), extrinsics_csv="missing_cam")
+        with pytest.raises(ValueError, match="escapes"):
+            ros(
+                CameraExtrinsicsNode,
+                calibration_dir=str(tmp_path),
+                extrinsics_csv="../escape.yaml",
+            )
+        outside = tmp_path / "outside.yaml"
+        outside.write_text(yaml.safe_dump(extrinsic_document()))
+        (ext_dir / "linked.yaml").symlink_to(outside)
+        with pytest.raises(ValueError, match="escapes"):
+            ros(
+                CameraExtrinsicsNode,
+                calibration_dir=str(tmp_path),
+                extrinsics_csv="linked",
+            )
+
+    # Inconsistent matrix inside T_mount_link_from_camera_optical must be rejected.
+    bad_matrix_doc = extrinsic_document()
+    bad_matrix_doc["T_mount_link_from_camera_optical"]["matrix"] = [
+        [1.0, 0.0, 0.0, 0.99],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    bad_path = tmp_path / "bad_matrix.yaml"
+    bad_path.write_text(yaml.safe_dump(bad_matrix_doc))
+    with pytest.raises(ValueError, match="disagree"):
+        load_extrinsic(bad_path)

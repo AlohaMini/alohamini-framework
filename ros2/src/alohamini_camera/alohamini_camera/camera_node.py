@@ -246,6 +246,7 @@ class AlohaMiniCameraNode(Node):
                             "camera_name": frame.camera_name,
                             "capture_monotonic_s": frame.capture_monotonic_s,
                             "capture_unix_ns": frame.capture_unix_ns,
+                            "timestamp_mode": self.timestamp_mode,
                         }
                     )
                 )

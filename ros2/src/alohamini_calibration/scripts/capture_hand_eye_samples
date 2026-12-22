@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import os
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,12 +21,14 @@ from calibration_io import (
     save_manifest,
     write_result,
 )
+from diagnostic_msgs.msg import DiagnosticArray
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 detect_board = None
@@ -97,6 +101,15 @@ class HandEyeCapture(Node):
         self.stop_requested = False
         self.last_capture_ns = 0
         self.image_frame = None
+        self.reported_timestamp_mode = None
+        self.observed_timestamp_mode = None
+        self.timestamp_mode_error = None
+        self.last_camera_clock = None
+        self.recent_image_stamps = deque(maxlen=16)
+        self.recent_clock_stamps = deque(maxlen=16)
+        self.clock_messages_seen = 0
+        self.clock_matches = 0
+        self._warned_timestamp_mode = False
         self.preview_status = "waiting for image and TF"
         self.preview_enabled = not args.no_preview
         self.window_name = f"AlohaMini hand-eye capture: {args.camera}"
@@ -113,9 +126,94 @@ class HandEyeCapture(Node):
         self.subscription = self.create_subscription(
             CompressedImage, args.image_topic, self.on_image, qos
         )
+        self.clock_subscription = self.create_subscription(
+            String, "/alohamini/camera_clock", self.on_camera_clock, 10
+        )
+        self.diagnostics_subscription = self.create_subscription(
+            DiagnosticArray, "/diagnostics", self.on_diagnostics, 10
+        )
+
+    def check_timestamp_mode(self) -> None:
+        requested = getattr(self.args, "timestamp_mode", "host_wall")
+        reported = getattr(self, "reported_timestamp_mode", None)
+        observed = getattr(self, "observed_timestamp_mode", None)
+        effective = reported or observed
+        if requested == "host_wall" and effective == "receipt":
+            source = (
+                "/diagnostics"
+                if reported == "receipt"
+                else "/alohamini/camera_clock stamp mismatch"
+            )
+            message = (
+                f"Camera {self.args.camera!r} is using timestamp_mode='receipt' "
+                f"(detected via {source}), but --timestamp-mode=host_wall was requested. "
+                "Restart alohamini_camera with timestamp_mode:=host_wall, or pass "
+                "--timestamp-mode receipt for stationary-only capture."
+            )
+            self.timestamp_mode_error = message
+            self.preview_status = "timestamp_mode mismatch: receipt vs host_wall"
+            logger = self.get_logger()
+            if hasattr(logger, "error"):
+                logger.error(message)
+            else:
+                logger.warning(message)
+        elif effective == "receipt" and not getattr(self, "_warned_timestamp_mode", False):
+            self._warned_timestamp_mode = True
+            self.get_logger().warning(
+                f"Camera {self.args.camera!r} is using timestamp_mode='receipt'; "
+                "recording receipt-time stationary capture instead of synchronized Host wall clock"
+            )
+
+    def on_diagnostics(self, message: DiagnosticArray) -> None:
+        expected_name = f"alohamini_camera/{self.args.camera}"
+        for status in message.status:
+            if status.name != expected_name:
+                continue
+            for item in status.values:
+                if item.key == "timestamp_mode" and item.value in ("host_wall", "receipt"):
+                    self.reported_timestamp_mode = item.value
+                    self.check_timestamp_mode()
+                    return
+
+    def on_camera_clock(self, message: String) -> None:
+        try:
+            payload = json.loads(message.data)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(payload, dict) or payload.get("camera_name") != self.args.camera:
+            return
+        self.last_camera_clock = payload
+        mode = payload.get("timestamp_mode")
+        if mode in ("host_wall", "receipt"):
+            self.reported_timestamp_mode = mode
+            self.check_timestamp_mode()
+        capture_unix_ns = payload.get("capture_unix_ns")
+        if type(capture_unix_ns) is int and capture_unix_ns > 0:
+            self.clock_messages_seen += 1
+            self.recent_clock_stamps.append(capture_unix_ns)
+            if capture_unix_ns in self.recent_image_stamps:
+                self.clock_matches += 1
+                self.observed_timestamp_mode = "host_wall"
+            elif (
+                self.clock_messages_seen >= 3
+                and len(self.recent_image_stamps) >= 3
+                and self.clock_matches == 0
+            ):
+                self.observed_timestamp_mode = "receipt"
+                self.check_timestamp_mode()
 
     def save_capture(self) -> None:
         args = self.args
+        requested_mode = getattr(args, "timestamp_mode", "host_wall")
+        reported_mode = getattr(self, "reported_timestamp_mode", None)
+        observed_mode = getattr(self, "observed_timestamp_mode", None)
+        effective_mode = reported_mode or observed_mode or "unverified"
+        if effective_mode == "host_wall":
+            requirement = "host_capture_time_with_synchronized_clocks"
+        elif effective_mode == "receipt":
+            requirement = "receipt_time_stationary_only"
+        else:
+            requirement = f"requested_{requested_mode}_unverified"
         manifest = {
             "schema_version": 1,
             "status": "raw_hand_eye_capture",
@@ -128,7 +226,13 @@ class HandEyeCapture(Node):
             "base_frame": args.base_frame,
             "gripper_frame": args.gripper_frame,
             "mount_link": args.mount_link,
-            "timestamp_requirement": "host_capture_time_with_synchronized_clocks",
+            "timestamp_mode": {
+                "requested": requested_mode,
+                "reported": reported_mode,
+                "observed_from_camera_clock": observed_mode,
+                "effective": effective_mode,
+            },
+            "timestamp_requirement": requirement,
             "stationary_gate": {
                 "dwell_sec": args.stationary_dwell_sec,
                 "translation_tolerance_mm": args.stationary_translation_mm,
@@ -218,6 +322,24 @@ class HandEyeCapture(Node):
             self.stable_since_ns = None
             return
         self.last_capture_ns = capture_unix_ns
+        if getattr(self, "timestamp_mode_error", None):
+            raise RuntimeError(self.timestamp_mode_error)
+        recent_images = getattr(self, "recent_image_stamps", None)
+        if recent_images is not None:
+            recent_images.append(capture_unix_ns)
+            recent_clock = getattr(self, "recent_clock_stamps", ())
+            if capture_unix_ns in recent_clock:
+                self.clock_matches = getattr(self, "clock_matches", 0) + 1
+                self.observed_timestamp_mode = "host_wall"
+            elif (
+                getattr(self, "clock_messages_seen", 0) >= 3
+                and len(recent_images) >= 3
+                and getattr(self, "clock_matches", 0) == 0
+            ):
+                self.observed_timestamp_mode = "receipt"
+                self.check_timestamp_mode()
+                if getattr(self, "timestamp_mode_error", None):
+                    raise RuntimeError(self.timestamp_mode_error)
         if not message.header.frame_id or not jpeg.startswith(b"\xff\xd8"):
             raise ValueError("image must have an optical frame and JPEG payload")
         expected_frame = getattr(self.args, "optical_frame", None)
@@ -370,6 +492,12 @@ def main() -> int:
     parser.add_argument("--stationary-rotation-deg", type=float, default=0.75)
     parser.add_argument("--fixed-mount-translation-mm", type=float, default=2.0)
     parser.add_argument("--fixed-mount-rotation-deg", type=float, default=1.0)
+    parser.add_argument(
+        "--timestamp-mode",
+        choices=("host_wall", "receipt", "auto"),
+        default="host_wall",
+        help="expected camera timestamp mode (host_wall fails if camera node reports receipt)",
+    )
     parser.add_argument("--timeout-sec", type=float, default=10.0)
     parser.add_argument(
         "--no-preview",
@@ -469,6 +597,8 @@ def main() -> int:
         node.save_capture()
         while rclpy.ok() and len(node.samples) < args.count and not node.stop_requested:
             executor.spin_once(timeout_sec=0.1)
+            if getattr(node, "timestamp_mode_error", None):
+                raise RuntimeError(node.timestamp_mode_error)
             if time.monotonic() - node.last_message_monotonic > args.timeout_sec:
                 raise TimeoutError("timed out waiting for camera images")
     except (KeyboardInterrupt, ExternalShutdownException):

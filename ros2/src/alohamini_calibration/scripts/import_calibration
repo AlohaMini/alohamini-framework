@@ -19,6 +19,12 @@ def review_profile(directory):
     from alohamini_camera.camera_info import load_camera_info_document
     from alohamini_camera.extrinsics_node import load_extrinsic
 
+    from alohamini.calibration.camera_extrinsics import (
+        load_extrinsic_document,
+        parent_camera_matrix,
+        validate_extrinsic_document,
+    )
+
     issues = []
     model = get_robot_model("alohamini2pro")
     checks = []
@@ -38,18 +44,78 @@ def review_profile(directory):
         checks.append(
             (str(path.relative_to(directory)), lambda p=path: load_camera_info_document(p))
         )
-    for path in sorted((directory / "cameras/extrinsics").glob("*.yaml")):
-        checks.append(
-            (
-                str(path.relative_to(directory)),
-                lambda p=path: load_extrinsic(p, allow_candidate=True),
-            )
-        )
+    extrinsics_dir = directory / "cameras/extrinsics"
+    extrinsic_paths = sorted(
+        {*extrinsics_dir.glob("*.yaml"), *extrinsics_dir.glob("*/*.yaml")}
+    )
+    for path in extrinsic_paths:
+        def _check_extrinsic(p=path):
+            load_extrinsic(p, allow_candidate=True)
+            doc = load_extrinsic_document(p, allow_candidate=True)
+            if bool(doc.get("requires_coupled_joint_offsets")):
+                raise ValueError(
+                    "coupled joint_hand_eye extrinsic requires coupled joint offsets; "
+                    "do not install standalone"
+                )
+            if "T_parent_from_camera_optical" in doc:
+                parent_camera_matrix(doc, doc.get("parent_frame"), doc.get("optical_frame"))
+            if p.parent != extrinsics_dir:
+                if doc.get("camera_name") != p.parent.name:
+                    raise ValueError(
+                        f"serial-bound extrinsic camera_name {doc.get('camera_name')!r} "
+                        f"does not match directory {p.parent.name!r}"
+                    )
+                if doc.get("realsense_serial") != p.stem:
+                    raise ValueError(
+                        f"serial-bound extrinsic realsense_serial "
+                        f"{doc.get('realsense_serial')!r} does not match filename {p.stem!r}"
+                    )
+
+        checks.append((str(path.relative_to(directory)), _check_extrinsic))
     for name, check in checks:
         try:
             check()
         except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
             issues.append({"path": name, "reason": str(error)})
+    for path in sorted((directory / "cameras/joint_hand_eye").glob("*.yaml")):
+        rel = str(path.relative_to(directory))
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                raise ValueError("joint_hand_eye report must be an object")
+            candidate = doc.get("extrinsic_candidate")
+            if candidate is not None:
+                validate_extrinsic_document(candidate, allow_candidate=True, source=path)
+                parent_camera_matrix(
+                    candidate,
+                    candidate.get("parent_frame"),
+                    candidate.get("optical_frame"),
+                )
+        except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
+            issues.append({"path": rel, "reason": str(error)})
+            continue
+        status = str(doc.get("status", ""))
+        if status == "rejected":
+            issues.append(
+                {
+                    "path": rel,
+                    "reason": "Rejected joint_hand_eye report; do not activate",
+                }
+            )
+        elif (
+            not status.startswith("accepted_")
+            or "coupled_candidate" in doc
+            or "extrinsic_candidate" in doc
+        ):
+            issues.append(
+                {
+                    "path": rel,
+                    "reason": (
+                        "Unactivated coupled joint_hand_eye candidate; verify coupled joint "
+                        "offsets and independent points before installation"
+                    ),
+                }
+            )
     return issues
 
 

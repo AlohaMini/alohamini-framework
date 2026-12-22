@@ -740,7 +740,9 @@ def test_camera_capture_board_gate_skips_blank_frames_and_saves_detected_frames(
 ):
     main = script("capture_camera_calibration")
     env = main.__globals__
-    jpeg = cv2.imencode(".jpg", np.zeros((24, 32, 3), dtype=np.uint8))[1].tobytes()
+    pattern = np.zeros((24, 32, 3), dtype=np.uint8)
+    pattern[::4, ::4] = 255
+    jpeg = cv2.imencode(".jpg", pattern)[1].tobytes()
     frames = [
         dict(
             schema_version=1,
@@ -891,3 +893,304 @@ def test_hand_eye_capture_board_gate_skips_frames_without_visible_target(tmp_pat
     send(11, 0)  # stationary dwell still met, detect_board succeeds -> saved!
     assert len(node.samples) == 1
     assert node.samples[0]["detected_points"] == 16
+
+
+def test_camera_capture_sharpness_and_corner_shift_gates(tmp_path, monkeypatch):
+    main = script("capture_camera_calibration")
+    env = main.__globals__
+    blurry_jpeg = cv2.imencode(".jpg", np.full((32, 48, 3), 120, dtype=np.uint8))[1].tobytes()
+    sharp = np.zeros((32, 48, 3), dtype=np.uint8)
+    sharp[::4, ::4] = 255
+    sharp_jpeg = cv2.imencode(".jpg", sharp)[1].tobytes()
+
+    obj = np.zeros((4, 1, 3), np.float32)
+    obj[:, 0, :2] = [[0.0, 0.0], [0.025, 0.0], [0.0, 0.025], [0.025, 0.025]]
+    base_pts = np.array([[[5.0, 5.0]], [[15.0, 5.0]], [[5.0, 15.0]], [[15.0, 15.0]]], np.float32)
+
+    # Frame 1: blurry -> rejected.
+    # Frame 2: sharp at base_pts -> saved (#1).
+    # Frame 3: sharp at base_pts + 3 px (< 15 px shift) -> rejected as duplicate.
+    # Frame 4: sharp at base_pts + 20 px (>= 15 px shift) -> saved (#2).
+    packets = [
+        (1, blurry_jpeg, BoardDetection(obj, base_pts, 4)),
+        (2, sharp_jpeg, BoardDetection(obj, base_pts, 4)),
+        (3, sharp_jpeg, BoardDetection(obj, base_pts + 3.0, 4)),
+        (4, sharp_jpeg, BoardDetection(obj, base_pts + 20.0, 4)),
+    ]
+    detections = [item[2] for item in packets]
+    wire = [
+        [
+            b"camera/forward",
+            json.dumps(
+                dict(
+                    schema_version=1,
+                    camera_name="forward",
+                    encoding="jpeg",
+                    sequence=seq,
+                    width=48,
+                    height=32,
+                    capture_monotonic_s=float(seq),
+                    capture_unix_ns=10**18 + seq,
+                    host_session_id="session1",
+                )
+            ).encode(),
+            payload,
+        ]
+        for seq, payload, _ in packets
+    ]
+
+    class Socket:
+        def setsockopt(self, *args):
+            pass
+
+        def connect(self, *args):
+            pass
+
+        def poll(self, *args):
+            return bool(wire)
+
+        def recv_multipart(self):
+            return wire.pop(0)
+
+        def close(self, **kwargs):
+            pass
+
+    class Context:
+        def socket(self, *args):
+            return Socket()
+
+        def term(self):
+            pass
+
+    det_iter = iter(detections)
+    monkeypatch.setattr(env["zmq"], "Context", lambda: Context())
+    monkeypatch.setitem(env, "detect_board", lambda image, board: next(det_iter))
+    ticks = iter(np.arange(0.0, 30.0, 0.5))
+    monkeypatch.setattr(env["time"], "monotonic", lambda: float(next(ticks)))
+    assert (
+        invoke(
+            monkeypatch,
+            main,
+            "--host",
+            "127.0.0.1",
+            "--camera",
+            "forward",
+            "--board",
+            BOARD,
+            "--output",
+            tmp_path / "gated",
+            "--count",
+            "2",
+            "--min-interval-sec",
+            "0",
+            "--min-sharpness",
+            "25",
+            "--min-corner-shift-px",
+            "15",
+            "--timeout-sec",
+            "5",
+            "--no-preview",
+        )
+        == 0
+    )
+    manifest = yaml.safe_load((tmp_path / "gated/manifest.yaml").read_text())
+    assert [sample["sequence"] for sample in manifest["samples"]] == [2, 4]
+    assert all(sample["sharpness"] >= 25.0 for sample in manifest["samples"])
+
+
+def test_hand_eye_capture_inspects_timestamp_mode_and_rejects_receipt_under_host_wall(tmp_path):
+    from collections import deque
+
+    from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+    from sensor_msgs.msg import CompressedImage
+    from std_msgs.msg import String
+
+    env = runpy.run_path(str(PACKAGE / "scripts/capture_hand_eye_samples"))
+    cls = env["HandEyeCapture"]
+
+    def make_node(requested_mode):
+        warnings, errors = [], []
+        args = SimpleNamespace(
+            camera="forward",
+            count=2,
+            output=tmp_path / requested_mode,
+            calibration_type="eye_to_hand",
+            image_topic="/image",
+            base_frame="base_link",
+            gripper_frame="tool",
+            mount_link="front_camera",
+            stationary_translation_mm=1.5,
+            stationary_rotation_deg=0.75,
+            stationary_dwell_sec=0.4,
+            fixed_mount_translation_mm=2.0,
+            fixed_mount_rotation_deg=1.0,
+            min_translation_m=0.015,
+            min_rotation_deg=8.0,
+            timestamp_mode=requested_mode,
+        )
+        args.output.mkdir(parents=True, exist_ok=True)
+        node = SimpleNamespace(
+            args=args,
+            samples=[],
+            last_capture_ns=0,
+            image_frame="forward_camera_optical",
+            stop_requested=False,
+            stable_reference=None,
+            stable_since_ns=None,
+            reported_timestamp_mode=None,
+            observed_timestamp_mode=None,
+            timestamp_mode_error=None,
+            last_camera_clock=None,
+            recent_image_stamps=deque(maxlen=16),
+            recent_clock_stamps=deque(maxlen=16),
+            clock_messages_seen=0,
+            clock_matches=0,
+            _warned_timestamp_mode=False,
+            preview_status="",
+            show_preview=lambda jpeg: None,
+            get_logger=lambda: SimpleNamespace(
+                info=lambda text: None,
+                warning=warnings.append,
+                error=errors.append,
+            ),
+        )
+        node.check_timestamp_mode = lambda: cls.check_timestamp_mode(node)
+        node.save_capture = lambda: cls.save_capture(node)
+        return node, warnings, errors
+
+    diag = DiagnosticArray()
+    status = DiagnosticStatus(name="alohamini_camera/forward")
+    status.values = [KeyValue(key="timestamp_mode", value="receipt")]
+    diag.status = [status]
+
+    # host_wall requested + camera reports receipt -> error set and on_image fails cleanly.
+    node_hw, _, errors_hw = make_node("host_wall")
+    cls.on_diagnostics(node_hw, diag)
+    assert node_hw.timestamp_mode_error is not None and errors_hw
+    msg = CompressedImage()
+    msg.header.frame_id = "forward_camera_optical"
+    msg.header.stamp.sec = 10
+    msg.data = cv2.imencode(".jpg", np.zeros((8, 8, 3), np.uint8))[1].tobytes()
+    with pytest.raises(RuntimeError, match="receipt"):
+        cls.on_image(node_hw, msg)
+
+    # receipt requested + camera reports receipt -> warns and records honest manifest requirement.
+    node_rcpt, warnings_rcpt, _ = make_node("receipt")
+    cls.on_diagnostics(node_rcpt, diag)
+    assert node_rcpt.timestamp_mode_error is None and warnings_rcpt
+    node_rcpt.save_capture()
+    manifest_rcpt = yaml.safe_load((node_rcpt.args.output / "manifest.yaml").read_text())
+    assert manifest_rcpt["timestamp_mode"]["effective"] == "receipt"
+    assert manifest_rcpt["timestamp_requirement"] == "receipt_time_stationary_only"
+
+    # Matching /alohamini/camera_clock stamps confirm host_wall mode.
+    node_clock, _, _ = make_node("host_wall")
+    node_clock.recent_image_stamps.append(10_000_000_000)
+    cls.on_camera_clock(
+        node_clock,
+        String(
+            data=json.dumps(
+                {
+                    "camera_name": "forward",
+                    "host_session_id": "s1",
+                    "capture_unix_ns": 10_000_000_000,
+                    "capture_monotonic_s": 1.0,
+                }
+            )
+        ),
+    )
+    assert node_clock.observed_timestamp_mode == "host_wall"
+    node_clock.save_capture()
+    manifest_hw = yaml.safe_load((node_clock.args.output / "manifest.yaml").read_text())
+    assert manifest_hw["timestamp_requirement"] == "host_capture_time_with_synchronized_clocks"
+
+
+def test_intrinsic_solver_prunes_outlier_views_and_enforces_equidistant_charuco_corners(
+    tmp_path, monkeypatch
+):
+    main = script("calibrate_camera_intrinsics")
+    env = main.__globals__
+    rng = np.random.default_rng(77)
+    obj = np.zeros((54, 1, 3), np.float32)
+    obj[:, 0, :2] = np.mgrid[0:9, 0:6].T.reshape(-1, 2) * 0.025
+    matrix = np.array([[600.0, 0.0, 320.0], [0.0, 605.0, 240.0], [0.0, 0.0, 1.0]])
+    detections = []
+    for index in range(21):
+        points, _ = cv2.projectPoints(
+            obj,
+            rng.uniform(-0.5, 0.5, 3),
+            rng.uniform([-0.12, -0.10, 0.5], [0.0, 0.0, 0.9]),
+            matrix,
+            np.zeros(5),
+        )
+        if index == 20:
+            points = points.copy()
+            points[::2, 0, 0] += 35.0  # Gross outlier view
+        detections.append((tmp_path / f"{index}.jpg", BoardDetection(obj, points, 54)))
+
+    monkeypatch.setitem(env, "detect_points", lambda *args: ((640, 480), list(detections), []))
+    output = tmp_path / "pruned.yaml"
+    assert (
+        invoke(
+            monkeypatch,
+            main,
+            "--capture-dir",
+            tmp_path,
+            "--board",
+            BOARD,
+            "--camera",
+            "forward",
+            "--frame-id",
+            "forward_camera_optical",
+            "--min-frames",
+            "20",
+            "--max-view-error-px",
+            "3.0",
+            "--output",
+            output,
+        )
+        == 0
+    )
+    report = load_camera_info_document(output)["calibration_report"]
+    assert report["valid_images"] == 20
+    assert [item["file"] for item in report["pruned_outliers"]] == ["20.jpg"]
+    assert report["rms_px"] < 0.01
+
+    # Requiring 21 frames after pruning the outlier must fail clearly.
+    with pytest.raises(ValueError, match="remain after pruning"):
+        invoke(
+            monkeypatch,
+            main,
+            "--capture-dir",
+            tmp_path,
+            "--board",
+            BOARD,
+            "--camera",
+            "forward",
+            "--frame-id",
+            "forward_camera_optical",
+            "--min-frames",
+            "21",
+            "--max-view-error-px",
+            "3.0",
+            "--output",
+            tmp_path / "too_few.yaml",
+        )
+
+    # Validate minimum_charuco_corners for equidistant fisheye (>= 12 corners enforced).
+    charuco_board = load_board(
+        PACKAGE / "config/cameras/boards/charuco_9x7_26mm_18p7_ids300_330.yaml"
+    )
+    eff_board, eff_min = env["effective_board_config"](charuco_board, "equidistant")
+    assert eff_min == 12 and eff_board["minimum_charuco_corners"] == 12
+    tiny_charuco = {
+        **charuco_board,
+        "squares_x": 4,
+        "squares_y": 3,
+        "minimum_charuco_corners": 6,
+    }
+    with pytest.raises(ValueError, match="at least 12 inner corners"):
+        env["effective_board_config"](tiny_charuco, "equidistant")
+    bad_min = {**charuco_board, "minimum_charuco_corners": 2}
+    with pytest.raises(ValueError, match="between 4"):
+        env["effective_board_config"](bad_min, "plumb_bob")

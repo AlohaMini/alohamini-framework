@@ -157,10 +157,42 @@ def test_import_uses_deployment_review(tmp_path):
     fields["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
     review.write_text(json.dumps(fields))
     assert len(install(archive, target, review)) == 6
+    from alohamini.calibration.camera_extrinsics import install_reviewed_floor_pair
+
+    assert install is install_reviewed_floor_pair
     for cam in ("forward", "chest"):
         camera = Rectifier(target, cam)
         assert camera.source.extrinsics["status"] == fields["status"]
         assert camera.source.extrinsics["deployment_scope"] == fields["deployment_scope"]
+
+
+def test_rectifier_supports_accepted_equidistant_intrinsics(tmp_path):
+    calibration(tmp_path)
+    raw_path = tmp_path / "intrinsics/forward.yaml"
+    rect_path = tmp_path / "intrinsics/forward_rectified.yaml"
+    raw = yaml.safe_load(raw_path.read_text())
+    fisheye_d = [-0.08, 0.02, -0.004, 0.001]
+    raw["distortion_model"] = "equidistant"
+    raw["distortion_coefficients"] = {"data": fisheye_d}
+    raw_path.write_text(yaml.safe_dump(raw))
+    rect_path.unlink()
+
+    camera = Rectifier(tmp_path, "forward")
+    assert camera.distortion_model == "equidistant"
+    jpeg = cv2.imencode(".jpg", np.zeros((480, 640, 3), np.uint8))[1].tobytes()
+    assert camera.decode(jpeg).shape == (480, 640, 3)
+
+    # Wrong coefficient length for equidistant must be rejected.
+    raw["distortion_coefficients"] = {"data": [0.0] * 5}
+    raw_path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="inconsistent"):
+        Rectifier(tmp_path, "forward")
+
+    # Unsupported distortion model must be rejected.
+    raw["distortion_model"] = "rational_polynomial"
+    raw_path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="plumb_bob or equidistant"):
+        Rectifier(tmp_path, "forward")
 
 
 def test_standard_accepted_platform_calibration(tmp_path):

@@ -167,3 +167,79 @@ def test_import_rejects_symlinks_without_creating_output(tmp_path):
     with pytest.raises(ValueError, match="symbolic link"):
         importer(source, tmp_path / "output")
     assert not (tmp_path / "output").exists()
+
+
+def test_review_profile_scans_serial_bound_extrinsics_and_joint_hand_eye(tmp_path):
+    review = runpy.run_path(str(PACKAGE / "scripts/import_calibration"))["review_profile"]
+    ext_dir = tmp_path / "cameras/extrinsics/forward_d435i"
+    ext_dir.mkdir(parents=True)
+    identity_tf = {
+        "xyz_m": [0.1, 0.0, 0.2],
+        "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0],
+        "matrix": [
+            [1.0, 0.0, 0.0, 0.1],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.2],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    valid_serial = {
+        "status": "accepted_hand_eye",
+        "camera_name": "forward_d435i",
+        "realsense_serial": "12345",
+        "parent_frame": "base_link",
+        "mount_link": "front_camera",
+        "optical_frame": "forward_d435i_camera_optical",
+        "T_parent_from_camera_optical": identity_tf,
+        "T_mount_link_from_camera_optical": identity_tf,
+    }
+    (ext_dir / "12345.yaml").write_text(yaml.safe_dump(valid_serial))
+    (ext_dir / "99999.yaml").write_text(
+        yaml.safe_dump({**valid_serial, "realsense_serial": "12345"})
+    )
+    (ext_dir / "77777.yaml").write_text(
+        yaml.safe_dump(
+            {
+                **valid_serial,
+                "status": "accepted_joint_hand_eye",
+                "realsense_serial": "77777",
+                "requires_coupled_joint_offsets": True,
+            }
+        )
+    )
+
+    joint_dir = tmp_path / "cameras/joint_hand_eye"
+    joint_dir.mkdir(parents=True)
+    (joint_dir / "candidate.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "status": "candidate_requires_independent_check",
+                "coupled_candidate": {"base_link_from_optical": identity_tf["matrix"]},
+                "extrinsic_candidate": {
+                    **valid_serial,
+                    "status": "candidate_joint_hand_eye",
+                    "mount_link": "base_link",
+                    "requires_coupled_joint_offsets": True,
+                },
+            }
+        )
+    )
+    (joint_dir / "broken.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "status": "candidate_requires_independent_check",
+                "extrinsic_candidate": {"status": "candidate_joint_hand_eye"},
+            }
+        )
+    )
+    (joint_dir / "rejected.yaml").write_text(yaml.safe_dump({"status": "rejected"}))
+
+    issues = {item["path"]: item["reason"] for item in review(tmp_path)}
+    assert "cameras/extrinsics/forward_d435i/12345.yaml" not in issues
+    assert "does not match filename" in issues["cameras/extrinsics/forward_d435i/99999.yaml"]
+    assert (
+        "coupled joint offsets" in issues["cameras/extrinsics/forward_d435i/77777.yaml"]
+    )
+    assert "Unactivated coupled joint_hand_eye" in issues["cameras/joint_hand_eye/candidate.yaml"]
+    assert "T_mount_link_from_camera_optical" in issues["cameras/joint_hand_eye/broken.yaml"]
+    assert "Rejected" in issues["cameras/joint_hand_eye/rejected.yaml"]
