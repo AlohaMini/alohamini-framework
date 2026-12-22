@@ -8,8 +8,6 @@ camera observations may enter the card. Object poses belong to the evaluator.
 from math import degrees
 from pathlib import Path
 
-import numpy as np
-
 # RuaHarness's card.system_prompt joins this to its own prompt root.
 PROMPT_DIR = str(Path(__file__).resolve().with_name("prompts"))
 
@@ -87,15 +85,6 @@ def _xyz(values):
     return "(" + ", ".join(f"{v:.4f}" for v in values) + ")"
 
 
-def _workspace(bounds):
-    from .motion import WORLD_FROM_PLATFORM
-
-    # Platform X forward, Y left. Transform both opposite corners and re-order
-    # each interval because the world X axis reverses platform Y.
-    corners = np.asarray(bounds) @ WORLD_FROM_PLATFORM[:3, :3].T + WORLD_FROM_PLATFORM[:3, 3]
-    return f"World TCP limits (m): {_xyz(corners.min(axis=0))} to {_xyz(corners.max(axis=0))}."
-
-
 def build_card(tools, motion, *, host, sam3_url) -> tuple[str, dict]:
     """Return the initial user message and the facts used by the episode record."""
     backend = tools.backend
@@ -111,12 +100,17 @@ def build_card(tools, motion, *, host, sam3_url) -> tuple[str, dict]:
         f"Robot: {contract.get('robot_model', 'AlohaMini')}. World axes: x right, y forward, z up.",
     ]
     if host:
-        lines.append("Read-only. No motion." if read_only else "Physical arm motion enabled.")
+        lines.append(
+            "Read-only. No motion."
+            if read_only
+            else (
+                "Physical arm motion enabled. One-time operator authorization is active; "
+                "Host hardware joint limits, torque protection and 2 s watchdog are enforced."
+            )
+        )
         lines.append(
             "The operator judges success. Use finish with status 'done' to report completion."
         )
-        if getattr(backend, "bounds", None) is not None:
-            lines.append(_workspace(backend.bounds))
     else:
         lines.append("The episode ends by itself when the simulator reports success.")
     if task.step_limit is not None:
@@ -129,7 +123,10 @@ def build_card(tools, motion, *, host, sam3_url) -> tuple[str, dict]:
     if table is not None:
         lines.append(f"Table top: z = {table:.4f} m.")
     else:
-        lines.append("Table height unknown. Do not assume a support plane.")
+        lines.append(
+            "Table height unknown. Use visual feedback with relative moves (by=...) "
+            "or multi-view cues rather than assuming a support plane."
+        )
 
     if not state.arms:
         lines.append("Arm reference calibration unavailable. No arm poses, IK or motion.")

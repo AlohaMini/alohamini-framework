@@ -1,20 +1,22 @@
 # 5. Moving and handling objects
 
 The task card gives the control mode. In read-only mode use observations only. A preview
-with `dry_run=True` is available only with calibrated arms. The base and lift stay fixed.
+with `dry_run=True` is available with calibrated arms. The base and lift stay fixed in
+the official Fast-RUA dual-arm API.
 
 When arm motion is enabled
-- Command one arm at a time. Use `robot.goto(arm, xyz, pitch=, yaw=, roll=)` for a joint
-  move to a TCP pose within the calibrated workspace. Use the default path. Separate
-  gripper commands from arm motions. The simulator's path and contact options are unavailable.
-- The TCP is the robot's calibrated tool frame. Allow for the fingers and any held object
-  around it. Keep the whole arm clear of the table, obstacles and the other arm.
-- Check the current state and the path before motion. A reachable pose is no guarantee of
-  a clear path. A joint move can sweep a curve between its endpoints. The controller
-  provides no collision planning.
-- Check each motion before the next one. If blocked, a pose is rejected, or the hand
-  stops short, stop and report what happened. Never repeat a failed motion unchanged.
+- Command one arm at a time. Use `robot.goto(arm, xyz, pitch=, yaw=, roll=)` for absolute
+  TCP moves or `robot.goto(arm, by=(dx, dy, dz))` for small relative adjustments. Use the
+  default path. Separate gripper commands from arm motions. Simulator-only path and contact
+  options are unavailable.
+- Without calibrated 3-D depth or a known table height, rely on `robot.look()` and small
+  checked relative steps (`by=(dx, dy, dz)`) to align visually before grasping or placing.
+- The TCP is the robot's calibrated tool frame. Account for the fingers and any held object
+  around it, and keep trajectories clear of obstacles and the other arm.
+- If a pose is rejected as unreachable or stops short, read the error and current pictures,
+  adjust the position, tilt or intermediate waypoint (preview with `dry_run=True` if
+  helpful), and retry rather than repeating identical numbers.
 - `robot.gripper(arm, 'open')` opens fully and `'close'` closes. Opening is normalized
   between the configured joint endpoints. Confirm a grasp visually before carrying.
-- `robot.home()` is a physical motion to the starting joints. It preserves the gripper
-  targets. Only use it when requested and the whole path is clear.
+- `robot.home()` returns the selected arm joints to the starting pose while preserving
+  gripper targets.

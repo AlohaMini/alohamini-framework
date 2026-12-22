@@ -2,106 +2,114 @@
 
 **English** | [简体中文](zh-CN/agents.md)
 
-[Install the agent dependencies](install.md#robot-agents) and activate `alohamini` on the PC. The defaults are Fast-RUA, EmbodiChain and one episode.
+[Install the agent dependencies](install.md#robot-agents) and activate `alohamini` on the PC. `alohamini agent` connects Robot-Use Agents (RUAs) to physical AlohaMini hardware (`host`) or EmbodiChain simulation (`embodichain`).
 
-| Mode | Options | Agents |
+| Mode | Command | Supported agents |
 |---|---|---|
-| Custom script | `--program` | EmbodiChain or Host, no model or API required |
-| Built-in demonstrations | `--expert` | EmbodiChain, no model or API required |
-| Local inference | `--local-model` | Fast-RUA, no API required |
-| Model gateway | `--api-base` and `--model` | Fast-RUA, ORA, Neso |
+| Single-step MCP server | `alohamini agent mcp` | External multimodal and coding agents over stdio |
+| Model gateway | `alohamini agent run --api-base --model` | `fast_rua`, `ora`, `neso` |
+| Local inference | `alohamini agent run --local-model` | `fast_rua` |
 
-## EmbodiChain simulation
+Platform tools, ORA, Neso and MCP use the native `base_link` frame (+X forward, +Y left, +Z up; metres and degrees). `fast_rua` converts internally to its pretrained frame (+X right, +Y forward, +Z up). For direct custom Python control loops, use `alohamini.client.HostClient` in the [Client API Reference](host-protocol.md).
 
-Fast-RUA counts control steps at 30 Hz. Episode limits are 2400 steps for `reach` and `push`, 4800 for `color-sort` and 7200 for `tangram`.
+## Native Host
 
-Fast-RUA models use three RGB-D views by default, `head`, `left_wrist` and `right_wrist`. Specify `--camera head` for a single view. Scripts, demonstrations, ORA and Neso default to `head` only. Select wrist views with `--camera left_wrist` or `--camera right_wrist`. The head view is always included.
+[Start the Raspberry Pi Host](alohamini.md#4-start-the-raspberry-pi-host) with `forward` enabled, then replace `PI_IP` and `--robot_model` with your robot settings.
 
-### Built-in demonstrations
+- Repeat `--camera ROLE=NAME` to attach additional views enabled on the Host (`head` is required).
+- Sessions are read-only by default. Pass `--allow-motion` under on-site supervision to enable whole-body control (arms, grippers, lift and base); Host enforces joint soft limits, current/torque protection and a 2 s watchdog. Returning home preserves gripper openings.
 
-`--expert` supports the three tasks below without a model or API. [Prepare the printed parts](simulation.md) for colour sorting. Run one command and close the viewer when the episode ends.
+### Single-step MCP server
 
-```bash
-alohamini agent run --task reach --expert --seed 42 --viewer
-alohamini agent run --task push --expert --seed 42 --viewer
-alohamini agent run --task color-sort --expert --seed 42 --viewer
-```
-
-### Grasping tools for scripts (`--program` only)
-
-- `robot.measure(target).protrusion` gives the `center` and `width_m` of a round protrusion in metres. It returns `None` when RGB-D observations are insufficient.
-- `robot.goto(arm, xyz)` targets the TCP by default. With `grasp_width_m=w`, `xyz` targets the midpoint between the finger pads for widths of 0.012–0.060 m. Use `dry_run=True` to preview a move and check for a `reachable_alternative` if needed.
-- Close with `robot.gripper(arm, "close", grasp_width_m=w)`. Wait for the jaws to settle and confirm `robot.state()[arm].holding` is `True` before carrying with `robot.goto(..., require_holding=True)`.
-
-### Batch demonstrations
-
-Omit `--viewer` to run headlessly. `--episodes` counts attempts on consecutive seeds starting at `--seed`. The final line reports the number of successful episodes.
+Start a persistent stdio MCP server for external agents:
 
 ```bash
-alohamini agent run --task reach --expert --seed 42 --episodes 10 \
-  --output-dir ~/Alohamini_workspace/runs/agents/reach
+alohamini agent mcp --backend host \
+  --host PI_IP --robot_model alohamini2pro --camera head=forward \
+  --allow-motion
 ```
 
-## Fast-RUA settings
+The server exposes `get_robot_info`, `get_state`, `look` (inline JPEG images), `move_arm`, `move_arms`, `set_gripper`, `set_lift`, `move_base`, `home`, `wait`, optional `run_policy` (with `--skills`), and the `alohamini_control_guide` prompt. Omit `--allow-motion` for read-only inspection, or switch to `--backend embodichain --task reach` to test in simulation.
 
-Both local and gateway inference require [RuaHarness](install.md#robot-agents).
+### Model inference on Host
 
-| Backend | `robot.goto` target | `--temperature` | `--top-p` |
-|---|---|---|---|
-| EmbodiChain | TCP for `reach`, finger pad midpoint for other tasks | 1.0 | 0.95 |
-| Host | TCP | 0.35 | 0.9 |
+Run Fast-RUA on physical Host (replace `--local-model 27B-Real` with `--api-base` and `--model` for a remote gateway):
 
-The dual-arm API uses X right, Y forward and Z up. Positions are in metres and angles in degrees. The default is `--max-turns 40` with up to 8192 generated tokens per reply. Use `--temperature 0` for greedy decoding.
+```bash
+alohamini agent run --backend host \
+  --host PI_IP --robot_model alohamini2pro --camera head=forward \
+  --allow-motion --task tabletop --local-model 27B-Real \
+  --instruction "Pick up the blue block."
+```
 
-`robot.find` requires [SAM3](#start-sam3). `robot.measure` also requires calibrated RGB-D depth. Without `--sam3-url`, use `robot.look()` to inspect images.
+### Camera calibration (optional)
+
+Pass `--calibration calibration.yaml` when 3D projection (`to_world`, `measure`) is needed. Paths are relative to the YAML file.
+
+```yaml
+robot_model: alohamini2pro
+table_z_m: 0.75
+cameras:
+  forward:
+    intrinsics: intrinsics/forward.yaml
+    extrinsics: extrinsics/forward.yaml
+```
+
+- `cameras`: calibrated Host camera intrinsics and extrinsics. For `forward_d435i`, enable Host RGB-D streaming and provide `extrinsics` only.
+- `table_z_m`: optional measured table height in `base_link` (metres) for RGB plane projection.
+
+### Policy skills (optional)
+
+With `--backend host --allow-motion`, MCP, ORA and Neso support `--skills skills.json` to invoke trained native checkpoints (including whole-body actions) via `run_policy`:
+
+```json
+{"pick":{"path":"checkpoints/pick","task":"Pick the blue block","duration_s":3,"max_calls":1}}
+```
+
+Checkpoint paths are relative to the JSON file. Execution uses the checkpoint FPS and validates robot calibration.
+
+## EmbodiChain simulation and models
+
+`alohamini agent run` defaults to `--backend embodichain --agent fast_rua` at 30 Hz (`reach` / `push`: 2400 steps, `color-sort`: 4800 steps, `tangram`: 7200 steps). Fast-RUA defaults to `head`, `left_wrist` and `right_wrist` RGB-D views (`--camera head` for single view); ORA and Neso default to `head`. Pass `--viewer` to display the simulator window.
 
 ### Start SAM3
 
-After [installation and download](install.md#sam3-segmentation-service-optional), run the service in the SAM3 environment. It listens on localhost only. Press Ctrl+C to stop it.
+`robot.find` requires SAM3; `robot.measure` also requires calibrated RGB-D depth. After [installation and download](install.md#sam3-segmentation-service-optional), run SAM3 in its environment (listens on localhost only):
 
 ```bash
 alohamini perception sam3
 ```
 
-In another terminal, activate `alohamini` and add `--sam3-url http://127.0.0.1:18300` to `agent run`. For a remote service, keep `ssh -N -L 18300:127.0.0.1:18300 USER@SERVER` running on the PC.
+Pass `--sam3-url http://127.0.0.1:18300` to `agent run` or `agent mcp`. For a remote server, forward the port with `ssh -N -L 18300:127.0.0.1:18300 USER@SERVER`.
 
-## Local Fast-RUA inference
+### Local Fast-RUA inference
 
-`--local-model` accepts a local checkpoint directory or a preset. Presets use the [downloaded weights](install.md#robot-agents) in the workspace's `pretrained/` directory.
+Both local and gateway Fast-RUA runs require [RuaHarness](install.md#robot-agents). Default settings: `--max-turns 40`, up to 8192 generated tokens per turn; `--temperature` / `--top-p` default to `1.0 / 0.95` on EmbodiChain and `0.35 / 0.9` on Host (`--temperature 0` for greedy decoding). Control point is TCP on Host and `reach`, or finger pad midpoint on other EmbodiChain tasks.
 
-| `--local-model` | Checkpoint directory | Model |
+`--local-model` accepts a checkpoint directory or preset name from `~/Alohamini_workspace/pretrained/`:
+
+| `--local-model` | Checkpoint directory | Type |
 |---|---|---|
 | `4B`, `9B`, `27B` | `Fast-RUA-4B-SFT`, `Fast-RUA-9B-SFT`, `Fast-RUA-27B-SFT` | Supervised fine-tuning |
 | `27B-RL` | `Fast-RUA-27B-RL` | Reinforcement learning |
 | `27B-Real` | `Fast-RUA-27B-Real` | Real-robot tasks |
 
-Full variant names such as `9B-SFT` also work. Use `./9B` for a local directory named `9B`. Selecting `27B-Real` does not change the backend or enable robot motion.
-
-[Start SAM3](#start-sam3), then use the 4B model to hover the right TCP 7 cm above the centre of the blue block’s top face.
+Full variant names such as `9B-SFT` also work; use `./9B` for a local directory named `9B`.
 
 ```bash
 alohamini agent run --task reach --seed 7 --local-model 4B \
   --sam3-url http://127.0.0.1:18300
 ```
 
-To use a [trained adapter](#fast-rua-training-and-evaluation), add `--lora PATH`, omit `--load-in-4bit` and match the training cameras and tools.
+For `tangram`, [prepare the printed parts](simulation.md) first and run with `--task tangram --seed 100 --viewer`.
 
-The model uses the launching interpreter by default. Set `--model-python` only for a separate model environment. To reduce GPU memory use, enable `--load-in-4bit` and move the vision encoder to the CPU with `--vision-on-cpu`. For CPU inference, omit both flags and add `--device cpu`. EmbodiChain still needs CUDA to render RGB.
+- `--lora PATH`: load a trained adapter (incompatible with `--load-in-4bit`; match training cameras and tools).
+- `--load-in-4bit` / `--vision-on-cpu`: lower GPU memory use. For CPU model inference, omit both and pass `--device cpu` (EmbodiChain rendering still requires CUDA).
+- `--model-python PATH`: specify a separate Python environment for model loading.
 
-### Zero-shot tangram inference
+### Model gateway
 
-[Prepare the printed parts](simulation.md) and [start SAM3](#start-sam3) before running this example.
-
-```bash
-alohamini agent run --task tangram --seed 100 --local-model 4B \
-  --sam3-url http://127.0.0.1:18300 --viewer
-```
-
-## Model gateway
-
-The gateway must support images and tool calls through OpenAI-compatible Chat Completions. Set `ALOHAMINI_AGENT_API_KEY` for authentication. The gateway receives instructions, images and robot state.
-
-[Start SAM3](#start-sam3) and replace `MODEL` with the served model name. If the gateway rejects `chat_template_kwargs`, add `--no-chat-template-kwargs` to let the server control thinking mode.
+The gateway must support OpenAI-compatible Chat Completions with images and tool calls. Set `ALOHAMINI_AGENT_API_KEY` when authentication is required. Add `--no-chat-template-kwargs` if the server rejects `chat_template_kwargs`.
 
 ```bash
 alohamini agent run --task reach \
@@ -109,66 +117,27 @@ alohamini agent run --task reach \
   --sam3-url http://127.0.0.1:18300
 ```
 
-| `--agent` | Available actions |
+| `--agent` | Action interface |
 |---|---|
-| `fast_rua` | Call `python` or `finish` once per turn using the [dual-arm API](#fast-rua-settings). |
-| `ora` | Observe, query pose, translate, control grippers, return home, wait and finish. Uses AlohaMini TCP poses and xyzw quaternions. No ORA motion planner. |
-| `neso` | Observe the scene, move either arm in absolute or relative coordinates and control grippers. Uses fixed-axis XYZ degrees and world-frame increments. No Codex or MCP server required. |
+| `fast_rua` | One `python` or `finish` call per turn using the dual-arm API |
+| `ora` | Direct TCP pose/translation (xyzw quaternions), grippers, home, wait and finish |
+| `neso` | Dual-arm absolute/relative TCP moves (fixed-axis XYZ degrees) and grippers |
 
-## Native Host
+### Monocular depth
 
-[Start the Raspberry Pi Host](alohamini.md#4-start-the-raspberry-pi-host) with `forward` enabled. Replace `PI_IP` and the model with your settings. Run this example from the repository root to read state and images in read-only mode.
-
-```bash
-alohamini agent run --backend host \
-  --host PI_IP --robot_model alohamini2pro --camera head=forward \
-  --task inspect --program examples/agents/observe.py
-```
-
-Repeat `--camera ROLE=NAME` for additional views enabled on the Host. Include a `head` mapping. For read-only Fast-RUA inspection, replace `--program examples/agents/observe.py` with `--local-model 4B --instruction "Describe the scene."`.
-
-### Camera calibration and policy calls
-
-Add `--calibration calibration.yaml` for 3D location tools. Use Host camera names and paths relative to the YAML file. RGB projection needs a known plane height or corresponding pixels from two calibrated cameras. For `forward_d435i`, enable Host RGB-D streaming and specify only `extrinsics` for that camera.
-
-```yaml
-robot_model: alohamini2pro
-cameras:
-  forward:
-    intrinsics: intrinsics/forward.yaml
-    extrinsics: extrinsics/forward.yaml
-```
-
-`--allow-motion` enables arm control only. Complete Host reference calibration and supply measured `table_z_m`, `workspace_min_m` and `workspace_max_m` at the top of the YAML file. The last two fields are XYZ bounds in `base_link`, in metres. Both arms must stay within bounds. The controller checks joint and TCP limits and provides no collision planning. Returning home preserves gripper openings.
-
-Only scripts, ORA and Neso support `--skills skills.json`. In a Host control session, a script can call `robot.run_policy("pick")`. Checkpoint paths are relative to the JSON file. Execution uses the checkpoint FPS and checks calibration. This example allows one call per episode.
-
-```json
-{"pick":{"path":"checkpoints/pick","task":"Pick the blue block","duration_s":3,"max_calls":1}}
-```
-
-## Monocular depth
-
-[Install Metric3D v2](install.md#metric3d-v2) and start the service on the PC.
+[Install Metric3D v2](install.md#metric3d-v2) and start the local depth service:
 
 ```bash
 alohamini perception depth --model metric3d
 ```
 
-Only scripts, ORA and Neso support `--metric3d-url http://127.0.0.1:18644` in simulation or a read-only Host session. Calibrate each Host camera used for estimates. Scripts can request a 3D position by pixel or target.
-
-```python
-robot.estimate_3d("head", xy=[160, 120])
-robot.estimate_3d("head", target="blue")
-```
-
-Estimates carry `source="metric3d"` and `estimated=True`. Scale errors can be large. Use the results for inspection only. This option cannot be combined with `--allow-motion`. The `depth()`, `measure()` and `to_world()` tools never use estimated depth.
+Pass `--metric3d-url http://127.0.0.1:18644` with ORA or Neso in simulation or read-only Host sessions (requires calibrated cameras; mutually exclusive with `--allow-motion`). Estimates carry `source="metric3d"` and `estimated=True`, are intended for inspection only, and are never used by `depth()`, `measure()` or `to_world()`.
 
 ## Episode records
 
-Episodes are saved under `~/Alohamini_workspace/runs/agents/` or `--output-dir`. The output field `record` points to the episode directory containing the transcript, images, sensor frames, tool calls, states and `result.json`.
+Episodes are saved under `~/Alohamini_workspace/runs/agents/` (override with `--output-dir`). The printed `record` path contains the transcript, images, sensor frames, tool calls, states and `result.json`.
 
-Simulation scores each episode automatically. On Host, `finish(status="done", ...)` only ends the session. Operators can score a completed control episode once. Replace `EPISODE` with the episode directory and choose `success` or `failure`. Read-only episodes cannot be scored.
+Simulation scores episodes automatically. On Host, `finish(status="done", ...)` ends the session for operator review; record the outcome once (`success` or `failure`, control episodes only):
 
 ```bash
 alohamini agent score EPISODE --outcome success
@@ -176,7 +145,7 @@ alohamini agent score EPISODE --outcome success
 
 ## Fast-RUA training and evaluation
 
-For [single-GPU LoRA](../src/alohamini/agents/fast_rua/README.md#single-gpu-lora), use a BF16-capable CUDA GPU and the local 4B model. Run the [reach example](#local-fast-rua-inference) with `--output-dir ~/Alohamini_workspace/runs/agents/teacher` and distinct seeds until at least two episodes succeed. Reserve seed 1000 for evaluation.
+For [single-GPU LoRA](../src/alohamini/agents/fast_rua/README.md#single-gpu-lora) (BF16 CUDA GPU + local 4B model), collect at least two successful episodes under `--output-dir ~/Alohamini_workspace/runs/agents/teacher` with distinct seeds and reserve seed 1000 for evaluation:
 
 ```bash
 w=~/Alohamini_workspace
@@ -189,4 +158,4 @@ alohamini agent run --task reach --seed 1000 --local-model 4B --lora "$adapter" 
   --sam3-url http://127.0.0.1:18300
 ```
 
-Use `alohamini evaluate fast_rua` for [official benchmarks](../src/alohamini/agents/fast_rua/README.md#official-benchmarks). See [SFT](../src/alohamini/agents/fast_rua/README.md#supervised-fine-tuning) and [online GRPO](../src/alohamini/agents/fast_rua/README.md#online-grpo) for other training options.
+Use `alohamini evaluate fast_rua` for [official benchmarks](../src/alohamini/agents/fast_rua/README.md#official-benchmarks). See [SFT](../src/alohamini/agents/fast_rua/README.md#supervised-fine-tuning) and [online GRPO](../src/alohamini/agents/fast_rua/README.md#online-grpo) for additional training workflows.

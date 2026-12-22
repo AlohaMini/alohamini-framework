@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import sys
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -21,6 +21,34 @@ def _parser():
     score = commands.add_parser("score", help="Review one completed Host control episode")
     score.add_argument("episode", type=Path)
     score.add_argument("--outcome", choices=("success", "failure"), required=True)
+    mcp = commands.add_parser(
+        "mcp",
+        help="Start a persistent single-step MCP stdio server for external agents (e.g. Skydive)",
+    )
+    mcp.add_argument("--backend", choices=("host", "embodichain"), default="host")
+    mcp.add_argument("--viewer", action="store_true", help="Show the live EmbodiChain window")
+    mcp.add_argument("--host", help="Native Host address")
+    mcp.add_argument("--robot_model", choices=robot_models())
+    mcp.add_argument(
+        "--camera",
+        action="append",
+        metavar="ROLE[=NAME]",
+        help="EmbodiChain: add left_wrist or right_wrist to head. Host: map ROLE=NAME. Repeatable.",
+    )
+    mcp.add_argument("--calibration", type=Path)
+    mcp.add_argument(
+        "--allow-motion",
+        action="store_true",
+        help="Enable physical Host whole-body control (--calibration is optional)",
+    )
+    mcp.add_argument("--skills", type=Path, help="JSON mapping of permitted native checkpoints")
+    mcp.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    mcp.add_argument("--sam3-url")
+    mcp.add_argument("--task", default="reach")
+    mcp.add_argument("--seed", type=int, default=42)
+    mcp.add_argument("--asset-dir", type=Path)
+    mcp.add_argument("--max-calls", type=int, default=2000)
+
     run = commands.add_parser("run", help="Run and record one episode")
     run.add_argument("--agent", choices=AGENTS, default="fast_rua")
     run.add_argument("--backend", choices=("embodichain", "host"), default="embodichain")
@@ -37,7 +65,9 @@ def _parser():
     )
     run.add_argument("--calibration", type=Path)
     run.add_argument(
-        "--allow-motion", action="store_true", help="Enable calibrated Host arm control"
+        "--allow-motion",
+        action="store_true",
+        help="Enable physical Host arm control (operator supervision; --calibration is optional)",
     )
     run.add_argument("--skills", type=Path, help="JSON mapping of permitted native checkpoints")
     run.add_argument("--task", required=True)
@@ -55,6 +85,11 @@ def _parser():
     )
     run.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     mode.add_argument("--program", type=Path, help="Run a custom Python script with # %%%% cells")
+    run.add_argument(
+        "--no-sandbox",
+        action="store_true",
+        help="Run a trusted --program script in-process without Linux Landlock isolation",
+    )
     mode.add_argument(
         "--expert",
         action="store_true",
@@ -135,7 +170,7 @@ def _run(args):
     if not args.program and args.agent == "fast_rua":
         return AGENTS[args.agent].run(args, _backend, root, metadata)
 
-    from alohamini.agents.cells import Cells, Program
+    from alohamini.agents.cells import Cells, LocalCells, Program
     from alohamini.agents.runtime import run_episode
     from alohamini.agents.session import record_episode
     from alohamini.agents.tools import RobotTools
@@ -182,10 +217,35 @@ def _run(args):
                     skills=skills,
                     observe=session.observe,
                 )
-                worker = Cells(tools.dispatch) if args.program else nullcontext()
-                with worker as cells:
+                if args.program:
+                    if args.no_sandbox:
+                        worker = LocalCells(tools.dispatch)
+                    else:
+                        worker = Cells(tools.dispatch)
+                        try:
+                            worker = episode.enter_context(worker)
+                        except RuntimeError as exc:
+                            if "Cell isolation unavailable" not in str(exc):
+                                raise
+                            print(
+                                f"alohamini agent: {exc}; running trusted --program in-process.",
+                                file=sys.stderr,
+                            )
+                            worker = episode.enter_context(LocalCells(tools.dispatch))
+                        else:
+                            pass
+                        result.update(
+                            run_episode(agent, tools, worker, session, max_turns=args.max_turns)
+                        )
+                        worker = None
+                    if worker is not None:
+                        with worker as cells:
+                            result.update(
+                                run_episode(agent, tools, cells, session, max_turns=args.max_turns)
+                            )
+                else:
                     result.update(
-                        run_episode(agent, tools, cells, session, max_turns=args.max_turns)
+                        run_episode(agent, tools, None, session, max_turns=args.max_turns)
                     )
         if args.viewer:
             sys.stdout.flush()
@@ -208,46 +268,46 @@ def _demonstrate(args):
     return 0 if successes == args.episodes else 2
 
 
-def main(argv, *, in_simulator=False):
-    parser = _parser()
-    args = parser.parse_args(argv)
-    if args.operation == "score":
-        from alohamini.agents.session import score_episode
+def _mcp(args):
+    from alohamini.agents.mcp_server import AlohaMiniMcpServer, serve_stdio
+    from alohamini.agents.tools import RobotTools
+    from alohamini.agents.vision import Vision
 
-        score_episode(args.episode, args.outcome)
-        return 0
-    rua = args.agent == "fast_rua" and not (args.program or args.expert)
-    if args.no_chat_template_kwargs and not (rua and args.model and args.api_base):
-        parser.error(
-            "--no-chat-template-kwargs requires a Fast-RUA gateway (--model and --api-base)"
+    with ExitStack() as stack:
+        vision = Vision(args.sam3_url)
+        stack.callback(vision.close)
+        vision.check_ready()
+        backend = stack.enter_context(_backend(args))
+        skills = None
+        if args.skills:
+            from alohamini.agents.skills import PolicySkills
+
+            skills = PolicySkills(
+                args.skills, backend, robot_model=args.robot_model, device=args.device
+            )
+            stack.callback(skills.close)
+        tools = RobotTools(
+            backend,
+            vision,
+            getattr(backend, "instruction", args.task),
+            max_calls=args.max_calls,
+            skills=skills,
         )
-    if not rua and any(x is not None for x in (args.source, args.temperature, args.top_p)):
-        parser.error("--source, --temperature and --top-p require a Fast-RUA model")
-    if rua and (args.skills or args.metric3d_url):
-        parser.error("Use --skills and --metric3d-url with scripts or structured agents")
-    if args.temperature is not None and not 0 <= args.temperature <= 2:
-        parser.error("--temperature must be between 0 and 2")
-    if args.top_p is not None and not 0 < args.top_p <= 1:
-        parser.error("--top-p must be in (0, 1]")
-    if args.expert and (args.backend != "embodichain" or args.agent != "fast_rua"):
-        parser.error("--expert requires EmbodiChain script mode")
-    if args.episodes < 1 or (args.episodes != 1 and not args.expert):
-        parser.error("Use --expert with a positive --episodes count for batch collection")
-    if args.expert and (args.seed < 0 or args.seed + args.episodes > 2**32):
-        parser.error("Expert seeds must be between 0 and 4294967295")
-    if args.lora and (not args.local_model or args.load_in_4bit):
-        parser.error("--lora requires --local-model without --load-in-4bit")
+        tools.refresh()
+        server = AlohaMiniMcpServer(
+            tools, backend_name=args.backend, allow_motion=bool(args.allow_motion)
+        )
+        return serve_stdio(server)
+
+
+def _validate_backend_args(parser, args, *, rua=False):
     if args.skills and (args.backend != "host" or not args.allow_motion):
         parser.error("Policy execution requires --backend host --allow-motion")
-    if args.metric3d_url and args.allow_motion:
-        parser.error("Monocular estimates are available only in simulation or read-only sessions")
     if args.backend == "host":
         if args.viewer:
             parser.error("--viewer requires --backend embodichain")
         if not args.host or not args.robot_model:
             parser.error("Host sessions require --host and --robot_model")
-        if args.allow_motion and not args.calibration:
-            parser.error("Host motion requires --calibration")
         cameras = {}
         for mapping in args.camera or ["head=forward"]:
             role, _, name = mapping.partition("=")
@@ -266,6 +326,58 @@ def main(argv, *, in_simulator=False):
         if len(set(roles)) != len(roles) or set(roles) - {"head", "left_wrist", "right_wrist"}:
             parser.error("Use each EmbodiChain camera at most once: head, left_wrist, right_wrist")
         args.camera = tuple(dict.fromkeys(["head", *roles]))
+
+
+def main(argv, *, in_simulator=False):
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.operation == "score":
+        from alohamini.agents.session import score_episode
+
+        score_episode(args.episode, args.outcome)
+        return 0
+    if args.operation == "mcp":
+        _validate_backend_args(parser, args, rua=False)
+        if not 1 <= args.max_calls <= 100000:
+            parser.error("Expected 1–100000 MCP tool calls")
+        if (
+            args.backend == "embodichain"
+            and not in_simulator
+            and (
+                os.environ.get("ALOHAMINI_EMBODICHAIN_PYTHON")
+                or find_spec("alohamini_embodichain") is None
+            )
+        ):
+            from alohamini.simulation.cli import run_in_simulator
+
+            return run_in_simulator("alohamini.agents.cli", argv)
+        return _mcp(args)
+    rua = args.agent == "fast_rua" and not (args.program or args.expert)
+    if args.no_sandbox and not args.program:
+        parser.error("--no-sandbox is only allowed with trusted --program scripts")
+    if args.no_chat_template_kwargs and not (rua and args.model and args.api_base):
+        parser.error(
+            "--no-chat-template-kwargs requires a Fast-RUA gateway (--model and --api-base)"
+        )
+    if not rua and any(x is not None for x in (args.source, args.temperature, args.top_p)):
+        parser.error("--source, --temperature and --top-p require a Fast-RUA model")
+    if rua and (args.skills or args.metric3d_url):
+        parser.error("Use --skills and --metric3d-url with scripts, structured agents or MCP")
+    if args.temperature is not None and not 0 <= args.temperature <= 2:
+        parser.error("--temperature must be between 0 and 2")
+    if args.top_p is not None and not 0 < args.top_p <= 1:
+        parser.error("--top-p must be in (0, 1]")
+    if args.expert and (args.backend != "embodichain" or args.agent != "fast_rua"):
+        parser.error("--expert requires EmbodiChain script mode")
+    if args.episodes < 1 or (args.episodes != 1 and not args.expert):
+        parser.error("Use --expert with a positive --episodes count for batch collection")
+    if args.expert and (args.seed < 0 or args.seed + args.episodes > 2**32):
+        parser.error("Expert seeds must be between 0 and 4294967295")
+    if args.lora and (not args.local_model or args.load_in_4bit):
+        parser.error("--lora requires --local-model without --load-in-4bit")
+    if args.metric3d_url and args.allow_motion:
+        parser.error("Monocular estimates are available only in simulation or read-only sessions")
+    _validate_backend_args(parser, args, rua=rua)
     if not 1 <= args.max_turns <= 1000 or not 1 <= args.max_calls <= 10000:
         parser.error("Expected 1–1000 turns and 1–10000 tool calls")
     if bool(args.model) != bool(args.api_base):

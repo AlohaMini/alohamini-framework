@@ -179,9 +179,41 @@ def test_host_roles_and_read_only_default(monkeypatch):
         calibration=None,
         allow_motion=False,
     )
+    cli._main([*args, "--allow-motion"])
+    assert backend.call_args.kwargs == dict(
+        cameras={"head": "forward"},
+        calibration=None,
+        allow_motion=True,
+    )
+    # MCP subcommand parses physical Host args cleanly (including optional --skills).
+    mcp_calls = []
+    monkeypatch.setattr(agent_cli, "_mcp", lambda parsed: mcp_calls.append(parsed) or 0)
+    assert (
+        cli._main(
+            [
+                "agent",
+                "mcp",
+                "--backend",
+                "host",
+                "--host",
+                "mock",
+                "--robot_model",
+                "alohamini2pro",
+                "--allow-motion",
+                "--skills",
+                "skills.json",
+            ]
+        )
+        == 0
+    )
+    assert (
+        mcp_calls[0].allow_motion is True
+        and mcp_calls[0].camera == {"head": "forward"}
+        and str(mcp_calls[0].skills) == "skills.json"
+    )
     for extra in [
         ["--viewer"],
-        ["--allow-motion"],
+        ["--allow-motion", "--metric3d-url", "http://127.0.0.1:18644"],
         ["--allow-motion", "--calibration", "mock", "--metric3d-url", "http://127.0.0.1:18644"],
         ["--camera", "head=forward", "--camera", "head=chest"],
         ["--camera", "wrist=forward"],
@@ -189,7 +221,22 @@ def test_host_roles_and_read_only_default(monkeypatch):
     ]:
         with pytest.raises(SystemExit):
             cli._main([*args, *extra])
-    assert backend.call_count == 1
+    # --no-sandbox is forbidden for model agents.
+    with pytest.raises(SystemExit):
+        cli._main(
+            [
+                "agent",
+                "run",
+                "--task",
+                "reach",
+                "--model",
+                "m",
+                "--api-base",
+                "http://127.0.0.1:8000/v1",
+                "--no-sandbox",
+            ]
+        )
+    assert backend.call_count == 2
 
 
 def test_tools_validate_dispatch_and_limit():

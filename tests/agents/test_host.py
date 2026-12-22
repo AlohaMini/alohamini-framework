@@ -119,16 +119,7 @@ def fake(monkeypatch):
 @pytest.fixture
 def config(tmp_path):
     path = tmp_path / "config.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            dict(
-                robot_model=MODEL,
-                table_z_m=0.4,
-                workspace_min_m=[0.05, -0.5, 0.42],
-                workspace_max_m=[0.7, 0.5, 1.0],
-            )
-        )
-    )
+    path.write_text(yaml.safe_dump(dict(robot_model=MODEL, table_z_m=0.4)))
     return path
 
 
@@ -209,12 +200,30 @@ def test_host_cli_records_the_action_contract(fake, tmp_path):
     assert not fake.connected and not fake.sent
 
 
-def test_calibration_required_and_rechecked(fake, config):
-    with pytest.raises(ValueError, match="workspace"):
-        backend(motion=True)
+def test_motion_without_calibration_yaml_and_optional_table(fake, config, tmp_path):
+    with pytest.raises(ValueError, match="boolean"):
+        backend(motion=1)
+    # Motion works directly without any calibration or tabletop YAML.
+    with backend(motion=True) as robot:
+        assert robot.table is None
+        moved = robot.goto("left", TARGET, pitch=90, yaw=0, roll=0)
+        assert moved["xyz"] == pytest.approx(TARGET, abs=0.003)
+        home = robot.home("left")
+        assert home["left"]["xyz"] == pytest.approx([0.51765, 0.19029, 0.7952], abs=0.003)
+    assert fake.sent and fake.sent[-1] == {IDLE_LEASE: 1}
+    fake.sent.clear()
+
+    # Optional table_z_m is exposed when provided; invalid non-finite values fail fast.
+    bad_table = tmp_path / "bad_table.yaml"
+    bad_table.write_text(yaml.safe_dump(dict(robot_model=MODEL, table_z_m="nan")))
+    with pytest.raises(ValueError, match="table_z_m"):
+        backend(bad_table, motion=True)
+
+    # Unreachable IK targets, invalid gripper values, lift shifts and missing reference still fail.
     with backend(config, motion=True) as robot:
-        with pytest.raises(ValueError, match="workspace"):
-            robot.goto("left", [0.3, 0.1, 0.1])
+        assert robot.table == 0.4 and "Table Z 0.4 m" in robot.describe()
+        with pytest.raises(ValueError):
+            robot.goto("left", [2.0, 0.1, 0.1])
         with pytest.raises(ValueError):
             robot.gripper("right", 1.2)
         fake.data["lift_axis.reference_sequence"] += 1
@@ -222,8 +231,61 @@ def test_calibration_required_and_rechecked(fake, config):
             robot.home()
     assert not fake.sent
     del fake.data["_robot_metadata"]["reference_calibration"]
-    with pytest.raises(ValueError, match="reference"), backend(config, motion=True):
+    with pytest.raises(ValueError, match="reference"), backend(motion=True):
         pass
+
+
+def test_host_move_example_runs_without_calibration_yaml(fake, tmp_path):
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[2] / "examples/agents/host_move.py"
+    args = [
+        "run",
+        "--backend",
+        "host",
+        "--host",
+        "fake",
+        "--robot_model",
+        MODEL,
+        "--allow-motion",
+        "--task",
+        "nudge",
+        "--program",
+        str(example),
+        "--output-dir",
+        str(tmp_path),
+    ]
+    assert cli.main(args) == 0
+    (record,) = tmp_path.glob("*/result.json")
+    result = json.loads(record.read_text())
+    assert result["errors"] == 0 and result["allow_motion"] is True
+    assert fake.connected and fake.sent and fake.sent[-1] == {IDLE_LEASE: 1}
+    # Trusted --program also runs with --no-sandbox (LocalCells) and MCP CLI starts cleanly.
+    out_ns = tmp_path / "no_sandbox"
+    assert cli.main([*args[:-1], str(out_ns), "--no-sandbox"]) == 0
+    monkeypatch_mod = __import__("alohamini.agents.mcp_server", fromlist=["serve_stdio"])
+    orig_serve = monkeypatch_mod.serve_stdio
+    served = []
+    monkeypatch_mod.serve_stdio = lambda srv: served.append(srv) or 0
+    try:
+        assert (
+            cli.main(
+                [
+                    "mcp",
+                    "--backend",
+                    "host",
+                    "--host",
+                    "fake",
+                    "--robot_model",
+                    MODEL,
+                    "--allow-motion",
+                ]
+            )
+            == 0
+        )
+    finally:
+        monkeypatch_mod.serve_stdio = orig_serve
+    assert len(served) == 1 and served[0].allow_motion is True
 
 
 def test_readonly_without_reference_never_infers_a_tcp(fake):
@@ -270,8 +332,8 @@ def test_arm_tools_with_measured_feedback(fake, config):
             tools.goto("left", TARGET, grasp_width_m=0.025)
         with pytest.raises(ValueError, match="calibrated"):
             tools.gripper("left", "close", grasp_width_m=0.025)
-        with pytest.raises(cells.NotExecuted, match="workspace"):
-            tools.goto("left", [0.3, 0.1, 0.1])
+        with pytest.raises(cells.NotExecuted):
+            tools.goto("left", [2.0, 0.1, 0.1])
         assert not fake.sent
         moved = tools.dispatch("goto", ["left", TARGET], dict(pitch=90, yaw=0, roll=0))
         assert moved["ok"] and moved["at"] == moved["xyz"] and not moved["blocked"]
@@ -342,14 +404,18 @@ def test_policy_uses_evaluator_and_checks_commands(fake, config):
         skills.loaded["skill"] = policy
         tools = RobotTools(robot, Vision(), "test", skills=skills)
         assert "skill" in tools.describe()
+        # Whole-body policy actions (base velocity + lift height + arms) pass through unchanged.
+        changes.update({"x.vel": 0.12, "lift_axis.height_mm": 330.0})
         result = tools.dispatch("run_policy", ["skill"], {})
         skills.close()
         assert calls[0] == "reset" and result["submitted"] == calls.count("select") > 0
         assert fake.sent[-1] == {IDLE_LEASE: 1}
-        assert all("lift_axis.height_mm" not in row for row in fake.sent)
+        assert any(row.get("lift_axis.height_mm") == 330.0 for row in fake.sent)
+        assert any(row.get("x.vel") == 0.12 for row in fake.sent)
         for name, value in [
             ("x.vel", 1.0),
-            ("lift_axis.height_mm", 330.0),
+            ("theta.vel", 200.0),
+            ("lift_axis.height_mm", 900.0),
             ("arm_left_gripper.pos", 105.0),
             ("arm_left_shoulder_pan.pos", 70.0),
         ]:
@@ -358,6 +424,185 @@ def test_policy_uses_evaluator_and_checks_commands(fake, config):
             with pytest.raises(ValueError):
                 robot.run_policy(policy, fps=20, duration_s=0.12)
             assert all(row.get(name) != value for row in fake.sent)
+
+
+def test_whole_body_host_controls_arms_grippers_lift_and_base(fake):
+    right_target = [0.33, -0.19, 0.55]
+    with backend(motion=True) as robot:
+        tools = RobotTools(robot, Vision(), "whole-body")
+        state = tools.dispatch("state", [], {})
+        assert state["base_vel"] == [0.0, 0.0, 0.0]
+        assert len(state["lift_limits_m"]) == 2
+
+        # Synchronized dual-arm move.
+        dual = tools.dispatch(
+            "move_arms",
+            [
+                {
+                    "left": {"xyz": TARGET, "pitch": 90, "yaw": 0, "roll": 0},
+                    "right": {"xyz": right_target, "pitch": 90, "yaw": 0, "roll": 0},
+                }
+            ],
+            {},
+        )
+        assert dual["left"]["xyz"] == pytest.approx(TARGET, abs=0.003)
+        assert dual["right"]["xyz"] == pytest.approx(right_target, abs=0.003)
+
+        # Synchronized dual-gripper move.
+        grips = tools.dispatch("set_grippers", [{"left": 0.4, "right": 0.6}], {})
+        assert grips["left"]["opening"] == pytest.approx(0.4, abs=0.01)
+        assert grips["right"]["opening"] == pytest.approx(0.6, abs=0.01)
+
+        # Lift dry-run, execution, 1-tick negative homed jitter projection, and bounds check.
+        preview = tools.dispatch("set_lift", [0.42], {"dry_run": True})
+        assert preview["reachable"] and not preview["executed"]
+        lifted = tools.dispatch("set_lift", [0.42], {})
+        assert lifted["lift_m"] == pytest.approx(0.42, abs=0.004)
+        fake.data["lift_axis.height_mm"] = -131.0 / 4096.0
+        zeroed = tools.dispatch("set_lift", [0.0], {})
+        assert zeroed["lift_m"] == pytest.approx(0.0, abs=0.003)
+        fake.data["lift_axis.height_mm"] = -131.0 / 4096.0
+        slow = tools.dispatch("set_lift", [0.15], {"seconds": 10.0})
+        assert slow["lift_m"] == pytest.approx(0.15, abs=0.004)
+        with pytest.raises(ValueError, match="Lift height"):
+            tools.dispatch("set_lift", [1.5], {})
+
+        # Base velocity drive + mandatory zero-velocity stop frame before IDLE_LEASE.
+        fake.sent.clear()
+        base_preview = tools.dispatch(
+            "move_base", [0.15, -0.05, 30.0], {"duration_s": 0.1, "dry_run": True}
+        )
+        assert base_preview["reachable"] and not base_preview["executed"] and not fake.sent
+        tools.dispatch("move_base", [0.15, -0.05, 30.0], {"duration_s": 0.1})
+        assert any(row.get("x.vel") == 0.15 and row.get("theta.vel") == 30.0 for row in fake.sent)
+        assert fake.sent[-2] == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
+        assert fake.sent[-1] == {IDLE_LEASE: 1}
+        with pytest.raises(ValueError, match="linear velocity"):
+            tools.dispatch("move_base", [0.8, 0.0, 0.0], {"duration_s": 0.1})
+
+
+def test_mcp_server_single_step_whole_body_and_inline_images(fake):
+    import base64
+    import io
+
+    from alohamini.agents.mcp_server import AlohaMiniMcpServer, serve_stdio
+
+    with backend(motion=True) as robot:
+        tools = RobotTools(robot, Vision(), "interactive")
+        server = AlohaMiniMcpServer(tools, backend_name="host", allow_motion=True)
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "prompts/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/get",
+                "params": {"name": "alohamini_control_guide"},
+            },
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "get_robot_info", "arguments": {}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "look", "arguments": {"cams": "all"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "set_lift", "arguments": {"height_m": 0.35}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "move_base", "arguments": {"vx": 0.1, "duration_s": 0.08}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_gripper",
+                    "arguments": {"left": "open", "right": 0.5},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "move_arm", "arguments": {"arm": "left", "xyz": [2.0, 0, 0]}},
+            },
+        ]
+        stdin = io.StringIO("\n".join(json.dumps(r) for r in requests) + "\n")
+        stdout = io.StringIO()
+        assert serve_stdio(server, stdin=stdin, stdout=stdout) == 0
+        rows = map(json.loads, stdout.getvalue().splitlines())
+        replies = {row["id"]: row["result"] for row in rows}
+        assert set(replies) == set(range(1, 11))
+        assert "base_link" in replies[1]["instructions"]
+        assert replies[2]["prompts"][0]["name"] == "alohamini_control_guide"
+        assert "base_link" in replies[3]["messages"][0]["content"]["text"]
+        tool_names = {t["name"] for t in replies[4]["tools"]}
+        expected_tools = {
+            "get_robot_info",
+            "get_state",
+            "look",
+            "move_arm",
+            "move_arms",
+            "set_gripper",
+            "set_lift",
+            "move_base",
+            "home",
+        }
+        assert expected_tools <= tool_names
+        info = json.loads(replies[5]["content"][0]["text"])
+        assert info["allow_motion"] is True and info["frame"] == "base_link"
+        image_blocks = [b for b in replies[6]["content"] if b["type"] == "image"]
+        assert len(image_blocks) == 1 and image_blocks[0]["mimeType"] == "image/jpeg"
+        assert base64.b64decode(image_blocks[0]["data"]).startswith(b"\xff\xd8")
+        lift_res = json.loads(replies[7]["content"][0]["text"])
+        assert lift_res["lift_m"] == pytest.approx(0.35, abs=0.004)
+        assert not replies[8].get("isError")
+        grips = json.loads(replies[9]["content"][0]["text"])
+        assert grips["right"]["opening"] == pytest.approx(0.5, abs=0.01)
+        assert replies[10]["isError"] is True
+
+        # TimeoutError and RuntimeError surface as MCP tool isError (never JSON-RPC -32603).
+        fake.ignore = True
+        timeout_reply = server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "set_gripper", "arguments": {"left": 0.5}},
+            }
+        )
+        assert "error" not in timeout_reply and timeout_reply["result"]["isError"] is True
+        assert json.loads(timeout_reply["result"]["content"][0]["text"])["error_type"] == (
+            "TimeoutError"
+        )
+        fake.ignore = False
+        fake.stuck = True
+        runtime_reply = server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "set_gripper", "arguments": {"left": 0.2}},
+            }
+        )
+        assert "error" not in runtime_reply and runtime_reply["result"]["isError"] is True
+        assert json.loads(runtime_reply["result"]["content"][0]["text"])["error_type"] == (
+            "RuntimeError"
+        )
 
 
 def test_camera_binding(fake, config):

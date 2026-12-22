@@ -285,3 +285,43 @@ def test_worker_refuses_to_start_without_isolation(monkeypatch):
         response = json.loads(parent.recv(512))
         assert not response.get("ready")
         assert "guard unavailable" in response["error"]
+
+
+def test_local_cells_fallback_runs_trusted_program_without_landlock():
+    image = np.full((4, 6, 3), 7, dtype=np.uint8)
+    calls = []
+
+    def dispatch(name, args, kwargs):
+        calls.append((name, args, kwargs))
+        if name == "image":
+            return image
+        if name == "state":
+            return {"lift_m": 0.3, "left": {"xyz": [0.4, 0.2, 0.8]}}
+        if name == "move_arms":
+            return {"dry_run": kwargs.get("dry_run", False), "executed": not kwargs.get("dry_run")}
+        if name == "set_lift":
+            return {"lift_m": args[0]}
+        if name == "move_base":
+            return {"base_vel": list(args)}
+        if name == "home":
+            raise cells.NotExecuted("blocked")
+        raise ValueError("bad call")
+
+    with cells.LocalCells(dispatch) as worker:
+        out, err = worker.run(
+            "im = robot.image(); assert im.shape == (4, 6, 3)\n"
+            "assert robot.state().lift_m == 0.3\n"
+            "assert robot.move_arms({'left': {'xyz': [0.3, 0.2, 0.5]}}, dry_run=True).dry_run\n"
+            "assert not robot.move_arms({'left': {'xyz': [0.3, 0.2, 0.5]}}).dry_run\n"
+            "assert robot.set_lift(0.4).lift_m == 0.4\n"
+            "assert robot.move_base(0.1, 0.0, 15.0, duration_s=0.2).base_vel == [0.1, 0.0, 15.0]\n"
+            "try:\n"
+            "    robot.home()\n"
+            "except NotExecuted as exc:\n"
+            "    print('caught', exc)\n"
+        )
+        assert out == "caught blocked\n" and err is None
+        _, err = worker.run("robot.home()")
+        assert "NotExecuted: blocked" in err
+        move_calls = [kw for n, _, kw in calls if n == "move_arms"]
+        assert move_calls == [{"seconds": 1.0, "dry_run": True}, {"seconds": 1.0}]
