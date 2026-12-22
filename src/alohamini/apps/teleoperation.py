@@ -99,7 +99,10 @@ class KeyboardInput:
             or os.environ.get("WAYLAND_DISPLAY")
             or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
         ):
-            raise RuntimeError("键盘遥操需要 X11 桌面；仅用主臂时加 --no_keyboard。")
+            raise RuntimeError(
+                "Keyboard teleoperation requires an X11 desktop; "
+                "pass --no_keyboard to use leader arms only."
+            )
         from pynput import keyboard
 
         def update(key, pressed):
@@ -112,7 +115,7 @@ class KeyboardInput:
         self._listener.start()
         if getattr(self._listener, "IS_TRUSTED", True) is False:
             self.close()
-            raise RuntimeError("键盘监听缺少系统输入权限。")
+            raise RuntimeError("Keyboard listener lacks system input permissions.")
         return self
 
     def __exit__(self, *_exc):
@@ -139,7 +142,7 @@ class KeyboardInput:
                 return None
             if self._listener is None or not self._listener.is_alive():
                 self._pressed.clear()
-                raise RuntimeError("键盘监听已停止，遥操退出。")
+                raise RuntimeError("Keyboard listener stopped; exiting teleoperation.")
             return set(self._pressed)
 
     def close(self):
@@ -280,7 +283,9 @@ def stop_owned_robot(client, robot_model, identity):
             targets["lift_axis.stop"] = 1.0
         stopped = client.send_command(targets, based_on=snapshot)
         if stopped is None:
-            logger.warning("停止目标未发送；Host watchdog 将在命令超时后停止运动。")
+            logger.warning(
+                "Stop target was not sent; Host watchdog will stop motion after command timeout."
+            )
             return
         deadline = time.monotonic() + 0.3
         while time.monotonic() < deadline:
@@ -291,9 +296,13 @@ def stop_owned_robot(client, robot_model, identity):
                 and command.get("sequence") == stopped.sequence
             ):
                 return
-        logger.warning("未确认停止目标；Host watchdog 将在命令超时后停止运动。")
+        logger.warning(
+            "Stop target was not confirmed; Host watchdog will stop motion after command timeout."
+        )
     except Exception as exc:
-        logger.warning("停止请求未完成：%s；Host watchdog 负责断联停止。", exc)
+        logger.warning(
+            "Stop request did not complete: %s; Host watchdog will stop motion on disconnect.", exc
+        )
 
 
 def run_loop(
@@ -368,7 +377,7 @@ def run_loop(
                     and now - waiting_since >= 0.5
                     and now - timeout_report_t >= 1.0
                 ):
-                    logger.warning("等待 Host 新反馈，暂不发送动作：%s", exc)
+                    logger.warning("Waiting for fresh Host feedback; pausing action sends: %s", exc)
                     timeout_report_t = now
                     timeout_warned = True
                 if not cached_valid:
@@ -378,7 +387,7 @@ def run_loop(
                     continue
                 snapshot = previous
             if new_response and timeout_warned:
-                logger.info("Host 反馈恢复，继续遥操。")
+                logger.info("Host feedback recovered; resuming teleoperation.")
             if new_response:
                 waiting_since = None
                 timeout_warned = False
@@ -394,16 +403,19 @@ def run_loop(
                 # The old lease is no longer ours: cleanup must not claim a new one.
                 identity = None
                 if safety.get("host_session_id") != context[0]:
-                    raise RuntimeError("Host 已重启或会话已更换，请重新启动遥操。")
+                    raise RuntimeError("Host restarted or session changed; restart teleoperation.")
                 if units is None or not _same_control_session(previous, snapshot, client.client_id):
                     raise RuntimeError(
-                        f"Host 控制状态已改变：{context} → {current_context}；"
-                        f"owner={safety.get('control_owner')}，请检查 Host 日志。"
+                        f"Host control state changed: {context} -> {current_context}; "
+                        f"owner={safety.get('control_owner')}. Check Host logs."
                     )
                 mapper.reset()
                 # Source teleoperation resumes on valid feedback. Sample the
                 # current leader/keys below, never replay the pre-timeout action.
-                logger.info("Host 响应恢复，重新采样主臂和按键，继续遥操。")
+                logger.info(
+                    "Host response recovered; resampling leader arms and keys to resume "
+                    "teleoperation."
+                )
                 context = current_context
             previous = snapshot
             # Source AlohaMiniClient replenishes before local input processing.
@@ -469,9 +481,11 @@ def teleoperate(
     tracking=False,
 ):
     if no_leader and no_keyboard:
-        raise ValueError("不能同时关闭主臂与键盘。")
+        raise ValueError("Cannot disable both leader arms and keyboard.")
     if tracking and no_robot:
-        raise ValueError("--tracking 需要真实 Host 反馈，不能与 --no_robot 一起使用。")
+        raise ValueError(
+            "--tracking requires live Host feedback and cannot be used with --no_robot."
+        )
     finite_number(fps, "teleoperation fps")
     if not 0 < fps <= 50:
         raise ValueError("Teleoperation fps must be in (0, 50]")

@@ -421,7 +421,7 @@ def test_expired_inference_waits_for_fresh_policy_cameras_on_recovery(setup, rec
             assert 1 - 1 / 30 <= clock.now - reads[0] <= 1
         policy.select_action.assert_called_once()
         assert not client.sent
-    assert "已丢弃本次动作" in caplog.text and "生成耗时 2.550s" in caplog.text
+    assert "discarded action" in caplog.text and "inference 2.550s" in caplog.text
 
 
 def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):
@@ -895,11 +895,17 @@ def test_contact_warning_and_release_do_not_pause_evaluation(setup, caplog):
     assert client.sent[0][0] < 0.1
     policy.reset.assert_called_once()
     assert (
-        len([r for r in caplog.records if "Host 报告关节保持：arm_left_elbow_flex" in r.message])
+        len(
+            [
+                r
+                for r in caplog.records
+                if "Host reported joint hold: arm_left_elbow_flex" in r.message
+            ]
+        )
         == 1
     )
-    assert any("Host 关节保持报告已清除" in r.message for r in caplog.records)
-    assert not any("暂停发送" in r.message for r in caplog.records)
+    assert any("Host joint hold report cleared" in r.message for r in caplog.records)
+    assert not any("pausing action" in r.message for r in caplog.records)
 
 
 @pytest.mark.parametrize("drive_mode", [0, 1])

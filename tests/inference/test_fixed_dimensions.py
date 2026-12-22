@@ -761,7 +761,9 @@ def test_fixed_evaluation_waits_in_idle_until_a_fresh_first_action(hardware, mon
         assert len(selected) == 1
         assert client.sent[-1][1] == idle
     elif mode in ("unconfirmed", "takeover", "moved"):
-        with pytest.raises((RuntimeError, TimeoutError), match="idle|控制权|Fixed target"):
+        with pytest.raises(
+            (RuntimeError, TimeoutError), match="idle|control ownership|Fixed target"
+        ):
             run_evaluation(client, policy, MODEL, duration_s=0.25)
         assert len(selected) == (0 if mode == "unconfirmed" else 1)
         assert client.sent[-1][1] == idle

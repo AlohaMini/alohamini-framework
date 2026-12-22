@@ -27,7 +27,7 @@ def run(monkeypatch):
 def test_wired_preview_outputs_local_and_peer_without_writes(run, capsys):
     run.side_effect = [DEVICES, "[]"]
     assert main(["network", "wired", "--role", "pi", "--dry-run"]) == 0
-    assert "本机 192.168.40.4/24 · 对端 192.168.40.6" in capsys.readouterr().out
+    assert "local 192.168.40.4/24 | peer 192.168.40.6" in capsys.readouterr().out
     assert run.call_count == 2
     assert all(not call.kwargs for call in run.call_args_list)
 
@@ -45,14 +45,14 @@ def test_wired_overlapping_wifi_subnet_never_changes_profiles(run, capsys):
         ),
     ]
     assert main(["network", "wired", "--role", "pc"]) == 1
-    assert "与 wlan0 的 IPv4 网段重叠" in capsys.readouterr().err
+    assert "overlaps IPv4 addresses on wlan0" in capsys.readouterr().err
     assert run.call_count == 2
 
 
 def test_wired_multiple_connected_ethernet_interfaces_require_selection(run, capsys):
     run.side_effect = [DEVICES + "eth1:ethernet:connected\n", "on\n", "on\n"]
     assert main(["network", "wired", "--role", "pc"]) == 1
-    assert "--interface 选择有线网卡：eth0, eth1" in capsys.readouterr().err
+    assert "--interface: eth0, eth1" in capsys.readouterr().err
     assert run.call_count == 3
 
 

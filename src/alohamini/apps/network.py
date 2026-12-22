@@ -37,16 +37,19 @@ def _ethernet_interface(requested):
         if kind == "ethernet" and state != "unmanaged"
     ]
     if not interfaces:
-        raise RuntimeError("NetworkManager 未管理任何有线网卡。")
+        raise RuntimeError("No Ethernet interfaces are managed by NetworkManager.")
     if requested is not None:
         if requested not in interfaces:
-            raise ValueError(f"{requested} 不在可配置的有线网卡中：{', '.join(interfaces)}")
+            raise ValueError(
+                f"{requested} is not among configurable Ethernet interfaces: "
+                f"{', '.join(interfaces)}"
+            )
         return requested
     if len(interfaces) == 1:
         return interfaces[0]
     connected = [name for name in interfaces if _carrier(name)]
     if len(connected) != 1:
-        raise ValueError(f"请用 --interface 选择有线网卡：{', '.join(interfaces)}")
+        raise ValueError(f"Select an Ethernet interface with --interface: {', '.join(interfaces)}")
     return connected[0]
 
 
@@ -67,14 +70,18 @@ def _profile_uuid(name, marker):
     # Older releases assigned the deterministic marker directly as the UUID.
     matches = [uid for uid, label in rows if uid == marker or label == name]
     if len(matches) > 1:
-        raise RuntimeError(f"有多个连接匹配 {name}，请先检查 NetworkManager 配置。")
+        raise RuntimeError(
+            f"Multiple connections match {name}; inspect NetworkManager profiles first."
+        )
     if not matches:
         return None
     uid = matches[0]
     if uid != marker:
         stable = _run("nmcli", "-g", "connection.stable-id", "connection", "show", "uuid", uid)
         if stable.strip() != marker:
-            raise RuntimeError(f"已有同名连接 {name}，请先重命名该连接。")
+            raise RuntimeError(
+                f"An unrelated connection named {name} already exists; rename it first."
+            )
     return uid
 
 
@@ -117,7 +124,7 @@ def _apply_profile(interface, address, active_addresses):
         )
         profile_id = _profile_uuid(name, marker)
         if profile_id is None:
-            raise RuntimeError(f"未找到刚创建的有线连接 {name}。")
+            raise RuntimeError(f"Could not find newly created wired connection {name}.")
     else:
         fields = (
             "connection.type",
@@ -135,7 +142,9 @@ def _apply_profile(interface, address, active_addresses):
             profile_id,
         ).splitlines()
         if (connection_type, bound_interface) != ("802-3-ethernet", interface):
-            raise RuntimeError(f"已有配置 {profile_id} 与网卡 {interface} 不匹配。")
+            raise RuntimeError(
+                f"Existing profile {profile_id} does not match interface {interface}."
+            )
         if values != list(settings.values()):
             _run("nmcli", "connection", "modify", "uuid", profile_id, *properties, privileged=True)
         else:
@@ -173,9 +182,13 @@ def _apply_profile(interface, address, active_addresses):
 
 def configure_wired(*, role, interface, subnet, dry_run):
     if sys.platform != "linux" or not shutil.which("nmcli") or not shutil.which("ip"):
-        raise RuntimeError("有线直连配置需要 Linux、NetworkManager（nmcli）和 iproute2（ip）。")
+        raise RuntimeError(
+            "Wired direct-link setup requires Linux, NetworkManager (nmcli), and iproute2 (ip)."
+        )
     if subnet.num_addresses < 8 or subnet.is_loopback or subnet.is_multicast:
-        raise ValueError(f"请选择能容纳直连地址的 IPv4 单播网段，例如 {DEFAULT_SUBNET}。")
+        raise ValueError(
+            f"Choose a unicast IPv4 subnet large enough for a direct link, e.g. {DEFAULT_SUBNET}."
+        )
     address = ipaddress.IPv4Interface((subnet[ROLE_OFFSETS[role]], subnet.prefixlen))
     peer = subnet[ROLE_OFFSETS["pi" if role == "pc" else "pc"]]
     interface = _ethernet_interface(interface)
@@ -183,14 +196,15 @@ def configure_wired(*, role, interface, subnet, dry_run):
     for other, assigned in addresses.items():
         if other != interface and any(subnet.overlaps(item.network) for item in assigned):
             raise ValueError(
-                f"网段 {subnet} 与 {other} 的 IPv4 网段重叠。请在两端指定相同的空闲 --subnet。"
+                f"Subnet {subnet} overlaps IPv4 addresses on {other}. "
+                "Pass the same free --subnet on both hosts."
             )
 
-    print(f"网口 {interface} · 本机 {address} · 对端 {peer}", flush=True)
+    print(f"Interface {interface} | local {address} | peer {peer}", flush=True)
     if dry_run:
         return
     if not _carrier(interface):
-        raise RuntimeError(f"{interface} 无网线链路。请插好网线后重试。")
+        raise RuntimeError(f"No Ethernet link carrier on {interface}. Connect the cable and retry.")
     name = _apply_profile(interface, address, addresses.get(interface, []))
-    print(f"有线连接已启用（{name}）。")
-    print(f"{'--host' if role == 'pc' else 'Host 地址'} {subnet[ROLE_OFFSETS['pi']]}")
+    print(f"Wired connection active ({name}).")
+    print(f"{'--host' if role == 'pc' else 'Host address'} {subnet[ROLE_OFFSETS['pi']]}")

@@ -353,7 +353,7 @@ class ReplayGuard:
     Restarting the application is an explicit operator decision; no automatic retry.
     """
 
-    def __init__(self, client, robot_model, *, operation="回放"):
+    def __init__(self, client, robot_model, *, operation="replay"):
         self.client, self.robot_model = client, robot_model
         self.operation = operation
         self.context = None
@@ -361,7 +361,10 @@ class ReplayGuard:
 
     def check(self, snapshot):
         if ready_units(snapshot, self.robot_model, self.client.client_id) is None:
-            raise RuntimeError(f"Host 未就绪、反馈无效或由其他客户端控制；{self.operation}停止。")
+            raise RuntimeError(
+                "Host is not ready, feedback is invalid, or another client holds control; "
+                f"{self.operation} stopped."
+            )
         safety = snapshot.payload["_safety"]
         for key in ("joint_hold_events", "watchdog_events"):
             if type(safety.get(key)) is not int or safety[key] < 0:
@@ -378,13 +381,19 @@ class ReplayGuard:
             )
         idle = self._initial_idle and safety["control_owner"] is None
         if safety.get("joint_holds") or (safety.get("watchdog_active") and not idle):
-            raise RuntimeError(f"Host 触发关节保护或命令超时；{self.operation}停止，请检查机械臂。")
+            raise RuntimeError(
+                "Host triggered joint protection or command timeout; "
+                f"{self.operation} stopped. Check the robot arms."
+            )
         context = tuple(
             safety[key]
             for key in ("host_session_id", "control_epoch", "joint_hold_events", "watchdog_events")
         )
         if self.context is not None and context != self.context:
-            raise RuntimeError(f"Host 会话、控制权或保护事件已改变；{self.operation}停止。")
+            raise RuntimeError(
+                "Host session, control ownership, or safety event changed; "
+                f"{self.operation} stopped."
+            )
         self.context = context
         if safety["control_owner"] == self.client.client_id:
             self._initial_idle = False
@@ -434,7 +443,9 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
                 if now >= end:
                     break
                 if now - last_response >= watchdog:
-                    raise RuntimeError("Host 持续无响应已达看门狗时限；回放停止。")
+                    raise RuntimeError(
+                        "Host remained unresponsive past the watchdog timeout; replay stopped."
+                    )
                 try:
                     snapshot = client.read()
                 except ResponseTimeoutError:
@@ -461,7 +472,9 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
                     if last_ack_sequence is None or sequence > last_ack_sequence:
                         last_ack_sequence, last_progress = sequence, now
                 if now - last_progress >= status["command_watchdog_timeout_s"]:
-                    raise RuntimeError("Host 命令确认未推进；回放停止。")
+                    raise RuntimeError(
+                        "Host command acknowledgement did not advance; replay stopped."
+                    )
             if now >= end:
                 break
             current = min(int((now - started) / interval + 1e-9), len(episode.actions) - 1)
@@ -504,7 +517,9 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
             guard.check(snapshot)
             last_response = time.monotonic()
         if identity is not None and last_ack_sequence is None:
-            logging.warning("回放时间轴已结束，但未观察到 Host 命令确认。")
+            logging.warning(
+                "Replay timeline finished without observing a Host command acknowledgement."
+            )
         skipped += len(episode.actions) - index - 1
         print(
             f"Replay timeline finished; skipped overdue rows: {skipped}; "

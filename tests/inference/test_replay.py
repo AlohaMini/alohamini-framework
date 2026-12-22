@@ -189,7 +189,7 @@ class ReplayTests(unittest.TestCase):
         self.client.acknowledge = False
         with self.assertLogs(level="WARNING") as messages:
             run_replay(self.client, episode_fixture())
-        self.assertIn("未观察到", messages.output[0])
+        self.assertIn("without observing a Host command acknowledgement", messages.output[0])
         self.assertEqual(len(self.client.sent), 3)
         self.assertLess(self.clock.now, 1.1)
         self.stop.assert_called_once()
@@ -204,7 +204,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_long_replay_requires_ack_progress_but_not_every_row_ack(self):
         self.client.acknowledge = False
-        with self.assertRaisesRegex(RuntimeError, "命令确认未推进"):
+        with self.assertRaisesRegex(RuntimeError, "command acknowledgement did not advance"):
             run_replay(self.client, episode_fixture(90))
         self.assertGreater(len(self.client.sent), 1)
         self.assertLess(len(self.client.sent), 90)
@@ -283,7 +283,7 @@ class ReplayTests(unittest.TestCase):
             return original()
 
         self.client.read = read
-        with self.assertRaisesRegex(RuntimeError, "看门狗时限"):
+        with self.assertRaisesRegex(RuntimeError, "watchdog timeout"):
             run_replay(self.client, episode_fixture(90))
         self.assertEqual(len(self.client.sent), 1)
         self.assertGreaterEqual(self.clock.now - self.client.sent[0][0], 1.0)
@@ -338,7 +338,7 @@ class ReplayTests(unittest.TestCase):
                 current.state.payload["_safety"]["watchdog_events"] += 1
 
         self.client.on_read = timeout
-        with self.assertRaisesRegex(RuntimeError, "保护事件"):
+        with self.assertRaisesRegex(RuntimeError, "safety event changed"):
             run_replay(self.client, episode_fixture())
         self.assertEqual(len(self.client.sent), 1)
 

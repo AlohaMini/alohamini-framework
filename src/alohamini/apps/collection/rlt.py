@@ -120,9 +120,15 @@ class ControlSession(scored_session.ControlSession):
 
     @property
     def help(self):
-        phase = "分类器自动进入/退出残差控制阶段" if self.gate else "c 残差控制阶段开/关"
+        phase = (
+            "classifier auto-enters/exits residual phase"
+            if self.gate
+            else "c toggle residual phase"
+        )
         if self.release:
-            phase += f" | 夹持后实测张开至 {self.release.opened:g}% 自动退出"
+            phase += (
+                f" | auto-exit when measured opening reaches {self.release.opened:g}% after grasp"
+            )
         return (
             f"{phase} | {scored_session.HANDOVER_HELP}{scored_session.CONTROL_HELP}"
             f" | {scored_session.SCORE_HELP}"
@@ -218,9 +224,11 @@ class ControlSession(scored_session.ControlSession):
         elif self.critical_since is not None:
             self.critical_seconds += now - self.critical_since
             self.critical_since = None
-        phase = "开启" if self.state.critical else "关闭"
-        policy = "RLT" if self.state.critical and self.ready.get("actor_identity") else "基座策略"
-        print(f"残差控制阶段已{phase}，自动控制时使用 {policy}。", flush=True)
+        phase = "enabled" if self.state.critical else "disabled"
+        policy = (
+            "RLT" if self.state.critical and self.ready.get("actor_identity") else "base policy"
+        )
+        print(f"Residual control phase {phase}; autonomous control uses {policy}.", flush=True)
 
     def invalidate_plan(self, now):
         if self.gate is None:
@@ -263,7 +271,10 @@ class ControlSession(scored_session.ControlSession):
             )
         )
         self.record.put("summary", dict(gripper_exits=list(self.gripper_exits)))
-        print(f"{self.release.field} 实测开度 {opening:.1f}%，已退出 RLT。", flush=True)
+        print(
+            f"{self.release.field} measured opening {opening:.1f}%; exited RLT phase.",
+            flush=True,
+        )
 
     def inference_options(self):
         return {"critical": self.state.critical}
@@ -298,7 +309,7 @@ class ControlSession(scored_session.ControlSession):
     def handle_plan_issue(self, issue, snapshot, now):
         if issue == "invalid_gate":
             self.pause(snapshot, now)
-            print("阶段分类器缺少有效概率，已暂停。", flush=True)
+            print("Phase classifier missing valid probability; paused.", flush=True)
 
     def policy_command(self, action, ref):
         use_actor = (

@@ -1084,7 +1084,7 @@ class TeleoperationTests(unittest.TestCase):
         client.send_command.return_value = CommandIdentity("client", 1, "session", 0)
         with (
             patch("alohamini.apps.teleoperation.stop_owned_robot"),
-            self.assertRaisesRegex(RuntimeError, "控制状态"),
+            self.assertRaisesRegex(RuntimeError, "control state changed"),
         ):
             run_loop(client, "alohamini2pro", leader, None)
         self.assertEqual(client.send_command.call_count, 2)
@@ -1169,7 +1169,7 @@ class TeleoperationTests(unittest.TestCase):
         with self.assertLogs("alohamini.apps.teleoperation", level="WARNING") as logs:
             stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 1, "session", 0))
         client.read.assert_called_once()
-        self.assertIn("停止目标未发送", logs.output[0])
+        self.assertIn("Stop target was not sent", logs.output[0])
 
     def test_stop_does_not_claim_other_or_restarted_host(self):
         for owner, session, epoch in (

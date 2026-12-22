@@ -300,7 +300,9 @@ def record_loop(
             except ResponseTimeoutError:
                 new_response = False
                 if not waiting_response:
-                    logging.warning("等待 Host 响应超时，请检查网络连接。")
+                    logging.warning(
+                        "Timed out waiting for Host response; check the network connection."
+                    )
                     if dataset is not None:
                         dataset.event({"type": "response_timeout"})
                 waiting_response = True
@@ -339,7 +341,9 @@ def record_loop(
                 context = current_context
                 if dataset is not None:
                     dataset.event({"type": "watchdog_recovered"}, safety)
-                logging.info("Host 响应恢复，重新采样主臂和按键，继续采集。")
+                logging.info(
+                    "Host response recovered; resampling leader arms and keys to resume recording."
+                )
             previous = snapshot
             if units is None:
                 mapper.reset()
@@ -354,7 +358,7 @@ def record_loop(
                 continue
             if waiting_response and new_response:
                 waiting_response = False
-                logging.info("Host 响应恢复，继续采集。")
+                logging.info("Host response recovered; resuming recording.")
                 if dataset is not None:
                     dataset.event({"type": "response_recovered"}, safety)
             if fixed_targets:

@@ -4,7 +4,7 @@
 
 Complete [installation](install.md) first and connect the PC and Raspberry Pi to the same LAN. Replace `<MODEL>` with the actual model and `<PI_IP>` with the Raspberry Pi address below.
 
-The PC examples use Bash on Ubuntu. For other systems, see the [Windows PC guide](windows.md) or the [macOS guide (Chinese)](zh-CN/macos.md).
+The PC examples use Bash on Ubuntu. For other systems, see the [Windows PC guide](windows.md) or the [macOS guide](macos.md).
 
 ## 1. Models and wiring
 

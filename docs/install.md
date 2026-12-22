@@ -4,7 +4,7 @@
 
 Use the `alohamini` environment on the PC for teleoperation, data collection, and development. Use the lightweight `alohamini_host` environment on the Raspberry Pi for hardware access.
 
-On Ubuntu or Debian, start below. For other PC systems, see the [Windows x64 guide](windows.md) or the [macOS guide (Chinese)](zh-CN/macos.md).
+On Ubuntu or Debian, start below. For other PC systems, see the [Windows x64 guide](windows.md) or the [macOS guide](macos.md).
 
 ## 0. Prepare the repository and environments
 

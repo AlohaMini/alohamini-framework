@@ -90,9 +90,9 @@ class EvaluationGuard:
     def check(self, snapshot):
         safety = snapshot.payload["_safety"]
         if self.context is not None and safety["host_session_id"] != self.context[0]:
-            raise RuntimeError("Host 已重启；评估停止。")
+            raise RuntimeError("Host restarted; evaluation stopped.")
         if safety.get("control_owner") not in (None, self.client.client_id):
-            raise RuntimeError("控制权由其他客户端持有；评估停止。")
+            raise RuntimeError("Another client holds control ownership; evaluation stopped.")
         events = safety.get("joint_hold_events")
         if type(events) is not int or events < 0:
             raise ValueError("Host is missing a valid joint protection counter")
@@ -105,13 +105,15 @@ class EvaluationGuard:
             or now - self._last_hold_warning >= 5.0
         ):
             logging.warning(
-                "Host 报告关节保持：%s；评估继续提交目标。"
-                "当前 Host 不应对普通关节锁位，请检查 Host 版本。",
+                "Host reported joint hold: %s; evaluation continues submitting targets. "
+                "Current Host should not latch regular joints; check the Host version.",
                 ", ".join(holds),
             )
             self._last_hold_warning = now
         elif not holds and (self._held_joints or events != self._hold_events):
-            logging.warning("Host 关节保持报告已清除（累计 %d 次）；评估继续。", events)
+            logging.warning(
+                "Host joint hold report cleared (%d total); evaluation continues.", events
+            )
         self._held_joints, self._hold_events = holds, events
         self.ready = ready_units(
             snapshot, self.robot_model, self.client.client_id
@@ -119,9 +121,9 @@ class EvaluationGuard:
         self.reason = None
         if not self.ready:
             if not control_feedback_valid(snapshot):
-                self.reason = "Host 反馈中断或过期"
+                self.reason = "Host feedback interrupted or stale"
             else:
-                self.reason = "Host 尚未提供可控制的整机反馈"
+                self.reason = "Host has not yet provided controllable full-robot feedback"
 
 
 def _bind_calibration(policy, snapshot):
@@ -139,15 +141,20 @@ def _bind_calibration(policy, snapshot):
     path = directory / f"calibration-transfer-{time.time_ns()}.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     if report.get("mode") == "model_coordinates":
-        logging.info("已核对相同型号坐标，绑定当前设备标定：%s", path)
+        logging.info(
+            "Verified matching model coordinates; bound current device calibration: %s", path
+        )
     elif report.get("mode") == "legacy_normalized":
         logging.warning(
-            "旧数据归一化部署：按声明的动作单位使用当前 Host 标定；原始标定仍未知。部署记录：%s",
+            "Legacy normalized deployment: using current Host calibration with declared "
+            "action units; original calibration remains unknown. Deployment record: %s",
             path,
         )
     else:
         logging.warning(
-            "跨机归一化模式：使用新机器的关节范围，不保证原末端/相机位姿。标定对照：%s", path
+            "Cross-robot normalized mode: using target robot joint ranges; original "
+            "end-effector/camera poses are not guaranteed. Calibration diff: %s",
+            path,
         )
 
 
@@ -263,9 +270,9 @@ def run_evaluation(
         nonlocal wait_reason
         if reason != wait_reason:
             if reason is None:
-                logging.warning("评估恢复发送动作。")
+                logging.warning("Evaluation resumed sending actions.")
             else:
-                logging.warning("%s；暂停发送动作，等待恢复。", reason)
+                logging.warning("%s; pausing action transmission until recovery.", reason)
             wait_reason = reason
 
     def checked_read(*, images=False, fresh=False):
@@ -278,7 +285,9 @@ def run_evaluation(
                 if images and not last_snapshot.images:
                     return None  # A state-only handshake cannot supply the first policy image.
                 if time.monotonic() - last_timeout_warning >= 5.0:
-                    logging.warning("Host 响应超时；使用上次有效反馈继续评估。")
+                    logging.warning(
+                        "Host response timed out; continuing evaluation with last valid feedback."
+                    )
                     last_timeout_warning = time.monotonic()
                 # Keep the original timestamps; cached reads never renew blind control.
                 return last_snapshot
@@ -400,7 +409,7 @@ def run_evaluation(
             if episode_ended():
                 break
             if observation is None or not guard.ready:
-                report_wait(guard.reason or "Host 反馈中断或过期")
+                report_wait(guard.reason or "Host feedback interrupted or stale")
                 if intervention is not None and not restart_pending:
                     intervention.feedback_lost(last_snapshot, policy, dataset)
                 if intervention is not None:
@@ -497,15 +506,18 @@ def run_evaluation(
                 if episode_ended():
                     break
                 if not confirmed:
-                    report_wait("首次动作前需要重新确认整机反馈与控制权")
+                    report_wait(
+                        "Need to reconfirm full-robot feedback and control ownership "
+                        "before first action"
+                    )
                     restart_pending = True
                     continue
             age = time.monotonic() - observation.request_started_s
             if not control_feedback_valid(observation) or age >= budgets.max_prediction_age_s:
                 report_wait(
-                    "动作生成结束时观测已过期，已丢弃本次动作"
-                    f"（生成耗时 {inference_finished - inference_started:.3f}s，"
-                    f"观测年龄 {age:.3f}s）"
+                    "Observation expired before action generation finished; discarded action "
+                    f"(inference {inference_finished - inference_started:.3f}s, "
+                    f"observation age {age:.3f}s)"
                 )
                 if intervention is not None and not restart_pending:
                     intervention.feedback_lost(observation, policy, dataset)
@@ -526,7 +538,7 @@ def run_evaluation(
             if submitted is None:
                 # Like the source send_action() path, a dropped send consumes this
                 # tick but does not rewind the policy to the start of its chunk.
-                report_wait("动作暂未入队（发送拥塞或反馈过期）")
+                report_wait("Action not queued (send backpressure or stale feedback)")
                 time.sleep(max(0, min(1 / fps, deadline - time.monotonic())))
                 continue
             report_wait(None)
@@ -712,8 +724,13 @@ def evaluate(
                 from alohamini.apps.collection.dagger import ManualHandover
 
                 intervention = ManualHandover(leader, keyboard, dagger)
-                transition = "对齐/接管" if dagger.handover_mode == "aligned" else "相对接管"
-                print(f"DAgger：Space 暂停/恢复；Tab {transition}/结束纠错；Esc 退出。", flush=True)
+                transition = (
+                    "align/takeover" if dagger.handover_mode == "aligned" else "relative takeover"
+                )
+                print(
+                    f"DAgger: Space pause/resume; Tab {transition}/end correction; Esc quit.",
+                    flush=True,
+                )
             if dataset is not None and intervention is None:
                 dataset.begin_episode()
             print(f"Eval episode {episode + 1} of {num_episodes}", flush=True)

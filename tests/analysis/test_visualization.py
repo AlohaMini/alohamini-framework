@@ -543,7 +543,7 @@ class ViewerLifecycleTests(unittest.TestCase):
     def test_readiness_rejects_dead_child_even_if_port_accepts_connection(self):
         self.process.poll.side_effect = [None, 2]
         with patch.object(self.viz.socket, "create_connection"):
-            with self.assertRaisesRegex(RuntimeError, "退出码：2"):
+            with self.assertRaisesRegex(RuntimeError, "exit code 2"):
                 self.original_wait(self.process, 43210)
 
     def test_readiness_timeout_is_bounded_without_contacting_any_other_port(self):
