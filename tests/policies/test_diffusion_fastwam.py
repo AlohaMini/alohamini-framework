@@ -233,7 +233,7 @@ def test_tail_exclusion_tracks_window_and_preserves_explicit_values(kind, window
 
 def test_diffusion_real_loss_queue_and_checkpoint(recording, tmp_path, monkeypatch):
     from alohamini.learning.trajectory_execution import prepare_execution
-    from alohamini.trajectory_execution import ExecutionConfig
+    from alohamini.trajectory.execution import ExecutionConfig
 
     recipe = algorithm("diffusion")
     options = diffusion_options()

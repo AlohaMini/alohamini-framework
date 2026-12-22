@@ -16,7 +16,7 @@ from alohamini.remote.link import LatestLink
 from alohamini.remote.server import serve
 from alohamini.schema import CommandIdentity
 from alohamini.trajectory import DenseActionPlan
-from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
 
 pytest.importorskip("zmq")
 

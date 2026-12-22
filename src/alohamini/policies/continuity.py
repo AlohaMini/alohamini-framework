@@ -7,7 +7,7 @@ import torch
 
 from alohamini.learning.processor import scale_action
 from alohamini.policies.rtc import RTCGuidance, RTCGuidanceConfig
-from alohamini.trajectory_execution import PlanCapabilities
+from alohamini.trajectory.execution import PlanCapabilities
 
 DENSE_FLOW_CAPABILITIES = PlanCapabilities(
     continuity_methods=("none", "rtc"), gradient_methods=("rtc",)

@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from tests.datasets.test_kinematic_fields import descriptor, joint_state
 
 from alohamini.datasets.field_transforms import FieldTransforms
 from alohamini.datasets.kinematic_fields import KinematicFields
@@ -14,10 +13,11 @@ from alohamini.learning.data_fields import FieldProcessor
 from alohamini.learning.policy import NativePolicy
 from alohamini.learning.trajectory_execution import TrajectoryExecutor
 from alohamini.remote.agent import PlanBuffer
-from alohamini.tcp_execution import TCPTracker
-from alohamini.tcp_trajectory import TCPActionPlan
 from alohamini.trajectory import plan_from_dict
-from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
+from alohamini.trajectory.tcp_execution import TCPTracker
+from alohamini.trajectory.tcp_plan import TCPActionPlan
+from tests.datasets.test_kinematic_fields import descriptor, joint_state
 
 
 def plan_for(state=None, count=60):

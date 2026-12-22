@@ -4,7 +4,7 @@ import math
 import unittest
 from unittest.mock import Mock
 
-from lightnav_vln import exchange, predict, velocity
+from examples.navigation.lightnav_vln import exchange, predict, velocity
 
 
 class LightNavProtocolTests(unittest.TestCase):

@@ -29,7 +29,7 @@ from alohamini.datasets.record import (
 from alohamini.errors import ResponseTimeoutError
 from alohamini.paths import WorkspacePaths
 from alohamini.protocol import IDLE_LEASE
-from alohamini.trajectory_execution import ExecutionConfig
+from alohamini.trajectory.execution import ExecutionConfig
 
 _CAMERA_WARMUP_S = 1.0
 _IDLE_ACK_TIMEOUT_S = 1.0

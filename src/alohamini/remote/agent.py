@@ -61,7 +61,7 @@ class PlanBuffer:
         self.tcp_tracker = None
         self.tcp_settings = tcp_settings
         if "tcp" in self.plan_kinds:
-            from alohamini.tcp_execution import TCPTracker
+            from alohamini.trajectory.tcp_execution import TCPTracker
 
             self.tcp_tracker = TCPTracker(fps=self.fps, settings=tcp_settings)
 
@@ -209,7 +209,7 @@ class PlanBuffer:
             return None
         self.last_pop_tick = tick
         if tcp:
-            from alohamini.tcp_execution import TCPTracker
+            from alohamini.trajectory.tcp_execution import TCPTracker
 
             if snapshot is None:
                 raise ValueError("TCP execution requires fresh measured joint feedback")
@@ -359,7 +359,7 @@ def run_session(
         names, cameras, plan_kinds = _check_ready(
             ready, session, request_id, context, fps, robot_model, host_cameras, fixed_names
         )
-        from alohamini.trajectory_execution import ExecutionConfig, prediction_timing
+        from alohamini.trajectory.execution import ExecutionConfig, prediction_timing
 
         try:
             execution = ExecutionConfig(**ready["execution"])

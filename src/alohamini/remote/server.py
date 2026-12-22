@@ -54,7 +54,7 @@ class NativePlanPolicy:
         self.policy = NativePolicy(
             checkpoint, device=device, fixed_current=fixed_current, **options
         )
-        from alohamini.trajectory_execution import ExecutionConfig
+        from alohamini.trajectory.execution import ExecutionConfig
 
         self.plan_capabilities = self.policy.plan_capabilities
         requested = execution or ExecutionConfig(enabled=True, continuity="auto")

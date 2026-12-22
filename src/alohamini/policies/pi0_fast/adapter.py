@@ -18,7 +18,7 @@ class PI0FastAlgorithm(PI05Algorithm):
 
     requires_fast_tokenizer = True
     asset_fields = ("tokenizer_path", "fast_tokenizer_path")
-    from alohamini.trajectory_execution import PlanCapabilities
+    from alohamini.trajectory.execution import PlanCapabilities
 
     config_class = PI0FastConfig
     plan_capabilities = PlanCapabilities()

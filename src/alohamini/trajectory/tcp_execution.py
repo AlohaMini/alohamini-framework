@@ -197,7 +197,7 @@ class TCPTracker:
         if self.command_joints is None:
             self.command_joints = [q.copy() for q in measured]
         if self.reference_governor is None:
-            from alohamini.tcp_reference import TCPReferenceGovernor
+            from .tcp_reference import TCPReferenceGovernor
 
             self.reference_governor = TCPReferenceGovernor(
                 self.geometry, self.settings, self.geometry.absolute(source)

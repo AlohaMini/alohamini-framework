@@ -9,7 +9,9 @@ import pytest
 from tests.inference.test_replay import Client, Clock, episode_fixture, replay_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("replay_demo", ROOT / "examples/replay_demo.py")
+spec = importlib.util.spec_from_file_location(
+    "replay_demo", ROOT / "examples/datasets/replay_demo.py"
+)
 demo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(demo)
 

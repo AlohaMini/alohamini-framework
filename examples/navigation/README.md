@@ -49,7 +49,7 @@ does not provide odometry-based MPC or an obstacle detector.
 Run the wire protocol and conversion tests without ROS or a model:
 
 ```bash
-python3 -m unittest discover -s examples/navigation
+python3 -m unittest discover -s tests/navigation -p 'test_lightnav_*.py'
 ```
 
 ## Offline checks

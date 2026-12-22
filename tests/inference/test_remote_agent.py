@@ -7,7 +7,7 @@ from alohamini.protocol import HostSnapshot, command_target_keys
 from alohamini.remote.agent import PlanBuffer, run_session
 from alohamini.schema import CommandIdentity
 from alohamini.trajectory import DenseActionPlan
-from alohamini.trajectory_execution import ExecutionConfig
+from alohamini.trajectory.execution import ExecutionConfig
 
 MODEL = "alohamini2pro"
 JPEG = b"\xff\xd8encoded image\xff\xd9"

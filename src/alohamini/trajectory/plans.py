@@ -178,7 +178,7 @@ def plan_from_dict(value, *, names=None):
         raise ValueError("Unsupported trajectory plan version")
     kind = value.get("kind")
     if kind == "tcp":
-        from .tcp_trajectory import TCPActionPlan
+        from .tcp_plan import TCPActionPlan
 
         keys = {
             "version",

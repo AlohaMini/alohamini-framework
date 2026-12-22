@@ -57,7 +57,7 @@ def data_and_model(root, kind):
 @pytest.mark.parametrize("kind", ["cdp", "dit_policy"])
 def test_backward_checkpoint_and_named_actions(recording, tmp_path, kind):
     from alohamini.learning.trajectory_execution import prepare_execution
-    from alohamini.trajectory_execution import ExecutionConfig
+    from alohamini.trajectory.execution import ExecutionConfig
 
     recipe, data, model, stats, batch = data_and_model(recording, kind)
     loss, _ = model(batch)

@@ -25,7 +25,7 @@ from alohamini.remote.server import (
     serve,
 )
 from alohamini.trajectory import DenseActionPlan
-from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
 
 
 def snapshot():

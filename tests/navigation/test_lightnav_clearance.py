@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from lightnav_clearance import ClearanceGate, Evidence, GuardedPrediction
+from examples.navigation.lightnav_clearance import ClearanceGate, Evidence, GuardedPrediction
 
 
 class ClearanceTests(unittest.TestCase):
@@ -9,9 +9,13 @@ class ClearanceTests(unittest.TestCase):
         gate = ClearanceGate()
         stamps_ms = [1000, 1250, 1500, 1750, 2000, 2150, 2300, 2500, 2500, 3100]
         observations = [True, True, True, False, True, True, True, True, True, True]
-        actual = [gate.update(clear, stamp * 1_000_000)
-                  for clear, stamp in zip(observations, stamps_ms)]
-        self.assertEqual(actual, [False, False, True, False, False, False, False, True, False, False])
+        actual = [
+            gate.update(clear, stamp * 1_000_000)
+            for clear, stamp in zip(observations, stamps_ms, strict=True)
+        ]
+        self.assertEqual(
+            actual, [False, False, True, False, False, False, False, True, False, False]
+        )
 
     def test_lost_visibility_also_suppresses_yaw(self):
         guard = GuardedPrediction.__new__(GuardedPrediction)

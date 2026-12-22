@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from alohamini.datasets.kinematic_fields import KinematicFields
-from alohamini.trajectory import _layout, _matrix, _number
+from alohamini.trajectory.plans import _layout, _matrix, _number
 
 
 @dataclass(frozen=True)

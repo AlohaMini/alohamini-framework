@@ -15,7 +15,7 @@ from alohamini.trajectory import (
     committed_prefix,
     plan_from_dict,
 )
-from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
 
 
 def test_bspline_matches_scipy_with_nonuniform_repeated_knots_and_two_arms():

@@ -67,7 +67,7 @@ def test_rtc_episode_waits_for_first_plan_and_stops_before_worker_cleanup(setup)
 
     from alohamini.learning.trajectory_execution import TrajectoryExecutor
     from alohamini.trajectory import DenseActionPlan
-    from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+    from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
 
     clock, client, policy, stop = setup
     policy.fps, policy.names, policy.task = 30, state_names("alohamini2pro"), "pick"
