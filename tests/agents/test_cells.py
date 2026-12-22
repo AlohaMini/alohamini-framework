@@ -287,6 +287,14 @@ def test_worker_refuses_to_start_without_isolation(monkeypatch):
         assert "guard unavailable" in response["error"]
 
 
+def test_cell_exceptions_are_single_source_of_truth():
+    from alohamini.agents import _cell_robot
+
+    for name in ("RobotError", "NotExecuted", "NotFound", "Blocked", "Dropped"):
+        assert getattr(cells, name) is getattr(_cell_robot, name)
+        assert not issubclass(getattr(cells, name), ValueError)
+
+
 def test_local_cells_fallback_runs_trusted_program_without_landlock():
     image = np.full((4, 6, 3), 7, dtype=np.uint8)
     calls = []
@@ -303,8 +311,12 @@ def test_local_cells_fallback_runs_trusted_program_without_landlock():
             return {"lift_m": args[0]}
         if name == "move_base":
             return {"base_vel": list(args)}
+        if name == "find":
+            raise cells.NotFound("no mask")
         if name == "home":
             raise cells.NotExecuted("blocked")
+        if name == "wait":
+            raise PermissionError("read-only")
         raise ValueError("bad call")
 
     with cells.LocalCells(dispatch) as worker:
@@ -317,10 +329,22 @@ def test_local_cells_fallback_runs_trusted_program_without_landlock():
             "assert robot.move_base(0.1, 0.0, 15.0, duration_s=0.2).base_vel == [0.1, 0.0, 15.0]\n"
             "try:\n"
             "    robot.home()\n"
+            "except ValueError:\n"
+            "    raise AssertionError('NotExecuted must not match ValueError')\n"
             "except NotExecuted as exc:\n"
             "    print('caught', exc)\n"
+            "try:\n"
+            "    robot.find(text='red')\n"
+            "except ValueError:\n"
+            "    raise AssertionError('NotFound must not match ValueError')\n"
+            "except NotFound as exc:\n"
+            "    print('found', exc)\n"
+            "try:\n"
+            "    robot.wait(1)\n"
+            "except RobotError as exc:\n"
+            "    print('perm', exc)\n"
         )
-        assert out == "caught blocked\n" and err is None
+        assert out == "caught blocked\nfound no mask\nperm read-only\n" and err is None
         _, err = worker.run("robot.home()")
         assert "NotExecuted: blocked" in err
         move_calls = [kw for n, _, kw in calls if n == "move_arms"]

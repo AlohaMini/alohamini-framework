@@ -4,6 +4,8 @@ import json
 from dataclasses import dataclass
 from functools import partial
 
+from alohamini.agents.cells import NotFound, RobotError
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -37,7 +39,7 @@ def _execute(turn, code, tools, session, run):
 def _invoke(agent, function, tools):
     try:
         value = agent.invoke(function, tools)
-    except (TypeError, ValueError, PermissionError) as exc:
+    except (RobotError, NotFound, TypeError, ValueError, PermissionError) as exc:
         return "", str(exc)
     return json.dumps(value, allow_nan=False), None
 

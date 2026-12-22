@@ -17,32 +17,22 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from alohamini.agents._cell_robot import ERRORS, Result, Robot, cell_help, feedback
-
-
-class RobotError(ValueError):
-    """Recoverable tool failure. Host faults must propagate outside the cell."""
-
-
-class NotExecuted(RobotError):
-    """Motion was refused before any command was sent."""
-
-
-class NotFound(RobotError):
-    """The requested object could not be located."""
-
-
-class Blocked(RobotError):
-    """Motion stopped against an obstruction."""
-
-
-class Dropped(RobotError):
-    """The held object slipped out during motion."""
-
+from alohamini.agents._cell_robot import (
+    ERRORS,
+    Blocked,
+    Dropped,
+    NotExecuted,
+    NotFound,
+    Result,
+    Robot,
+    RobotError,
+    cell_help,
+    feedback,
+)
 
 _MESSAGE_LIMIT = 512 * 1024
 _CELL_ERRORS = (NotExecuted, NotFound, Blocked, Dropped, RobotError, ValueError, TypeError)
-_LOCAL_CELL_ERRORS = (*_CELL_ERRORS, *ERRORS.values())
+_RECOVERABLE_ERRORS = (RobotError, NotFound, TypeError, ValueError, PermissionError)
 
 
 class Cells:
@@ -134,7 +124,7 @@ class Cells:
                 raise RuntimeError("Invalid cell call")
             try:
                 result = self.dispatch(message["call"], message["args"], message["kwargs"])
-            except (TypeError, ValueError, PermissionError) as exc:
+            except _RECOVERABLE_ERRORS as exc:
                 error = type(exc) if type(exc) in _CELL_ERRORS else RobotError
                 self._send({"error": str(exc), "error_type": error.__name__})
                 continue
@@ -170,9 +160,10 @@ class LocalCells:
     def _call(self, name, *args, **kwargs):
         try:
             result = self.dispatch(name, list(args), kwargs)
-        except (TypeError, ValueError, PermissionError) as exc:
-            error = type(exc) if type(exc) in _CELL_ERRORS else RobotError
-            raise ERRORS.get(error.__name__, ERRORS["RobotError"])(str(exc)) from exc
+        except _RECOVERABLE_ERRORS as exc:
+            if type(exc) in _CELL_ERRORS:
+                raise
+            raise RobotError(str(exc)) from exc
         if isinstance(result, np.ndarray):
             return result.copy()
         return feedback(name, self._convert(result))
@@ -211,7 +202,7 @@ class LocalCells:
                     if value is not None:
                         print(repr(value))
             except Exception as exc:
-                if type(exc) not in _LOCAL_CELL_ERRORS and not isinstance(exc, SyntaxError):
+                if type(exc) not in _CELL_ERRORS and not isinstance(exc, SyntaxError):
                     raise
                 error = "".join(traceback.format_exception_only(type(exc), exc)).rstrip()[:4000]
         return output.getvalue()[:16000], error

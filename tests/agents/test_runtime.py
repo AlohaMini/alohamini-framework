@@ -346,7 +346,7 @@ def test_unreachable_dry_run_returns_a_receipt_without_changing_angles():
     assert not any(result[k] for k in ("executed", "reachable", "reached", "ok", "moved"))
     assert result["target"] == [1, 0, 1] and result["target_angles"][0] == 30
     assert not tools.angles
-    with pytest.raises(ValueError, match="No IK"):
+    with pytest.raises(cells.NotExecuted, match="No IK"):
         tools.dispatch("goto", ["right", [1, 0, 1]], {})
 
 

@@ -14,6 +14,13 @@ from alohamini.errors import AlohaMiniError
 from alohamini.protocol import IDLE_LEASE, decode_command_context
 from alohamini.schema import BodyVelocity
 
+from .control_defaults import (
+    ARM_GOAL_TOLERANCE_RAD,
+    ARM_TRACKING_ERROR_RAD,
+    COMMAND_CONFIRM_TIMEOUT_S,
+    GOAL_TIME_TOLERANCE_S,
+    LIFT_GOAL_TOLERANCE_M,
+)
 from .joint_trajectory import (
     LEFT_ARM_JOINTS,
     RIGHT_ARM_JOINTS,
@@ -39,12 +46,12 @@ class RobotCommands:
         mapper=None,
         retain_idle_lease=False,
         observation_timeout=0.5,
-        arm_tracking_error=0.35,
+        arm_tracking_error=ARM_TRACKING_ERROR_RAD,
         lift_tracking_error=0.03,
         hold_duration=0.25,
-        arm_goal_tolerance=0.03,
-        lift_goal_tolerance=0.003,
-        goal_time_tolerance=1.0,
+        arm_goal_tolerance=ARM_GOAL_TOLERANCE_RAD,
+        lift_goal_tolerance=LIFT_GOAL_TOLERANCE_M,
+        goal_time_tolerance=GOAL_TIME_TOLERANCE_S,
         gripper_tracking_error=0.5,
         gripper_goal_tolerance=0.05,
         lift_jog_lookahead=0.05,
@@ -380,7 +387,9 @@ class RobotCommands:
                     self._stop_needed = self._stopping = False
                     self._touched.clear()
                     self._reason += "; stop targets accepted by Host"
-            elif now - self._sent_at >= min(0.5, status["command_watchdog_timeout_s"] / 2):
+            elif now - self._sent_at >= min(
+                COMMAND_CONFIRM_TIMEOUT_S, status["command_watchdog_timeout_s"] / 2
+            ):
                 was_stop = self._stopping
                 self.disable(
                     "Host did not acknowledge command; Host watchdog remains active", fault=True

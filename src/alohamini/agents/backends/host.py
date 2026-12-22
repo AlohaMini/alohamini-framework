@@ -3,7 +3,6 @@
 import time
 from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -13,43 +12,29 @@ from alohamini._validation import finite_number
 from alohamini.agents.types import arm_status, move_feedback, tcp_rotation
 from alohamini.apps.evaluation import run_evaluation
 from alohamini.apps.replay import ReplayGuard, TargetRanges
-from alohamini.apps.teleoperation import stop_owned_robot
 from alohamini.calibration.joint_space import DeviceJointSpace, StandardJointSpace
-from alohamini.calibration.lift import project_lift_feedback
 from alohamini.calibration.reference import reference_coordinates
 from alohamini.client import HostClient, control_feedback_valid, wait_for_cameras
 from alohamini.datasets.record import state_names
-from alohamini.inputs.keyboard import BASE_SPEED_LEVELS
 from alohamini.kinematics.arm import SerialArmKinematics
 from alohamini.model.cameras import CAMERA_NAMES
 from alohamini.model.joint_spec import ModelJointSpecification
-from alohamini.protocol import IDLE_LEASE
-from alohamini.runtime.joint_trajectory import TerminalState, TrajectoryResource, TrajectorySample
+from alohamini.runtime.control_defaults import CONTROL_FPS, CONTROL_PERIOD_S
+from alohamini.runtime.host_motion import (
+    BASE_VELOCITY_FIELDS,
+    LIFT_HEIGHT_FIELD,
+    HostControlSession,
+    execute_base_motion,
+    execute_joint_trajectory,
+    execute_lift_move,
+)
 from alohamini.simulation.description import Description
 from alohamini.simulation.frames import vector
 
 from ._cameras import RGBD, Camera, RealSense
 
 _SIDES = ("left", "right")
-_PERIOD = 1 / 30
-_LIFT = "lift_axis.height_mm"
-_LIFT_STOP = "lift_axis.stop"
-_VELOCITIES = ("x.vel", "y.vel", "theta.vel")
-# Aligned with platform teleoperation, RobotCommands and TCPTrackingConfig defaults.
-_MAX_BASE_XY_M_S = float(BASE_SPEED_LEVELS[-1][0])
-_MAX_BASE_THETA_DEG_S = float(BASE_SPEED_LEVELS[-1][1])
-_POLICY_MAX_BASE_XY_M_S = 0.5
-_POLICY_MAX_BASE_THETA_DEG_S = 120.0
-_MAX_LINEAR_M_S = 0.20
-_MAX_JOINT_RAD_S = 1.5
-_ARM_TRACKING_ERROR = 0.35
-_ARM_GOAL_TOLERANCE = 0.03
-_LIFT_SPEED_M_S = 0.04
-_LIFT_GOAL_TOLERANCE_MM = 3.0
-_COMMAND_CONFIRM_TIMEOUT_S = 0.5
-_IDLE_CONFIRM_TIMEOUT_S = 1.0
-_MAX_JOINT_STEP_RAD = 0.20
-_MAX_TCP_STEP_M = 0.05
+_Control = HostControlSession
 
 
 def _coordinates(spec, metadata):
@@ -79,7 +64,7 @@ def _arm(arm):
 
 
 class Backend:
-    control_fps = 1 / _PERIOD
+    control_fps = float(CONTROL_FPS)
 
     def __init__(
         self,
@@ -160,7 +145,7 @@ class Backend:
             self.reference = initial.payload.get("lift_axis.reference_sequence")
             if type(self.reference) is not int or self.reference < 0:
                 raise ValueError("Expected a valid lift reference sequence")
-            self.lift = float(initial.payload[_LIFT])
+            self.lift = float(initial.payload[LIFT_HEIGHT_FIELD])
             self.expect_raw = "_motor_feedback" in initial.payload
             self.guard = ReplayGuard(client, self.robot_model, operation="agent")
             self.guard.check(initial)
@@ -202,7 +187,7 @@ class Backend:
             raise RuntimeError("Host session, calibration or protection event changed")
         if strict and payload.get("lift_axis.reference_sequence") != self.reference:
             raise RuntimeError("Lift reference changed")
-        self.lift = float(payload[_LIFT])
+        self.lift = float(payload[LIFT_HEIGHT_FIELD])
         if self.space is None:
             self.feedback_warning = None
             return None
@@ -254,12 +239,12 @@ class Backend:
 
     def _state(self, snapshot):
         q = self._feedback(snapshot)
-        base_vel = [float(snapshot.payload.get(k, 0.0)) for k in _VELOCITIES]
+        base_vel = [float(snapshot.payload.get(k, 0.0)) for k in BASE_VELOCITY_FIELDS]
         if q is None:
             state = {
                 "read_only": True,
                 "frame": "base_link",
-                "lift_m": snapshot.payload[_LIFT] / 1000,
+                "lift_m": snapshot.payload[LIFT_HEIGHT_FIELD] / 1000,
                 "base_vel": base_vel,
                 "host_positions": {
                     k: snapshot.payload[k]
@@ -360,7 +345,7 @@ class Backend:
     def wait(self, n):
         if type(n) is not int or not 1 <= n <= 200:
             raise ValueError("Wait requires 1 to 200 ticks")
-        time.sleep(n * _PERIOD)
+        time.sleep(n * CONTROL_PERIOD_S)
         return self.state()
 
     def verdict(self):
@@ -454,6 +439,21 @@ class Backend:
             self._feedback(self.client.refresh(), strict=True), targets, min_duration=seconds
         )
 
+    def _control_session(self):
+        return _Control(
+            self.client,
+            self.robot_model,
+            read_feedback=lambda snapshot: self._feedback(snapshot, strict=True),
+            fields=self.fields,
+            bounds_wire=self.bounds_wire,
+            space=self.space,
+            spec=self.spec,
+            tcp_positions=self._tcp_positions,
+            lift_bounds_mm=self.lift_bounds_mm,
+            operation="agent",
+            ensure_writable=self._writable,
+        )
+
     def set_lift(self, height_m, *, seconds=None, dry_run=False):
         if type(dry_run) is not bool:
             raise ValueError("dry_run must be boolean")
@@ -461,95 +461,31 @@ class Backend:
             self._writable()
         if self.lift_bounds_mm is None:
             raise ValueError("Lift control requires Host reference calibration")
-        finite_number(height_m, "height_m")
-        target_mm = float(height_m) * 1000.0
-        low_mm, high_mm = self.lift_bounds_mm
-        if not low_mm - 1e-3 <= target_mm <= high_mm + 1e-3:
-            raise ValueError(
-                f"Lift height {height_m:.4f} m outside "
-                f"[{low_mm / 1000.0:.4f}, {high_mm / 1000.0:.4f}] m"
-            )
-        target_mm = float(np.clip(target_mm, low_mm, high_mm))
-        if seconds is not None:
-            finite_number(seconds, "Motion duration")
-            if not 0 < seconds <= 20:
-                raise ValueError("Lift duration must be positive and at most 20 seconds")
         self._feedback(self.client.refresh(), strict=True)
-        start_mm = (
-            project_lift_feedback(self.lift / 1000.0, low_mm / 1000.0, high_mm / 1000.0) * 1000.0
+        result = execute_lift_move(
+            self._control_session,
+            height_m=height_m,
+            current_height_mm=self.lift,
+            lift_bounds_mm=self.lift_bounds_mm,
+            seconds=seconds,
+            dry_run=dry_run,
         )
-        duration = max(_PERIOD, abs(target_mm - start_mm) / (1000.0 * _LIFT_SPEED_M_S))
-        if seconds is not None:
-            duration = max(duration, float(seconds))
-        if dry_run:
-            return {
-                "reachable": True,
-                "executed": False,
-                "height_m": target_mm / 1000.0,
-                "duration_s": duration,
-            }
-        with _Control(self) as control:
-            start = time.monotonic()
-            settle_deadline = start + duration + 1.0
-            while True:
-                snapshot = control.refresh()
-                now = time.monotonic()
-                alpha = min(1.0, (now - start) / duration) if duration > 0 else 1.0
-                desired_mm = start_mm + (target_mm - start_mm) * alpha
-                control.send_command({_LIFT: desired_mm}, based_on=snapshot)
-                control.confirm()
-                if alpha >= 1.0 and abs(self.lift - target_mm) <= _LIFT_GOAL_TOLERANCE_MM:
-                    break
-                if now >= settle_deadline:
-                    raise RuntimeError(
-                        f"Lift did not reach {target_mm:.1f} mm (measured {self.lift:.1f} mm)"
-                    )
-                time.sleep(max(0, now + _PERIOD - time.monotonic()))
-        return self.state()
+        return result if dry_run else self.state()
 
     def move_base(self, vx=0.0, vy=0.0, vtheta_deg=0.0, *, duration_s=0.5, dry_run=False):
         if type(dry_run) is not bool:
             raise ValueError("dry_run must be boolean")
         if not dry_run:
             self._writable()
-        for name, value in (
-            ("vx", vx),
-            ("vy", vy),
-            ("vtheta_deg", vtheta_deg),
-            ("duration_s", duration_s),
-        ):
-            finite_number(value, name)
-        if abs(vx) > _MAX_BASE_XY_M_S or abs(vy) > _MAX_BASE_XY_M_S:
-            raise ValueError(f"Base linear velocity must be within ±{_MAX_BASE_XY_M_S:g} m/s")
-        if abs(vtheta_deg) > _MAX_BASE_THETA_DEG_S:
-            raise ValueError(
-                f"Base angular velocity must be within ±{_MAX_BASE_THETA_DEG_S:g} deg/s"
-            )
-        if not 0 < duration_s <= 5.0:
-            raise ValueError("Base motion duration_s must be in (0, 5.0]")
-        if dry_run:
-            return {
-                "reachable": True,
-                "executed": False,
-                "base_vel": [float(vx), float(vy), float(vtheta_deg)],
-                "duration_s": float(duration_s),
-            }
-        command = {"x.vel": float(vx), "y.vel": float(vy), "theta.vel": float(vtheta_deg)}
-        stop_cmd = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
-        with _Control(self) as control:
-            start = time.monotonic()
-            deadline = start + float(duration_s)
-            while True:
-                snapshot = control.refresh()
-                now = time.monotonic()
-                if now >= deadline:
-                    break
-                control.send_command(command, based_on=snapshot)
-                control.confirm()
-                time.sleep(max(0, min(now + _PERIOD, deadline) - time.monotonic()))
-            control.send_command(stop_cmd, based_on=control.refresh())
-            control.confirm()
-        return self.state()
+        result = execute_base_motion(
+            self._control_session,
+            vx=vx,
+            vy=vy,
+            vtheta_deg=vtheta_deg,
+            duration_s=duration_s,
+            dry_run=dry_run,
+        )
+        return result if dry_run else self.state()
 
     def home(self, arm="both"):
         self._writable()
@@ -558,197 +494,26 @@ class Backend:
         return self._move(self._feedback(self.client.refresh(), strict=True), target)
 
     def _move(self, q, goal, *, dry_run=False, min_duration=None):
-        # Check the full joint interpolation before issuing the first command.
-        projection = self.space.project_positions(goal, robot_metadata=self.metadata)
-        if any(
-            not name.endswith("_gripper") and abs(goal[name] - value) > 0.001
-            for name, value in projection.positions.items()
-        ):
-            raise ValueError("Arm target exceeds the executable joint interval")
-        goal = dict(projection.positions)
-        self.space.host_targets_from_positions(goal, robot_metadata=self.metadata)
-        span = max(abs(value - q[k]) for k, value in goal.items())
-        count = max(1, int(np.ceil(span / 0.025)))
-        previous = self._tcp_positions(q)
-        duration = max(_PERIOD, span / _MAX_JOINT_RAD_S)
-        for i in range(1, count + 1):
-            sample = {k: q[k] + (value - q[k]) * i / count for k, value in goal.items()}
-            positions = self._tcp_positions(q | sample)
-            duration = max(
-                duration,
-                float(np.linalg.norm(positions - previous, axis=1).max()) * count / _MAX_LINEAR_M_S,
-            )
-            previous = positions
-        if min_duration is not None:
-            duration = max(duration, float(min_duration))
-        if dry_run:
-            return {"reachable": True, "executed": False, "joints": goal, "duration_s": duration}
-        self._writable()
-        closing = {
-            f"arm_{name}"
-            for name, value in goal.items()
-            if name.endswith("_gripper")
-            and self.space.standard.joints[name].encode(value)
-            < self.space.standard.joints[name].encode(q[name])
-        }
-        start_positions = dict(
-            self.space.project_positions(
-                {k: self.spec.joints[k].project_feedback(q[k]) for k in goal},
-                robot_metadata=self.metadata,
-            ).positions
+        if not dry_run:
+            self._writable()
+        result = execute_joint_trajectory(
+            self._control_session,
+            q=q,
+            goal=goal,
+            space=self.space,
+            spec=self.spec,
+            metadata=self.metadata,
+            tcp_positions=self._tcp_positions,
+            dry_run=dry_run,
+            min_duration=min_duration,
+            operation="agent",
         )
-        resource = TrajectoryResource(
-            "agent", goal, _ARM_TRACKING_ERROR, _ARM_GOAL_TOLERANCE, 1.0, 0.0
-        )
-        start = time.monotonic()
-        handle = resource.activate(
-            goal, [TrajectorySample(duration, goal)], start_positions, start
-        )
-        with _Control(self) as control:
-            submitted = False
-            while True:
-                snapshot = control.refresh()
-                actual = control.q
-                now = time.monotonic()
-                desired = resource.update(actual, True, now, allow_success=submitted)
-                event = resource.terminal(handle)
-                if event:
-                    if event.state != TerminalState.SUCCEEDED:
-                        raise RuntimeError(event.message)
-                    break
-                wire = self.space.host_targets_from_positions(desired, robot_metadata=self.metadata)
-                control.send_command(wire, based_on=snapshot)
-                reply = control.confirm()
-                if closing.intersection(reply.payload["_safety"].get("gripper_holds", {})):
-                    break
-                submitted = now - start >= duration
-                time.sleep(max(0, now + _PERIOD - time.monotonic()))
-        return self.state()
+        return result if dry_run else self.state()
 
     def run_policy(self, policy, *, fps, duration_s):
         self._writable()
-        with _Control(self) as control:
+        with self._control_session() as control:
             submitted = run_evaluation(
                 control, policy, self.robot_model, fps=fps, duration_s=duration_s
             )
         return {"submitted": submitted, "state": self.state()}
-
-
-class _Control:
-    """Validate actual and requested poses on every path, including policy preparation."""
-
-    def __init__(self, backend):
-        backend._writable()
-        self.backend = backend
-        self.client = backend.client
-        self.client_id = self.client.client_id
-        self.identity = None
-        self.guard = ReplayGuard(self.client, backend.robot_model, operation="agent")
-
-    def __enter__(self):
-        self.refresh()
-        return self
-
-    def refresh(self, **kwargs):
-        snapshot = self.client.refresh(**kwargs)
-        self.guard.check(snapshot)
-        self.q = self.backend._feedback(snapshot, strict=True)
-        self.snapshot = snapshot
-        return snapshot
-
-    read = refresh
-
-    def send_command(self, targets, *, based_on):
-        self.guard.check(based_on)
-        if not control_feedback_valid(self.snapshot):
-            raise RuntimeError("Stale command feedback")
-        if targets != {IDLE_LEASE: 1}:
-            self._check(targets)
-        identity = self.client.send_command(targets, based_on=based_on)
-        if identity is None:
-            raise RuntimeError("Host command was not queued")
-        self.identity = identity
-        return identity
-
-    def _check(self, targets):
-        backend = self.backend
-        goal = self.q.copy()
-        arm_changed = False
-        for field, value in targets.items():
-            finite_number(value, field)
-            if field in ("x.vel", "y.vel"):
-                if abs(value) > _POLICY_MAX_BASE_XY_M_S:
-                    raise ValueError(f"Base linear velocity exceeds limit: {field}")
-                continue
-            if field == "theta.vel":
-                if abs(value) > _POLICY_MAX_BASE_THETA_DEG_S:
-                    raise ValueError(f"Base angular velocity exceeds limit: {field}")
-                continue
-            if field == _LIFT:
-                if backend.lift_bounds_mm is not None:
-                    low_mm, high_mm = backend.lift_bounds_mm
-                    if not low_mm - 1e-3 <= value <= high_mm + 1e-3:
-                        raise ValueError(f"Lift target exceeds installed range: {value}")
-                continue
-            if field == _LIFT_STOP and value == 1.0:
-                continue
-            if field not in backend.fields:
-                raise ValueError(f"Unsupported Host target field: {field}")
-            joint = backend.fields[field]
-            lower, upper = backend.bounds_wire[field]
-            if not lower - 1e-6 <= value <= upper + 1e-6:
-                raise ValueError(f"Target exceeds installed Host range: {field}")
-            tick = backend.space.units[joint].to_tick(value)
-            position = backend.space.encoders[joint].position_from_tick(
-                tick, previous_position_rad=self.q[joint]
-            )
-            lower, upper = backend.spec.joints[joint].command_limits
-            if (
-                not lower - 0.001 <= position <= upper + 0.001
-                and abs(position - self.q[joint]) > 0.002
-            ):
-                raise ValueError(f"Target exceeds joint command limits: {field}")
-            if abs(position - self.q[joint]) > _MAX_JOINT_STEP_RAD:
-                raise ValueError(f"Excessive joint step: {field}")
-            goal[joint] = position
-            arm_changed = True
-        if arm_changed:
-            delta = backend._tcp_positions(goal) - backend._tcp_positions(self.q)
-            if np.linalg.norm(delta, axis=1).max() > _MAX_TCP_STEP_M:
-                raise ValueError("Excessive TCP step")
-
-    def confirm(self, *, idle=False):
-        timeout = _IDLE_CONFIRM_TIMEOUT_S if idle else _COMMAND_CONFIRM_TIMEOUT_S
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            snapshot = self.refresh()
-            status = snapshot.payload["_safety"]
-            if (
-                status["command"] == asdict(self.identity)
-                and status["control_owner"] == self.client_id
-            ):
-                if not idle or (
-                    status["phase"] == "ready" and status.get("target_source") == "idle"
-                ):
-                    return snapshot
-            time.sleep(0.005)
-        raise TimeoutError("Host did not confirm command")
-
-    def __exit__(self, kind, error, traceback):
-        if self.identity is None:
-            return
-        idle_confirmed = False
-        try:
-            if kind is None:
-                self.send_command({IDLE_LEASE: 1}, based_on=self.confirm())
-                self.confirm(idle=True)
-                idle_confirmed = True
-        except (TypeError, ValueError) as exc:
-            error = exc
-        finally:
-            if not idle_confirmed:
-                stop_owned_robot(self.client, self.backend.robot_model, self.identity)
-        # Once a command was queued, a validation failure during motion or handoff
-        # must not be reported as a refusal with no motion.
-        if isinstance(error, (TypeError, ValueError)):
-            raise RuntimeError(f"Host motion interrupted: {error}") from error

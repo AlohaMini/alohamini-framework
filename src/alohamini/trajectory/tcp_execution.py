@@ -11,6 +11,10 @@ import numpy as np
 from alohamini.datasets.kinematic_fields import KinematicFields
 from alohamini.fixed import VELOCITIES
 from alohamini.kinematics.arm import _rotation_vector
+from alohamini.runtime.control_defaults import (
+    MAX_JOINT_VELOCITY_RAD_S,
+    MAX_TCP_LINEAR_VELOCITY_M_S,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +35,11 @@ def warmup_backend():
 
 @dataclass(frozen=True)
 class TCPTrackingConfig:
-    max_joint_velocity: float = 1.5
+    max_joint_velocity: float = MAX_JOINT_VELOCITY_RAD_S
     max_joint_acceleration: float = 8.0
     max_joint_step: float = 0.08
     joint_limit_margin: float = 0.03
-    max_tcp_linear_velocity: float = 0.2
+    max_tcp_linear_velocity: float = MAX_TCP_LINEAR_VELOCITY_M_S
     max_tcp_linear_acceleration: float = 0.5
     max_tcp_angular_velocity: float = 1.0
     max_tcp_angular_acceleration: float = 2.0
