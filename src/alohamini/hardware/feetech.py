@@ -140,7 +140,7 @@ class _PacketPort:
     def writePort(self, packet: list[int]) -> int:
         self._check_deadline()
         if _PLATFORM == "darwin":
-            # 修改写超时会重新配置 macOS 串口，可能丢失这次请求的应答。
+            # Changing write_timeout reconfigures the macOS serial port and can drop this reply.
             timeout = self.serial.write_timeout
             finite_number(timeout, "serial write_timeout")
             if timeout <= 0:

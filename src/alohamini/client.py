@@ -406,8 +406,9 @@ class HostClient:
     def set_recording_cameras(self, enabled: bool) -> None:
         """Start a new episode cursor, or return to realtime camera requests.
 
-        As in AlohaMiniClient, reset only request bookkeeping, not the DEALER
-        identity. Each enable call starts a new episode, even if already enabled.
+        Resets only pending request bookkeeping while keeping the DEALER socket
+        identity intact, so the Host cursor stays keyed to this connection. Each
+        enable call starts a new episode, even if already enabled.
         """
         self._check_thread()
         if type(enabled) is not bool:
@@ -527,7 +528,7 @@ class HostClient:
         return self._read(include_images=include_images, timeout_s=timeout_s)
 
     def read_recording(self, *, include_images: bool = False) -> HostSnapshot:
-        """Consume the oldest reply and refill before decoding, as in AlohaMiniClient.
+        """Consume the oldest pending reply in FIFO order and refill before decoding.
 
         include_images selects newly queued requests, not the reply being consumed.
         Mixed state/image requests remain ordered; returned images always belong

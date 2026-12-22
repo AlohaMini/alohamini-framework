@@ -31,7 +31,13 @@ def _scale_to_max_abs(values: np.ndarray, limit: float) -> np.ndarray:
 
 
 def _rotation_vector(matrix: np.ndarray) -> np.ndarray:
-    """Return the shortest rotation vector for a 3x3 rotation matrix."""
+    """Return the shortest axis-angle vector (rad, norm <= pi) for R in SO(3).
+
+    Uses a first-order skew approximation near 0 to avoid 0 / sin(0)
+    cancellation. Near pi (where sin(angle) -> 0), recovers axis magnitudes
+    from (diag(R) + 1) / 2 and resolves relative signs against the largest
+    component via the symmetric off-diagonal sums R_ij + R_ji = 4*w_i*w_j.
+    """
     cosine = float(np.clip((np.trace(matrix) - 1.0) * 0.5, -1.0, 1.0))
     angle = math.acos(cosine)
     if angle < 1.0e-9:
@@ -69,6 +75,10 @@ def _rotation_vector(matrix: np.ndarray) -> np.ndarray:
 
 
 def quaternion_to_matrix(quaternion_xyzw: list[float] | np.ndarray) -> np.ndarray:
+    """Convert a scalar-last ``[x, y, z, w]`` quaternion to a 3x3 rotation matrix.
+
+    Normalizes non-unit inputs; rejects zero or non-finite quaternions.
+    """
     quaternion = np.asarray(quaternion_xyzw, dtype=float)
     norm = float(np.linalg.norm(quaternion))
     if not math.isfinite(norm) or norm < 1.0e-12:
@@ -84,6 +94,11 @@ def quaternion_to_matrix(quaternion_xyzw: list[float] | np.ndarray) -> np.ndarra
 
 
 def matrix_to_quaternion(matrix: np.ndarray) -> list[float]:
+    """Convert a 3x3 rotation matrix to a unit scalar-last ``[x, y, z, w]`` quaternion.
+
+    Selects the largest trace or diagonal pivot (Shepperd's method) to avoid
+    dividing by a near-zero denominator near 180-degree rotations.
+    """
     matrix = np.asarray(matrix, dtype=float)
     trace = float(np.trace(matrix))
     if trace > 0.0:
@@ -134,7 +149,13 @@ def matrix_to_quaternion(matrix: np.ndarray) -> list[float]:
 
 
 class SerialArmKinematics:
-    """Standard-DH revolute chain with explicit geometry, model radians and bounded IK."""
+    """Standard-DH revolute chain with explicit geometry, model radians and bounded IK.
+
+    Forward kinematics composes frames in order:
+    ``T_base_tcp = base_transform @ T_1(q_1) @ ... @ T_n(q_n) @ tool_transform``,
+    where each standard-DH row ``(a, alpha, d, theta_offset)`` applies
+    ``Rz(q + theta_offset) @ Tz(d) @ Tx(a) @ Rx(alpha)``.
+    """
 
     def __init__(
         self,
@@ -160,6 +181,8 @@ class SerialArmKinematics:
         )
         self.base_transform = np.asarray(dh["standard_dh"]["base_transform"], dtype=float)
         self.tool_transform = np.asarray(dh["standard_dh"]["tool_transform"], dtype=float)
+        # Compose fixed flange -> TCP: delta_matrix rotates into the TCP frame
+        # and tcp_tool_m is expressed in that rotated frame, so t = R @ tcp_tool_m.
         fixed_to_tcp = np.eye(4)
         fixed_to_tcp[:3, :3] = np.asarray(tool["delta_matrix"], dtype=float)
         fixed_to_tcp[:3, 3] = fixed_to_tcp[:3, :3] @ np.asarray(tool["tcp_tool_m"], dtype=float)
@@ -273,7 +296,14 @@ class SerialArmKinematics:
         timeout_s=0.15,
         damping=1e-6,
     ):
-        """Bounded pose IK; reject targets that fail the declared tolerances."""
+        """Bounded pose IK; reject targets that fail the declared tolerances.
+
+        ``backend="pink"`` delegates to QP-based differential IK (forwarding
+        ``damping``). ``backend="dls"`` solves damped least squares
+        ``J^T (J J^T + 1e-6 I)^-1 e`` in the base frame with a 0.2 rad
+        direction-preserving step cap, halving line search, and joint-limit
+        clamping on each candidate; out-of-limits seeds are rejected up front.
+        """
         if backend == "pink":
             return self.pink_solver(qp_solver=qp_solver).inverse(
                 target,
@@ -315,12 +345,14 @@ class SerialArmKinematics:
             ):
                 return joints
             jacobian = self.jacobian(joints)
+            # Fixed 1e-6 damping regularizes near-singular J J^T inversions.
             delta = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-6 * np.eye(6), error)
             delta = _scale_to_max_abs(delta, 0.2)
             accepted = False
             for factor in (1.0, 0.5, 0.25, 0.125, 0.0625):
                 candidate = joints + factor * delta
                 if limits is not None:
+                    # Clamp trial steps before residual check so solutions stay legal.
                     candidate = np.clip(candidate, limits[:, 0], limits[:, 1])
                 moved = self.forward(candidate)
                 residual = np.r_[
@@ -406,6 +438,12 @@ class SerialArmKinematics:
         return transform @ self.tool_transform
 
     def jacobian(self, joints: list[float] | np.ndarray, epsilon: float = 1.0e-6) -> np.ndarray:
+        """Return the 6xN geometric Jacobian in the chain's base frame.
+
+        Column ``j`` gives ``[dp/dq_j (m/rad); omega_j (rad/rad)]`` via forward
+        finite differences, using left-multiplied ``R_moved @ R_current.T`` so
+        angular columns are expressed in the base frame rather than the TCP frame.
+        """
         joints = np.asarray(joints, dtype=float)
         current = self.forward(joints)
         jacobian = np.empty((6, len(self.rows)), dtype=float)

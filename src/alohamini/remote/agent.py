@@ -1,4 +1,15 @@
-"""Pi-side action scheduling; models and image decoding live on the server."""
+"""Pi-side action scheduling; models and image decoding live on the server.
+
+Wire lifecycle over ``LatestLink``:
+1. ``hello`` -> ``ready``: bind one immutable ``(session, context, fps, names,
+   plan_kinds, execution)`` contract before any motion is enabled.
+2. ``observation`` -> ``plan``: stream JPEG frames and Host snapshots tagged
+   with monotonically increasing request IDs; responses must match a retained
+   observation and fall within ``max_prediction_age_s``.
+3. ``stop`` -> ``ack``: best-effort server notice sent only after the local
+   Host lease is stopped by ``stop_owned_robot``. Server ``error`` frames or
+   Host context/acknowledgement faults abort the session immediately.
+"""
 
 from __future__ import annotations
 
@@ -25,7 +36,13 @@ class ObservationRequest:
 
 
 class PlanBuffer:
-    """Pi-clock execution; sync starts at delivery while source age remains bounded."""
+    """Pi-clock execution; sync starts at delivery while source age remains bounded.
+
+    Tracks outstanding ``ObservationRequest`` IDs, enforces wire contract
+    invariance on incoming ``plan`` payloads, supports asynchronous dense chunk
+    blending (within one ``blend_generation``) or synchronous TCP completion
+    waiting, and drops/expires plans once ``max_age_s`` or horizon elapses.
+    """
 
     def __init__(
         self,
@@ -71,6 +88,13 @@ class PlanBuffer:
             self.requests.popitem(last=False)
 
     def accept(self, body, *, now, tick):
+        """Validate a ``plan`` message against retained requests and stage or activate it.
+
+        Rejects non-monotonic IDs, mismatched session/context/fps/names, or
+        unnegotiated trajectory kinds with ``ProtocolError``. Expired plans
+        increment ``expired`` (triggering TCP replanning) without activating;
+        future-start async plans are staged until ``sampled_s + plan.start_s``.
+        """
         from alohamini.trajectory import plan_from_dict
 
         fields = {"id", "session", "context", "tick", "fps", "names", "plan", "inference_s"}
@@ -153,6 +177,7 @@ class PlanBuffer:
         return math.ceil((plan.end_s - start) * self.fps)
 
     def ready_for_prediction(self, now):
+        """Gate synchronous TCP replanning until the active plan completes/expires and stops."""
         if self.plan is None:
             return True
         tracker = self.tcp_tracker
@@ -168,6 +193,7 @@ class PlanBuffer:
         ) and tracker.stationary
 
     def remaining_s(self, now):
+        """Return remaining executable horizon bounded by both plan end and ``max_age_s``."""
         if self.plan is None:
             return 0.0
         if self.tcp_tracker is not None:
@@ -188,6 +214,7 @@ class PlanBuffer:
         return max(0, min(self.plan.end_s, self.max_age_s) - (now - self.sampled_s))
 
     def pop(self, tick, now, snapshot=None):
+        """Promote staged plans at ``start_s`` and sample one command for monotonic ``tick``."""
         if self.staged is not None:
             plan, sampled_s, request_id = self.staged
             if now >= sampled_s + plan.start_s:
@@ -245,6 +272,7 @@ def _healthy(client, snapshot, robot_model, expected_context=None):
 
 
 def _check_ready(body, session, request_id, context, fps, robot_model, host_cameras, fixed_names):
+    """Verify the server ``ready`` handshake matches Host capabilities and fixed channels."""
     names, cameras, plan_kinds = body.get("names"), body.get("cameras"), body.get("plan_kinds")
     expected_names = command_target_keys(robot_model) - {"lift_axis.stop"}
     if (

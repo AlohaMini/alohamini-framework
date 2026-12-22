@@ -40,6 +40,21 @@ SCORE_HELP = "0/1+Enter score | q quit"
 
 
 class ControlSession:
+    """Scored collection state machine with command-disposition fencing.
+
+    Lifecycle: ``idle`` -> active (``policy`` / ``human`` / ``paused``) ->
+    ``awaiting_reward`` -> terminal seal & reward commit back to ``idle``.
+    Reward commit waits only on terminal seal and pending command dispositions;
+    optional ``return_to_start`` runs once sealed and gates starting the next
+    episode in ``_start_collection_if_ready()``.
+
+    Ending an episode emits a final HOLD command (``end_fence``) and seals the
+    terminal record only after Host confirms ``end_fence`` was applied and fresh
+    feedback arrives after every applied command. Unconfirmed stops or missing
+    dispositions invalidate ``training_valid`` while still allowing human score
+    recording.
+    """
+
     receipt_field_key = "receipt_fields"
     run_metadata = RUN_METADATA
 
@@ -180,6 +195,7 @@ class ControlSession:
         )
 
     def _start_collection_if_ready(self, snapshot, now):
+        """Transition ``idle -> policy`` only on feedback sampled after confirmation."""
         if (
             self.collect_start_after is None
             or snapshot.request_started_s < self.collect_start_after
@@ -208,6 +224,7 @@ class ControlSession:
             self.human_since = None
 
     def pause(self, snapshot, now, *, feedback_lost=False):
+        """Enter paused HOLD, drop queued plans, and defer hold-latching on stale feedback."""
         if self.state.active and self.state.mode != "paused":
             self.urgent_hold = True
         self.state.pause()
@@ -258,6 +275,7 @@ class ControlSession:
         return details
 
     def _finish_reward(self):
+        """Commit a confirmed reward and return to ``idle`` once terminal/receipts settle."""
         if (
             self.pending_reward is None
             or self.terminal_pending
@@ -288,6 +306,7 @@ class ControlSession:
             print("Reward received; saving episode.", flush=True)
 
     def _resolve_command(self, identity, result, now):
+        """Record one command's Host disposition against either return-to-start or episode."""
         status = result["status"]
         targets = result.get("targets", {})
         if status == "applied" and not self.receipt_fields <= targets.keys():
@@ -337,6 +356,7 @@ class ControlSession:
             self._invalidate_end("Stop command or post-application feedback was not confirmed", now)
 
     def _seal_terminal(self, snapshot, now, observation_ready):
+        """Seal the episode once ``end_fence`` is applied and post-command feedback arrives."""
         if not self.terminal_pending or self.end_fence is None:
             return
         fence = self.command_outcomes.get(self.end_fence)
@@ -380,6 +400,7 @@ class ControlSession:
         return control_feedback_valid(snapshot)
 
     def _return_targets(self, snapshot, now, observation_ready):
+        """Drive controlled joints back to ``start_pose`` after terminal seal and fence arrival."""
         if self.return_paused or not observation_ready or not self.record.terminal_saved.is_set():
             return self._hold(snapshot) if self.needs_hold_latch else dict(self.hold)
         if self.start_pose is None:
@@ -447,6 +468,7 @@ class ControlSession:
         return {**self.hold, **motion.targets(now)}
 
     def event(self, kind, value, snapshot, now, *, defer_feedback=False):
+        """Apply operator key/reward events; bump generation so in-flight plans cancel."""
         if kind == "key" and value == "enter":
             if self.awaiting_reset_confirmation:
                 self.collect_start_after = now if defer_feedback else snapshot.request_started_s
@@ -531,6 +553,7 @@ class ControlSession:
             print(f"\nEpisode ended; sealing terminal state. {prompt}", flush=True)
 
     def _acknowledge(self, snapshot, now):
+        """Ingest Host command dispositions (schema v1 or legacy receipts) into pending sets."""
         safety = snapshot.payload["_safety"]
         command = safety.get("command", {})
         if command.get("client_id") == self.client.client_id:
@@ -608,6 +631,12 @@ class ControlSession:
         return None
 
     def tick(self, snapshot, events, now):
+        """Advance one control cycle: verify context, reconcile receipts, select and fence targets.
+
+        Enforces immutable Host session/calibration metadata, single-inflight
+        pacing on stock Hosts without receipt queues, and fences both episode
+        end (``end_fence``) and return-to-start completion (``motion.fence``).
+        """
         if self.record is not None:
             self.record.check()
         self.check_end_timeout(now)
@@ -801,6 +830,7 @@ class ControlSession:
 def run(
     config, *, worker, session_type=ControlSession, resume=False, publisher=collection_publisher
 ):
+    """Own the run lock, Host control lease, policy/leader workers, and clean stop on exit."""
     root = Path(config.output_dir)
     with ExitStack() as stack:
         stack.enter_context(RunLock(root / "control.lock"))

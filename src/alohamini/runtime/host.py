@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from AlohaMini alohamini_host.py and camera_buffer.py.
-"""50 Hz Host with bounded ZMQ work and pre-encoded camera caches."""
+"""50 Hz Host with bounded ZMQ work, supervisor control, and pre-encoded camera caches."""
 
 from __future__ import annotations
 
@@ -900,7 +899,7 @@ class NativeHost:
                 loop_done_t = time.perf_counter()
                 if not profile_timing:
                     continue
-                # Accumulation/report cadence retained from alohamini_host.py.
+                # Accumulate per-cycle timings and emit averages once per second.
                 loop_timings_ms = {
                     **self.timing_ms,
                     "sleep": (loop_done_t - sleep_started) * 1e3,
