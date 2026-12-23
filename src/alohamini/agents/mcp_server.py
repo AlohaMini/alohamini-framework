@@ -16,42 +16,9 @@ from typing import Any
 from PIL import Image
 
 from alohamini.agents.cells import NotExecuted, NotFound, RobotError
+from alohamini.agents.host_prompt import build_host_control_prompt
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-
-MCP_CONTROL_GUIDE = """# AlohaMini Whole-Body MCP Control Guide
-
-You are controlling an AlohaMini dual-arm mobile robot through a persistent
-single-step MCP session.
-
-## Coordinate frame & hardware context
-- Always use the platform native `base_link` frame (REP-103):
-  **+X forward, +Y left, +Z up** (metres, degrees).
-  Do NOT confuse this with Fast-RUA's internal rotated frame.
-- AlohaMini is a lightweight, low-power tabletop/mobile robot supervised on
-  site by the operator. The Raspberry Pi Host enforces joint soft limits,
-  current/torque protection and a 2 s communication watchdog.
-- When `get_robot_info` reports `allow_motion=True`, one-time operator
-  authorization is active: proceed step by step with visual feedback without
-  pausing to ask for permission before normal moves.
-- No tabletop or camera calibration YAML is required to look or move.
-
-## Recommended closed-loop workflow
-1. Call `get_robot_info` and `get_state` to inspect cameras, arms, lift limits
-   and optional policy skills.
-2. Call `look` (`cams="all"`) to see the live scene directly.
-3. Move in small checked steps:
-   - Single arm: `move_arm(arm="left", by=[dx, dy, dz])` or `xyz=[x, y, z]`
-     (optionally preview with `dry_run=True`).
-   - Dual arms together: `move_arms(left={...}, right={...})`.
-   - Grippers: `set_gripper(left="open"|"close"|0..1, right=...)`.
-   - Lift column: `set_lift(height_m=...)`.
-   - Omnidirectional base: `move_base(vx=..., vy=..., vtheta_deg=..., duration_s=...)`
-     (stops automatically after `duration_s`).
-   - Registered checkpoints (if configured): `run_policy(name=...)`.
-4. Call `look` after key motions to verify alignment and adjust visually.
-5. Call `home` to return arms to the session's starting posture when requested.
-"""
 
 
 def _jpeg_base64(rgb, *, quality: int = 85) -> str:
@@ -73,11 +40,11 @@ class AlohaMiniMcpServer:
         self.allow_motion = allow_motion
 
     def _instructions(self) -> str:
-        cameras = ", ".join(self.tools.views) if self.tools.views else "head"
-        return (
-            f"{MCP_CONTROL_GUIDE.strip()}\n\n"
-            f"Session backend: {self.backend_name}, allow_motion={self.allow_motion}, "
-            f"cameras=[{cameras}].\n{self.tools.describe()}"
+        return build_host_control_prompt(
+            self.tools,
+            backend_name=self.backend_name,
+            allow_motion=self.allow_motion,
+            tool_names=[item["name"] for item in self.tool_definitions()],
         )
 
     def tool_definitions(self) -> list[dict[str, Any]]:

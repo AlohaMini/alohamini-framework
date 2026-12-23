@@ -8,6 +8,8 @@ camera observations may enter the card. Object poses belong to the evaluator.
 from math import degrees
 from pathlib import Path
 
+from alohamini.agents.host_prompt import HOST_AUTHORIZATION_NOTE
+
 # RuaHarness's card.system_prompt joins this to its own prompt root.
 PROMPT_DIR = str(Path(__file__).resolve().with_name("prompts"))
 
@@ -103,10 +105,7 @@ def build_card(tools, motion, *, host, sam3_url) -> tuple[str, dict]:
         lines.append(
             "Read-only. No motion."
             if read_only
-            else (
-                "Physical arm motion enabled. One-time operator authorization is active; "
-                "Host hardware joint limits, torque protection and 2 s watchdog are enforced."
-            )
+            else f"Physical arm motion enabled. {HOST_AUTHORIZATION_NOTE}"
         )
         lines.append(
             "The operator judges success. Use finish with status 'done' to report completion."

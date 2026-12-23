@@ -9,8 +9,9 @@ Unified Robot-Use Agent (RUA) layer connecting built-in model adapters (`fast_ru
 | Area | Responsibility |
 |---|---|
 | [CLI](cli.py) and [registry](registry.py) | Select a backend and dispatch built-in RUA adapters, the stdio MCP server, or developer `--program` / `--expert` scripts. |
-| [MCP server](mcp_server.py) | Persistent single-step stdio JSON-RPC 2.0 server and `base_link` control guide for external agents. |
-| [Tools](tools.py), [skills](skills.py) and [backends](backends/) | Read cameras and robot state, validate commands, run whole-body motion (`goto`, `move_arms`, `gripper`, `set_grippers`, `set_lift`, `move_base`, `home`) and invoke native policy checkpoints. |
+| [Host prompt](host_prompt.py) | Single shared physical-Host safety, authorization, and `base_link` control contract reused by MCP, ORA/Neso, and Fast-RUA Host task cards. |
+| [MCP server](mcp_server.py) | Thin stdio JSON-RPC 2.0 passthrough socket over `RobotTools` (no independent control logic or standalone manual). |
+| [Tools](tools.py), [skills](skills.py) and [backends](backends/) | Read cameras and robot state, validate commands, delegate Host whole-body motion (`goto`, `move_arms`, `gripper`, `set_grippers`, `set_lift`, `move_base`, `home`) to `alohamini.runtime.host_motion`, and invoke native policy checkpoints. |
 | [Shared loop](runtime.py) and [cells](cells.py) | Run structured agents and developer `--program` scripts (`Cells` with Linux Landlock/seccomp, or `LocalCells` fallback / `--no-sandbox` for trusted local scripts). |
 | [Fast-RUA](fast_rua/) | Bind RuaHarness to the same backends. `episode.py` owns the model transport, `adapter.py` dispatches robot calls, and `motion.py` and `scene.py` translate poses (`base_link` ↔ Fast-RUA frame) and camera observations. |
 | [Fast-RUA training](fast_rua/training/) | Export teacher episodes and train adapters or full models. GRPO passes model replies to the same Fast-RUA session. |

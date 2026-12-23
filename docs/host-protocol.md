@@ -4,7 +4,27 @@
 
 `alohamini.client.HostClient` reads state and images and sends named motion targets. Use `alohamini inspect` for read-only CLI queries.
 
-This reference is for custom clients and policy development. For daily teleoperation, collection, and evaluation, see the [user guide](alohamini.md) and [training and deployment](training.md).
+This reference is the single source of truth for the Host wire protocol, coordinate frame, shared runtime motion limits/tolerances, and error semantics across custom Python clients, ROS 2, policy evaluation, and [Robot agents](agents.md). For daily teleoperation, collection, and evaluation, see the [user guide](alohamini.md) and [training and deployment](training.md).
+
+## Coordinate frame, runtime primitives, and default limits
+
+All native platform interfaces (`HostClient`, `alohamini.runtime`, ROS 2, `alohamini.agents.backends.host`, `RobotTools`, and MCP) use the REP-103 **`base_link`** frame: **+X forward, +Y left, +Z up**, in metres and degrees (Fast-RUA translates internally to its pretrained frame).
+
+Physical AlohaMini hardware is a lightweight, low-power tabletop/mobile platform operated under on-site supervision. Read-only inspection is the default; enabling motion grants one-time session authorization while the Raspberry Pi Host continuously enforces joint soft limits, current/torque protection, and a 2 s communication watchdog. Between tool calls, `HostControlSession` hands control back to supervised idle via `IDLE_LEASE` (`_idle_lease=1`) or stops owned motion on failure.
+
+Higher-level Python controllers and agents share one motion implementation in `alohamini.runtime.host_motion` (`HostControlSession`, `execute_joint_trajectory`, `execute_lift_move`, `execute_base_motion`) and one set of numeric defaults in `alohamini.runtime.control_defaults` (also imported by `RobotCommands` and `TCPTrackingConfig`):
+
+| Parameter | Default | Scope / Notes |
+| --- | --- | --- |
+| Control rate (`CONTROL_FPS`) | `30 Hz` (`1/30 s`) | Ramp streaming cadence and wait ticks |
+| Arm joint / TCP linear speed | `1.5 rad/s` / `0.2 m/s` | `MAX_JOINT_VELOCITY_RAD_S`, `MAX_TCP_LINEAR_VELOCITY_M_S` |
+| Per-command joint / TCP step clamp | `0.20 rad` / `0.05 m` | `MAX_JOINT_STEP_RAD`, `MAX_TCP_STEP_M` in `HostControlSession` |
+| Arm tracking error / goal tolerance | `0.35 rad` / `0.03 rad` | `ARM_TRACKING_ERROR_RAD`, `ARM_GOAL_TOLERANCE_RAD` |
+| Lift ramp speed / goal tolerance | `0.04 m/s` / `0.003 m` (`3 mm`) | `LIFT_SPEED_M_S`, `LIFT_GOAL_TOLERANCE_M`; homed boundary jitter within `±1 mm` is projected via `project_lift_feedback` |
+| Interactive base velocity limit | `±0.25 m/s` (x/y), `±75 deg/s` (theta) | `MAX_BASE_XY_M_S`, `MAX_BASE_THETA_DEG_S` (`BASE_SPEED_LEVELS[-1]`); `execute_base_motion` always confirms a zero-velocity stop frame before `IDLE_LEASE` |
+| Policy base velocity ceiling | `±0.5 m/s` (x/y), `±120 deg/s` (theta) | `POLICY_MAX_BASE_XY_M_S`, `POLICY_MAX_BASE_THETA_DEG_S` in `HostControlSession` |
+| Confirm / idle ACK / goal grace timeout | `0.5 s` / `1.0 s` / `1.0 s` | `COMMAND_CONFIRM_TIMEOUT_S`, `IDLE_ACK_TIMEOUT_S`, `GOAL_TIME_TOLERANCE_S` |
+| Host watchdog timeout | `2.0 s` | Enforced on Raspberry Pi Host; valid hardware writes renew it |
 
 ## Robot descriptions
 
@@ -102,7 +122,25 @@ Lift parameters are in `_robot_metadata.lift_axis`: `ticks_per_revolution`, `lea
 
 ## Errors and resource boundaries
 
+### Client and wire errors
+
 `ProtocolError` indicates a protocol error; `ModelMismatchError`, a model mismatch; `ResponseTimeoutError`, a timeout; `alohamini.errors.ConnectionError`, a transport error; and `CommandRejectedError`, current client conditions preventing submission. Read errors never return the previous frame.
+
+### Runtime, agent, and MCP error contract
+
+Higher-level control sessions (`alohamini.runtime.host_motion`, `alohamini.agents.backends.host`, `RobotTools`, `Cells`/`LocalCells`, and `mcp_server`) distinguish pre-motion refusals from in-flight faults:
+
+| Exception | Meaning | Handling |
+| --- | --- | --- |
+| `ValueError`, `TypeError` | Invalid argument, out-of-range target, or unsolvable IK detected **before** any command is queued | No motion occurred; safe to adjust parameters and retry |
+| `PermissionError` | Motion requested on a read-only session (`allow_motion=False`) | No motion occurred; restart with `--allow-motion` if authorized |
+| `NotExecuted`, `NotFound`, `Blocked`, `Dropped`, `RobotError` | Recoverable robot/vision tool failures defined once in `alohamini.agents._cell_robot` (re-exported by `cells.py`); intentionally not subclasses of `ValueError` | Returned to cells/agents for visual inspection and recovery |
+| `TimeoutError` | Host did not confirm a queued command or idle handoff within timeout | `HostControlSession` stops owned motion; inspect state/link before continuing |
+| `RuntimeError` | Stale feedback, Host session/calibration/lift-reference change, tracking failure, or validation error **after** a command was already queued (`Host motion interrupted`) | `HostControlSession` stops owned motion; never treated as a no-motion refusal |
+
+In `alohamini agent mcp`, all of the above are returned as structured MCP tool errors (`{"isError": true, "content": [{"type": "text", "text": "{\"error\": ..., \"error_type\": ...}"}]}`) rather than disconnecting the JSON-RPC transport.
+
+### Resource boundaries
 
 Duplicate JSON keys, nonfinite numbers, unsupported robot metadata versions, and inconsistent image envelopes are rejected. Limits are 1 MiB JSON, 8 MiB per frame, 32 MiB per response, and 16 cameras. JPEGs are returned as bytes; the client does not decode or validate pixels.
 

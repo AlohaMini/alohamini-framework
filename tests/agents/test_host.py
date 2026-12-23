@@ -605,6 +605,26 @@ def test_mcp_server_single_step_whole_body_and_inline_images(fake):
         )
 
 
+def test_shared_host_prompt_reused_by_mcp_and_structured_agents(fake):
+    from alohamini.agents import host_prompt, mcp_server
+    from alohamini.agents.neso import Neso
+    from alohamini.agents.ora import Ora
+
+    assert not hasattr(mcp_server, "MCP_CONTROL_GUIDE")
+    with backend(motion=True) as robot:
+        tools = RobotTools(robot, Vision(), "inspect")
+        tools.refresh()
+        server = mcp_server.AlohaMiniMcpServer(tools, backend_name="host", allow_motion=True)
+        init = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        instructions = init["result"]["instructions"]
+        assert host_prompt.HOST_SAFETY_RULES in instructions
+        assert host_prompt.HOST_AUTHORIZATION_NOTE in instructions
+        assert "docs/agents.md" in instructions and "docs/host-protocol.md" in instructions
+        for agent in (Ora("http://unused", "model"), Neso("http://unused", "model")):
+            prompt = agent.prompt(tools)
+            assert host_prompt.HOST_SAFETY_RULES in prompt
+
+
 def test_camera_binding(fake, config):
     info = dict(
         image_width=12,

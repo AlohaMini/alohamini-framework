@@ -4,7 +4,27 @@
 
 `alohamini.client.HostClient` 读取状态和图像、发送具名运动目标。命令行只读查询使用 `alohamini inspect`。
 
-本文面向自定义客户端与策略开发；日常遥操、数采和评估见[使用手册](alohamini.md)与[训练与部署](training.md)。
+本文是 Host 底层通信协议、坐标系、共享运行时限速／容差默认值以及错误语义的单一真值参考，统一服务于自定义 Python 客户端、ROS 2、策略评估与[机器人智能体](agents.md)。日常遥操、数采和评估见[使用手册](alohamini.md)与[训练与部署](training.md)。
+
+## 坐标系、运行时原语与默认限值
+
+全部平台原生接口（`HostClient`、`alohamini.runtime`、ROS 2、`alohamini.agents.backends.host`、`RobotTools` 与 MCP）统一采用 REP-103 **`base_link`** 坐标系：**+X 向前、+Y 向左、+Z 向上**，单位为米和度（Fast-RUA 内部自动转换到其预训练坐标系）。
+
+AlohaMini 为轻量低功率桌面／移动机器人，在操作员现场监护下运行。默认仅只读查询；显式开启运动即代表操作员已完成本次会话的一次性现场授权，树莓派 Host 底层持续执行关节软限位、过流／力矩保护与 2 s 通信看门狗。每次工具调用结束后，`HostControlSession` 通过 `IDLE_LEASE`（`_idle_lease=1`）交回受监护空闲态，异常时自动触发停机保护。
+
+高层 Python 控制器与智能体共用 `alohamini.runtime.host_motion` 中的同一套控制原语（`HostControlSession`、`execute_joint_trajectory`、`execute_lift_move`、`execute_base_motion`），并统一引用 `alohamini.runtime.control_defaults` 中的单一真值常量（同时被 `RobotCommands` 与 `TCPTrackingConfig` 复用）：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| 控制频率（`CONTROL_FPS`） | `30 Hz`（`1/30 s`） | 插值下发频率与等待步长 |
+| 机械臂关节／TCP 线速度上限 | `1.5 rad/s` / `0.2 m/s` | `MAX_JOINT_VELOCITY_RAD_S`、`MAX_TCP_LINEAR_VELOCITY_M_S` |
+| 单拍关节／TCP 步长保护 | `0.20 rad` / `0.05 m` | `HostControlSession` 中的 `MAX_JOINT_STEP_RAD`、`MAX_TCP_STEP_M` |
+| 机械臂跟踪误差／到位容差 | `0.35 rad` / `0.03 rad` | `ARM_TRACKING_ERROR_RAD`、`ARM_GOAL_TOLERANCE_RAD` |
+| 升降速度／到位容差 | `0.04 m/s` / `0.003 m`（`3 mm`） | `LIFT_SPEED_M_S`、`LIFT_GOAL_TOLERANCE_M`；回零边界 `±1 mm` 抖动经 `project_lift_feedback` 投影 |
+| 交互式底盘速度上限 | `±0.25 m/s`（x/y）、`±75 deg/s`（theta） | `MAX_BASE_XY_M_S`、`MAX_BASE_THETA_DEG_S`（源自 `BASE_SPEED_LEVELS[-1]`）；`execute_base_motion` 结束前强制确认零速停帧再移交 `IDLE_LEASE` |
+| 策略底盘速度上限 | `±0.5 m/s`（x/y）、`±120 deg/s`（theta） | `HostControlSession` 中的 `POLICY_MAX_BASE_XY_M_S`、`POLICY_MAX_BASE_THETA_DEG_S` |
+| 命令确认／空闲确认／到位宽限超时 | `0.5 s` / `1.0 s` / `1.0 s` | `COMMAND_CONFIRM_TIMEOUT_S`、`IDLE_ACK_TIMEOUT_S`、`GOAL_TIME_TOLERANCE_S` |
+| Host 看门狗超时 | `2.0 s` | 树莓派 Host 底层强制执行，仅有效硬件写入可续期 |
 
 ## 机器人描述
 
@@ -102,7 +122,25 @@ Host 看门狗超时为 2 秒。只有完成硬件写入的有效命令可续期
 
 ## 错误与资源边界
 
+### 客户端与通信层错误
+
 `ProtocolError` 表示协议错误；`ModelMismatchError` 表示型号不符；`ResponseTimeoutError` 表示超时；`alohamini.errors.ConnectionError` 表示传输错误；`CommandRejectedError` 表示客户端当前条件不允许发送。读取错误不返回上一帧。
+
+### 运行时、智能体与 MCP 错误契约
+
+高层控制栈（`alohamini.runtime.host_motion`、`alohamini.agents.backends.host`、`RobotTools`、`Cells`/`LocalCells` 与 `mcp_server`）严格区分“未动即拒”与“运动中断”：
+
+| 异常类型 | 含义 | 处理语义 |
+| --- | --- | --- |
+| `ValueError`、`TypeError` | 参数无效、目标越界或 IK 无解（**尚未排队发送任何命令**） | 未发生物理运动，可直接调整目标后重试 |
+| `PermissionError` | 在只读会话（`allow_motion=False`）下请求运动 | 未发生物理运动；确认现场授权后加 `--allow-motion` 启动 |
+| `NotExecuted`、`NotFound`、`Blocked`、`Dropped`、`RobotError` | 可恢复的机器人／视觉工具失败，由 `alohamini.agents._cell_robot` 唯一定义（`cells.py` 重导出），不继承自 `ValueError` | 返回给代码单元或智能体，结合最新画面纠偏 |
+| `TimeoutError` | 已排队命令或空闲移交未在超时内得到 Host 确认 | `HostControlSession` 自动下发停机保护；继续前须重新检查状态与链路 |
+| `RuntimeError` | 反馈过期、Host 会话／标定／升降参考变化、跟踪失败，或**已发命令后**触发的校验失败（`Host motion interrupted`） | `HostControlSession` 自动下发停机保护，绝不误报为未动拒识 |
+
+在 `alohamini agent mcp` 中，上述异常统一封装为标准 MCP 工具错误（`isError: true`，附带 `error` 与 `error_type` 字段），不会触发 JSON-RPC 连接断开。
+
+### 资源边界
 
 重复 JSON 键、非有限数值、不支持的机器人元数据版本和不一致的图像信封会被拒绝。JSON 最大 1 MiB，单帧最大 8 MiB，一次响应最大 32 MiB、最多 16 个相机。JPEG 以字节返回，客户端不解码或验证图像像素。
 
