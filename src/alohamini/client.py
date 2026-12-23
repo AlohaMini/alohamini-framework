@@ -156,21 +156,52 @@ def wait_for_cameras(
     timeout_s: float = 1.0,
     fps: float = 30,
     validate=None,
+    retry_timeouts: bool = False,
     clock=time.monotonic,
     sleep=time.sleep,
 ) -> HostSnapshot:
     """Return one complete realtime snapshot, validating every reply before use.
 
-    Only incomplete camera replies are retried. Transport and validation errors
-    propagate immediately. Use CameraReadiness directly inside active control loops.
+    Incomplete camera replies are retried up to timeout_s. When retry_timeouts
+    is True, transient ResponseTimeoutError polls keep the in-flight image
+    request alive via client.read() until timeout_s expires; other transport
+    and validation errors propagate immediately. Use CameraReadiness directly
+    inside active control loops.
     """
     if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 60:
         raise ValueError("timeout_s must be in (0, 60]")
     readiness = CameraReadiness(cameras, fps=fps)
     waiting = list(readiness.cameras)
     deadline = clock() + timeout_s
+    timed_out = False
+    last_timeout: ResponseTimeoutError | None = None
     while (remaining := deadline - clock()) > 0:
-        snapshot = client.refresh(include_images=True, timeout_s=remaining)
+        attempt_started = clock()
+        try:
+            if timed_out and hasattr(client, "read"):
+                per_poll = getattr(client, "_timeout_s", None)
+                poll_timeout = (
+                    min(remaining, per_poll)
+                    if isinstance(per_poll, (int, float))
+                    and not isinstance(per_poll, bool)
+                    and per_poll > 0
+                    else remaining
+                )
+                snapshot = client.read(include_images=True, timeout_s=poll_timeout)
+            else:
+                snapshot = client.refresh(include_images=True, timeout_s=remaining)
+        except ResponseTimeoutError as exc:
+            if not retry_timeouts:
+                raise
+            timed_out = True
+            last_timeout = exc
+            if clock() <= attempt_started:
+                pause = min(readiness.retry_period_s, max(0.0, deadline - clock()))
+                if pause > 0:
+                    sleep(pause)
+            continue
+        timed_out = False
+        last_timeout = None
         if validate is not None:
             validate(snapshot)
         waiting = readiness.pending(snapshot)
@@ -182,6 +213,8 @@ def wait_for_cameras(
             break
         if next_read > now:
             sleep(next_read - now)
+    if last_timeout is not None:
+        raise last_timeout
     missing = ", ".join(waiting or readiness.cameras)
     raise RuntimeError(f"Timed out waiting for camera frames: {missing}")
 

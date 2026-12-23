@@ -962,3 +962,35 @@ def test_readonly_cameras_open_despite_out_of_range_joint_or_raw_warning(
     with pytest.raises(RuntimeError, match="raw feedback"), backend(config, motion=True):
         pass
     assert not fake.sent
+
+
+def test_host_backend_cameras_retries_transient_wifi_image_timeout(fake):
+    from alohamini.errors import ResponseTimeoutError
+
+    attempts = {"refresh": 0, "read": 0}
+    real_refresh = fake.refresh
+    started_at = [0.0]
+
+    def flaky_refresh(**kwargs):
+        if kwargs.get("include_images"):
+            attempts["refresh"] += 1
+            started_at[0] = fake.clock.now
+            fake.clock.sleep(0.25)
+            raise ResponseTimeoutError("slow first image poll")
+        return real_refresh(**kwargs)
+
+    def followup_read(**kwargs):
+        if kwargs.get("include_images"):
+            attempts["read"] += 1
+            fake.clock.sleep(0.15)
+            snap = real_refresh(**kwargs)
+            # Simulate a 400ms Wi-Fi JPEG reply whose request_started_s preceded the first poll.
+            return HostSnapshot(snap.payload, snap.images, started_at[0], fake.clock.now)
+        return real_refresh(**kwargs)
+
+    fake.refresh = flaky_refresh
+    fake.read = followup_read
+    with backend(motion=True) as robot:
+        views = robot.cameras()
+    assert views["head"].rgb.shape == (8, 12, 3)
+    assert attempts == {"refresh": 1, "read": 1}

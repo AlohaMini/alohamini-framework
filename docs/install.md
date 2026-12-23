@@ -179,7 +179,7 @@ git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 
 The checkout root is resolved in order from `--source PATH`, `ALOHAMINI_FAST_RUA_SOURCE` and the workspace's `tools/Fast-RUA/`. You can point to an existing checkout at the same revision.
 
-For [local inference](agents.md#local-fast-rua-inference), set `MODEL` to the full variant name and download the weights.
+For [local inference](../src/alohamini/agents/fast_rua/README.md#local-inference), set `MODEL` to the full variant name and download the weights.
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'

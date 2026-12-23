@@ -331,7 +331,11 @@ class Backend:
     def cameras(self):
         if self.rgb:
             snapshot = wait_for_cameras(
-                self.client, [c.name for c in self.rgb.values()], validate=self._feedback
+                self.client,
+                [c.name for c in self.rgb.values()],
+                timeout_s=2.0,
+                validate=self._feedback,
+                retry_timeouts=True,
             )
         else:
             snapshot = self.client.refresh()
