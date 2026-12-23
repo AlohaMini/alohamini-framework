@@ -362,3 +362,114 @@ def test_first_id_delay_does_not_invent_a_timeout_for_the_next_id(make_device, d
         assert batch.samples["wheel"].registers["current_raw"] == 123
         assert singles(serial)[-2:] == [(2, 69, 2), (2, 58, 2)]
     assert_no_writes(serial)
+
+
+def test_concrete_feetech_bus_transient_timeouts_vs_fatal_fallback_alarm_and_disconnect():
+    from alohamini.runtime.lifecycle import HostPhase, HostSupervisor
+
+    def make_supervisor():
+        serial = UsbLatencySerial()
+        serial.registers[3] = deepcopy(serial.registers[2])
+        serial.set(1, 3, 2, 777)
+        serial.set(3, 3, 2, 2569)
+        serial.set(3, 46, 2, 1000)
+        actuators = [
+            ActuatorSpec("joint", "left", 1, "sts3215"),
+            ActuatorSpec("wheel", "left", 2, "sts3250"),
+            ActuatorSpec("lift_axis", "left", 3, "sts3095"),
+        ]
+        device = FeetechBusDevice(
+            "/dev/in-memory",
+            actuators,
+            position_calibrations={
+                "joint": EncoderCalibration(
+                    4096, 2048, 0, 1, position_min_rad=-1, position_max_rad=1
+                )
+            },
+            velocity_limits={"wheel": 3000, "lift_axis": 1300},
+        )
+        supervisor = HostSupervisor(
+            {"left": device},
+            actuators,
+            max_transient_feedback_misses=2,
+            max_transient_feedback_gap_s=0.10,
+        )
+        return serial, device, supervisor
+
+    # 1. Pure read timeouts on concrete FeetechBusDevice are tolerated up to 2 ticks,
+    # recover cleanly on the next good tick, and fault on the 3rd consecutive tick.
+    serial, device, supervisor = make_supervisor()
+    with (
+        patch("serial.Serial", return_value=serial),
+        patch("time.monotonic", side_effect=serial.clock),
+        patch("alohamini.runtime.lifecycle.time.monotonic", side_effect=serial.clock),
+    ):
+        supervisor.start()
+        try:
+            assert supervisor.cycle().feedback_valid is True
+            serial.drop.update({(1, 0x82, 56), (1, 2, 69), (1, 2, 56)})
+            for _ in range(2):
+                serial.clock.now += 0.005
+                missed = supervisor.cycle()
+                assert missed.status.phase is HostPhase.READY
+                assert missed.feedback_valid is False
+                assert missed.feedback[0].transient_failures == frozenset({"joint"})
+
+            serial.drop.clear()
+            serial.clock.now += 0.005
+            recovered = supervisor.cycle()
+            assert recovered.status.phase is HostPhase.READY
+            assert recovered.feedback_valid is True
+
+            # Three consecutive timeouts enter FAULT on the 3rd miss.
+            serial.drop.update({(1, 0x82, 56), (1, 2, 69), (1, 2, 56)})
+            for idx in range(3):
+                serial.clock.now += 0.005
+                res = supervisor.cycle()
+                if idx < 2:
+                    assert res.status.phase is HostPhase.READY
+                else:
+                    assert res.status.phase is HostPhase.FAULT
+        finally:
+            supervisor.close()
+
+    # 2. Servo hardware alarm (0x20 Overload) during critical-register fallback faults on tick 1.
+    serial, device, supervisor = make_supervisor()
+    with (
+        patch("serial.Serial", return_value=serial),
+        patch("time.monotonic", side_effect=serial.clock),
+        patch("alohamini.runtime.lifecycle.time.monotonic", side_effect=serial.clock),
+    ):
+        supervisor.start()
+        try:
+            assert supervisor.cycle().feedback_valid is True
+            serial.drop.add((1, 0x82, 56))
+            serial.errors[(1, 2, 69)] = 0x20
+            serial.clock.now += 0.005
+            alarmed = supervisor.cycle()
+            assert alarmed.status.phase is HostPhase.FAULT
+            assert "Overload error" in alarmed.status.fault
+            assert alarmed.feedback[0].transient_failures == frozenset()
+        finally:
+            supervisor.close()
+
+    # 3. Non-timeout OSError (USB unplug / EIO) inside read_feedback faults on tick 1.
+    serial, device, supervisor = make_supervisor()
+    with (
+        patch("serial.Serial", return_value=serial),
+        patch("time.monotonic", side_effect=serial.clock),
+        patch("alohamini.runtime.lifecycle.time.monotonic", side_effect=serial.clock),
+    ):
+        supervisor.start()
+        try:
+            assert supervisor.cycle().feedback_valid is True
+            serial.clock.now += 0.005
+            with patch.object(
+                serial, "write", side_effect=OSError(5, "Input/output error")
+            ):
+                disconnected = supervisor.cycle()
+            assert disconnected.status.phase is HostPhase.FAULT
+            assert "Input/output error" in disconnected.status.fault
+            assert disconnected.feedback[0].transient_failures == frozenset()
+        finally:
+            supervisor.close()

@@ -58,6 +58,7 @@ class FeedbackBatch:
     received_s: float
     samples: Mapping[str, MotorFeedback]
     failures: Mapping[str, str]
+    transient_failures: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         identifier(self.source_id, "source_id")
@@ -76,5 +77,12 @@ class FeedbackBatch:
             identifier(name, "motor name")
             if not isinstance(error, str) or not error:
                 raise ValueError("Failures must be nonempty strings")
+        if not isinstance(self.transient_failures, (set, frozenset)):
+            raise TypeError("transient_failures must be a set or frozenset of motor names")
+        for name in self.transient_failures:
+            identifier(name, "motor name")
+            if name not in self.failures:
+                raise ValueError(f"Transient failure {name!r} must be present in failures")
         object.__setattr__(self, "samples", MappingProxyType(dict(self.samples)))
         object.__setattr__(self, "failures", MappingProxyType(dict(self.failures)))
+        object.__setattr__(self, "transient_failures", frozenset(self.transient_failures))

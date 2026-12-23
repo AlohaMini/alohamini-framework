@@ -338,7 +338,7 @@ class FeetechFeedbackReader:
             raise ValueError("Feedback selection must contain distinct configured motors")
         # Optional dependency is loaded only when hardware feedback is requested.
         from scservo_sdk.protocol_packet_handler import protocol_packet_handler
-        from scservo_sdk.scservo_def import COMM_RX_CORRUPT, COMM_SUCCESS
+        from scservo_sdk.scservo_def import COMM_RX_CORRUPT, COMM_RX_TIMEOUT, COMM_SUCCESS
         from serial import SerialTimeoutException
 
         handler = protocol_packet_handler()
@@ -350,6 +350,7 @@ class FeetechFeedbackReader:
         )
         samples, failures = {}, {}
         missing_reason = "Feedback reply missing before deadline"
+        transient_missing = False
         ids_by_name = {name: motor_id for motor_id, name in self._motors.items()}
         ids = [ids_by_name[name] for name in selected]
         sequence = self._sequence
@@ -365,6 +366,7 @@ class FeetechFeedbackReader:
                 )
             else:
                 phase = "reply receive"
+                transient_missing = True
                 # Keep partial packets and the original start time. A second
                 # identical SyncRead could leave an unidentifiable late reply.
                 port.deadline += receive_grace_s
@@ -373,6 +375,7 @@ class FeetechFeedbackReader:
                     if result == COMM_RX_CORRUPT:
                         continue
                     if result != COMM_SUCCESS:
+                        transient_missing = result == COMM_RX_TIMEOUT
                         missing_reason = (
                             f"SyncRead reply receive failed: transport={result}; "
                             f"{handler.getTxRxResult(result)}"
@@ -402,15 +405,26 @@ class FeetechFeedbackReader:
                             f"Servo packet error 0x{sample.packet_error:02x}: {detail}"
                         )
         except (OSError, ValueError) as exc:
+            transient_missing = phase == "reply receive" and isinstance(exc, TimeoutError)
             detail = f"{type(exc).__name__}: {exc}"
             if isinstance(exc, SerialTimeoutException):
                 detail += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
             missing_reason = f"SyncRead {phase} failed: {detail}"
         finally:
             port.is_using = False
+        transient = set()
         for name in selected:
             if name not in samples:
                 failures[name] = missing_reason
+                if transient_missing:
+                    transient.add(name)
         return FeedbackBatch(
-            self._source, self._clock_id, sequence, started, time.monotonic(), samples, failures
+            self._source,
+            self._clock_id,
+            sequence,
+            started,
+            time.monotonic(),
+            samples,
+            failures,
+            transient_failures=frozenset(transient),
         )

@@ -201,7 +201,13 @@ class NativeHost:
                 lift=lift,
             ),
         )
-        self.supervisor = HostSupervisor(devices, model.actuators, control=self.control)
+        self.supervisor = HostSupervisor(
+            devices,
+            model.actuators,
+            control=self.control,
+            max_transient_feedback_misses=2,
+            max_transient_feedback_gap_s=0.10,
+        )
         self._cameras = dict(cameras or {})
         if len(self._cameras) > 16 or any(
             not isinstance(name, str) or not name or len(name) > 64 or name.startswith("_")
@@ -539,7 +545,10 @@ class NativeHost:
 
     def _payload(self, result: CycleResult) -> dict:
         status = result.status
-        feedback_valid = status.phase in (HostPhase.READY, HostPhase.ACTIVE)
+        feedback_valid = result.feedback_valid and status.phase in (
+            HostPhase.READY,
+            HostPhase.ACTIVE,
+        )
         holds = {
             name.removesuffix(".pos"): value
             for name, value in self._wire_positions(self.control.arms.contact_holds).items()
@@ -747,7 +756,11 @@ class NativeHost:
             result = self.supervisor.cycle(poll_command=poll_command)
             if self._rgbd_heights is not None:
                 height = self.control.base_lift.lift_height_m
-                if height is None or result.status.phase not in (HostPhase.READY, HostPhase.ACTIVE):
+                if (
+                    height is None
+                    or not result.feedback_valid
+                    or result.status.phase not in (HostPhase.READY, HostPhase.ACTIVE)
+                ):
                     self._rgbd_heights.clear()
                 else:
                     for batch in result.feedback:

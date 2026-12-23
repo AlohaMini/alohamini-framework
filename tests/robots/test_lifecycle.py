@@ -755,6 +755,219 @@ class HostLifecycleTests(unittest.TestCase):
                 HostSupervisor(devices, actuators)
         self.assertFalse(self.events)
 
+    def test_transient_feedback_read_misses_are_bounded_and_never_apply_commands(self):
+        control = Mock()
+        self.host = HostSupervisor(
+            self.devices,
+            self.actuators,
+            control=control,
+            max_transient_feedback_misses=2,
+            max_transient_feedback_gap_s=0.10,
+        )
+        self.start()
+        # First clean cycle establishes READY and baseline good feedback timestamp.
+        first = self.host.cycle(self.command(0))
+        self.assertTrue(first.command_applied and first.feedback_valid)
+        self.assertEqual(first.status.phase, HostPhase.ACTIVE)
+        last_cmd_s = self.host._last_command_s
+        control.reset_mock()
+
+        # Two consecutive transient read timeouts stay alive without polling/applying commands.
+        self.devices["right"].errors["read"] = TimeoutError("usb blip")
+        for _ in range(2):
+            self.now += 0.02
+            poll = Mock()
+            missed = self.host.cycle(poll_command=poll)
+            self.assertEqual(missed.status.phase, HostPhase.ACTIVE)
+            self.assertFalse(missed.feedback_valid)
+            self.assertFalse(missed.command_applied)
+            poll.assert_not_called()
+            control.observe.assert_not_called()
+            control.supervise.assert_not_called()
+            self.assertEqual(self.host._last_command_s, last_cmd_s)
+
+        # Next clean cycle recovers and resets the consecutive miss counter.
+        self.devices["right"].errors.pop("read")
+        self.now += 0.02
+        recovered = self.host.cycle(self.command(1))
+        self.assertTrue(recovered.feedback_valid and recovered.command_applied)
+        self.assertEqual(recovered.status.phase, HostPhase.ACTIVE)
+
+        # Three consecutive transient-classified timeouts enter FAULT on the 3rd miss.
+        self.events.clear()
+        self.devices["right"].transform = lambda b: replace(
+            b,
+            samples={},
+            failures={"right_motor": "Critical feedback unavailable: timeout"},
+            transient_failures=frozenset({"right_motor"}),
+        )
+        for index in range(3):
+            self.now += 0.02
+            result = self.host.cycle()
+            if index < 2:
+                self.assertEqual(result.status.phase, HostPhase.ACTIVE)
+                self.assertFalse(result.feedback_valid)
+            else:
+                self.assertEqual(result.status.phase, HostPhase.FAULT)
+                self.assertFalse(result.feedback_valid)
+                self.assertIn("Critical feedback unavailable: timeout", result.status.fault)
+        self.assert_cleanup(stop="stop_velocity")
+
+    def test_transient_tolerance_never_masks_servo_alarms_disconnects_gap_or_starting(self):
+        # STARTING cycle miss faults immediately.
+        self.host = HostSupervisor(
+            self.devices, self.actuators, max_transient_feedback_misses=2
+        )
+        self.start()
+        self.devices["right"].errors["read"] = TimeoutError("startup timeout")
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.FAULT)
+        self.devices["right"].errors.pop("read")
+
+        # Servo hardware alarm on one bus is never masked by a transient miss on the other bus.
+        self.host = HostSupervisor(
+            self.devices, self.actuators, max_transient_feedback_misses=2
+        )
+        self.start()
+        self.host.cycle()
+        self.devices["left"].errors["read"] = TimeoutError("left blip")
+        self.devices["right"].transform = lambda b: replace(
+            b, samples={"right_motor": MotorFeedback({}, packet_error=0x20, current_a=0.1)}
+        )
+        self.now += 0.02
+        alarmed = self.host.cycle()
+        self.assertEqual(alarmed.status.phase, HostPhase.FAULT)
+        self.assertIn("Overload error", alarmed.status.fault)
+        self.devices["left"].errors.pop("read")
+        self.devices["right"].transform = lambda b: b
+
+        # Unmarked batch.failures (default-deny) fault immediately on tick 1.
+        self.host = HostSupervisor(
+            self.devices, self.actuators, max_transient_feedback_misses=2
+        )
+        self.start()
+        self.host.cycle()
+        self.devices["right"].transform = lambda b: replace(
+            b, samples={}, failures={"right_motor": "servo_error=0x20 (Overload error)"}
+        )
+        self.now += 0.02
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.FAULT)
+        self.devices["right"].transform = lambda b: b
+
+        # Structural missing current_a (without transient timeout) faults immediately.
+        self.host = HostSupervisor(
+            self.devices, self.actuators, max_transient_feedback_misses=2
+        )
+        self.start()
+        self.host.cycle()
+        self.devices["right"].transform = lambda b: replace(
+            b, samples={"right_motor": MotorFeedback({"position_raw": 100}, current_a=None)}
+        )
+        self.now += 0.02
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.FAULT)
+        self.devices["right"].transform = lambda b: b
+
+        # Unexpected motor in samples or failures faults immediately even if marked transient.
+        for bad_transform in (
+            lambda b: replace(
+                b,
+                samples={"unexpected_motor": b.samples["right_motor"]},
+                failures={"right_motor": "timeout"},
+                transient_failures=frozenset({"right_motor"}),
+            ),
+            lambda b: replace(
+                b,
+                samples={},
+                failures={"right_motor": "timeout", "unexpected_motor": "timeout"},
+                transient_failures=frozenset({"right_motor", "unexpected_motor"}),
+            ),
+        ):
+            self.devices["right"].transform = lambda b: b
+            self.host = HostSupervisor(
+                self.devices, self.actuators, max_transient_feedback_misses=2
+            )
+            self.start()
+            self.host.cycle()
+            self.devices["right"].transform = bad_transform
+            self.now += 0.02
+            self.assertEqual(self.host.cycle().status.phase, HostPhase.FAULT)
+        self.devices["right"].transform = lambda b: b
+
+        # Non-timeout OSError (e.g. disconnected USB) faults immediately.
+        self.host = HostSupervisor(
+            self.devices, self.actuators, max_transient_feedback_misses=2
+        )
+        self.start()
+        self.host.cycle()
+        self.devices["right"].errors["read"] = OSError("device disconnected")
+        self.now += 0.02
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.FAULT)
+        self.devices["right"].errors.pop("read")
+
+        # Exceeding max_transient_feedback_gap_s faults with velocity_only cleanup.
+        self.host = HostSupervisor(
+            self.devices,
+            self.actuators,
+            max_transient_feedback_misses=2,
+            max_transient_feedback_gap_s=0.05,
+        )
+        self.start()
+        self.host.cycle()
+        self.events.clear()
+        self.devices["right"].errors["read"] = TimeoutError("slow blip")
+        self.now += 0.06
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.FAULT)
+        self.assert_cleanup(stop="stop_velocity")
+        self.devices["right"].errors.pop("read")
+
+        # Watchdog expiry during a transient miss faults immediately (cannot hold blindly).
+        self.host = HostSupervisor(
+            self.devices, self.actuators, max_transient_feedback_misses=2
+        )
+        self.start()
+        self.host.cycle(self.command(0))
+        self.now += self.host.COMMAND_WATCHDOG_TIMEOUT_S - 0.01
+        self.host.cycle()
+        self.events.clear()
+        self.devices["right"].errors["read"] = TimeoutError("blip at watchdog expiry")
+        self.now += 0.02
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.FAULT)
+        self.assert_cleanup(stop="stop_velocity")
+        self.devices["right"].errors.pop("read")
+
+        # Command write errors (SyncWrite) always fault immediately under transient tolerance.
+        self.host = HostSupervisor(
+            self.devices, self.actuators, max_transient_feedback_misses=2
+        )
+        self.start()
+        self.host.cycle()
+        self.now += 0.02
+        bad_write = self.command(
+            0, write=lambda: (_ for _ in ()).throw(OSError("SyncWrite timeout"))
+        )
+        self.assertEqual(self.host.cycle(bad_write).status.phase, HostPhase.FAULT)
+
+        # CurrentProtection preserves overcurrent accumulation across tolerated 1-2 tick misses.
+        self.host = HostSupervisor(
+            self.devices,
+            self.actuators,
+            max_transient_feedback_misses=2,
+            max_transient_feedback_gap_s=0.10,
+        )
+        self.start()
+        self.devices["right"].current = 4.0
+        self.host.cycle()
+        self.devices["right"].errors["read"] = TimeoutError("brief blip")
+        self.now += 0.03
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.READY)
+        self.now += 0.03
+        self.assertEqual(self.host.cycle().status.phase, HostPhase.READY)
+        self.devices["right"].errors.pop("read")
+        self.now += 0.03
+        tripped = self.host.cycle()
+        self.assertEqual(tripped.status.phase, HostPhase.FAULT)
+        self.assertEqual(tripped.status.current_trip.motor, "right_motor")
+        self.devices["right"].current = 0.1
+
 
 if __name__ == "__main__":
     unittest.main()

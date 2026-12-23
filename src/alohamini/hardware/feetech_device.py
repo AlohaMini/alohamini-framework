@@ -148,6 +148,10 @@ class CalibrationMismatchError(ValueError):
     """Installed motor calibration differs from the explicitly selected file."""
 
 
+class _TransientRegisterTimeoutError(ConnectionError):
+    """Read-only register transaction missed its reply deadline without servo/OS faults."""
+
+
 class DeviceOperationError(ConnectionError):
     """Some device operations failed; errors retain every attempted motor's result."""
 
@@ -402,6 +406,7 @@ class FeetechBusDevice(MotorsBus):
         for attempt in range(attempts):
             port = self._packet_port(deadline, register=True)
             result, error = 0, 0
+            transient_read_timeout = False
             try:
                 if value is None:
                     result = self._handler.readTx(port, self._ids[name], address, width)
@@ -450,6 +455,9 @@ class FeetechBusDevice(MotorsBus):
                 if result == 0 and error:
                     reason = f"servo_error=0x{error:02x} ({format_servo_error(error)})"
                 else:
+                    transient_read_timeout = (
+                        value is None and error == 0 and result == COMM_RX_TIMEOUT
+                    )
                     reason = f"transport={result}, servo_error=0x{error:02x}"
                     description = {
                         COMM_RX_TIMEOUT: (
@@ -468,7 +476,12 @@ class FeetechBusDevice(MotorsBus):
                 retry = not error and result in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT, COMM_TX_FAIL)
             except OSError as exc:
                 if deadline is not None and not port.write_started:
-                    raise ConnectionError(f"{context}: request not sent: {exc}") from exc
+                    error_cls = (
+                        _TransientRegisterTimeoutError
+                        if value is None and isinstance(exc, TimeoutError)
+                        else ConnectionError
+                    )
+                    raise error_cls(f"{context}: request not sent: {exc}") from exc
                 # Disconnected/closed ports and other OS errors are not transient
                 # packet loss; do not spend retries on them.
                 if not isinstance(exc, (TimeoutError, SerialTimeoutException)):
@@ -477,6 +490,7 @@ class FeetechBusDevice(MotorsBus):
                 if isinstance(exc, SerialTimeoutException):
                     reason += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
                 elif isinstance(exc, TimeoutError):
+                    transient_read_timeout = value is None
                     description = (
                         "No valid reply from servo before timeout"
                         if value is None
@@ -489,7 +503,10 @@ class FeetechBusDevice(MotorsBus):
             finally:
                 port.is_using = False
             if not retry or attempt + 1 == attempts:
-                raise ConnectionError(f"{context}: {reason} (attempts={attempt + 1})")
+                error_cls = (
+                    _TransientRegisterTimeoutError if transient_read_timeout else ConnectionError
+                )
+                raise error_cls(f"{context}: {reason} (attempts={attempt + 1})")
         raise AssertionError("Register transaction exhausted without a result")
 
     def connect(self, host_session_id: str) -> None:
@@ -593,6 +610,7 @@ class FeetechBusDevice(MotorsBus):
         if not batch.failures and not retry:
             return batch
         samples, failures = dict(batch.samples), dict(batch.failures)
+        transient_failures = set(batch.transient_failures)
         for name in attempted:
             if name in samples:  # Includes faulted packets: never mask their errors.
                 retry.pop(name, None)
@@ -610,6 +628,7 @@ class FeetechBusDevice(MotorsBus):
         )
         deadline = min(batch.received_s, receive_limit) + _CRITICAL_FALLBACK_S
         for name in missing:
+            primary_transient = name not in attempted or name in batch.transient_failures
             required = ["current_raw"]
             if name in self._positions or name == "lift_axis":
                 required.append("position_raw")
@@ -640,10 +659,23 @@ class FeetechBusDevice(MotorsBus):
                     },
                 )
                 failures.pop(name, None)
+                transient_failures.discard(name)
             except (OSError, ValueError) as exc:
                 primary = batch.failures.get(name, "full block skipped during backoff")
                 failures[name] = f"Critical feedback unavailable: {exc}; primary: {primary}"
-        return replace(batch, received_s=time.monotonic(), samples=samples, failures=failures)
+                if primary_transient and isinstance(
+                    exc, (TimeoutError, _TransientRegisterTimeoutError)
+                ):
+                    transient_failures.add(name)
+                else:
+                    transient_failures.discard(name)
+        return replace(
+            batch,
+            received_s=time.monotonic(),
+            samples=samples,
+            failures=failures,
+            transient_failures=frozenset(transient_failures),
+        )
 
     def _write_verified(self, name: str, address: int, width: int, value: int) -> None:
         self._write_register(name, address, width, value)
@@ -930,6 +962,7 @@ class FeetechBusDevice(MotorsBus):
     def _calibration_write(self, name: str, settings: Sequence[tuple[int, int, int]]) -> None:
         """Changed EEPROM fields only, each acknowledged and read back, then locked."""
         primary = None
+        unlocked = False
         relock = True
         try:
             changed = [s for s in settings if self._read_register(name, s[0], s[1]) != s[2]]
@@ -939,6 +972,7 @@ class FeetechBusDevice(MotorsBus):
                 # A missing ACK can still mean that the write took effect.
                 if self._calibration_touched is not None:
                     self._calibration_touched.add(name)
+                unlocked = True
                 self._write_verified(name, _LOCK, 1, 0)
                 for address, width, value in changed:
                     self._write_verified(name, address, width, value)
@@ -947,8 +981,6 @@ class FeetechBusDevice(MotorsBus):
             raise
         finally:
             if relock:
-                if self._calibration_touched is not None:
-                    self._calibration_touched.add(name)
                 try:
                     self._write_verified(name, _LOCK, 1, 1)
                 except Exception as exc:
@@ -956,6 +988,15 @@ class FeetechBusDevice(MotorsBus):
                         raise
                     if not isinstance(primary, Exception):
                         primary.add_note(f"Relock failed: {exc}")
+                    elif not unlocked:
+                        # EEPROM was never unlocked by this call; keep the primary
+                        # read failure intact instead of duplicating the same bus/voltage
+                        # error under a misleading "relock" fault.
+                        logger.debug(
+                            "Cleanup relock failed after pre-write read error on %s: %s",
+                            name,
+                            exc,
+                        )
                     else:
                         raise DeviceOperationError(
                             {"register update": str(primary), "relock": str(exc)}

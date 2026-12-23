@@ -548,6 +548,7 @@ def run_loop(
                 ),
                 permitted=units is not None,
                 suppress_output=bool(lift_entry is not None and lift_entry.active),
+                currents_fresh=(new_response and safety.get("feedback_valid") is True),
             )
             if sent and on_frame is not None:
                 on_frame(snapshot, action)

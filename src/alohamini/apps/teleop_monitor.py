@@ -54,8 +54,33 @@ def tracking_rows(payload):
     return rows
 
 
+def peak_current_text(payload) -> str:
+    """Format the highest-magnitude motor current across all reported motors."""
+    currents = payload.get("_safety", {}).get("currents_ma", {})
+    if not isinstance(currents, dict):
+        return "n/a"
+    best_motor = None
+    best_value = None
+    best_abs = -1.0
+    for motor in sorted(currents):
+        raw = currents[motor]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        value = float(raw)
+        if not math.isfinite(value):
+            continue
+        magnitude = abs(value)
+        if magnitude > best_abs:
+            best_abs = magnitude
+            best_motor = motor
+            best_value = value
+    if best_motor is None or best_value is None:
+        return "n/a"
+    return f"{best_motor}:{best_value:+.0f}mA"
+
+
 class TeleopMonitor:
-    """Print rates and largest gaps per arm/unit at most once per second."""
+    """Print rates, peak current, and largest gaps per arm/unit at most once per second."""
 
     def __init__(self):
         self._started_at = time.perf_counter()
@@ -63,7 +88,14 @@ class TeleopMonitor:
         self._sent = 0
 
     def update(
-        self, payload, *, sent: bool, fresh: bool, permitted: bool, suppress_output: bool = False
+        self,
+        payload,
+        *,
+        sent: bool,
+        fresh: bool,
+        permitted: bool,
+        suppress_output: bool = False,
+        currents_fresh: bool | None = None,
     ):
         self._cycles += 1
         self._sent += int(sent)
@@ -86,9 +118,11 @@ class TeleopMonitor:
         if "gripper_holds" in safety:
             count = len(safety["gripper_holds"]) if fresh else "n/a"
             grip_holds = f" gripper_holds={count}"
+        show_currents = fresh if currents_fresh is None else currents_fresh
+        peak = peak_current_text(payload) if show_currents else "n/a"
         print(
             f"[TELEOP] loop_hz={self._cycles / elapsed:.1f} sent_hz={self._sent / elapsed:.1f} "
-            f"state={state} joint_holds={holds}{grip_holds}",
+            f"state={state} joint_holds={holds}{grip_holds} peak_current={peak}",
             flush=True,
         )
         if fresh:

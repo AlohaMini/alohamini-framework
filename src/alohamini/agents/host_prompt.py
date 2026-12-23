@@ -21,10 +21,12 @@ HOST_AUTHORIZATION_NOTE = (
 )
 
 HOST_RECOVERY_GUIDANCE = (
-    "Move in small checked increments (a few centimetres per step) and inspect fresh "
-    "camera images before and after key actions. If a move misses or is rejected, "
-    "inspect the error and updated image and adjust rather than halting immediately; "
-    "stop and report only on hardware faults or when repeated adjustments make no progress."
+    "Work directly toward completing the task in small checked increments (a few "
+    "centimetres per step) using fresh camera images before and after key actions. "
+    "Treat IK or range rejections (ValueError) and alignment misses as normal geometry "
+    "feedback: adjust target, height, or orientation and continue. Stop and report "
+    "only on a fatal Host/session fault (RuntimeError or TimeoutError) or after "
+    "3 adjusted attempts with no visible progress."
 )
 
 HOST_READ_ONLY_NOTE = (

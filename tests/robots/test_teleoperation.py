@@ -113,7 +113,44 @@ class GripperMonitorTests(unittest.TestCase):
         ):
             monitor.update(payload, sent=True, fresh=True, permitted=True)
         self.assertIn("joint_holds=0 gripper_holds=1", output.getvalue())
+        self.assertIn("peak_current=arm_right_gripper:+0mA", output.getvalue())
         self.assertIn("current=+0.0mA grip_phase=holding output_limit=5.0%", output.getvalue())
+
+    def test_monitor_prints_peak_current_across_all_motors_without_arm_targets_or_lift_home(self):
+        from alohamini.apps.teleop_monitor import peak_current_text
+
+        payload = snapshot().payload
+        payload["_safety"]["currents_ma"] = {
+            "arm_left_shoulder_lift": 320.0,
+            "lift_axis": -1480.4,
+            "base_left_wheel": 120.0,
+            "bad_nan": float("nan"),
+            "bad_bool": True,
+        }
+        # No accepted arm targets (e.g. --no_leader) and lift unhomed (fresh=False,
+        # currents_fresh=True) still displays peak current across all motors.
+        self.assertEqual(peak_current_text(payload), "lift_axis:-1480mA")
+        with patch("time.perf_counter", return_value=0.0):
+            monitor = TeleopMonitor()
+        with (
+            patch("time.perf_counter", return_value=1.2),
+            contextlib.redirect_stdout(io.StringIO()) as live,
+        ):
+            monitor.update(
+                payload, sent=False, fresh=False, permitted=False, currents_fresh=True
+            )
+        self.assertIn("peak_current=lift_axis:-1480mA", live.getvalue())
+        self.assertNotIn("[TELEOP TRACKING]", live.getvalue())
+
+        # Stale cached payload during ZMQ timeout must report peak_current=n/a.
+        with (
+            patch("time.perf_counter", return_value=2.4),
+            contextlib.redirect_stdout(io.StringIO()) as stale,
+        ):
+            monitor.update(
+                payload, sent=False, fresh=False, permitted=False, currents_fresh=False
+            )
+        self.assertIn("peak_current=n/a", stale.getvalue())
 
     def test_monitor_suppresses_output_while_lift_entry_is_active_and_resumes_after(self):
         payload = snapshot().payload

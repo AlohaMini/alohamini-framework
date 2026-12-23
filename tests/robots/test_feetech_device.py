@@ -2165,6 +2165,25 @@ class FeetechDeviceTests(unittest.TestCase):
             self.device._calibration_write("joint", [(11, 2, 3500)])
         self.assertEqual(self.serial.get(1, 55, 1), 1)
 
+    def test_pre_unlock_voltage_error_does_not_duplicate_relock_or_mark_touched(self):
+        device = self.new_device(position_calibrations={}, velocity_limits={})
+        device.connect("calibration")
+        device.disable_torque()
+        with self.assertRaises(ConnectionError) as caught:
+            with device.calibration_session():
+                self.serial.errors[(1, 2, 9)] = 0x01
+                self.serial.errors[(1, 3, 55)] = 0x01
+                self.serial.requests.clear()
+                device._calibration_write("joint", [(9, 2, 0), (11, 2, 4095)])
+        self.assertNotIsInstance(caught.exception, DeviceOperationError)
+        message = str(caught.exception)
+        self.assertIn("Read 9", message)
+        self.assertIn("servo_error=0x01", message)
+        self.assertNotIn("relock:", message)
+        self.assertNotIn("register update:", message)
+        # Untouched motor must not trigger a redundant rollback write after exit.
+        self.assertEqual(sum(p[4] == 3 and p[5] == 9 for p in self.serial.requests), 0)
+
     def test_late_write_ack_does_not_hide_failed_eeprom_transaction(self):
         serial = DelayedRegisterSerial()
         self.factory.return_value = serial

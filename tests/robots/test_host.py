@@ -627,6 +627,51 @@ class HostLifecycleTests(unittest.TestCase):
         host._states.close.assert_called_once_with(linger=0)
         host._context.term.assert_called_once()
 
+    def test_native_host_tolerates_single_transient_read_timeout_and_marks_feedback_invalid(self):
+        reservations = [socket.socket(), socket.socket()]
+        for reservation in reservations:
+            reservation.bind(("127.0.0.1", 0))
+        command_port, state_port = [s.getsockname()[1] for s in reservations]
+        for reservation in reservations:
+            reservation.close()
+        host, serials = host_fixture(command_port=command_port, state_port=state_port)
+
+        def serial_factory(**_kwargs):
+            class PortSelection:
+                def __setattr__(self, name, value):
+                    if name == "port":
+                        object.__setattr__(self, "selected", serials[value])
+                    else:
+                        setattr(self.selected, name, value)
+
+                def __getattr__(self, name):
+                    return getattr(self.selected, name)
+
+            return PortSelection()
+
+        with patch("serial.Serial", side_effect=serial_factory):
+            host.start()
+            try:
+                good = host.step()
+                self.assertTrue(good.feedback_valid)
+                self.assertTrue(host._payload(good)["_safety"]["feedback_valid"])
+
+                right_bus = host._motor_buses["right"]
+                original_read = right_bus.read_feedback
+                right_bus.read_feedback = Mock(side_effect=TimeoutError("transient usb blip"))
+                missed = host.step()
+                self.assertEqual(missed.status.phase, HostPhase.READY)
+                self.assertFalse(missed.feedback_valid)
+                self.assertFalse(host._payload(missed)["_safety"]["feedback_valid"])
+
+                right_bus.read_feedback = original_read
+                recovered = host.step()
+                self.assertEqual(recovered.status.phase, HostPhase.READY)
+                self.assertTrue(recovered.feedback_valid)
+                self.assertTrue(host._payload(recovered)["_safety"]["feedback_valid"])
+            finally:
+                host.close()
+
     def test_fault_payload_does_not_publish_retained_height_as_valid_feedback(self):
         host, _ = host_fixture()
         host.control.base_lift = Mock(lift_height_m=0.2, measured_base_velocity=None)
