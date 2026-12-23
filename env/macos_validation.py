@@ -17,6 +17,8 @@ SUITES = {
     "serial": [
         "platform/test_macos_serial.py", "robots/test_feetech_packet_port.py",
         "robots/test_calibration_procedure.py",
+        "robots/test_usb_setup.py::test_capture_assigns_sides_by_insertion_without_reading_motor_ports",
+        "robots/test_usb_setup.py::test_ambiguous_insertion_and_duplicate_serials_are_rejected",
         "recording/test_encoding_process.py::test_native_resident_memory_is_positive",
         "recording/test_encoding_process.py::test_parent_pipe_closure_exits_child_without_linux_prctl",
     ],
