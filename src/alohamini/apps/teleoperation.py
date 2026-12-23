@@ -30,6 +30,7 @@ class LiftHeightEntry:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._output_epoch = 0
         self.reset()
 
     def reset(self):
@@ -41,6 +42,12 @@ class LiftHeightEntry:
         """Whether an interactive height prompt is currently awaiting digits."""
         with self._lock:
             return self._text is not None
+
+    @property
+    def output_epoch(self) -> int:
+        """Monotonic counter incremented whenever this prompt writes to stdout."""
+        with self._lock:
+            return self._output_epoch
 
     def target(self, lower, upper, *, manual):
         with self._lock:
@@ -85,8 +92,9 @@ class LiftHeightEntry:
                 if message is None:
                     message = f"Lift height (mm): {self._text}"
                     end = ""
-        if message is not None:
-            print(f"\r\033[K{message}", end=end, flush=True)
+            if message is not None:
+                print(f"\r\033[K{message}", end=end, flush=True)
+                self._output_epoch += 1
 
 
 class KeyboardInput:
@@ -422,7 +430,8 @@ def run_loop(
         raise ValueError("Teleoperation needs a leader or keyboard")
     stop = stop_event if stop_event is not None else threading.Event()
     mapper = KeyboardTargets(lift_entry)
-    monitor = TeleopMonitor()
+    monitor = TeleopMonitor(target_hz=fps)
+    last_entry_epoch = lift_entry.output_epoch if lift_entry is not None else 0
     identity = context = previous = None
     debug_report_t = -math.inf
     timeout_report_t = -math.inf
@@ -466,6 +475,7 @@ def run_loop(
                     and now - waiting_since >= 0.5
                     and now - timeout_report_t >= 1.0
                 ):
+                    monitor.suspend()
                     logger.warning("Waiting for fresh Host feedback; pausing action sends: %s", exc)
                     timeout_report_t = now
                     timeout_warned = True
@@ -476,6 +486,7 @@ def run_loop(
                     continue
                 snapshot = previous
             if new_response and timeout_warned:
+                monitor.suspend()
                 logger.info("Host feedback recovered; resuming teleoperation.")
             if new_response:
                 waiting_since = None
@@ -501,6 +512,7 @@ def run_loop(
                 mapper.reset()
                 # Source teleoperation resumes on valid feedback. Sample the
                 # current leader/keys below, never replay the pre-timeout action.
+                monitor.suspend()
                 logger.info(
                     "Host response recovered; resampling leader arms and keys to resume "
                     "teleoperation."
@@ -521,6 +533,9 @@ def run_loop(
                     break
                 if not control_feedback_valid(snapshot):
                     mapper.reset()
+                    if lift_entry is not None and lift_entry.output_epoch != last_entry_epoch:
+                        monitor.suspend()
+                        last_entry_epoch = lift_entry.output_epoch
                     monitor.update(
                         snapshot.payload,
                         sent=False,
@@ -538,6 +553,9 @@ def run_loop(
                     identity = submitted
                     context = current_context
                     sent = True
+            if lift_entry is not None and lift_entry.output_epoch != last_entry_epoch:
+                monitor.suspend()
+                last_entry_epoch = lift_entry.output_epoch
             monitor.update(
                 snapshot.payload,
                 sent=sent,
@@ -555,6 +573,7 @@ def run_loop(
             # Same per-cycle sleep as source precise_sleep on Linux, cancellable.
             stop.wait(max(1.0 / fps - (time.perf_counter() - t0), 0.0))
     finally:
+        monitor.finish()
         mapper.reset()
         if client is not None:
             stop_owned_robot(client, robot_model, identity)

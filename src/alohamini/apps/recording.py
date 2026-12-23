@@ -16,6 +16,16 @@ from pathlib import Path
 from typing import Any
 
 from alohamini._validation import finite_number
+from alohamini.apps._terminal_panel import (
+    ANSI_BOLD,
+    ANSI_BOLD_RED,
+    ANSI_CYAN,
+    ANSI_DIM,
+    ANSI_YELLOW,
+    LivePanel,
+    style_text,
+)
+from alohamini.apps.teleop_monitor import lift_height_text, peak_current_text
 from alohamini.apps.teleoperation import (
     KeyboardInput,
     KeyboardTargets,
@@ -153,20 +163,38 @@ class RecordingKeyboard(KeyboardInput):
     def __init__(self, lift_entry=None):
         super().__init__(lift_entry)
         self.events = dict(exit_early=False, rerecord_episode=False, stop_recording=False)
+        self._output_epoch = 0
+
+    @property
+    def output_epoch(self) -> int:
+        with self._lock:
+            return self._output_epoch
 
     def update(self, name, pressed):
         if pressed:
             with self._lock:
                 if name == "right":
-                    print("Right arrow key pressed. Exiting loop...")
+                    self._output_epoch += 1
+                    print("Right arrow key pressed. Exiting loop...", flush=True)
                     self.events["exit_early"] = True
                 elif name in ("left", "r", "R"):
-                    print("Rerecord requested. Ending the current episode...")
+                    self._output_epoch += 1
+                    print("Rerecord requested. Ending the current episode...", flush=True)
                     self.events.update(rerecord_episode=True, exit_early=True)
                 elif name in ("esc", "q"):
-                    print("Escape key pressed. Stopping data recording...")
+                    self._output_epoch += 1
+                    print("Escape key pressed. Stopping data recording...", flush=True)
                     self.events.update(stop_recording=True, exit_early=True)
         super().update(name, pressed)
+
+
+_RECORD_KEYS_HINT = "-> end ep | R rerecord | H height | Esc quit"
+
+
+def _format_mmss(remaining_s: int) -> str:
+    total = max(0, int(remaining_s))
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes:02d}:{seconds:02d}"
 
 
 def print_countdown(phase, episode_number, remaining_s, *, fps, is_recording, actual_fps=None):
@@ -177,6 +205,83 @@ def print_countdown(phase, episode_number, remaining_s, *, fps, is_recording, ac
         message += f" | FPS {actual_fps:>5.1f}/{fps}"
     sys.stdout.write(f"\r\033[2K{message}")
     sys.stdout.flush()
+
+
+def format_recording_panel(
+    phase: str,
+    episode_number: int,
+    remaining_s: int,
+    *,
+    fps: int,
+    is_recording: bool,
+    total_episodes: int | None = None,
+    actual_control_hz: float | None = None,
+    target_control_hz: int = 50,
+    actual_fps: float | None = None,
+    frames: int | None = None,
+    payload: dict[str, Any] | None = None,
+    fresh: bool = False,
+    robot_state: str = "ok",
+    timing_line: str | None = None,
+    include_keys_hint: bool = False,
+    color: bool = False,
+) -> list[str]:
+    """Build compact, aligned live status lines for recording and reset phases."""
+    sep = style_text("  |  ", ANSI_DIM, enabled=color)
+    title = style_text("AlohaMini Record", ANSI_BOLD, enabled=color)
+    if robot_state == "waiting_host":
+        badge = style_text("[WAIT HOST]", ANSI_YELLOW, enabled=color)
+    elif is_recording:
+        badge = style_text("[RECORD]", ANSI_BOLD_RED, enabled=color)
+    else:
+        badge = style_text(f"[{phase.upper()}]", ANSI_YELLOW, enabled=color)
+    ep_text = (
+        f"Ep {episode_number}/{total_episodes}"
+        if total_episodes is not None
+        else f"Ep {episode_number}"
+    )
+    header_parts = [ep_text, f"{_format_mmss(remaining_s)} left"]
+    if is_recording and frames is not None:
+        header_parts.append(f"{frames} frames")
+    header = f"{title}  {badge}  {sep.join(header_parts)}"
+
+    ctrl_text = (
+        f"{actual_control_hz:5.1f}/{target_control_hz} Hz"
+        if actual_control_hz is not None
+        else f"{'--':>5}/{target_control_hz} Hz"
+    )
+    rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
+    if is_recording:
+        cap_text = (
+            f"{actual_fps:5.1f}/{fps} FPS"
+            if actual_fps is not None
+            else f"{'--':>5}/{fps} FPS"
+        )
+        rate_line = f"  {rate_label} {f'ctrl {ctrl_text}':<16}{sep}cap {cap_text}"
+    else:
+        rate_line = f"  {rate_label} ctrl {ctrl_text}"
+
+    if payload is not None and fresh:
+        safety = payload.get("_safety", {})
+        lift = lift_height_text(payload, spaced=True)
+        j_holds = len(safety.get("joint_holds", {}))
+        if "gripper_holds" in safety:
+            holds_text = f"{j_holds}/{len(safety['gripper_holds'])}"
+        else:
+            holds_text = str(j_holds)
+        peak = peak_current_text(payload, compact=True)
+    else:
+        lift, holds_text, peak = f"{'n/a':>8}", "n/a", "n/a"
+    body_label = style_text(f"{'Body':<6}", ANSI_CYAN, enabled=color)
+    body_line = f"  {body_label} {f'lift {lift}':<16}{sep}holds {holds_text:<4}{sep}peak {peak}"
+
+    lines = [header, rate_line, body_line]
+    if timing_line:
+        time_label = style_text(f"{'Time':<6}", ANSI_CYAN, enabled=color)
+        lines.append(f"  {time_label} {timing_line}")
+    if include_keys_hint:
+        lines.append(style_text(f"  {'Keys':<6} {_RECORD_KEYS_HINT}", ANSI_DIM, enabled=color))
+    return lines
 
 
 def record_loop(
@@ -190,6 +295,7 @@ def record_loop(
     metadata,
     dataset=None,
     episode_number=1,
+    total_episodes=None,
     profile_timing=False,
     on_frame=None,
     fixed_dimensions=None,
@@ -242,7 +348,68 @@ def record_loop(
     totals = dict(
         observation=0.0, teleop=0.0, send_action=0.0, dataset_write=0.0, display=0.0, loop=0.0
     )
-    last_remaining = actual_fps = None
+    last_remaining = actual_fps = actual_control_hz = None
+    last_timing_line: str | None = None
+    panel = LivePanel()
+    last_entry_epoch = lift_entry.output_epoch if lift_entry is not None else 0
+    last_key_epoch = getattr(keyboard, "output_epoch", 0)
+
+    def _sync_external_output() -> None:
+        nonlocal last_entry_epoch, last_key_epoch
+        changed = False
+        if lift_entry is not None and lift_entry.output_epoch != last_entry_epoch:
+            last_entry_epoch = lift_entry.output_epoch
+            changed = True
+        key_epoch = getattr(keyboard, "output_epoch", 0)
+        if key_epoch != last_key_epoch:
+            last_key_epoch = key_epoch
+            changed = True
+        if changed:
+            panel.suspend()
+
+    def _render_status(remaining_s: int) -> None:
+        _sync_external_output()
+        if lift_entry is not None and lift_entry.active:
+            panel.suspend()
+            return
+        phase = "RECORD" if dataset is not None else "RESET"
+        if not panel.is_interactive():
+            print_countdown(
+                phase,
+                episode_number,
+                remaining_s,
+                fps=fps,
+                is_recording=dataset is not None,
+                actual_fps=actual_fps,
+            )
+            return
+        fresh_obs = (
+            previous is not None
+            and not waiting_response
+            and previous.payload.get("_safety", {}).get("feedback_valid") is True
+        )
+        robot_state = "waiting_host" if waiting_response else ("ok" if fresh_obs else "init")
+        frames = getattr(dataset, "submitted", None) if dataset is not None else None
+        panel.render(
+            format_recording_panel(
+                phase,
+                episode_number,
+                remaining_s,
+                fps=fps,
+                is_recording=dataset is not None,
+                total_episodes=total_episodes,
+                actual_control_hz=actual_control_hz,
+                actual_fps=actual_fps,
+                frames=frames,
+                payload=previous.payload if previous is not None else None,
+                fresh=fresh_obs,
+                robot_state=robot_state,
+                timing_line=last_timing_line if profile_timing else None,
+                include_keys_hint=True,
+                color=panel.supports_color(),
+            )
+        )
+
     try:
         if fixed_targets:
             client.set_recording_cameras(False)
@@ -275,14 +442,7 @@ def record_loop(
                 dataset.check_writer()
             remaining = max(0, math.ceil(deadline - start_loop_t))
             if remaining != last_remaining:
-                print_countdown(
-                    "RECORD" if dataset is not None else "RESET",
-                    episode_number,
-                    remaining,
-                    fps=fps,
-                    is_recording=dataset is not None,
-                    actual_fps=actual_fps,
-                )
+                _render_status(remaining)
                 last_remaining = remaining
             request_cameras = bool(expected_cameras) and start_loop_t >= next_camera_request_t
             if request_cameras:
@@ -300,6 +460,7 @@ def record_loop(
             except ResponseTimeoutError:
                 new_response = False
                 if not waiting_response:
+                    panel.suspend()
                     logging.warning(
                         "Timed out waiting for Host response; check the network connection."
                     )
@@ -341,6 +502,7 @@ def record_loop(
                 context = current_context
                 if dataset is not None:
                     dataset.event({"type": "watchdog_recovered"}, safety)
+                panel.suspend()
                 logging.info(
                     "Host response recovered; resampling leader arms and keys to resume recording."
                 )
@@ -358,6 +520,7 @@ def record_loop(
                 continue
             if waiting_response and new_response:
                 waiting_response = False
+                panel.suspend()
                 logging.info("Host response recovered; resuming recording.")
                 if dataset is not None:
                     dataset.event({"type": "response_recovered"}, safety)
@@ -434,6 +597,7 @@ def record_loop(
                         if not all(name in snapshot.images for name in expected_cameras):
                             raise RuntimeError("fresh camera timestamp has no corresponding image")
                         if last_recovery_reason is not None:
+                            panel.suspend()
                             logging.info(
                                 "Camera/state alignment recovered; dataset recording continues"
                             )
@@ -443,6 +607,7 @@ def record_loop(
                     selected_sample = None
                     reason = str(exc).partition(":")[0]
                     if reason != last_recovery_reason:
+                        panel.suspend()
                         logging.warning(
                             "Waiting for aligned camera data: %s; teleoperation continues", exc
                         )
@@ -457,6 +622,7 @@ def record_loop(
                     for key, value in feedback_frame.items()
                     if key.endswith("_valid")
                 ):
+                    panel.suspend()
                     logging.warning(
                         "Motor feedback is incomplete; recording continues with validity masks."
                     )
@@ -500,6 +666,7 @@ def record_loop(
                 )
                 capture_count += int(accepted)
                 if not accepted and dataset.queue_overflows == 1:
+                    panel.suspend()
                     logging.warning(
                         "Dataset writer queue full; teleoperation continues, "
                         "capture gaps are counted"
@@ -524,24 +691,39 @@ def record_loop(
             control_count += 1
             elapsed = loop_done_t - report_started
             if elapsed >= 1:
+                actual_control_hz = control_count / elapsed
                 actual_fps = capture_count / elapsed
                 if profile_timing:
-                    sys.stdout.write("\r\033[2K")
-                    fields = " ".join(
-                        f"{name}={value * 1000 / control_count:.1f}"
-                        for name, value in totals.items()
-                    )
-                    print(
-                        "[PC TIMING avg ms/control-cycle] "
-                        f"control={control_count / elapsed:.1f}/50 "
-                        f"capture={actual_fps:.1f}/{fps} {fields}",
-                        flush=True,
-                    )
+                    if panel.is_interactive():
+                        last_timing_line = (
+                            f"obs {totals['observation'] * 1000 / control_count:.1f} | "
+                            f"teleop {totals['teleop'] * 1000 / control_count:.1f} | "
+                            f"send {totals['send_action'] * 1000 / control_count:.1f} | "
+                            f"write {totals['dataset_write'] * 1000 / control_count:.1f} | "
+                            f"loop {totals['loop'] * 1000 / control_count:.1f} ms"
+                        )
+                    elif not (lift_entry is not None and lift_entry.active):
+                        fields = " ".join(
+                            f"{name}={value * 1000 / control_count:.1f}"
+                            for name, value in totals.items()
+                        )
+                        sys.stdout.write("\r\033[2K")
+                        print(
+                            "[PC TIMING avg ms/control-cycle] "
+                            f"control={actual_control_hz:.1f}/50 "
+                            f"capture={actual_fps:.1f}/{fps} {fields}",
+                            flush=True,
+                        )
+                if panel.is_interactive():
+                    remaining_now = max(0, math.ceil(deadline - loop_done_t))
+                    _render_status(remaining_now)
+                    last_remaining = remaining_now
                 control_count = capture_count = 0
                 totals = dict.fromkeys(totals, 0.0)
                 report_started = loop_done_t
     finally:
         primary = sys.exc_info()[1]
+        panel.finish()
         mapper.reset()
         try:
             client.set_recording_cameras(False)
@@ -551,7 +733,8 @@ def record_loop(
             logging.warning("Recording camera cleanup failed: %s", exc)
         finally:
             stop_owned_robot(client, robot_model, identity)
-            print(flush=True)
+            if not panel.is_interactive():
+                print(flush=True)
 
 
 def record(
@@ -713,6 +896,7 @@ def record(
                 metadata=metadata,
                 dataset=dataset,
                 episode_number=episode_number,
+                total_episodes=num_episodes,
                 profile_timing=profile_timing,
                 lift_entry=lift_entry,
                 on_frame=on_frame,
@@ -738,6 +922,7 @@ def record(
                     lift_entry=lift_entry,
                     metadata=metadata,
                     episode_number=episode_number,
+                    total_episodes=num_episodes,
                     on_frame=on_frame,
                     **({"fixed_dimensions": fixed_config} if fixed_config else {}),
                 )
