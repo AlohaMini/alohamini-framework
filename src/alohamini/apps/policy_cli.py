@@ -22,7 +22,7 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
         required=True,
         choices=robot_models(),
     )
-    policy_source = parser.add_mutually_exclusive_group(required=True)
+    policy_source = parser.add_mutually_exclusive_group(required=not benchmark_options)
     policy_source.add_argument(
         "--policy",
         dest="policy_factory",
@@ -153,8 +153,8 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
         bench.add_argument(
             "--benchmark-repeats",
             type=int,
-            default=1,
-            help="每张题卡重复轮数 K（筛选用 1，正式论文 Mean±SD 建议 2 或 3）",
+            default=None,
+            help="每张题卡重复轮数 K（不填时交互模式启动会询问，默认 1；正式论文建议 2 或 3）",
         )
         bench.add_argument(
             "--benchmark-order",
@@ -168,8 +168,22 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
             action=argparse.BooleanOptionalAction,
             default=True,
             help=(
-                "下一卡推理前自动将双臂和升降平滑复位回初始待机姿态"
+                "每回合推理前（含第 1 轮）自动将双臂与升降平滑复位至本任务数据集初始姿态"
                 "（默认开启，可用 --no-auto-reset 关闭）"
+            ),
+        )
+        bench.add_argument(
+            "--benchmark-init-pose",
+            help=(
+                "可选自定义初始复位姿态 JSON 文件或内联 JSON（支持按任务 T1..T6 或关节映射），"
+                "覆盖内置数据集第 0 帧初始姿态"
+            ),
+        )
+        bench.add_argument(
+            "--benchmark-manifest",
+            help=(
+                "可选多任务多 checkpoint 清单 JSON（例如 ACT 按 T1..T6 分别指定 checkpoint、"
+                "fixed_dimensions、fixed_current 与初始姿态），单条命令自动切换模型与任务"
             ),
         )
         bench.add_argument(
@@ -216,9 +230,11 @@ def run_policy(options, *, dagger=None):
         "card_ids": options.pop("benchmark_cards", None),
         "include_semantic": not bool(options.pop("benchmark_no_semantic", False)),
         "desktop_only": bool(options.pop("benchmark_desktop_only", False)),
-        "repeats": options.pop("benchmark_repeats", 1),
+        "repeats": options.pop("benchmark_repeats", None),
         "order": options.pop("benchmark_order", "card"),
         "auto_reset": bool(options.pop("benchmark_auto_reset", True)),
+        "init_pose_path": options.pop("benchmark_init_pose", None),
+        "manifest_path": options.pop("benchmark_manifest", None),
         "refs_path": options.pop("benchmark_refs", None),
         "output_dir": options.pop("benchmark_output", None),
         "whiteboard_camera": options.pop("whiteboard_camera", None),
@@ -258,30 +274,43 @@ def run_policy(options, *, dagger=None):
         raise ValueError(
             "Async blend uses --inference.replan_interval_s instead of --policy.n_action_steps"
         )
-    if checkpoint is not None:
+
+    def _make_checkpoint_factory(ckpt_path, *, ckpt_device=None, ckpt_overrides=None):
         from pathlib import Path
 
-        if not (Path(checkpoint).expanduser() / "policy.json").is_file():
+        if not (Path(ckpt_path).expanduser() / "policy.json").is_file():
             raise ValueError(
                 "Expected an AlohaMini checkpoint; use the LeRobot fork for LeRobot checkpoints"
             )
+        merged_overrides = dict(overrides)
+        if ckpt_overrides:
+            merged_overrides.update(ckpt_overrides)
+        if (
+            execution.continuity == "blend"
+            and execution.enabled
+            and "n_action_steps" in merged_overrides
+        ):
+            raise ValueError(
+                "Async blend uses --inference.replan_interval_s instead of --policy.n_action_steps"
+            )
+        chosen_device = ckpt_device or device or "cuda"
 
         def load_checkpoint():
             from alohamini.learning.policy import NativePolicy
 
             # For a crossfade this is a scheduling interval. Preserve the full
             # checkpoint horizon, including models with a fixed native queue.
-            settings = dict(overrides)
+            settings = dict(merged_overrides)
             blend_steps = None
             if execution.continuity == "blend" and not execution.enabled:
                 blend_steps = settings.pop("n_action_steps", None)
             policy = NativePolicy(
-                checkpoint,
-                device=device or "cuda",
+                ckpt_path,
+                device=chosen_device,
                 task=options["task"],
                 **(
                     {"robot_model": options["robot_model"]}
-                    if overrides.get("calibration_mode") == "legacy_normalized"
+                    if merged_overrides.get("calibration_mode") == "legacy_normalized"
                     else {}
                 ),
                 **settings,
@@ -296,17 +325,45 @@ def run_policy(options, *, dagger=None):
                 policy, execution, control_fps=options["fps"], blend_steps=blend_steps
             )
 
-        options["policy_factory"] = load_checkpoint
-    elif qplanner_path or device is not None or overrides or execution != type(execution)():
-        raise ValueError("Checkpoint options require --policy.path, not --policy")
+        return load_checkpoint
+
+    manifest_path = benchmark_kwargs.pop("manifest_path", None)
+    if manifest_path is not None and not benchmark2pro:
+        raise ValueError("--benchmark-manifest requires --benchmark2pro")
+    if checkpoint is not None:
+        options["policy_factory"] = _make_checkpoint_factory(checkpoint)
+    elif options.get("policy_factory"):
+        if qplanner_path or device is not None or overrides or execution != type(execution)():
+            raise ValueError("Checkpoint options require --policy.path, not --policy")
+    elif manifest_path and benchmark2pro:
+        options["policy_factory"] = None
+    else:
+        raise ValueError(
+            "Specify --policy, --policy.path, or --benchmark-manifest with --benchmark2pro"
+        )
     if benchmark2pro:
         from pathlib import Path
 
-        from alohamini.benchmark.runner import run_benchmark2pro
+        from alohamini.benchmark.runner import load_benchmark_manifest, run_benchmark2pro
+
+        task_policy_factories = None
+        manifest_init_poses = None
+        manifest_model_name = None
+        if manifest_path is not None:
+            manifest_data = load_benchmark_manifest(
+                manifest_path,
+                checkpoint_factory_builder=_make_checkpoint_factory,
+                robot_model=options["robot_model"],
+            )
+            task_policy_factories = manifest_data["task_policy_factories"]
+            manifest_init_poses = manifest_data["task_initial_poses"]
+            manifest_model_name = manifest_data["model_name"]
 
         inferred_model = benchmark_kwargs.pop("model_name")
         if inferred_model is None:
-            if checkpoint is not None:
+            if manifest_model_name:
+                inferred_model = manifest_model_name
+            elif checkpoint is not None:
                 inferred_model = Path(checkpoint).expanduser().resolve().name
             else:
                 inferred_model = "policy"
@@ -314,6 +371,8 @@ def run_policy(options, *, dagger=None):
             options["host"],
             options["robot_model"],
             policy_factory=options["policy_factory"],
+            task_policy_factories=task_policy_factories,
+            manifest_initial_poses=manifest_init_poses,
             fps=options["fps"],
             reset_time_s=options["reset_time_s"],
             dataset_name=options.get("dataset_name"),

@@ -21,14 +21,14 @@ Activate the `alohamini` environment before running commands. Live real-robot ru
 
 Official demonstration references (`T_demo` and dimensionless active-joint path length `L_demo`, calibrated across 682 real 30 Hz episodes) are bundled in `src/alohamini/benchmark/assets/demo_refs_v1.json` and loaded automatically. End users do not need to run `calibrate-demo`.
 
-| Task | Name | Capability | Active Groups (DoF) | `T_demo` | `H_max` | Built-in `L_demo` | Cards |
-|---|---|---|---|---:|---:|---:|---|
-| `T1` | Tabletop Pick-and-Place | Basic generalization | `arm_left`, `arm_right` (7) | 5.6 s | 45 s | 3.1473 | 6 + 2 `S` |
-| `T2` | Whiteboard Wiping | Active perception | `arm_left`, `arm_right`, `lift_axis` (8) | 29.0 s | 60 s | 8.2993 | 6 |
-| `T3` | Tangram Insertion | Fine manipulation | `arm_left`, `arm_right` (7) | 48.4 s | 90 s | 16.5359 | 6 |
-| `T4` | Mobile Floor Retrieval | Mobility & environment | `arm_left`, `arm_right`, `base` (16) | 46.9 s | 90 s | 11.8122 | 6 |
-| `T5` | Bimanual Block Sorting | Task understanding | `arm_left`, `arm_right` (14) | 17.8 s | 90 s | 16.2136 | 6 + 2 `S` |
-| `T6` | Mug Rack Hanging | Spatial perception | `arm_left`, `arm_right`, `lift_axis` (8) | 20.5 s | 60 s | 4.9210 | 6 |
+| Task | Name | Capability | Active Groups (DoF) | `T_demo` | `H_max` | Built-in `L_demo` | Init Lift | Cards |
+|---|---|---|---|---:|---:|---:|---:|---|
+| `T1` | Tabletop Pick-and-Place | Basic generalization | `arm_left`, `arm_right` (7) | 5.6 s | 45 s | 3.1473 | `569.8 mm` | 6 + 2 `S` |
+| `T2` | Whiteboard Wiping | Active perception | `arm_left`, `arm_right`, `lift_axis` (8) | 29.0 s | 60 s | 8.2993 | `0.0 mm` | 6 |
+| `T3` | Tangram Insertion | Fine manipulation | `arm_left`, `arm_right` (7) | 48.4 s | 90 s | 16.5359 | `592.6 mm` | 6 |
+| `T4` | Mobile Floor Retrieval | Mobility & environment | `arm_left`, `arm_right`, `base` (16) | 46.9 s | 90 s | 11.8122 | `0.0 mm` | 6 |
+| `T5` | Bimanual Block Sorting | Task understanding | `arm_left`, `arm_right` (14) | 17.8 s | 90 s | 16.2136 | `599.6 mm` | 6 + 2 `S` |
+| `T6` | Mug Rack Hanging | Spatial perception | `arm_left`, `arm_right`, `lift_axis` (8) | 20.5 s | 60 s | 4.9210 | `299.8 mm` | 6 |
 
 Desktop-only subsets (`--benchmark-desktop-only`) select `T1`, `T3`, and `T5` (18 universal + 4 semantic cards). For non-language policies such as ACT, pass `--benchmark-no-semantic` to skip `S` cards.
 
@@ -71,8 +71,33 @@ alohamini evaluate \
 
 ### Switching tasks and models
 
-- **Multi-task checkpoint (SmolVLA / π0.5 / OpenWAM)**: loaded once per run. Each card automatically updates `policy.task` to the card prompt, and interactive mode pauses cleanly when switching between physical tasks (e.g. `T1 -> T3`) so you can swap props.
-- **Single-task checkpoints (e.g. one ACT checkpoint per task)**: run one command per task while pointing to the **same `--benchmark-output` and `--model-name`**. Existing scored rows are preserved and merged via `(model_name, round_index, card_id)` upsert rather than overwritten.
+- **Multi-task checkpoint (SmolVLA / π0.5 / OpenWAM)**: loaded once per run. Each card automatically updates `policy.task` to the card prompt, switches the pre-episode reset pose to the active task's built-in dataset `initial_pose`, and pauses cleanly when switching physical workcells (`T1 -> T3`).
+- **Single-task checkpoints (e.g. one ACT checkpoint per task)**: two options:
+  1. **Single-command manifest (`--benchmark-manifest run.json`)**: declare per-task `checkpoint`, `fixed_dimensions`, `fixed_current`, `n_action_steps`, or custom `initial_pose` in one JSON file. When moving from `T1` to `T3`, the runner closes the previous policy, frees GPU VRAM, loads the next task's checkpoint, verifies calibration, and resets to the new task's dataset initial pose automatically:
+     ```json
+     {
+       "model_name": "ACT",
+       "defaults": { "device": "cuda", "n_action_steps": 1, "temporal_ensemble_coeff": 0.01 },
+       "tasks": {
+         "T1": {
+           "checkpoint": "~/Alohamini_workspace/runs/act_pickup/checkpoint",
+           "fixed_dimensions": ["lift_axis"],
+           "fixed_current": ["arm_right", "base"]
+         },
+         "T6": {
+           "checkpoint": "~/Alohamini_workspace/runs/act_mugrack/checkpoint",
+           "fixed_current": ["arm_right", "base"]
+         }
+       }
+     }
+     ```
+     ```bash
+     alohamini evaluate --host 192.168.2.2 --robot_model alohamini2pro \
+       --benchmark2pro --benchmark-manifest run.json \
+       --benchmark-no-semantic \
+       --benchmark-output ~/Alohamini_workspace/logs/bench_ACT
+     ```
+  2. **Per-task commands**: run one task at a time pointing to the **same `--benchmark-output` and `--model-name`**; existing scored rows are merged via upsert rather than overwritten.
 - **Comparing multiple models**: either share one `--benchmark-output` with distinct `--model-name` values, or merge separate runs afterward with `alohamini benchmark report`.
 
 ### Key benchmark flags on `alohamini evaluate`
@@ -86,9 +111,11 @@ alohamini evaluate \
 | `--benchmark-cards ID ...` | all | Run specific card IDs (e.g. `T1-L0-01 T1-L0-02`) |
 | `--benchmark-no-semantic` | off | Skip `S` cards (for non-language checkpoints) |
 | `--benchmark-desktop-only` | off | Run desktop tasks `T1`, `T3`, `T5` only |
-| `--benchmark-repeats K` | `1` | Repeats per card (`K >= 2` enables `Mean ± SD`) |
+| `--benchmark-repeats K` | prompted (`1` in non-interactive) | Repeats per card (`K >= 2` enables `Mean ± SD`); interactive startup asks if omitted |
 | `--benchmark-order` | `card` | `card` (finish `K` repeats per card) or `round` (interleaved sweeps) |
-| `--auto-reset` / `--no-auto-reset` | `--auto-reset` | Smoothly restore arms + lift via `alohamini.fixed.restore()` to the captured startup pose before episode 2+ (and retract arms on T2 before live board CV) |
+| `--auto-reset` / `--no-auto-reset` | `--auto-reset` | Before **every** episode (starting from episode 1), smoothly restore arms + lift via `alohamini.fixed.restore()` to the task's dataset `initial_pose` strictly before inference starts |
+| `--benchmark-init-pose FILE/JSON` | built-in dataset pose | Override built-in frame-0 dataset `initial_pose` (per-task or flat joint dict) |
+| `--benchmark-manifest FILE` | none | Per-task checkpoint/options JSON manifest for automatic single-task model switching |
 | `--benchmark-resume` | off | Skip `(model_name, round_index, card_id)` already recorded in `results.jsonl` or `pending_annotations.jsonl` |
 | `--benchmark-non-interactive` | off | Unattended mode; never fabricates `S4` or partial `S2` (see below) |
 | `--benchmark-output DIR` | workspace log dir | Directory for JSONL / CSV / MD / XLSX and whiteboard debug images |
@@ -103,24 +130,19 @@ alohamini evaluate \
 - **`Enter` / `Space` (or `Ctrl+C`)**: stop immediately upon task completion so `T_actual`, `E_time`, and `EPH` record true completion speed instead of waiting for `H_max`.
 - **`x` or `Esc`**: immediate safety e-stop (defaults the judgment tag to Level-2 safety violation `x`).
 
-#### After an episode
-Enter the stage tag plus optional space-separated modifiers:
+#### After an episode (step-by-step fill-in wizard)
+After each episode finishes, the runner prints the current task's exact `0`–`4` stage descriptions and walks through one field per Enter (all optional fields have defaults):
 
-| Token | Meaning | Example |
-|---|---|---|
-| `s0`–`s4` | Highest milestone reached (see per-task rubric below) | `s4`, `s2` |
-| `v=N` | Level-1 task violation count (wrong object, knocked distractor, etc.) | `s4 v=1` |
-| `k=DONE/TOTAL` | Completed items on multi-object tasks (`T3`, `T4`, `T5` only) | `s3 k=2/3` |
-| `r=N` | **In-episode grasp retries** (overrides auto-detected gripper cycle count; does **not** repeat the card) | `s4 r=1` |
-| `c=0.XX` | Manual T2 ink clearance override (`0.0`–`1.0` or `0`–`100`) | `s2 c=0.62` |
-| `x` | Level-2 safety accident (`SR=0`, `Score=0`) | `x` |
-| `redo` | Invalidate current trial (e.g. operator mis-placed prop) and re-run the same card immediately | `redo` |
+1. **Stage (`①`)**: enter `0`, `1`, `2`, `3`, `4` (or `s0`–`s4`), `x` (Level-2 safety stop, finishes immediately), or `redo` (discard and re-run this episode immediately). On `T2` with passing CV clearance (`>= 85%`), pressing Enter accepts `4`.
+2. **Completed items (multi-object `T3`/`T4`/`T5` when stage is `2` or `3` only)**: enter count `0..K` or press Enter to skip.
+3. **Task violations**: enter Level-1 violation count (wrong object, knocked distractor) or press Enter for `0`.
+4. **In-episode grasp retries (skipped on `S0` and `T2`)**: press Enter to accept the auto-detected gripper retry count (or type a corrected integer). This is **not** the repeat count—use `--benchmark-repeats K` or the startup repeat prompt to run multiple rounds.
 
-> **Note**: `r=N` records how many grasp retries the robot performed *within the episode that just finished*. To run a card multiple times, pass `--benchmark-repeats K` when starting evaluation; to discard and re-run the current episode, type `redo`.
+Single-line shortcuts (`s4 v=1`, `4 v=1`, `s3 k=2/3`) also remain supported at prompt `①`.
 
 #### Per-task `S0`–`S4` stage definitions (`S0 = 0` for all tasks: no meaningful progress)
 
-| Task | `S1` (10) | `S2` (25) | `S3` (45) | `S4` (70–100) |
+| Task | `S1` (10) | `S2` (25) | `S3` (50) | `S4` (70–100) |
 |---|---|---|---|---|
 | `T1` | End-effector enters target grasp zone | Lifts target bowl/object `>= 3 cm` stably | Transports over white plate | Releases stably inside plate for `>= 2 s` |
 | `T2` | Torso lift aligns within `+/- 5 cm` of ink | Eraser stably contacts board | Wipes board with CV clearance `< 85%` | CV ink clearance `>= 85%` |
@@ -129,12 +151,15 @@ Enter the stage tag plus optional space-separated modifiers:
 | `T5` | Arm(s) approach valid target block | Stably grasps target block | `>= 50%` blocks sorted correctly (`k/K`) | All blocks sorted per instruction, zero errors |
 | `T6` | Torso lift aligns to target peg height | Grasps mug handle and lifts mug | Aligns handle onto target peg | Releases and mug hangs stably `>= 2 s` |
 
-### Auto-Reset Behavior
+### Auto-Reset & Strict Reset-Before-Inference Order
 
-- `--auto-reset` is enabled by default. On startup, the runner calls `alohamini.fixed.capture()` on `arm_left`, `arm_right`, and `lift_axis` (base velocities are excluded).
-- Before episode 2 and onward (and right after each `T2` episode before live whiteboard capture), `_reset_robot_to_initial()` calls `alohamini.fixed.restore(..., timeout_s=60.0)` with conservative bounded joint ramps, followed by `stop_owned_robot()` measured hold cleanup.
-- Pass `--no-auto-reset` to skip both startup capture and inter-episode motion.
-- Note: startup capture records the robot's pose when `alohamini evaluate` connects; place the robot in the task's starting pose before launching episode 1.
+- `--auto-reset` is enabled by default. All 6 official tasks ship with pre-calibrated **18-DoF** frame-0 median `initial_pose` targets (`arm_left` 7 + `arm_right` 7 + `x.vel/y.vel/theta.vel = 0.0` + `lift_axis.height_mm` 1) inside `assets/demo_refs_v1.json`.
+- **On every episode starting from Episode 1** (including repeats, `redo`, and task switches), after operator safety confirmation, `_reset_robot_to_initial()` runs `alohamini.fixed.restore(..., timeout_s=60.0)` + `stop_owned_robot()` **strictly before** binding `--fixed-current`, capturing `live_before`, calling `dataset.begin_episode()`, `policy.reset()`, and `select_action()`.
+- Base velocities are held at `0.0` during reset so the wheels come to a complete stop before inference begins; on mobile tasks (`T4`) the base remains free to move during inference unless explicitly fixed.
+- Explicit static `--fixed-dimensions` targets override the corresponding dimensions in the reset target, while `--fixed-current` dimensions are captured *after* the task's initial reset completes so `FixedGuard` never locks onto a stale startup or prior-task pose.
+- If reset fails, non-interactive mode aborts instead of launching from an unverified pose, while interactive mode prompts to retry (`r`), continue after manual positioning, skip (`s`), or quit (`q`). On `T2`, post-episode auto-retract is skipped after a safety e-stop (`x` / `Esc`).
+- Episode wall-clock timing (`T_actual`) is bracketed inside `run_evaluation()` (`on_episode_start` to `on_episode_end`), excluding both pre-episode reset and post-episode teardown from `T_actual`, `E_time`, and `EPH`.
+- Pass `--benchmark-init-pose` to override built-in starting poses, or `--no-auto-reset` to disable automated resets.
 
 ## Non-Interactive Mode & Offline Scoring
 
@@ -170,11 +195,11 @@ alohamini benchmark score-dataset ~/Alohamini_workspace/datasets/<dataset_name> 
   - `Score = 70 + 20 * E_time + 10 * E_path ∈ [70, 100]`
 - **Clean failure (`S0`–`S3`, `v = 0`)**:
   - `SR = 0`, `Score = Prog% = P_fail ∈ [0, 55]`
-  - Single-item base points: `S0 = 0`, `S1 = 10`, `S2 = 25`, `S3 = 45`
+  - Single-item base points: `S0 = 0`, `S1 = 10`, `S2 = 25`, `S3 = 50` (`S4` base before violation penalty = `55`)
   - Multi-item (`T3`/`T4`/`T5`, `S2+` with `completed_items = k`): `min(55, 25 + 30 * k / K)`
   - Whiteboard (`T2`, `S2+` with CV `clearance_ratio = r`): `max(25, min(55, 60 * r))`
 - **Level-1 task violation (`v >= 1`, `safety = 0`)**:
-  - `SR = 0`, `Score = min(35, max(0, P_fail - 10 * v))` (strictly dominated by clean `S3` and clean `S4`)
+  - `SR = 0`, `Score = min(35, max(0, P_fail - 20 * v))` (strictly dominated by clean `S3` and clean `S4`)
 - **Level-2 safety violation (`x`)**:
   - `SR = 0`, `Score = 0`, `Prog% = 0%`
 - **Throughput & statistics**:
@@ -184,15 +209,15 @@ alohamini benchmark score-dataset ~/Alohamini_workspace/datasets/<dataset_name> 
 
 ## T2 Whiteboard Vision Verification
 
-Live `T2` runs capture an unobstructed pre-episode frame before motion starts and a post-episode frame after arm retraction (preferring `forward` / `cam_high` / `head`), then evaluate CIE Lab + adaptive-threshold ink removal (`r >= 0.85` passes `S4`) and save a side-by-side debug PNG under `<output_dir>/whiteboard_debug/`.
+Live `T2` runs capture an unobstructed pre-episode frame before motion starts and a post-episode frame after arm retraction (preferring `forward` / `head` / `front` / `top` / `cam_high` / `overhead`), then evaluate CIE Lab + adaptive-threshold ink removal (`r >= 0.85` passes `S4`) and save a side-by-side debug PNG under `<output_dir>/whiteboard_debug/`.
 
 Standalone verification CLI:
 
 ```bash
-# From before/after image files
+# From before/after image files (works with any dataset or live capture)
 alohamini benchmark clearance --before start.png --after end.png --debug diff.png
 
-# From a saved episode directory
+# From a legacy alohamini-episodes directory (for LeRobot v3 datasets, use `score-dataset`)
 alohamini benchmark clearance --episode-dir ~/Alohamini_workspace/datasets/t2_eval/episodes/episode_000000 --debug diff.png
 ```
 
@@ -225,7 +250,7 @@ alohamini benchmark report \
 | `pending_annotations.jsonl` | Unverified non-interactive trials awaiting human stage review (`stage: null`) |
 | `summary.csv` | Flat per-trial table for spreadsheet/script analysis |
 | `summary.md` | Paper-ready Markdown leaderboard (SR%, Score, Prog%, EPH, CI / Mean ± SD) |
-| `summary.xlsx` | Zero-dependency 3-sheet Excel workbook (Main Leaderboard, Episode Details, Task/Slice Breakdown) |
+| `summary.xlsx` | Zero-dependency 3-sheet Excel workbook (`题卡`, `实验记录`, `结果汇总`) |
 | `whiteboard_debug/` | Side-by-side before/after ink mask visualizations for `T2` |
 
 The recorded evaluation dataset is also saved under `~/Alohamini_workspace/datasets/<dataset_name>/` in LeRobot v3 format, with card-to-episode provenance written to `meta/benchmark2pro.json`.

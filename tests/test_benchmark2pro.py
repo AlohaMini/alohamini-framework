@@ -652,6 +652,18 @@ class _ContextEvaluationClient(EvaluationClient):
     def __exit__(self, exc_type, exc, tb):
         return False
 
+    def read(self, *, include_images=False):
+        self.clock.sleep(0.01)
+        return super().read(include_images=include_images)
+
+    def send_command(self, action, *, based_on):
+        submitted = super().send_command(action, based_on=based_on)
+        # Simulate actuators smoothly tracking commanded targets during fixed.restore / eval.
+        for k, v in action.items():
+            if k in self.state.payload:
+                self.state.payload[k] = float(v)
+        return submitted
+
 
 def test_evaluate_benchmark2pro_end_to_end_mocked(tmp_path, monkeypatch):
     clock = Clock()
@@ -824,7 +836,8 @@ def test_evaluate_benchmark2pro_interactive_and_resume(tmp_path, monkeypatch):
     assert first_rec.card_id == "T1-L0-01" and first_rec.sr == 0 and first_rec.score == 35.0
 
     # Second run with resume=True: automatically skips card 1 and runs only card 2.
-    prompts_run2 = iter(["", "s4"])
+    # Step-by-step fill-in wizard inputs: ready="", stage="4", violations="", grasp_retries="".
+    prompts_run2 = iter(["", "4", "", ""])
     with (
         patch("alohamini.client.HostClient", return_value=client),
         patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
@@ -861,6 +874,19 @@ def test_builtin_demo_refs_loaded_automatically():
     for tid in ("T1", "T2", "T3", "T4", "T5", "T6"):
         assert refs[tid].status == "calibrated"
         assert refs[tid].median_l_demo is not None and refs[tid].median_l_demo > 0
+        pose = refs[tid].initial_pose
+        assert pose is not None and len(pose) == 18
+        assert pose["x.vel"] == 0.0 and pose["y.vel"] == 0.0 and pose["theta.vel"] == 0.0
+        assert "lift_axis.height_mm" in pose
+        assert 0.0 <= pose["lift_axis.height_mm"] <= 600.0
+        for dim, val in pose.items():
+            if dim.endswith("_gripper.pos"):
+                assert 0.0 <= val <= 100.0
+            elif dim.endswith(".pos"):
+                assert -100.0 <= val <= 100.0
+    assert refs["T1"].initial_pose["lift_axis.height_mm"] == pytest.approx(569.77, abs=0.1)
+    assert refs["T2"].initial_pose["lift_axis.height_mm"] == pytest.approx(0.0, abs=0.01)
+    assert refs["T6"].initial_pose["lift_axis.height_mm"] == pytest.approx(299.84, abs=0.1)
     assert refs["T2"].dataset_name == "wipe_whiteboard_01"
     assert refs["T2"].median_l_demo == pytest.approx(8.2993, abs=1e-4)
 
@@ -923,8 +949,10 @@ def test_task_picker_card_first_order_redo_and_multisession_append(tmp_path, mon
     # Session 1: No --benchmark-tasks -> interactive picker chooses "1" (T1), tier L2 (1 card),
     # repeats=2 card-first, triggers 'redo' on Round 1 then scores both repeats cleanly!
     # Also uses built-in demo_refs_v1.json automatically (T1 L_demo = 3.1473)!
-    # Inputs: picker="1", ready="", tag="redo", ready="", tag="s4", ready="", tag="s3"
-    sess1_inputs = iter(["1", "", "redo", "", "s4", "", "s3"])
+    # Inputs: picker="1", ready="", stage="redo",
+    #         ready="", stage="4", viol="", retry="",
+    #         ready="", stage="3", viol="", retry=""
+    sess1_inputs = iter(["1", "", "redo", "", "4", "", "", "", "3", "", ""])
     with (
         patch("alohamini.client.HostClient", return_value=client),
         patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
@@ -960,7 +988,8 @@ def test_task_picker_card_first_order_redo_and_multisession_append(tmp_path, mon
 
     # Session 2: Separate single-task checkpoint runs T3-L2 into the SAME output_dir
     # WITHOUT --benchmark-resume -> MUST preserve Session 1's T1 records (never overwrite!).
-    sess2_inputs = iter(["", "s4"])
+    # Step-by-step inputs: ready="", stage="4", violations="", grasp_retries=""
+    sess2_inputs = iter(["", "4", "", ""])
     with (
         patch("alohamini.client.HostClient", return_value=client),
         patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
@@ -1207,13 +1236,14 @@ def test_auto_reset_runs_real_fixed_restore_and_converges(tmp_path, monkeypatch)
     assert "自动平滑复位未完成" not in stderr_buf.getvalue()
     assert "Unsupported fixed-dimension configuration" not in stderr_buf.getvalue()
     assert "Fixed targets ready" in stdout_buf.getvalue()
-    # Real multi-step ramp commands moved displaced arm & lift smoothly back before episode 2!
+    # Real multi-step ramp commands converged to T1 dataset initial_pose before BOTH episodes!
     assert len(client.sent) >= 10
     last_reset_cmd = client.sent[-1][1]
-    assert last_reset_cmd["arm_left_shoulder_pan.pos"] == pytest.approx(initial_pan, abs=0.5)
-    assert last_reset_cmd["lift_axis.height_mm"] == pytest.approx(initial_lift, abs=0.5)
-    # Post-restore measured hold cleanup MUST run with the exact returned lease identity!
-    stop_reset.assert_called_once_with(client, "alohamini2pro", client.sent[-1][2])
+    assert last_reset_cmd["arm_left_shoulder_pan.pos"] == pytest.approx(-2.0, abs=0.5)
+    assert last_reset_cmd["lift_axis.height_mm"] == pytest.approx(569.77, abs=0.5)
+    # Post-restore measured hold cleanup MUST run once per episode (Ep1 + Ep2 = 2 calls)!
+    assert stop_reset.call_count == 2
+    stop_reset.assert_any_call(client, "alohamini2pro", client.sent[-1][2])
     # judge_fn scored both episodes honestly as S3 (clean_failure, SR=0) without fabricating S4!
     assert res["trial_count"] == 2 and res["pending_count"] == 0
     recs = load_results_jsonl(out_dir / "results.jsonl")
@@ -1329,21 +1359,21 @@ def test_t2_non_interactive_zero_action_and_live_post_retract_photo(tmp_path, mo
     class RetractPhotoClient(_ContextEvaluationClient):
         def __init__(self, clk):
             super().__init__(clk)
+            self.wiped = False
             self.retracted = False
 
         def read(self, *, include_images=False):
-            self.clock.sleep(0.02)
             snap = super().read(include_images=include_images)
             if include_images:
-                snap.images = {"forward": clean_rgb if self.retracted else dirty_rgb}
+                snap.images = {
+                    "forward": clean_rgb if (self.wiped and self.retracted) else dirty_rgb
+                }
             return snap
 
         def send_command(self, action, *, based_on):
             submitted = super().send_command(action, based_on=based_on)
-            for k, v in action.items():
-                if k in self.state.payload:
-                    self.state.payload[k] = float(v)
-            if abs(self.state.payload["arm_left_shoulder_pan.pos"]) < 0.5:
+            # T2 dataset initial_pose arm_left_shoulder_pan.pos is -15.08.
+            if self.wiped and abs(self.state.payload["arm_left_shoulder_pan.pos"] - (-15.08)) < 1.0:
                 self.retracted = True
             return submitted
 
@@ -1357,6 +1387,7 @@ def test_t2_non_interactive_zero_action_and_live_post_retract_photo(tmp_path, mo
         from alohamini.datasets.record import motor_feedback_frame
 
         cli.state.payload["arm_left_shoulder_pan.pos"] = 6.0
+        cli.wiped = True
         cli.retracted = False
         if dataset is not None:
             fb = motor_feedback_frame(dataset.features, {})
@@ -1534,3 +1565,486 @@ def test_non_interactive_resume_pending_dedup_and_null_safe_score_merge(tmp_path
     assert t1_rec.l_actual is not None and t1_rec.l_actual > 0
     assert t1_rec.l_demo == pytest.approx(3.1473, abs=1e-4)
     assert t1_rec.timing_source in ("safety_monotonic", "parquet_timestamp", "parquet_frames")
+
+
+def test_reset_finishes_strictly_before_inference_and_excludes_prep_from_timing(
+    tmp_path, monkeypatch
+):
+    """Prove reset completes BEFORE inference on Ep1 & Ep2 and prep time is excluded from T."""
+    import alohamini.fixed as fixed_mod
+    from alohamini.benchmark.runner import run_benchmark2pro
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    # Deliberately start far away from T1 dataset initial_pose (lift=100 vs 569.77, pan=30 vs -2).
+    client.state.payload["arm_left_shoulder_pan.pos"] = 30.0
+    client.state.payload["lift_axis.height_mm"] = 100.0
+    names = state_names("alohamini2pro")
+
+    events: list[str] = []
+    orig_restore = fixed_mod.restore
+
+    def tracked_restore(*args, **kwargs):
+        events.append("restore_start")
+        res = orig_restore(*args, **kwargs)
+        events.append("restore_end")
+        return res
+
+    policy = Mock()
+    policy.task = "init"
+    policy.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+
+    def on_policy_reset():
+        # By the time policy.reset() runs, robot MUST ALREADY be at T1 dataset initial_pose!
+        assert client.state.payload["lift_axis.height_mm"] == pytest.approx(569.77, abs=2.0)
+        assert client.state.payload["arm_left_shoulder_pan.pos"] == pytest.approx(-2.0, abs=2.0)
+        events.append("policy_reset")
+
+    def on_select_action(snap):
+        if not events or events[-1] != "select_action":
+            events.append("select_action")
+        # Move arm slightly during inference so Ep2 also has to actively reset back.
+        out = {n: snap.payload[n] for n in names}
+        out["arm_left_shoulder_pan.pos"] = 15.0
+        return out
+
+    policy.reset.side_effect = on_policy_reset
+    policy.select_action.side_effect = on_select_action
+
+    # Short suite (0.2s episodes) + 15s artificial internal prep delay before on_episode_start!
+    short_cards = []
+    for c in filter_cards(card_ids=["T1-L0-01", "T1-L0-02"]):
+        d = c.to_dict()
+        d["h_max_s"] = 0.2
+        d["t_demo_s"] = 0.05
+        short_cards.append(d)
+    suite_file = tmp_path / "order_suite.json"
+    suite_file.write_text(json.dumps({"version": "test", "cards": short_cards}), encoding="utf-8")
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+    out_dir = tmp_path / "order_out"
+
+    from alohamini.apps.evaluation import run_evaluation as real_run_evaluation
+
+    def delayed_prep_eval(*args, **kwargs):
+        # Simulate 15s internal fixed.restore / warmup before run_evaluation starts its clock!
+        clock.sleep(15.0)
+        return real_run_evaluation(*args, **kwargs)
+
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.restore", side_effect=tracked_restore),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
+        patch("alohamini.apps.evaluation.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.time.sleep", side_effect=clock.sleep),
+        patch("alohamini.benchmark.runner.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=delayed_prep_eval),
+        patch("alohamini.apps.evaluation.stop_owned_robot"),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy,
+            dataset_name="order_timing_ds",
+            model_name="ACT",
+            suite_path=suite_file,
+            auto_reset=True,
+            output_dir=out_dir,
+            non_interactive=True,
+            judge_fn=lambda card, metrics, cv: {"stage": "S4"},
+        )
+
+    # Strictly: reset_start -> reset_end -> policy_reset -> select_action on BOTH Ep1 and Ep2!
+    assert events == [
+        "restore_start",
+        "restore_end",
+        "policy_reset",
+        "select_action",
+        "restore_start",
+        "restore_end",
+        "policy_reset",
+        "select_action",
+    ]
+    # Pre-eval 15.0s prep delay MUST NOT contaminate T_actual (episode duration is only 0.2s)!
+    recs = load_results_jsonl(out_dir / "results.jsonl")
+    assert len(recs) == 2
+    assert all(r.t_actual_s <= 0.25 for r in recs)
+
+
+def test_step_by_step_judgment_wizard_and_startup_repeat_prompt(tmp_path, monkeypatch):
+    """Test startup repeat prompt (repeats=None) and fill-in-the-blank per-task wizard."""
+    from alohamini.benchmark.runner import run_benchmark2pro
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+    policy = Mock()
+    policy.task = "init"
+    policy.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+    policy.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+    out_dir = tmp_path / "wizard_out"
+
+    # repeats=None triggers interactive repeat question -> user enters "2" -> runs 2 rounds on T3!
+    # Round 1: ready="", stage="3" -> multi-item k="2" -> violations="" (0) -> grasp retries="1"
+    # Round 2: ready="", stage="0" -> violations="" (0) (skips k and grasp retries!)
+    wizard_inputs = iter(["2", "", "3", "2", "", "1", "", "0", ""])
+    stdout_buf = io.StringIO()
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=5),
+        contextlib.redirect_stdout(stdout_buf),
+    ):
+        res = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy,
+            dataset_name="wizard_t3_ds",
+            model_name="ACT",
+            card_ids=["T3-L0-01"],
+            repeats=None,
+            auto_reset=False,
+            output_dir=out_dir,
+            input_fn=lambda _: next(wizard_inputs),
+        )
+    assert res["trial_count"] == 2
+    out_txt = stdout_buf.getvalue()
+    # Task-specific T3 rubric printed cleanly before prompt!
+    assert "拼块" in out_txt
+    recs = load_results_jsonl(out_dir / "results.jsonl")
+    assert [(r.round_index, r.stage, r.completed_items, r.retries) for r in recs] == [
+        (1, "S3", 2, 1),
+        (2, "S0", None, 0),
+    ]
+    assert recs[0].score == 45.0 and recs[1].score == 0.0
+
+
+def test_benchmark_manifest_hot_swaps_policies_and_per_task_initial_poses(tmp_path, monkeypatch):
+    """Test --benchmark-manifest switching per-task policies, fixed dims, and dataset poses."""
+    from alohamini.benchmark.runner import load_benchmark_manifest, run_benchmark2pro
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+    meta = copy.deepcopy(client.state.payload["_robot_metadata"])
+
+    pol_t1 = Mock()
+    pol_t1.task = "t1"
+    pol_t1.asynchronous = True
+    pol_t1.robot_metadata = copy.deepcopy(meta)
+    # Simulate --fixed-current arm_right on T1: right shoulder pan locked at +12.0!
+    pol_t1.fixed_dimensions = {
+        "version": 1,
+        "targets": {"arm_right_shoulder_pan.pos": 12.0},
+    }
+    pol_t1.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    pol_t6 = Mock()
+    pol_t6.task = "t6"
+    pol_t6.asynchronous = False
+    pol_t6.robot_metadata = copy.deepcopy(meta)
+    pol_t6.fixed_dimensions = None
+    pol_t6.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    seen_eval_policies: list[tuple[str, float, float]] = []
+
+    def inspect_eval(cli, pol, _rm, **_kw):
+        seen_eval_policies.append(
+            (
+                pol.task,
+                float(cli.state.payload["lift_axis.height_mm"]),
+                float(cli.state.payload["arm_right_shoulder_pan.pos"]),
+            )
+        )
+        return 4
+
+    manifest_file = tmp_path / "run.json"
+    manifest_file.write_text(
+        json.dumps(
+            {
+                "model_name": "ACT_PerTask",
+                "tasks": {
+                    "T1": {"policy": "dummy:t1"},
+                    "T6": {"policy": "dummy:t6"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    factory_map = {"dummy:t1": lambda: pol_t1, "dummy:t6": lambda: pol_t6}
+    with patch(
+        "alohamini.benchmark.runner._resolve_policy_factory",
+        side_effect=lambda spec: factory_map[spec] if isinstance(spec, str) else spec,
+    ):
+        loaded = load_benchmark_manifest(manifest_file)
+    assert loaded["model_name"] == "ACT_PerTask"
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+    out_dir = tmp_path / "manifest_out"
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=inspect_eval),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        res = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            task_policy_factories=loaded["task_policy_factories"],
+            manifest_initial_poses=loaded["task_initial_poses"],
+            dataset_name="manifest_swap_ds",
+            model_name=loaded["model_name"],
+            card_ids=["T1-L0-01", "T6-L0-01"],
+            auto_reset=True,
+            output_dir=out_dir,
+            non_interactive=True,
+            judge_fn=lambda card, metrics, cv: {"stage": "S4"},
+        )
+    assert res["trial_count"] == 2
+    # pol_t1 was closed cleanly when swapping to T6!
+    assert pol_t1.close.call_count >= 1
+    assert len(seen_eval_policies) == 2
+    # T1 started at T1 dataset lift (569.77) while respecting pol_t1's fixed arm_right pan (+12.0)!
+    assert "bowl" in seen_eval_policies[0][0].lower()
+    assert seen_eval_policies[0][1] == pytest.approx(569.77, abs=1.0)
+    assert seen_eval_policies[0][2] == pytest.approx(12.0, abs=1.0)
+    # T6 switched to T6 dataset lift (299.84) and T6 dataset arm_right pan (-1.83)!
+    assert seen_eval_policies[1][1] == pytest.approx(299.84, abs=1.0)
+    assert seen_eval_policies[1][2] == pytest.approx(-1.83, abs=1.0)
+
+
+def test_auditor_p0_p1_regressions(tmp_path, monkeypatch):
+    """Hard regression tests for all P0/P1/P2 audit findings."""
+    from alohamini.benchmark.runner import (
+        _parse_init_pose_override,
+        _prompt_episode_judgment,
+        load_benchmark_manifest,
+        run_benchmark2pro,
+    )
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+    names = state_names("alohamini2pro")
+
+    # P0-1: --fixed-current MUST bind AFTER reset to the task dataset pose, NEVER to startup pose!
+    clock1 = Clock()
+    client1 = _ContextEvaluationClient(clock1)
+    client1.state.payload["arm_right_shoulder_pan.pos"] = 45.0
+    client1.state.payload["lift_axis.height_mm"] = 100.0
+    bound_snapshots: list[tuple[float, float]] = []
+
+    policy1 = Mock()
+    policy1.task = "t1"
+    policy1.fixed_dimensions = None
+    policy1.fixed_current = ["arm_right", "base"]
+    policy1.robot_metadata = copy.deepcopy(client1.state.payload["_robot_metadata"])
+    policy1.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    def fake_bind_fixed_current(snap, _client_id):
+        bound_snapshots.append(
+            (
+                float(snap.payload["arm_right_shoulder_pan.pos"]),
+                float(snap.payload["lift_axis.height_mm"]),
+            )
+        )
+
+    policy1.bind_fixed_current = fake_bind_fixed_current
+    with (
+        patch("alohamini.client.HostClient", return_value=client1),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock1.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock1.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock1.sleep),
+        patch("alohamini.benchmark.runner.time.monotonic", side_effect=lambda: clock1.now),
+        patch("alohamini.benchmark.runner.time.sleep", side_effect=clock1.sleep),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=4),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy1,
+            dataset_name="p01_ds",
+            model_name="ACT",
+            card_ids=["T1-L0-01"],
+            auto_reset=True,
+            output_dir=tmp_path / "p01_out",
+            non_interactive=True,
+            judge_fn=lambda c, m, cv: {"stage": "S4"},
+        )
+    assert len(bound_snapshots) == 1
+    assert bound_snapshots[0][0] == pytest.approx(-0.56, abs=1.0)
+    assert bound_snapshots[0][1] == pytest.approx(569.77, abs=1.0)
+
+    # P0-2: T2 safety e-stop MUST skip post-episode auto-retract!
+    clock2 = Clock()
+    client2 = _ContextEvaluationClient(clock2)
+    policy2 = Mock()
+    policy2.task = "t2"
+    policy2.fixed_dimensions = None
+    policy2.robot_metadata = copy.deepcopy(client2.state.payload["_robot_metadata"])
+    policy2.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    class FakeSafetyWatcher:
+        def __init__(self, *_a, **_kw):
+            self.reason = "safety"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    with (
+        patch("alohamini.client.HostClient", return_value=client2),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock2.now),
+        patch("alohamini.benchmark.runner._EpisodeHotkeyWatcher", FakeSafetyWatcher),
+        patch("alohamini.benchmark.runner._reset_robot_to_initial", return_value=True) as rst_mock,
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=2),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy2,
+            dataset_name="p02_ds",
+            model_name="ACT",
+            card_ids=["T2-L0-01"],
+            auto_reset=True,
+            output_dir=tmp_path / "p02_out",
+            non_interactive=True,
+        )
+    # Pre-episode reset ran ONCE; post-episode T2 retract MUST NOT run after safety e-stop!
+    assert rst_mock.call_count == 1
+    assert load_results_jsonl(tmp_path / "p02_out" / "results.jsonl")[0].safety_violation == 1
+
+    # P0-3: Reset failure in non-interactive mode MUST abort instead of starting inference!
+    clock3 = Clock()
+    client3 = _ContextEvaluationClient(clock3)
+    with (
+        patch("alohamini.client.HostClient", return_value=client3),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock3.now),
+        patch("alohamini.benchmark.runner._reset_robot_to_initial", return_value=False),
+        patch("alohamini.apps.evaluation.run_evaluation") as eval_never,
+        contextlib.redirect_stdout(io.StringIO()),
+        pytest.raises(RuntimeError, match="Auto-reset failed"),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy2,
+            dataset_name="p03_ds",
+            model_name="ACT",
+            card_ids=["T1-L0-01"],
+            auto_reset=True,
+            output_dir=tmp_path / "p03_out",
+            non_interactive=True,
+        )
+    eval_never.assert_not_called()
+
+    # P1-1: Manifest coerces temporal_ensemble_coeff="none" -> None & resolves relative paths!
+    ckpt_dir = tmp_path / "rel_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "policy.json").write_text("{}", encoding="utf-8")
+    seen_builder: list[dict] = []
+
+    def fake_builder(ckpt_path, *, ckpt_device=None, ckpt_overrides=None):
+        seen_builder.append({"ckpt": ckpt_path, "device": ckpt_device, "ov": ckpt_overrides})
+        return lambda: policy2
+
+    m_file = tmp_path / "m_coerce.json"
+    m_file.write_text(
+        json.dumps(
+            {
+                "defaults": {"temporal_ensemble_coeff": "none", "calibration_mode": None},
+                "tasks": {"T1": {"checkpoint": "rel_ckpt", "fixed_dataset": "sub/ds"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    load_benchmark_manifest(m_file, checkpoint_factory_builder=fake_builder)
+    assert seen_builder[0]["ov"]["temporal_ensemble_coeff"] is None
+    assert "calibration_mode" not in seen_builder[0]["ov"]
+    assert seen_builder[0]["ov"]["fixed_dataset"] == str((tmp_path / "sub/ds").resolve())
+
+    # P1-5 & P2-3: Out-of-range shortcut re-prompts, and T2 manual "1%" parses as 0.01!
+    with pytest.raises(ValueError, match="completed_items"):
+        parse_operator_tag("s3 k=4/3", default_total_items=3)
+    with pytest.raises(ValueError, match="non-negative"):
+        parse_operator_tag("s4 v=-1")
+
+    t2_card = filter_cards(card_ids=["T2-L0-01"])[0]
+    t2_inputs = iter(["2", "1%", ""])
+    with contextlib.redirect_stdout(io.StringIO()):
+        parsed_t2, redo_t2 = _prompt_episode_judgment(
+            lambda _: next(t2_inputs),
+            card=t2_card,
+            round_idx=1,
+            repeats=1,
+            t_actual=20.0,
+            l_actual=5.0,
+            auto_clearance=None,
+            auto_retries=None,
+            early_reason=None,
+        )
+    assert not redo_t2 and parsed_t2["clearance_ratio"] == pytest.approx(0.01, abs=1e-6)
+
+    # P1-6: 0-frame episode MUST record episode_index=None (never colliding with card 2's ep 0)!
+    clock6 = Clock()
+    client6 = _ContextEvaluationClient(clock6)
+    call_n = 0
+
+    def zero_then_four(_cli, _pol, _rm, *, dataset=None, **_kw):
+        nonlocal call_n
+        from alohamini.datasets.record import motor_feedback_frame
+
+        call_n += 1
+        if call_n == 2 and dataset is not None:
+            fb = motor_feedback_frame(dataset.features, {})
+            for step in range(4):
+                st = [0.0] * len(names)
+                st[0] = float(step)
+                dataset.add_frame({"observation.state": st, "action": st, **fb}, {}, {})
+            return 4
+        return 0
+
+    with (
+        patch("alohamini.client.HostClient", return_value=client6),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock6.now),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=zero_then_four),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy2,
+            dataset_name="p16_zero_frame_ds",
+            model_name="ACT",
+            card_ids=["T1-L0-01", "T1-L0-02"],
+            auto_reset=False,
+            output_dir=tmp_path / "p16_out",
+            non_interactive=True,
+            judge_fn=lambda c, m, cv: {"stage": "S4"},
+        )
+    recs16 = load_results_jsonl(tmp_path / "p16_out" / "results.jsonl")
+    assert recs16[0].episode_index is None and recs16[1].episode_index == 0
+
+    # P1-9: K=1 summary includes exact Wilson 95% CI in aggregate + Markdown!
+    s1 = aggregate_results(recs16)
+    ar1 = s1["models"]["ACT"]["all_recorded"]
+    assert ar1["sr_ci95_low"] is not None and ar1["sr_ci95_high"] == 100.0
+    md1 = render_summary_markdown(s1)
+    assert "Wilson 95% CI" in md1 and "%" in md1
+
+    # P2-4: Misspelled pose dimension in --benchmark-init-pose is rejected up front!
+    with pytest.raises(ValueError, match="Unknown pose dimension"):
+        _parse_init_pose_override({"lift_axis_height_mm": 400.0})
+    with pytest.raises(ValueError, match="must be 0.0"):
+        _parse_init_pose_override({"x.vel": 0.5})

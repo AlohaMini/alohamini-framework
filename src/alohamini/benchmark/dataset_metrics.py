@@ -64,6 +64,7 @@ class DemoReference:
     dataset_format: str
     dataset_name: str = ""
     status: str = "calibrated"
+    initial_pose: dict[str, float] | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -72,6 +73,13 @@ class DemoReference:
     def from_dict(cls, data: dict) -> DemoReference:
         def _opt_float(val) -> float | None:
             return None if val is None else float(val)
+
+        raw_pose = data.get("initial_pose")
+        pose = (
+            {str(k): float(v) for k, v in raw_pose.items()}
+            if isinstance(raw_pose, dict) and raw_pose
+            else None
+        )
 
         return cls(
             task_id=str(data["task_id"]),
@@ -96,6 +104,7 @@ class DemoReference:
                     else "pending_calibration",
                 )
             ),
+            initial_pose=pose,
         )
 
 
@@ -448,33 +457,21 @@ def _load_episode_arrays(
     return states, timestamps, None, 0, None
 
 
-def extract_episode_metrics(
-    dataset_root: str | Path,
+def _extract_episode_metrics_from_loaded(
+    root: Path,
+    info: dict,
+    fmt: str,
+    names: Sequence[str],
+    units: Sequence[str | None],
+    fps: float,
+    active_idx: Sequence[int],
     episode_index: int,
     *,
     task_id: str | None = None,
-    active_groups: Sequence[str] | None = None,
     target_count: int = 1,
     robot_model: str = "alohamini2pro",
-) -> EpisodeMetrics:
-    """Extract duration_s (real-clock preferred), dimensionless path_length, retries, and holds."""
+) -> tuple[EpisodeMetrics, np.ndarray]:
     import numpy as np
-
-    root = Path(dataset_root).expanduser()
-    info, fmt = _load_info(root)
-    names = _state_field_names(info)
-    units = _state_field_units(info, names)
-    fps = float(info.get("fps") or 30.0)
-
-    if active_groups is None and task_id is not None:
-        active_groups = get_task(task_id).active_groups
-    if active_groups is not None:
-        allowed = set(active_groups)
-        active_idx = [i for i, n in enumerate(names) if _group_of_field(n) in allowed]
-    else:
-        active_idx = list(range(len(names)))
-    if not active_idx:
-        active_idx = list(range(len(names)))
 
     states, timestamps, p95_ms, holds, safety_dur = _load_episode_arrays(
         root, info, fmt, episode_index
@@ -527,7 +524,7 @@ def extract_episode_metrics(
         robot_model=robot_model,
     )
 
-    return EpisodeMetrics(
+    metrics = EpisodeMetrics(
         episode_index=int(episode_index),
         frame_count=n_frames,
         duration_s=round(duration_s, 3),
@@ -542,6 +539,49 @@ def extract_episode_metrics(
         grasp_attempts=grasp_attempts,
         auto_retries=auto_retries,
     )
+    return metrics, states
+
+
+def extract_episode_metrics(
+    dataset_root: str | Path,
+    episode_index: int,
+    *,
+    task_id: str | None = None,
+    active_groups: Sequence[str] | None = None,
+    target_count: int = 1,
+    robot_model: str = "alohamini2pro",
+) -> EpisodeMetrics:
+    """Extract duration_s (real-clock preferred), dimensionless path_length, retries, and holds."""
+    root = Path(dataset_root).expanduser()
+    info, fmt = _load_info(root)
+    names = _state_field_names(info)
+    units = _state_field_units(info, names)
+    fps = float(info.get("fps") or 30.0)
+
+    if active_groups is None and task_id is not None:
+        active_groups = get_task(task_id).active_groups
+    if active_groups is not None:
+        allowed = set(active_groups)
+        active_idx = [i for i, n in enumerate(names) if _group_of_field(n) in allowed]
+    else:
+        active_idx = list(range(len(names)))
+    if not active_idx:
+        active_idx = list(range(len(names)))
+
+    metrics, _ = _extract_episode_metrics_from_loaded(
+        root,
+        info,
+        fmt,
+        names,
+        units,
+        fps,
+        active_idx,
+        episode_index,
+        task_id=task_id,
+        target_count=target_count,
+        robot_model=robot_model,
+    )
+    return metrics
 
 
 def calibrate_demo_reference(
@@ -551,7 +591,7 @@ def calibrate_demo_reference(
     robot_model: str = "alohamini2pro",
     max_episodes: int | None = None,
 ) -> DemoReference:
-    """Compute reference T_demo and dimensionless L_demo directly from a demonstration dataset."""
+    """Compute reference T_demo, dimensionless L_demo, and frame-0 initial_pose in one pass."""
     import numpy as np
 
     root = Path(dataset_root).expanduser().resolve()
@@ -562,20 +602,66 @@ def calibrate_demo_reference(
     if max_episodes is not None:
         episode_ids = episode_ids[: max(1, int(max_episodes))]
 
+    info, fmt = _load_info(root)
+    names = _state_field_names(info)
+    units = _state_field_units(info, names)
+    fps = float(info.get("fps") or 30.0)
+    allowed = set(spec.active_groups)
+    active_idx = [i for i, n in enumerate(names) if _group_of_field(n) in allowed] or list(
+        range(len(names))
+    )
+    # Canonical 18-DoF pose dims: arm positions, base velocities (held at 0.0), and lift height.
+    pose_indices = [
+        (i, n)
+        for i, n in enumerate(names)
+        if (
+            (n.startswith(("arm_left_", "arm_right_")) and n.endswith(".pos"))
+            or n in ("x.vel", "y.vel", "theta.vel", "lift_axis.height_mm")
+        )
+    ]
+    frame0_rows: list[list[float]] = []
     durations: list[float] = []
     lengths: list[float] = []
-    fmt = "unknown"
     for ep_id in episode_ids:
-        m = extract_episode_metrics(
+        m, states = _extract_episode_metrics_from_loaded(
             root,
+            info,
+            fmt,
+            names,
+            units,
+            fps,
+            active_idx,
             ep_id,
             task_id=task_id,
-            active_groups=spec.active_groups,
             robot_model=robot_model,
         )
-        fmt = m.dataset_format
         durations.append(m.duration_s)
         lengths.append(m.path_length)
+        if states.shape[0] > 0 and pose_indices:
+            frame0_rows.append([float(states[0, idx]) for idx, _ in pose_indices])
+
+    initial_pose: dict[str, float] | None = None
+    if frame0_rows:
+        arr0 = np.asarray(frame0_rows, dtype=np.float64)
+        pose_dict: dict[str, float] = {}
+        for col_i, (_, name) in enumerate(pose_indices):
+            if name in ("x.vel", "y.vel", "theta.vel"):
+                pose_dict[name] = 0.0
+                continue
+            col = arr0[:, col_i]
+            finite = col[np.isfinite(col)]
+            if finite.size == 0:
+                continue
+            val = float(np.nanmedian(finite))
+            if name == "lift_axis.height_mm":
+                val = max(0.0, min(600.0, val))
+            elif name.endswith("_gripper.pos"):
+                val = max(0.0, min(100.0, val))
+            elif name.endswith(".pos"):
+                val = max(-100.0, min(100.0, val))
+            pose_dict[name] = round(val, 2)
+        if pose_dict:
+            initial_pose = pose_dict
 
     return DemoReference(
         task_id=task_id,
@@ -591,6 +677,7 @@ def calibrate_demo_reference(
         active_groups=spec.active_groups,
         dataset_format=fmt,
         status="calibrated",
+        initial_pose=initial_pose,
     )
 
 

@@ -180,17 +180,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         print(f"内置官方示范基线 ({BUILTIN_DEMO_REFS_PATH.name}) — 无需用户手动标定")
-        print(f"{'任务':<5} {'官方数据集':<40} {'条数':>5} {'T_demo(s)':>10} {'L_demo':>9}  状态")
-        print("-" * 88)
+        print(
+            f"{'任务':<5} {'官方数据集':<40} {'条数':>5} {'T_demo(s)':>10} "
+            f"{'L_demo':>9}  {'初始姿':<8} 状态"
+        )
+        print("-" * 98)
         for tid in sorted(TASKS):
             ref = refs.get(tid)
             if ref is None:
-                print(f"{tid:<5} {'-':<40} {'-':>5} {'-':>10} {'-':>9}  missing")
+                print(f"{tid:<5} {'-':<40} {'-':>5} {'-':>10} {'-':>9}  {'-':<8} missing")
                 continue
             l_str = f"{ref.median_l_demo:.4f}" if ref.median_l_demo is not None else "pending"
+            pose_str = f"ok({len(ref.initial_pose)}d)" if ref.initial_pose else "-"
             print(
                 f"{tid:<5} {(ref.dataset_name or ref.dataset_root):<40} "
-                f"{ref.episode_count:>5} {ref.mean_t_demo_s:>10.2f} {l_str:>9}  {ref.status}"
+                f"{ref.episode_count:>5} {ref.mean_t_demo_s:>10.2f} "
+                f"{l_str:>9}  {pose_str:<8} {ref.status}"
             )
         return 0
 

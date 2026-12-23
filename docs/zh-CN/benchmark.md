@@ -21,14 +21,14 @@
 
 6 个任务的官方示范基线（`T_demo` 与无量纲活跃关节路径长度 `L_demo`，已从 682 条 30 Hz 官方真机示范轨迹标定）直接固化在 `src/alohamini/benchmark/assets/demo_refs_v1.json` 中，评测与离线计分时自动加载，**使用者无需手动运行 `calibrate-demo`**。
 
-| 任务 | 名称 | 核心考察能力 | 活跃关节组（DoF） | `T_demo` | `H_max` | 内置 `L_demo` | 题卡配额 |
-|---|---|---|---|---:|---:|---:|---|
-| `T1` | pickup（桌面抓放） | 基础能力 | `arm_left`, `arm_right`（7） | 5.6 s | 45 s | 3.1473 | 6 + 2 `S` |
-| `T2` | 白板擦除 | 主动感知 | `arm_left`, `arm_right`, `lift_axis`（8） | 29.0 s | 60 s | 8.2993 | 6 |
-| `T3` | 七巧板插装 | 精细操作 | `arm_left`, `arm_right`（7） | 48.4 s | 90 s | 16.5359 | 6 |
-| `T4` | 移动抓取 | 移动与环境变化 | `arm_left`, `arm_right`, `base`（16） | 46.9 s | 90 s | 11.8122 | 6 |
-| `T5` | 双臂积木 | 任务理解 | `arm_left`, `arm_right`（14） | 17.8 s | 90 s | 16.2136 | 6 + 2 `S` |
-| `T6` | 杯架挂杯 | 空间感知 | `arm_left`, `arm_right`, `lift_axis`（8） | 20.5 s | 60 s | 4.9210 | 6 |
+| 任务 | 名称 | 核心考察能力 | 活跃关节组（DoF） | `T_demo` | `H_max` | 内置 `L_demo` | 初始升降 | 题卡配额 |
+|---|---|---|---|---:|---:|---:|---:|---|
+| `T1` | pickup（桌面抓放） | 基础能力 | `arm_left`, `arm_right`（7） | 5.6 s | 45 s | 3.1473 | `569.8 mm` | 6 + 2 `S` |
+| `T2` | 白板擦除 | 主动感知 | `arm_left`, `arm_right`, `lift_axis`（8） | 29.0 s | 60 s | 8.2993 | `0.0 mm` | 6 |
+| `T3` | 七巧板插装 | 精细操作 | `arm_left`, `arm_right`（7） | 48.4 s | 90 s | 16.5359 | `592.6 mm` | 6 |
+| `T4` | 移动抓取 | 移动与环境变化 | `arm_left`, `arm_right`, `base`（16） | 46.9 s | 90 s | 11.8122 | `0.0 mm` | 6 |
+| `T5` | 双臂积木 | 任务理解 | `arm_left`, `arm_right`（14） | 17.8 s | 90 s | 16.2136 | `599.6 mm` | 6 + 2 `S` |
+| `T6` | 杯架挂杯 | 空间感知 | `arm_left`, `arm_right`, `lift_axis`（8） | 20.5 s | 60 s | 4.9210 | `299.8 mm` | 6 |
 
 - 仅测桌面 3 任务（`T1`、`T3`、`T5`，18 张通用 + 4 张语义）时加 `--benchmark-desktop-only`。
 - 评测无语言条件的策略（如 ACT）时加 `--benchmark-no-semantic` 自动跳过 `S` 语义卡。
@@ -72,8 +72,33 @@ alohamini evaluate \
 
 ### 多任务与多模型切换方式
 
-- **多任务统一权重（SmolVLA / π0.5 / OpenWAM）**：一次启动只加载一次模型，每切换题卡自动更新 `policy.task` 为该题卡语言指令；跨越不同物理任务（如 `T1 -> T3`）时会自动暂停提示更换工位道具，按 Enter 继续。
-- **单任务独立权重（如 ACT 每任务一个 checkpoint）**：每个任务单独执行一条命令，但**指向同一个 `--benchmark-output` 并使用相同的 `--model-name`**。程序会按 `(model_name, round_index, card_id)` 幂等合并进同一份 `results.jsonl`、`summary.md` 和 `summary.xlsx`，不会覆盖之前已测任务。
+- **多任务统一权重（SmolVLA / π0.5 / OpenWAM）**：一次启动只加载一次模型，每切换题卡自动更新 `policy.task`、自动切换至对应任务的内置数据集初始姿态，并在跨越物理任务（如 `T1 -> T3`）时暂停提示换工位。
+- **单任务独立权重（如 ACT 每任务一个 checkpoint）**：支持两种方式：
+  1. **单命令清单切换（`--benchmark-manifest run.json`）**：在一份 JSON 里为 `T1`–`T6` 分别声明 `checkpoint`、`fixed_dimensions`、`fixed_current`、`n_action_steps` 或自定义 `initial_pose`。切任务时自动关闭旧模型释放显存、加载新任务 checkpoint、校验标定并归位到新任务数据集初始姿态：
+     ```json
+     {
+       "model_name": "ACT",
+       "defaults": { "device": "cuda", "n_action_steps": 1, "temporal_ensemble_coeff": 0.01 },
+       "tasks": {
+         "T1": {
+           "checkpoint": "~/Alohamini_workspace/runs/act_pickup/checkpoint",
+           "fixed_dimensions": ["lift_axis"],
+           "fixed_current": ["arm_right", "base"]
+         },
+         "T6": {
+           "checkpoint": "~/Alohamini_workspace/runs/act_mugrack/checkpoint",
+           "fixed_current": ["arm_right", "base"]
+         }
+       }
+     }
+     ```
+     ```bash
+     alohamini evaluate --host 192.168.2.2 --robot_model alohamini2pro \
+       --benchmark2pro --benchmark-manifest run.json \
+       --benchmark-no-semantic \
+       --benchmark-output ~/Alohamini_workspace/logs/bench_ACT
+     ```
+  2. **分任务运行并合并**：每个任务单独执行一条命令，指向**同一个 `--benchmark-output` 和相同的 `--model-name`**，程序自动按 `(model_name, round_index, card_id)` 幂等合并，不覆盖旧任务。
 - **跨模型对比排行榜**：各模型可使用不同 `--model-name` 写入同一个 `--benchmark-output`，或分别评测后用 `alohamini benchmark report` 一键合并出多模型总表。
 
 ### `alohamini evaluate` 基准参数一览
@@ -87,9 +112,11 @@ alohamini evaluate \
 | `--benchmark-cards ID ...` | 全部 | 仅测指定题卡（如 `T1-L0-01 T1-L0-02`） |
 | `--benchmark-no-semantic` | 关闭 | 跳过语言语义 `S` 题卡（无语言模型推荐开启） |
 | `--benchmark-desktop-only` | 关闭 | 仅测桌面 3 任务（`T1`、`T3`、`T5`） |
-| `--benchmark-repeats K` | `1` | 每卡重复轮数（`K >= 2` 自动统计 `Mean ± SD`） |
+| `--benchmark-repeats K` | 交互启动询问（非交互默认 `1`） | 每卡重复轮数（`K >= 2` 自动统计 `Mean ± SD`）；交互模式未传参时启动会直接询问 |
 | `--benchmark-order` | `card` | 重复顺序：`card`（逐卡连测）或 `round`（整轮交错） |
-| `--auto-reset` / `--no-auto-reset` | `--auto-reset` | 从第 2 回合起调用 `alohamini.fixed.restore()` 平滑归位双臂与升降轴（并在 T2 回合结束自动退臂后再拍无遮挡白板照） |
+| `--auto-reset` / `--no-auto-reset` | `--auto-reset` | **每回合（含第 1 轮）**推理启动前调用 `alohamini.fixed.restore()` 平滑复位双臂与升降轴至本任务数据集初始姿态，确保先复位再开推理 |
+| `--benchmark-init-pose FILE/JSON` | 内置数据集姿态 | 可选自定义初始复位姿态（按任务 `T1`–`T6` 或扁平关节字典），覆盖内置第 0 帧初始姿态 |
+| `--benchmark-manifest FILE` | 无 | 可选多任务多 checkpoint 清单 JSON，一条命令自动切换任务权重与固定维度 |
 | `--benchmark-resume` | 关闭 | 断点续测：自动跳过 `results.jsonl` 与 `pending_annotations.jsonl` 中已记录的 `(model_name, round_index, card_id)` |
 | `--benchmark-non-interactive` | 关闭 | 非交互模式；绝不伪造 `S4` 或 `S2` 分数（详见下文） |
 | `--benchmark-output DIR` | 工作区日志目录 | 评测结果与白板调试图输出目录 |
@@ -104,24 +131,19 @@ alohamini evaluate \
 - **`Enter` / `Space`（或 `Ctrl+C`）**：任务完成后立即提前停表，确保 `T_actual`、`E_time` 与 `EPH` 反映真实完赛速度，不必干等到 `H_max`。
 - **`x` 或 `Esc`**：触发安全急停，判定默认提示为 Level-2 安全事故 `x`。
 
-#### 回合结束后输入判定
-输入阶段里程碑 `s0`–`s4`（空格分隔可选后缀）：
+#### 回合结束后（逐项填入式向导）
+每回合结束后，终端会先打印**当前任务专属的 `0`–`4` 阶段含义表**，然后逐项按 Enter 确认（所有可选项均带默认值，直接回车即可）：
 
-| 输入项 | 含义 | 示例 |
-|---|---|---|
-| `s0`–`s4` | 本回合到达的最高里程碑阶段（详见下表） | `s4`、`s2` |
-| `v=N` | Level-1 任务违约次数（抓错颜色、碰倒无关干扰物等） | `s4 v=1` |
-| `k=完成数/总数` | 多目标任务已完成件数（仅 `T3`、`T4`、`T5` 需要） | `s3 k=2/3` |
-| `r=N` | **本回合内抓滑重抓次数**（覆盖自动夹爪周期检测值；**不是重复测几遍**） | `s4 r=1` |
-| `c=0.XX` | 手动覆盖 T2 字迹清除率（支持 `0.0`–`1.0` 或 `0`–`100`） | `s2 c=0.62` |
-| `x` | Level-2 安全事故（`SR=0`、`Score=0`） | `x` |
-| `redo` | 作废当前回合（如现场道具摆错），立即重跑当前题卡 | `redo` |
+1. **阶段（`①`）**：输入 `0`、`1`、`2`、`3`、`4`（或 `s0`–`s4`）；遇安全事故输入 `x`（立即结束记 0 分）；道具摆错等无效回合输入 `redo`（立即作废重跑）。`T2` 若 CV 已测出 `>= 85%`，直接回车即确认 `4`。
+2. **完成目标件数（仅多目标任务 `T3`/`T4`/`T5` 且阶段为 `2` 或 `3` 时出现）**：填 `0`–`K`，或直接回车跳过。
+3. **任务违约次数**：抓错颜色/碰翻无关干扰物的次数，无违约直接回车（默认 `0`）。
+4. **本回合内抓滑重抓次数（`S0` 与 `T2` 自动跳过）**：直接回车沿用夹爪周期自动检测值，或手动填整数覆盖。该项统计的是**本回合内抓滑重抓次数，不是重复测几轮**（重复多轮请在启动提示输入轮数或加 `--benchmark-repeats K`）。
 
-> **注意**：`r=N` 表示机械臂在**刚才这一回合内部**抓滑后自己重试抓取的次数，**不会触发再测一遍**。需要每张卡连测多轮请在启动命令加 `--benchmark-repeats K`；需要作废重跑当前这一遍请输入 `redo`。
+熟悉老式单行写法的用户仍可在第 ① 步直接输入 `s4 v=1`、`4 v=1`、`s3 k=2/3` 一行完成判定。
 
 #### 六大任务 `S0`–`S4` 判定对照表（所有任务 `S0 = 0 分` 表示未有效启动或远离目标）
 
-| 任务 | `S1`（10 分） | `S2`（25 分） | `S3`（45 分） | `S4`（70–100 分） |
+| 任务 | `S1`（10 分） | `S2`（25 分） | `S3`（50 分） | `S4`（70–100 分） |
 |---|---|---|---|---|
 | `T1` | 末端进入目标碗/物体抓取区域 | 稳妥抓起目标物体并抬升 `>= 3 cm` | 平稳转运至白盘正上方 | 稳妥释放于白盘内并静置 `>= 2 s` |
 | `T2` | 躯干升降对准笔迹区域 `+/- 5 cm` | 板擦与白板表面持续稳定贴合 | 贴板擦拭但 CV 清除率 `< 85%` | CV 判定全部目标字迹清除率 `>= 85%` |
@@ -130,12 +152,16 @@ alohamini evaluate \
 | `T5` | 对应臂/双臂接近有效目标积木 | 稳妥抓起目标积木 | 至少 50% 积木正确入篮（按 `k/K` 计分） | 全部积木按指令规则入对篮且零误放 |
 | `T6` | 躯干升降对准目标挂杆高度 | 稳妥夹持杯柄并将杯子提起 | 杯柄准确对准并套入目标挂杆 | 松爪撤回后杯子稳固悬挂 `>= 2 s` |
 
-### 自动归位（`--auto-reset`）说明
+### 自动归位与「先复位、后推理」执行顺序
 
-- 默认开启 `--auto-reset`。程序在连接 Host 后调用 `alohamini.fixed.capture()` 记录启动时的 `arm_left`、`arm_right`、`lift_axis` 目标（自动排除底盘速度）。
-- 从第 2 个回合起（以及每个 `T2` 回合结束拍白板照前），调用 `alohamini.fixed.restore(..., timeout_s=60.0)` 按保守限速平滑斜坡归位，随后执行 `stop_owned_robot()` 保持当前位姿。
-- 传入 `--no-auto-reset` 可跳过启动抓取与回合间自动归位。
-- 当前版本记录的是启动连机瞬间的姿态，因此开启第 1 轮评测前请先将机械臂和升降轴置于对应任务的起始位姿。
+- 默认开启 `--auto-reset`。6 大官方任务的 **18 维整机第 0 帧中位数初始姿态**（`arm_left` 7 维 + `arm_right` 7 维 + 底盘速度 `x.vel/y.vel/theta.vel = 0.0` + `lift_axis.height_mm` 1 维，且 `T2` 负偏移已安全钳位至 `0.0 mm`）已内置在 `assets/demo_refs_v1.json`。
+- **从第 1 轮开始，每一回合（含重复轮、`redo`、跨任务首轮）**在确认安全按 Enter 后，严格按如下顺序执行：
+  1. `_reset_robot_to_initial()` 调用 `alohamini.fixed.restore(..., timeout_s=60.0)` 平滑归位双臂与升降并将底盘速度归零稳态保持（`stop_owned_robot()`）；
+  2. 复位完全结束后，才绑定 `--fixed-current`（确保锁定在归位后的本任务初始姿态而非上电/上一任务的残留姿态）、拍摄 T2 开始前无遮挡白板图、调用 `dataset.begin_episode()` 并启动 `run_evaluation()`（`policy.reset()` 与 `select_action()`）；
+  3. 推理启动后，底盘在移动任务（`T4`）中正常自由行驶，除非显式通过 `--fixed-dimensions`/`--fixed-current` 锁定；
+  4. 回合计时 `T_actual` 精确框定在 `run_evaluation()` 控制循环首尾（`on_episode_start` 至 `on_episode_end`），绝不把预备归位或收尾耗时混入 `real_time`、`E_time` 或 `EPH`。
+- 若自动复位失败：非交互模式直接中止并报错（绝不在未验证姿态下盲开推理）；交互模式会提示选择重试（`r`）、手动归位后继续、跳过（`s`）或退出（`q`）。`T2` 触发安全急停（`x` / `Esc`）后会自动跳过退臂动作以保安全。
+- 可用 `--benchmark-init-pose` 覆盖内置初始姿态，或用 `--no-auto-reset` 关闭自动归位。
 
 ## 非交互模式与离线复核计分
 
@@ -171,11 +197,11 @@ alohamini benchmark score-dataset ~/Alohamini_workspace/datasets/<dataset_name> 
   - `Score = 70 + 20 * E_time + 10 * E_path ∈ [70, 100]`
 - **干净失败（`S0`–`S3` 且 `v = 0`）**：
   - `SR = 0`，`Score = Prog% = P_fail ∈ [0, 55]`
-  - 单目标基础分：`S0 = 0`、`S1 = 10`、`S2 = 25`、`S3 = 45`
+  - 单目标基础分：`S0 = 0`、`S1 = 10`、`S2 = 25`、`S3 = 50`（`S4` 违约扣分前基础分 `55`）
   - 多目标（`T3`/`T4`/`T5`，`S2+` 且填 `k`）：`min(55, 25 + 30 * k / K)`
   - 白板（`T2`，`S2+` 且有清除率 `r`）：`max(25, min(55, 60 * r))`
 - **Level-1 任务违约（`v >= 1` 且无安全事故）**：
-  - `SR = 0`，`Score = min(35, max(0, P_fail - 10 * v))`（严格低于干净 `S3` 与干净 `S4`）
+  - `SR = 0`，`Score = min(35, max(0, P_fail - 20 * v))`（严格低于干净 `S3` 与干净 `S4`）
 - **Level-2 安全事故（`x`）**：
   - `SR = 0`，`Score = 0`，`Prog% = 0%`
 - **吞吐率与区间估计**：
@@ -185,15 +211,15 @@ alohamini benchmark score-dataset ~/Alohamini_workspace/datasets/<dataset_name> 
 
 ## T2 白板视觉清除率验收
 
-真机运行 `T2` 时会在回合启动前（待机无遮挡）与回合结束退臂后分别抓取实时画面（通过 `_pick_camera_name` 优先选 `forward` / `cam_high` / `head`），使用 CIE Lab 亮度与色度差加自适应阈值计算抗光照偏移的字迹清除率（`r >= 0.85` 达标 `S4`），并将前后对比图保存至 `<output_dir>/whiteboard_debug/`。
+真机运行 `T2` 时会在回合启动前（待机无遮挡）与回合结束退臂后分别抓取实时画面（通过 `_pick_camera_name` 按 `forward` / `head` / `front` / `top` / `cam_high` / `overhead` 优先级选相机），使用 CIE Lab 亮度与色度差加自适应阈值计算抗光照偏移的字迹清除率（`r >= 0.85` 达标 `S4`），并将前后对比图保存至 `<output_dir>/whiteboard_debug/`。
 
 也可独立调用命令行验证：
 
 ```bash
-# 直接对比两张前后图像
+# 直接对比两张前后图像（适用任意数据集或实时抓拍）
 alohamini benchmark clearance --before start.png --after end.png --debug diff.png
 
-# 从已保存回合目录读取首末帧
+# 从旧版 alohamini-episodes 回合目录读取首末帧（LeRobot v3 数据集请直接使用 score-dataset）
 alohamini benchmark clearance --episode-dir ~/Alohamini_workspace/datasets/t2_eval/episodes/episode_000000 --debug diff.png
 ```
 
@@ -226,7 +252,7 @@ alohamini benchmark report \
 | `pending_annotations.jsonl` | 非交互模式尚未人工复核的待标注回合（`stage: null`） |
 | `summary.csv` | 扁平化逐回合数据表，方便脚本二次分析 |
 | `summary.md` | 论文与看板可直接复用的 Markdown 汇总主表（SR%、Score、Prog%、EPH、CI / Mean ± SD） |
-| `summary.xlsx` | 零外部依赖生成的三工作表标准 Excel（主表汇总、逐回合明细、任务与档位切片） |
+| `summary.xlsx` | 零外部依赖生成的三工作表标准 Excel（`题卡`、`实验记录`、`结果汇总`） |
 | `whiteboard_debug/` | T2 白板前后帧与字迹掩码对比图 |
 
 同时，评测过程录制的完整真机轨迹与视频会以 LeRobot v3 格式保存在 `~/Alohamini_workspace/datasets/<dataset_name>/`，并在 `meta/benchmark2pro.json` 中记录每个回合对应的题卡编号与轮次溯源。

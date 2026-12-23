@@ -352,6 +352,14 @@ def parse_operator_tag(
             stage = "S4" if auto_clearance >= WHITEBOARD_SUCCESS_THRESHOLD else "S2"
         else:
             raise ValueError(f"Missing stage S0-S4 or 'x' in operator tag: {text!r}")
+    if safety < 0 or v_dist < 0 or retries < 0:
+        raise ValueError("Violation and retry counts must be non-negative integers")
+    if total_items < 1:
+        raise ValueError(f"total_items must be >= 1, got {total_items}")
+    if completed is not None and not (0 <= completed <= total_items):
+        raise ValueError(f"completed_items ({completed}) must be within [0, {total_items}]")
+    if clearance is not None and (not math.isfinite(clearance) or not (0.0 <= clearance <= 1.0)):
+        raise ValueError(f"clearance_ratio must be in [0, 1], got {clearance!r}")
     return {
         "stage": stage,
         "safety_violation": safety,
@@ -362,6 +370,21 @@ def parse_operator_tag(
         "retries": retries,
         "notes": " ".join(notes_parts),
     }
+
+
+def _wilson_ci95(successes: int, total: int) -> tuple[float | None, float | None]:
+    """Compute exact 95% Wilson binomial confidence interval in percentage points [0, 100]."""
+    if total <= 0:
+        return None, None
+    z = 1.959963984540054
+    z2 = z * z
+    p = successes / total
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
+    lo = max(0.0, (center - half) * 100.0)
+    hi = min(100.0, (center + half) * 100.0)
+    return round(lo, 1), round(hi, 1)
 
 
 def _mean_sd(values: Sequence[float]) -> tuple[float | None, float | None]:
@@ -378,6 +401,8 @@ def _summarize_slice(records: Sequence[EpisodeScore]) -> dict:
         return {
             "n": 0,
             "sr_pct": None,
+            "sr_ci95_low": None,
+            "sr_ci95_high": None,
             "score_mean": None,
             "prog_pct": None,
             "eph": None,
@@ -388,11 +413,13 @@ def _summarize_slice(records: Sequence[EpisodeScore]) -> dict:
             "score_round_sd": None,
         }
     n = len(records)
-    sr_pct = round(100.0 * sum(r.sr for r in records) / n, 1)
+    succ = sum(r.sr for r in records)
+    sr_pct = round(100.0 * succ / n, 1)
+    ci_lo, ci_hi = _wilson_ci95(succ, n)
     score_mean = round(statistics.fmean(r.score for r in records), 1)
     prog_pct = round(statistics.fmean(r.progress_pct for r in records), 1)
     total_time = sum(r.t_actual_s for r in records)
-    eph = round(3600.0 * sum(r.sr for r in records) / total_time, 1) if total_time > 0 else None
+    eph = round(3600.0 * succ / total_time, 1) if total_time > 0 else None
 
     by_round: dict[int, list[EpisodeScore]] = defaultdict(list)
     for rec in records:
@@ -404,6 +431,8 @@ def _summarize_slice(records: Sequence[EpisodeScore]) -> dict:
     return {
         "n": n,
         "sr_pct": sr_pct,
+        "sr_ci95_low": ci_lo,
+        "sr_ci95_high": ci_hi,
         "score_mean": score_mean,
         "prog_pct": prog_pct,
         "eph": eph,
@@ -586,6 +615,23 @@ def render_summary_markdown(summary: dict) -> str:
     eph_cells = [_fmt_metric(summary["models"][m]["all_recorded"], "eph") for m in models]
     lines.append(
         "| **活跃部署吞吐率 EPH (次/小时)** | **全已测** | " + " | ".join(eph_cells) + " |"
+    )
+
+    ci_cells = []
+    for m in models:
+        ar = summary["models"][m]["all_recorded"]
+        if ar.get("sr_pct") is None:
+            ci_cells.append("-")
+        elif ar.get("sr_round_sd") is not None:
+            ci_cells.append(f"{ar['sr_pct']:.1f} ± {ar['sr_round_sd']:.1f}%")
+        else:
+            ci_cells.append(
+                f"{ar['sr_pct']:.1f}% [{ar['sr_ci95_low']:.1f}%, {ar['sr_ci95_high']:.1f}%]"
+            )
+    lines.append(
+        "| **总成功率区间 (K=1 Wilson 95% CI / K>=2 SD)** | **SR (%)** | "
+        + " | ".join(ci_cells)
+        + " |"
     )
 
     lines.extend(
