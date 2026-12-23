@@ -627,7 +627,7 @@ def test_shared_host_prompt_reused_by_mcp_and_structured_agents(fake):
         assert host_prompt.HOST_HARDWARE_CONTEXT in instructions
         assert host_prompt.HOST_AUTHORIZATION_NOTE in instructions
         assert host_prompt.HOST_RECOVERY_GUIDANCE in instructions
-        assert "ValueError" in host_prompt.HOST_RECOVERY_GUIDANCE
+        assert "ValueError or NotExecuted" in host_prompt.HOST_RECOVERY_GUIDANCE
         assert "RuntimeError or TimeoutError" in host_prompt.HOST_RECOVERY_GUIDANCE
         assert "3 adjusted attempts" in host_prompt.HOST_RECOVERY_GUIDANCE
         assert host_prompt.HOST_SAFETY_RULES in instructions

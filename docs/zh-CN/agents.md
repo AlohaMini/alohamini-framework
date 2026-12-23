@@ -49,12 +49,13 @@ with Backend("PI_IP", "alohamini2pro", cameras={"head": "forward"}, allow_motion
     state = robot.state()
     views = robot.cameras()
     x, y, z = state["left"]["xyz"]
-    robot.goto("left", [x, y, z + 0.03], dry_run=True)
+    pitch, yaw, roll = state["left"]["angles"]
+    robot.goto("left", [x, y, z + 0.03], pitch=pitch, yaw=yaw, roll=roll, dry_run=True)
     robot.set_lift(state["lift_m"])
     robot.move_base(0.1, 0.0, 0.0, duration_s=0.4)
 ```
 
-如需相对增量 `by=[dx, dy, dz]`、网格叠加图像或 SAM3／三维投影辅助方法，可将 `robot` 包装为 `RobotTools(robot, Vision(), instruction=...)`。如需更底层的 ZMQ 状态读取、原始 `*.pos` 流式控制或自定义 `HostControlSession` 循环，见[客户端接口参考](host-protocol.md)中的 `HostClient` 与 `alohamini.runtime.host_motion`。
+`Backend.goto()` 默认采用竖直向下姿态（`pitch=90.0, yaw=0.0, roll=0.0`），且在 IK 无解时直接抛出 `ValueError`；显式传入 `state["left"]["angles"]` 可保持当前末端姿态。如需自动保持当前姿态、相对增量 `by=[dx, dy, dz]`、`dry_run=True` 返回 `{"reachable": False}` 而非抛 `ValueError`、网格叠加图像或 SAM3／三维投影辅助方法，可将 `robot` 包装为 `RobotTools(robot, Vision(), instruction=...)`。如需更底层的 ZMQ 状态读取、原始 `*.pos` 流式控制或自定义 `HostControlSession` 循环，见[客户端接口参考](host-protocol.md)中的 `HostClient` 与 `alohamini.runtime.host_motion`。
 
 ### 工具与 MCP 错误语义
 

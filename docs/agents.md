@@ -49,12 +49,13 @@ with Backend("PI_IP", "alohamini2pro", cameras={"head": "forward"}, allow_motion
     state = robot.state()
     views = robot.cameras()
     x, y, z = state["left"]["xyz"]
-    robot.goto("left", [x, y, z + 0.03], dry_run=True)
+    pitch, yaw, roll = state["left"]["angles"]
+    robot.goto("left", [x, y, z + 0.03], pitch=pitch, yaw=yaw, roll=roll, dry_run=True)
     robot.set_lift(state["lift_m"])
     robot.move_base(0.1, 0.0, 0.0, duration_s=0.4)
 ```
 
-Wrap `robot` in `RobotTools(robot, Vision(), instruction=...)` when you also need relative `by=[dx, dy, dz]` offsets, image grid overlays, or SAM3/3D projection helpers. For lower-level ZMQ state reads, raw `*.pos` streaming, or custom `HostControlSession` loops, see `HostClient` and `alohamini.runtime.host_motion` in [Client API Reference](host-protocol.md).
+`Backend.goto()` defaults to a downward orientation (`pitch=90.0, yaw=0.0, roll=0.0`) and raises `ValueError` if IK is unreachable; passing `state["left"]["angles"]` preserves the current orientation. Wrap `robot` in `RobotTools(robot, Vision(), instruction=...)` when you want automatic orientation preservation, relative `by=[dx, dy, dz]` offsets, `dry_run=True` `{"reachable": False}` results instead of `ValueError`, image grid overlays, or SAM3/3D projection helpers. For lower-level ZMQ state reads, raw `*.pos` streaming, or custom `HostControlSession` loops, see `HostClient` and `alohamini.runtime.host_motion` in [Client API Reference](host-protocol.md).
 
 ### Tool and MCP error semantics
 
