@@ -1,0 +1,117 @@
+image_width: 640
+image_height: 480
+camera_name: backward
+frame_id: backward_camera_optical
+distortion_model: plumb_bob
+camera_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 382.4139
+  - 0.0
+  - 319.5
+  - 0.0
+  - 382.4139
+  - 258.65
+  - 0.0
+  - 0.0
+  - 1.0
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data:
+  - -0.311061
+  - 0.081119
+  - 0.0
+  - 0.0
+  - 0.0
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+projection_matrix:
+  rows: 3
+  cols: 4
+  data:
+  - 382.4139
+  - 0.0
+  - 319.5
+  - 0.0
+  - 0.0
+  - 382.4139
+  - 258.65
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0
+status: accepted_model_default
+image_geometry: raw
+calibration_scope: model_default
+calibration_report:
+  method: unified_five_camera_plumb_bob_fix_k3
+  source_tool: ros2/src/alohamini_calibration/scripts/calibrate_camera_intrinsics
+    --model plumb_bob --fix-k3
+  source_capture_date: '2026-08-28'
+  principal_point_policy: centered_cx_measured_mean_cy
+  lens_invertibility_verified: true
+  lens_render_focal_px: 267.54
+  source_cameras:
+    forward:
+      valid_images: 59
+      rms_px: 0.6043
+      fx: 369.2261
+      fy: 369.3834
+      cx: 297.54
+      cy: 257.32
+      k1: -0.292105
+      k2: 0.067681
+    chest:
+      valid_images: 49
+      rms_px: 0.4825
+      fx: 380.9214
+      fy: 380.9928
+      cx: 300.05
+      cy: 252.21
+      k1: -0.315684
+      k2: 0.084244
+    backward:
+      valid_images: 60
+      rms_px: 0.5785
+      fx: 380.3
+      fy: 380.8884
+      cx: 339.34
+      cy: 269.7
+      k1: -0.310866
+      k2: 0.084045
+    wrist_left:
+      valid_images: 56
+      rms_px: 0.5317
+      fx: 390.22
+      fy: 389.1297
+      cx: 329.33
+      cy: 258.53
+      k1: -0.317226
+      k2: 0.084309
+    wrist_right:
+      valid_images: 60
+      rms_px: 0.5276
+      fx: 391.7373
+      fy: 391.3401
+      cx: 322.77
+      cy: 255.51
+      k1: -0.319425
+      k2: 0.085317
+  note: Unified model-default intrinsics for AlohaMini's shared 640x480 USB wide-angle
+    RGB module (5-camera pooled plumb_bob with k3=0 and measured mean cy). Calibrate
+    locally under ~/Alohamini_workspace/calibration/cameras/ to override for single-unit
+    accuracy.
