@@ -19,7 +19,10 @@ from alohamini.hardware.realsense import RealSenseCapture
 from alohamini.perception.rgbd import DepthFrame
 
 _MAX_JPEG_BYTES = 8 * 1024 * 1024
-_LEGACY_IMAGE_IDLE_S = 1.0
+# Keep the on-demand 5556 JPEG encoder awake across slow synchronous inference
+# pauses (e.g. first-step compile / VLA round-trips exceeding 1 s and up to
+# ExecutionConfig.max_prediction_age_s = 5.0 s) while still sleeping when idle.
+_LEGACY_IMAGE_IDLE_S = 10.0
 _PREVIEW = 1
 _RGBD = 2
 

@@ -11,7 +11,13 @@ import cv2
 import numpy as np
 import zmq
 
-from alohamini.hardware.camera import CameraConfig, JpegSnapshot, OpenCVCamera, _capture
+from alohamini.hardware.camera import (
+    _LEGACY_IMAGE_IDLE_S,
+    CameraConfig,
+    JpegSnapshot,
+    OpenCVCamera,
+    _capture,
+)
 from alohamini.runtime.camera_stream import CameraStreamPublisher, encode_camera_stream_message
 
 
@@ -312,6 +318,78 @@ class StreamCaptureTests(unittest.TestCase):
         now = time.monotonic()
         self.assertEqual(camera.read_frame_history(), ((2, b"legacy"),))
         self.assertGreater(camera._legacy_until.value, now)
+
+    def test_mjpeg_legacy_idle_window_covers_slow_synchronous_inference(self):
+        from alohamini.trajectory.execution import ExecutionConfig
+
+        self.assertGreaterEqual(_LEGACY_IMAGE_IDLE_S, ExecutionConfig.max_prediction_age_s)
+        self.assertLessEqual(_LEGACY_IMAGE_IDLE_S, 30.0)
+
+        now = [100.0]
+        camera_wrapper = OpenCVCamera(CameraConfig("/dev/test-only", mjpeg=True))
+        self.addCleanup(camera_wrapper.close)
+        legacy_until = SimpleNamespace(value=0.0)
+        camera_wrapper._legacy_until = legacy_until
+        with patch("alohamini.hardware.camera.time.monotonic", side_effect=lambda: now[0]):
+            camera_wrapper.read_frame_history()
+        self.assertEqual(legacy_until.value, 100.0 + _LEGACY_IMAGE_IDLE_S)
+
+        # Drive _capture() across 1.48s and 5.0s pauses (must stay awake) and past
+        # _LEGACY_IMAGE_IDLE_S (must go back to sleep with zero extra transcodes).
+        frame_times = [
+            101.48,
+            100.0 + ExecutionConfig.max_prediction_age_s,
+            100.0 + _LEGACY_IMAGE_IDLE_S + 0.5,
+        ]
+        stop, stream_enabled = threading.Event(), SimpleNamespace(value=True)
+        output = Queue(maxsize=8)
+        output.cancel_join_thread = lambda: None
+        bgr = np.zeros((8, 16, 3), np.uint8)
+        bgr[:, :, 2] = 255
+        ok, encoded = cv2.imencode(".jpg", bgr)
+        self.assertTrue(ok)
+        raw = encoded.reshape(1, -1)
+        capture_dev = Mock()
+        capture_dev.isOpened.return_value = capture_dev.set.return_value = True
+        props = {
+            cv2.CAP_PROP_FOURCC: cv2.VideoWriter_fourcc(*"MJPG"),
+            cv2.CAP_PROP_FRAME_WIDTH: 16,
+            cv2.CAP_PROP_FRAME_HEIGHT: 8,
+            cv2.CAP_PROP_FPS: 30,
+            cv2.CAP_PROP_CONVERT_RGB: 0,
+        }
+        capture_dev.get.side_effect = props.__getitem__
+
+        def read():
+            idx = capture_dev.read.call_count - 1
+            now[0] = frame_times[idx]
+            if idx == len(frame_times) - 1:
+                stop.set()
+            return True, raw
+
+        capture_dev.read.side_effect = read
+        with (
+            patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
+            patch("alohamini.hardware.camera.time.monotonic", side_effect=lambda: now[0]),
+            patch("cv2.VideoCapture", return_value=capture_dev),
+            patch("cv2.imdecode", wraps=cv2.imdecode) as decode,
+            patch("cv2.imencode", wraps=cv2.imencode) as encode,
+        ):
+            _capture(
+                CameraConfig("/dev/test-only", width=16, height=8, mjpeg=True),
+                output,
+                stop,
+                stream_enabled,
+                legacy_until,
+            )
+        packets = []
+        while not output.empty():
+            packets.append(output.get_nowait())
+        self.assertEqual([stamp for stamp, _, _, _ in packets], frame_times)
+        self.assertIsNotNone(packets[0][1])  # Awake at +1.48s
+        self.assertIsNotNone(packets[1][1])  # Awake at +5.0s (max_prediction_age_s)
+        self.assertIsNone(packets[2][1])  # Asleep after _LEGACY_IMAGE_IDLE_S
+        self.assertEqual((decode.call_count, encode.call_count), (2, 2))
 
     def test_spawned_capture_receives_subscription_demand_and_returns_paired_bytes(self):
         camera = OpenCVCamera(CameraConfig("/dev/test-only"))
