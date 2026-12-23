@@ -753,6 +753,67 @@ class HostTimingTests(unittest.TestCase):
         self.assertEqual(output, "")
         camera.timing_stats.assert_not_called()
 
+    def test_print_currents_reports_signed_1s_peaks_and_ignores_invalid_feedback(self):
+        from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
+        from alohamini.runtime.host import format_host_currents_report
+
+        # Supports both 6-DOF (alohamini2pro) and 5-DOF (alohamini1), showing n/a if missing.
+        report_v1 = format_host_currents_report(
+            get_robot_model("alohamini1"),
+            {"arm_left_shoulder_lift": -820.0, "lift_axis": 150.0},
+        )
+        self.assertIn("[HOST CURRENTS 1s-peak mA] peak=arm_left_shoulder_lift:-820mA", report_v1)
+        self.assertIn("lift=-820", report_v1)
+        self.assertIn("pan=n/a", report_v1)
+        self.assertNotIn("w_yaw=", report_v1)
+
+        host, _ = host_fixture()
+        host._started = True
+        status = replace(host.supervisor.status, phase=HostPhase.READY)
+        clock = SimpleNamespace(now=0.0, loops=0)
+
+        def make_batch(seq, currents_a):
+            samples = {
+                name: MotorFeedback({"position_raw": 2048}, current_a=val)
+                for name, val in currents_a.items()
+            }
+            return FeedbackBatch("left", status.host_session_id, seq, 0.0, 0.001, samples, {})
+
+        def step():
+            idx = clock.loops
+            if idx == 2:
+                # 1-tick negative spike that drops back before the 1 s report boundary.
+                batch = make_batch(
+                    idx, {"arm_left_shoulder_lift": -1.45, "lift_axis": 0.25}
+                )
+                return CycleResult((batch,), False, status, feedback_valid=True)
+            if idx == 4:
+                # Invalid feedback cycle must NOT pollute reported peaks.
+                batch = make_batch(idx, {"arm_left_shoulder_lift": 9.0, "lift_axis": 8.0})
+                return CycleResult((batch,), False, status, feedback_valid=False)
+            batch = make_batch(idx, {"arm_left_shoulder_lift": 0.10, "lift_axis": 0.05})
+            return CycleResult((batch,), False, status, feedback_valid=True)
+
+        def wait(_duration):
+            clock.now += 0.2
+            clock.loops += 1
+
+        stop = SimpleNamespace(is_set=lambda: clock.loops >= 6, wait=wait)
+        with (
+            patch.object(host, "step", side_effect=step),
+            patch.object(host, "close") as close,
+            patch("time.perf_counter", side_effect=lambda: clock.now),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            host.run(stop, profile_timing=False, print_currents=True)
+        close.assert_called_once()
+        text = output.getvalue()
+        self.assertIn("[HOST CURRENTS 1s-peak mA] peak=arm_left_shoulder_lift:-1450mA", text)
+        self.assertIn("lift=-1450", text)
+        self.assertIn("body : fl=n/a back=n/a fr=n/a lift=+250", text)
+        self.assertNotIn("9000", text)
+        self.assertNotIn("[HOST TIMING", text)
+
 
 class CameraPairingTests(unittest.TestCase):
     def test_episode_does_not_backfill_or_reuse_images(self):

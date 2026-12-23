@@ -186,6 +186,7 @@ MJPG preview on `5557` runs at up to 15 fps. Image requests on `5556` use the fu
 | No cameras | `--cameras` without names |
 | Legacy capture for cameras without MJPG | `--no-camera-mjpeg` |
 | Actual rates and timings | `--profile_timing` |
+| Per-motor 1 s peak currents (mA) | `--print-currents` |
 | Serial ports | `--left_port /dev/ttyACM0 --right_port /dev/ttyACM1` |
 | Robot calibration file | `--calibration /absolute/path/AlohaMiniRobot.json` |
 | Tuned right shoulder and elbow PID | `--right-arm-pid tuned` |

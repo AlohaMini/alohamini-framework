@@ -347,7 +347,27 @@ class CliTests(unittest.TestCase):
                 patch("alohamini.cli.logging.info"),
             ):
                 self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *option]), 0)
-                open_host.return_value.run.assert_called_once_with(profile_timing=enabled)
+                open_host.return_value.run.assert_called_once_with(
+                    profile_timing=enabled, print_currents=False
+                )
+
+    def test_host_print_currents_flag_retains_optional_boolean_and_alias(self):
+        for option, enabled in (
+            ([], False),
+            (["--print_currents"], True),
+            (["--print-currents"], True),
+            (["--print_currents", "true"], True),
+            (["--print-currents", "false"], False),
+        ):
+            with (
+                patch("alohamini.environment.runtime_environment", contextlib.nullcontext),
+                patch("alohamini.runtime.startup.open_host") as open_host,
+                patch("alohamini.cli.logging.info"),
+            ):
+                self.assertEqual(main(["host", "--robot_model", "alohamini2pro", *option]), 0)
+                open_host.return_value.run.assert_called_once_with(
+                    profile_timing=False, print_currents=enabled
+                )
 
     def test_paths_is_local_only_and_reports_all_storage_directories(self):
         with (

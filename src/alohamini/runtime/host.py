@@ -55,6 +55,71 @@ def _fault_message(status: HostStatus) -> str | None:
     )
 
 
+_CURRENT_SHORT_LABELS = {
+    "shoulder_pan": "pan",
+    "shoulder_lift": "lift",
+    "elbow_flex": "elbow",
+    "wrist_flex": "w_flex",
+    "wrist_yaw": "w_yaw",
+    "wrist_roll": "w_roll",
+    "gripper": "grip",
+    "base_left_wheel": "fl",
+    "base_back_wheel": "back",
+    "base_right_wheel": "fr",
+    "lift_axis": "lift",
+}
+
+
+def format_host_currents_report(model: RobotModel, peak_currents_ma: Mapping[str, float]) -> str:
+    """Format grouped 1-second signed peak currents across all model actuators."""
+    best_motor: str | None = None
+    best_value: float | None = None
+    best_abs = -1.0
+    for motor in model.actuators:
+        raw = peak_currents_ma.get(motor.name)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        value = float(raw)
+        if not math.isfinite(value):
+            continue
+        magnitude = abs(value)
+        if magnitude > best_abs:
+            best_abs = magnitude
+            best_motor = motor.name
+            best_value = value
+    peak_text = (
+        f"{best_motor}:{best_value:+.0f}mA"
+        if best_motor is not None and best_value is not None
+        else "n/a"
+    )
+
+    def _entry(motor_name: str, short_key: str) -> str:
+        label = _CURRENT_SHORT_LABELS.get(short_key, short_key)
+        raw = peak_currents_ma.get(motor_name)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return f"{label}=n/a"
+        value = float(raw)
+        return f"{label}=n/a" if not math.isfinite(value) else f"{label}={value:+.0f}"
+
+    left, right, body = [], [], []
+    for motor in model.actuators:
+        name = motor.name
+        if name.startswith("arm_left_"):
+            left.append(_entry(name, name.removeprefix("arm_left_")))
+        elif name.startswith("arm_right_"):
+            right.append(_entry(name, name.removeprefix("arm_right_")))
+        else:
+            body.append(_entry(name, name))
+    lines = [f"[HOST CURRENTS 1s-peak mA] peak={peak_text}"]
+    if left:
+        lines.append(f"  left : {' '.join(left)}")
+    if right:
+        lines.append(f"  right: {' '.join(right)}")
+    if body:
+        lines.append(f"  body : {' '.join(body)}")
+    return "\n".join(lines)
+
+
 class RecordingCameraBuffer:
     """Deployed per-recording pairing over bounded, nonblocking JPEG histories.
 
@@ -874,18 +939,26 @@ class NativeHost:
                     raise
 
     def run(
-        self, stop_event: threading.Event | None = None, *, profile_timing: bool = False
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        profile_timing: bool = False,
+        print_currents: bool = False,
     ) -> None:
         """Run at 50 Hz without catch-up bursts; faults and exceptions end the session."""
+        if type(profile_timing) is not bool or type(print_currents) is not bool:
+            raise ValueError("profile_timing and print_currents must be booleans")
         stop = stop_event if stop_event is not None else threading.Event()
         try:
             if not self._started:
                 self.start()
             deadline = time.monotonic()
             timing_report_start_t = time.perf_counter()
+            current_report_start_t = timing_report_start_t
             timing_loop_count = timing_command_count = 0
             timing_totals_ms: dict[str, float] = {}
             action_timing_totals_ms: dict[str, float] = {}
+            current_peaks_ma: dict[str, float] = {}
             camera_report_stats = {}
             homing_phase = self.control.base_lift.lift_homing_phase
             if homing_phase is None:
@@ -910,6 +983,24 @@ class NativeHost:
                 sleep_started = time.perf_counter()
                 stop.wait(max(0.0, deadline - time.monotonic()))
                 loop_done_t = time.perf_counter()
+                if print_currents:
+                    if result.feedback_valid:
+                        for batch in result.feedback:
+                            for name, sample in batch.samples.items():
+                                if sample.current_a is None:
+                                    continue
+                                ma = sample.current_a * 1000.0
+                                if name not in current_peaks_ma or abs(ma) > abs(
+                                    current_peaks_ma[name]
+                                ):
+                                    current_peaks_ma[name] = ma
+                    if loop_done_t - current_report_start_t >= 1.0:
+                        print(
+                            format_host_currents_report(self.model, current_peaks_ma),
+                            flush=True,
+                        )
+                        current_peaks_ma.clear()
+                        current_report_start_t = loop_done_t
                 if not profile_timing:
                     continue
                 # Accumulate per-cycle timings and emit averages once per second.
