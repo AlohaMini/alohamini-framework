@@ -283,6 +283,35 @@ def test_scoring_dominance_and_monotonicity():
         < s_fast_succ.score
     )
 
+    # Verify diagnostic metadata is NEVER dropped on failure, violation, safety, or success!
+    for stage_v, v_s, v_d, expected_cls in (
+        ("S4", 0, 0, "clean_success"),
+        ("S2", 0, 0, "clean_failure"),
+        ("S4", 0, 1, "task_violation"),
+        ("S3", 1, 0, "safety_violation"),
+    ):
+        rec = score_episode(
+            EpisodeOutcome(
+                "T1-L0-01",
+                "T1",
+                "L0",
+                "M",
+                stage=stage_v,
+                t_actual_s=10.5,
+                safety_violation=v_s,
+                task_violations=v_d,
+                frame_count=315,
+                frame_duration_s=10.5,
+                timing_source="wall_clock",
+                grasp_attempts=2,
+            )
+        )
+        assert rec.outcome_class == expected_cls
+        assert rec.frame_count == 315
+        assert rec.frame_duration_s == 10.5
+        assert rec.timing_source == "wall_clock"
+        assert rec.grasp_attempts == 2
+
 
 def test_t2_cv_gate_and_multi_object_continuous_progress():
     # T2 floor at 25.0 when S2 achieved even with small clearance, strictly > S1=10.
@@ -661,9 +690,13 @@ def test_evaluate_benchmark2pro_end_to_end_mocked(tmp_path, monkeypatch):
     with (
         patch("alohamini.benchmark.runner._resolve_policy_factory", return_value=factory),
         patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.time.monotonic", side_effect=lambda: clock.now),
         patch("alohamini.apps.evaluation.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.stop_owned_robot"),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
         contextlib.redirect_stdout(io.StringIO()),
     ):
         rc = main(
@@ -694,18 +727,51 @@ def test_evaluate_benchmark2pro_end_to_end_mocked(tmp_path, monkeypatch):
     # Policy loaded once across all 4 episodes (2 cards x 2 rounds).
     assert factory_calls == 1
     assert any("red bowl" in t.lower() for t in seen_tasks)
-    records = load_results_jsonl(out_dir / "results.jsonl")
-    assert len(records) == 4
-    assert {r.round_index for r in records} == {1, 2}
-    assert all(r.l_actual is not None and r.t_actual_s >= 0 for r in records)
-    assert (out_dir / "summary.csv").is_file()
+    # Non-interactive Pickup without an objective verifier MUST NOT fabricate S4 / SR=1!
+    assert not (out_dir / "results.jsonl").exists()
+    pending_file = out_dir / "pending_annotations.jsonl"
+    assert pending_file.is_file()
+    pending = [
+        json.loads(line)
+        for line in pending_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(pending) == 4
+    assert {p["round_index"] for p in pending} == {1, 2}
+    assert all(p["stage"] is None and p["status"] == "pending_judgment" for p in pending)
+    assert all(p["l_actual"] is not None and p["t_actual_s"] >= 0 for p in pending)
     assert (out_dir / "summary.md").is_file()
+    assert (out_dir / "summary.xlsx").is_file()
     manifest = json.loads(
         (tmp_path / "ws" / "datasets" / "bench_smoke" / "meta" / "benchmark2pro.json").read_text(
             encoding="utf-8"
         )
     )
     assert len(manifest["episodes"]) == 4
+
+    # Feeding unedited pending_annotations.jsonl (stage=null) to score_saved_dataset must reject!
+    from alohamini.benchmark.runner import score_saved_dataset
+
+    ds_dir = tmp_path / "ws" / "datasets" / "bench_smoke"
+    with pytest.raises(ValueError, match="unset stage"):
+        score_saved_dataset(ds_dir, pending_file, output_dir=tmp_path / "scored_pending")
+
+    # Once a human fills in S4 / S2, score_saved_dataset scores cleanly & preserves diagnostics.
+    filled_ann = tmp_path / "filled_annotations.jsonl"
+    filled_rows = []
+    for idx, row in enumerate(pending):
+        row = dict(row)
+        row["stage"] = "S4" if idx % 2 == 0 else "S2"
+        filled_rows.append(json.dumps(row))
+    filled_ann.write_text("\n".join(filled_rows) + "\n", encoding="utf-8")
+    scored_res = score_saved_dataset(ds_dir, filled_ann, output_dir=tmp_path / "scored_pending")
+    assert scored_res["trial_count"] == 4
+    scored_recs = load_results_jsonl(tmp_path / "scored_pending" / "results.jsonl")
+    assert [r.sr for r in scored_recs] == [1, 0, 1, 0]
+    assert all(
+        r.timing_source == "wall_clock" and r.frame_count is not None and r.frame_count > 0
+        for r in scored_recs
+    )
 
 
 def test_evaluate_benchmark2pro_interactive_and_resume(tmp_path, monkeypatch):
@@ -734,9 +800,13 @@ def test_evaluate_benchmark2pro_interactive_and_resume(tmp_path, monkeypatch):
     prompts_run1 = iter(["", "s4 v=1", "q"])
     with (
         patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.time.monotonic", side_effect=lambda: clock.now),
         patch("alohamini.apps.evaluation.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.stop_owned_robot"),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
         contextlib.redirect_stdout(io.StringIO()),
     ):
         r1 = run_benchmark2pro(
@@ -757,9 +827,13 @@ def test_evaluate_benchmark2pro_interactive_and_resume(tmp_path, monkeypatch):
     prompts_run2 = iter(["", "s4"])
     with (
         patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.time.monotonic", side_effect=lambda: clock.now),
         patch("alohamini.apps.evaluation.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.stop_owned_robot"),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
         contextlib.redirect_stdout(io.StringIO()),
     ):
         r2 = run_benchmark2pro(
@@ -853,9 +927,13 @@ def test_task_picker_card_first_order_redo_and_multisession_append(tmp_path, mon
     sess1_inputs = iter(["1", "", "redo", "", "s4", "", "s3"])
     with (
         patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.time.monotonic", side_effect=lambda: clock.now),
         patch("alohamini.apps.evaluation.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.stop_owned_robot"),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
         # Patch run_evaluation to avoid waiting full H_max in mocked clock test.
         patch("alohamini.apps.evaluation.run_evaluation", return_value=6) as mock_eval,
         contextlib.redirect_stdout(io.StringIO()),
@@ -885,7 +963,11 @@ def test_task_picker_card_first_order_redo_and_multisession_append(tmp_path, mon
     sess2_inputs = iter(["", "s4"])
     with (
         patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.evaluation.stop_owned_robot"),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
         patch("alohamini.apps.evaluation.run_evaluation", return_value=8),
         contextlib.redirect_stdout(io.StringIO()),
     ):
@@ -1059,42 +1141,78 @@ def test_stdlib_xlsx_export_and_add_result_backfill(tmp_path):
     assert rc3 == 0 and merged_xlsx.is_file()
 
 
-def test_auto_reset_invokes_fixed_restore_before_next_episode(tmp_path, monkeypatch):
+def test_auto_reset_runs_real_fixed_restore_and_converges(tmp_path, monkeypatch):
+    """Exercise REAL unmocked alohamini.fixed.restore() + validate() against a simulated client."""
     from alohamini.benchmark.runner import run_benchmark2pro
 
     clock = Clock()
-    client = _ContextEvaluationClient(clock)
+
+    class TrackingResetClient(_ContextEvaluationClient):
+        def read(self, *, include_images=False):
+            # Advance clock slightly on each poll so fresh-request checks pass.
+            self.clock.sleep(0.02)
+            return super().read(include_images=include_images)
+
+        def send_command(self, action, *, based_on):
+            submitted = super().send_command(action, based_on=based_on)
+            # Simulate actuators tracking commanded ramp targets.
+            for k, v in action.items():
+                if k in self.state.payload:
+                    self.state.payload[k] = float(v)
+            return submitted
+
+    client = TrackingResetClient(clock)
     names = state_names("alohamini2pro")
+    initial_pan = float(client.state.payload["arm_left_shoulder_pan.pos"])
+    initial_lift = float(client.state.payload["lift_axis.height_mm"])
+
     policy = Mock()
     policy.task = "init"
     policy.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
     policy.select_action.side_effect = lambda snap: {name: snap.payload[name] for name in names}
 
+    def fake_run_eval(cli, *_args, **_kwargs):
+        # Displace arm and lift during episode 1 so real fixed.restore() must actively ramp back!
+        cli.state.payload["arm_left_shoulder_pan.pos"] = initial_pan + 8.0
+        cli.state.payload["lift_axis.height_mm"] = initial_lift + 12.0
+        return 5
+
     monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
     out_dir = tmp_path / "reset_out"
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
     with (
         patch("alohamini.client.HostClient", return_value=client),
-        patch("alohamini.apps.evaluation.run_evaluation", return_value=5),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=fake_run_eval),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
         patch("alohamini.apps.teleoperation.stop_owned_robot"),
-        patch("alohamini.fixed.restore", return_value=None) as mock_restore,
-        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stdout(stdout_buf),
+        contextlib.redirect_stderr(stderr_buf),
     ):
         res = run_benchmark2pro(
             "127.0.0.1",
             "alohamini2pro",
             policy_factory=lambda: policy,
-            dataset_name="auto_reset_ds",
+            dataset_name="auto_reset_real_restore_ds",
             model_name="ACT",
             card_ids=["T1-L0-01", "T1-L0-02"],
             auto_reset=True,
             output_dir=out_dir,
             non_interactive=True,
+            judge_fn=lambda card, metrics, cv: {"stage": "S3", "notes": "sim-judge"},
         )
-    assert res["trial_count"] == 2
-    assert Path(res["summary_xlsx"]).is_file()
-    # Episode 1 runs without pre-reset; Episode 2 triggers auto-reset via fixed.restore!
-    mock_restore.assert_called_once()
-    targets = mock_restore.call_args.args[2]
-    assert "arm_left_shoulder_pan.pos" in targets
-    assert "lift_axis.height_mm" in targets
-    assert "x.vel" not in targets and "y.vel" not in targets and "theta.vel" not in targets
+    # Zero fallback error from real fixed.validate / fixed.restore, and confirmed ready!
+    assert "自动平滑复位未完成" not in stderr_buf.getvalue()
+    assert "Unsupported fixed-dimension configuration" not in stderr_buf.getvalue()
+    assert "Fixed targets ready" in stdout_buf.getvalue()
+    # Real multi-step ramp commands moved displaced arm & lift smoothly back before episode 2!
+    assert len(client.sent) >= 10
+    last_reset_cmd = client.sent[-1][1]
+    assert last_reset_cmd["arm_left_shoulder_pan.pos"] == pytest.approx(initial_pan, abs=0.5)
+    assert last_reset_cmd["lift_axis.height_mm"] == pytest.approx(initial_lift, abs=0.5)
+    # judge_fn scored both episodes honestly as S3 (clean_failure, SR=0) without fabricating S4!
+    assert res["trial_count"] == 2 and res["pending_count"] == 0
+    recs = load_results_jsonl(out_dir / "results.jsonl")
+    assert all(r.sr == 0 and r.stage == "S3" and r.timing_source == "wall_clock" for r in recs)

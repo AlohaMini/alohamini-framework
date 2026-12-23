@@ -272,26 +272,25 @@ def _capture_live_camera_bgr(client, camera: str | None) -> tuple | None:
     return None
 
 
-def _capture_initial_reset_targets(snapshot, robot_model: str) -> dict[str, float]:
-    """Capture arm joints + lift height from initial snapshot for smooth pre-inference reset."""
-    from alohamini.datasets.record import state_names
+def _capture_initial_reset_config(snapshot, robot_model: str) -> dict | None:
+    """Capture arm joints + lift height as a validated v1 fixed-dimension reset config."""
+    from alohamini.fixed import capture, dimensions
 
-    targets: dict[str, float] = {}
     payload = snapshot.payload
-    for name in state_names(robot_model):
-        if name in ("x.vel", "y.vel", "theta.vel"):
-            continue
-        val = payload.get(name)
-        if isinstance(val, (int, float)):
-            targets[name] = float(val)
-    return targets
+    dims = dimensions(["arm_left", "arm_right", "lift_axis"], robot_model)
+    selected = [name for name in dims if name in payload]
+    if not selected:
+        return None
+    config = capture(snapshot, selected)
+    config["source"] = "benchmark2pro_initial_pose"
+    return config
 
 
 def _reset_robot_to_initial(
-    client, robot_model: str, targets: Mapping[str, float], expected_metadata: Mapping
+    client, robot_model: str, reset_config: Mapping | None, expected_metadata: Mapping
 ) -> bool:
     """Smoothly restore arms and lift to recorded initial ready pose via fixed.restore."""
-    if not targets:
+    if not reset_config:
         return False
     from alohamini.apps.teleoperation import stop_owned_robot
     from alohamini.fixed import restore
@@ -301,8 +300,8 @@ def _reset_robot_to_initial(
         identity = restore(
             client,
             robot_model,
-            dict(targets),
-            timeout_s=20.0,
+            dict(reset_config),
+            timeout_s=60.0,
             expected_metadata=expected_metadata,
         )
         return True
@@ -340,6 +339,7 @@ def run_benchmark2pro(
     whiteboard_roi: str | None = None,
     non_interactive: bool = False,
     input_fn: Callable[[str], str] = input,
+    judge_fn: Callable[[BenchmarkCard, object, float | None], dict] | None = None,
     resume: bool = False,
 ) -> dict:
     """Execute the frozen benchmark2pro card sequence on a live robot (or mocked HostClient).
@@ -437,6 +437,13 @@ def run_benchmark2pro(
 
     evaluation_context = capture_policy(policy)
     records: list[EpisodeScore] = list(existing_records)
+    pending_entries: list[dict] = []
+    pending_path = out_root / "pending_annotations.jsonl"
+    if pending_path.is_file():
+        for raw_ln in pending_path.read_text(encoding="utf-8").splitlines():
+            raw_ln = raw_ln.strip()
+            if raw_ln:
+                pending_entries.append(json.loads(raw_ln))
     manifest_entries: list[dict] = []
 
     with ExitStack() as cleanup:
@@ -456,7 +463,7 @@ def run_benchmark2pro(
         _bind_calibration(policy, initial)
         check_calibration(policy.robot_metadata, initial)
         _capture_current_targets(policy, initial, client.client_id)
-        initial_reset_targets = _capture_initial_reset_targets(initial, robot_model)
+        initial_reset_config = _capture_initial_reset_config(initial, robot_model)
         live_metadata = initial.payload["_robot_metadata"]
         fixed_config = getattr(policy, "fixed_dimensions", None)
         if not isinstance(fixed_config, Mapping):
@@ -508,7 +515,7 @@ def run_benchmark2pro(
                 if auto_reset and episodes_executed > 0:
                     print("[RESET] 正在将双臂与升降平滑复位至初始待机位...", flush=True)
                     _reset_robot_to_initial(
-                        client, robot_model, initial_reset_targets, live_metadata
+                        client, robot_model, initial_reset_config, live_metadata
                     )
                 ref = refs.get(card.task_id)
                 l_demo = ref.median_l_demo if ref is not None else None
@@ -622,7 +629,7 @@ def run_benchmark2pro(
                 # On T2 whiteboard with auto_reset, retract arm first so camera sees clean board.
                 if card.requires_whiteboard_cv and auto_reset:
                     _reset_robot_to_initial(
-                        client, robot_model, initial_reset_targets, live_metadata
+                        client, robot_model, initial_reset_config, live_metadata
                     )
 
                 # Objective CV whiteboard clearance for T2 (optional live after-frame).
@@ -669,20 +676,49 @@ def run_benchmark2pro(
                             file=sys.stderr,
                         )
 
+                pending_unverified = False
                 if non_interactive:
-                    parsed = {
-                        "stage": "S4"
-                        if (auto_clearance is None or auto_clearance >= 0.85)
-                        else "S2",
-                        "safety_violation": 1 if early_reason == "safety" else 0,
-                        "task_violations": 0,
-                        "completed_items": card.target_count if card.target_count > 1 else None,
-                        "total_items": card.target_count,
-                        "clearance_ratio": auto_clearance,
-                        "retries": int(auto_retries or 0),
-                        "notes": "non-interactive",
-                    }
                     redo_requested = False
+                    if judge_fn is not None:
+                        judged = judge_fn(card, metrics, auto_clearance)
+                        parsed = {
+                            "stage": str(judged["stage"]),
+                            "safety_violation": int(judged.get("safety_violation", 0)),
+                            "task_violations": int(judged.get("task_violations", 0)),
+                            "completed_items": judged.get("completed_items"),
+                            "total_items": int(judged.get("total_items", card.target_count)),
+                            "clearance_ratio": judged.get("clearance_ratio", auto_clearance),
+                            "retries": int(
+                                judged.get("retries", int(auto_retries or 0))
+                            ),
+                            "notes": str(judged.get("notes", "auto-verified")),
+                        }
+                    elif early_reason == "safety":
+                        parsed = {
+                            "stage": "S0",
+                            "safety_violation": 1,
+                            "task_violations": 0,
+                            "completed_items": None,
+                            "total_items": card.target_count,
+                            "clearance_ratio": auto_clearance,
+                            "retries": int(auto_retries or 0),
+                            "notes": "non-interactive-safety-stop",
+                        }
+                    elif card.requires_whiteboard_cv and auto_clearance is not None:
+                        parsed = {
+                            "stage": "S4" if auto_clearance >= 0.85 else "S2",
+                            "safety_violation": 0,
+                            "task_violations": 0,
+                            "completed_items": None,
+                            "total_items": card.target_count,
+                            "clearance_ratio": auto_clearance,
+                            "retries": int(auto_retries or 0),
+                            "notes": "non-interactive-whiteboard-cv",
+                        }
+                    else:
+                        # Never fabricate S4 / SR=1 when no objective verifier exists!
+                        pending_unverified = True
+                        parsed = {}
                 else:
                     redo_requested = False
                     default_hint = "x" if early_reason == "safety" else ""
@@ -710,6 +746,54 @@ def run_benchmark2pro(
                             break
                         except ValueError as exc:
                             print(f"输入格式有误: {exc}", flush=True)
+
+                if pending_unverified:
+                    pending_item = {
+                        "episode_index": episode_index,
+                        "card_id": card.card_id,
+                        "task_id": card.task_id,
+                        "tier": card.tier,
+                        "model_name": model_name,
+                        "round_index": round_idx,
+                        "stage": None,
+                        "status": "pending_judgment",
+                        "t_actual_s": t_actual,
+                        "l_actual": l_actual,
+                        "l_demo": l_demo,
+                        "frame_count": frame_count,
+                        "frame_duration_s": frame_dur,
+                        "effective_fps": eff_fps,
+                        "timing_source": "wall_clock",
+                        "grasp_attempts": grasp_attempts,
+                        "retries": int(auto_retries or 0),
+                        "dataset_root": str(ds_path),
+                    }
+                    pending_entries.append(pending_item)
+                    with pending_path.open("w", encoding="utf-8") as p_stream:
+                        for entry in pending_entries:
+                            p_stream.write(
+                                json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n"
+                            )
+                    manifest_entries.append(
+                        {
+                            "episode_index": episode_index,
+                            "round_index": round_idx,
+                            "card_id": card.card_id,
+                            "task_id": card.task_id,
+                            "tier": card.tier,
+                            "prompt": card.prompt,
+                            "status": "pending_judgment",
+                        }
+                    )
+                    print(
+                        f"[PENDING] {card.card_id} (R{round_idx}): 非交互模式无自动物理验收器，"
+                        f"未计入假 SR/Score；已保存轨迹与指标到 {pending_path}，"
+                        "请复核后用 add-result 或 score-dataset 补录判定。",
+                        flush=True,
+                    )
+                    if reset_time_s > 0:
+                        time.sleep(reset_time_s)
+                    break
 
                 if redo_requested:
                     manifest_entries.append(
@@ -811,10 +895,12 @@ def run_benchmark2pro(
         "output_dir": str(out_root),
         "dataset_root": str(ds_path),
         "results_jsonl": str(results_path),
+        "pending_annotations_jsonl": str(pending_path) if pending_entries else None,
         "summary_csv": str(out_root / "summary.csv"),
         "summary_md": str(out_root / "summary.md"),
         "summary_xlsx": str(xlsx_path),
         "trial_count": len(records),
+        "pending_count": len(pending_entries),
         "summary": summary,
     }
 
@@ -997,13 +1083,24 @@ def score_saved_dataset(
             except Exception:
                 clearance = None
 
+        raw_stage = item.get("stage")
+        if raw_stage is None or not str(raw_stage).strip():
+            raise ValueError(
+                f"Episode {ep_idx} ({card.card_id}) has unset stage; "
+                "fill in S0-S4 before running score-dataset."
+            )
+        timing_src = str(
+            item.get("timing_source")
+            or ("annotation" if "t_actual_s" in item else metrics.timing_source)
+        )
+
         outcome = EpisodeOutcome(
             card_id=card.card_id,
             task_id=card.task_id,
             tier=card.tier,
             model_name=str(item.get("model_name") or model_name or root.name),
             round_index=int(item.get("round_index", 1)),
-            stage=str(item["stage"]),
+            stage=str(raw_stage),
             t_actual_s=t_actual,
             safety_violation=int(item.get("safety_violation", 0)),
             task_violations=int(item.get("task_violations", 0)),
@@ -1018,7 +1115,7 @@ def score_saved_dataset(
             joint_hold_events=metrics.joint_hold_events,
             frame_count=metrics.frame_count,
             frame_duration_s=metrics.frame_duration_s,
-            timing_source="annotation" if "t_actual_s" in item else metrics.timing_source,
+            timing_source=timing_src,
             grasp_attempts=metrics.grasp_attempts,
             episode_index=ep_idx,
             dataset_root=str(root),

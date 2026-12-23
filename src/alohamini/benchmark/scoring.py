@@ -176,14 +176,37 @@ def score_episode(
         if not math.isfinite(clearance) or not (0.0 <= clearance <= 1.0):
             raise ValueError(f"clearance_ratio must be in [0, 1], got {outcome.clearance_ratio!r}")
 
+    shared = {
+        "card_id": outcome.card_id,
+        "task_id": outcome.task_id,
+        "tier": outcome.tier,
+        "model_name": outcome.model_name,
+        "round_index": int(outcome.round_index),
+        "t_actual_s": t_actual,
+        "t_demo_s": t_demo,
+        "h_max_s": h_max,
+        "l_actual": outcome.l_actual,
+        "l_demo": outcome.l_demo,
+        "total_items": total_items,
+        "clearance_ratio": clearance,
+        "retries": int(outcome.retries),
+        "effective_fps": outcome.effective_fps,
+        "p95_inference_ms": outcome.p95_inference_ms,
+        "joint_hold_events": int(outcome.joint_hold_events),
+        "frame_count": outcome.frame_count,
+        "frame_duration_s": outcome.frame_duration_s,
+        "timing_source": outcome.timing_source,
+        "grasp_attempts": outcome.grasp_attempts,
+        "episode_index": outcome.episode_index,
+        "dataset_root": outcome.dataset_root,
+        "source": outcome.source,
+        "notes": outcome.notes,
+    }
+
     # Level 2: Safety accident -> immediate stop, 0 score, 0% progress, SR=0.
     if safety > 0:
         return EpisodeScore(
-            card_id=outcome.card_id,
-            task_id=outcome.task_id,
-            tier=outcome.tier,
-            model_name=outcome.model_name,
-            round_index=int(outcome.round_index),
+            **shared,
             stage=stage,
             sr=0,
             score=0.0,
@@ -192,28 +215,9 @@ def score_episode(
             p_fail=0.0,
             e_time=0.0,
             e_path=None,
-            t_actual_s=t_actual,
-            t_demo_s=t_demo,
-            h_max_s=h_max,
-            l_actual=outcome.l_actual,
-            l_demo=outcome.l_demo,
             safety_violation=safety,
             task_violations=v_dist,
             completed_items=completed,
-            total_items=total_items,
-            clearance_ratio=clearance,
-            retries=int(outcome.retries),
-            effective_fps=outcome.effective_fps,
-            p95_inference_ms=outcome.p95_inference_ms,
-            joint_hold_events=int(outcome.joint_hold_events),
-            frame_count=outcome.frame_count,
-            frame_duration_s=outcome.frame_duration_s,
-            timing_source=outcome.timing_source,
-            grasp_attempts=outcome.grasp_attempts,
-            episode_index=outcome.episode_index,
-            dataset_root=outcome.dataset_root,
-            source=outcome.source,
-            notes=outcome.notes,
         )
 
     # Objective whiteboard CV gate: if clearance is supplied on T2 (S2+), CV decides S4 vs partial.
@@ -242,11 +246,7 @@ def score_episode(
             raw_score = 70.0 + 20.0 * e_time
         score_val = round(raw_score, 1)
         return EpisodeScore(
-            card_id=outcome.card_id,
-            task_id=outcome.task_id,
-            tier=outcome.tier,
-            model_name=outcome.model_name,
-            round_index=int(outcome.round_index),
+            **shared,
             stage=effective_stage,
             sr=1,
             score=score_val,
@@ -255,28 +255,9 @@ def score_episode(
             p_fail=None,
             e_time=round(e_time, 4),
             e_path=None if e_path is None else round(e_path, 4),
-            t_actual_s=t_actual,
-            t_demo_s=t_demo,
-            h_max_s=h_max,
-            l_actual=outcome.l_actual,
-            l_demo=outcome.l_demo,
             safety_violation=0,
             task_violations=0,
             completed_items=total_items if completed is None else completed,
-            total_items=total_items,
-            clearance_ratio=clearance,
-            retries=int(outcome.retries),
-            effective_fps=outcome.effective_fps,
-            p95_inference_ms=outcome.p95_inference_ms,
-            joint_hold_events=int(outcome.joint_hold_events),
-            frame_count=outcome.frame_count,
-            frame_duration_s=outcome.frame_duration_s,
-            timing_source=outcome.timing_source,
-            grasp_attempts=outcome.grasp_attempts,
-            episode_index=outcome.episode_index,
-            dataset_root=outcome.dataset_root,
-            source=outcome.source,
-            notes=outcome.notes,
         )
 
     # Clean failure or Level-1 task violation: compute pre-penalty P_fail in [0, 55].
@@ -297,11 +278,7 @@ def score_episode(
         outcome_class = "clean_failure"
 
     return EpisodeScore(
-        card_id=outcome.card_id,
-        task_id=outcome.task_id,
-        tier=outcome.tier,
-        model_name=outcome.model_name,
-        round_index=int(outcome.round_index),
+        **shared,
         stage=effective_stage,
         sr=0,
         score=score_val,
@@ -310,24 +287,9 @@ def score_episode(
         p_fail=round(p_fail, 2),
         e_time=0.0,
         e_path=None,
-        t_actual_s=t_actual,
-        t_demo_s=t_demo,
-        h_max_s=h_max,
-        l_actual=outcome.l_actual,
-        l_demo=outcome.l_demo,
         safety_violation=0,
         task_violations=v_dist,
         completed_items=completed,
-        total_items=total_items,
-        clearance_ratio=clearance,
-        retries=int(outcome.retries),
-        effective_fps=outcome.effective_fps,
-        p95_inference_ms=outcome.p95_inference_ms,
-        joint_hold_events=int(outcome.joint_hold_events),
-        episode_index=outcome.episode_index,
-        dataset_root=outcome.dataset_root,
-        source=outcome.source,
-        notes=outcome.notes,
     )
 
 
