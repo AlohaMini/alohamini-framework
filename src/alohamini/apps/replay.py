@@ -17,6 +17,16 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from alohamini._validation import finite_number
+from alohamini.apps._terminal_panel import (
+    ANSI_BOLD,
+    ANSI_CYAN,
+    ANSI_DIM,
+    ANSI_GREEN,
+    ANSI_YELLOW,
+    LivePanel,
+    style_text,
+)
+from alohamini.apps.teleop_monitor import lift_height_text, peak_current_text
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
 from alohamini.calibration.encoder import HostPositionUnits
 from alohamini.client import HostClient
@@ -399,6 +409,64 @@ class ReplayGuard:
             self._initial_idle = False
 
 
+def _format_mmss(remaining_s: float) -> str:
+    total = max(0, math.ceil(remaining_s))
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def format_replay_panel(
+    *,
+    episode_index: int,
+    frame_index: int,
+    total_frames: int,
+    remaining_s: float,
+    play_hz: float | None,
+    target_hz: float,
+    speed: float,
+    skipped: int,
+    timeouts: int,
+    payload: dict | None = None,
+    waiting_host: bool = False,
+    color: bool = False,
+) -> list[str]:
+    """Build a compact fixed status panel for episode replay on interactive TTYs."""
+    sep = style_text("  |  ", ANSI_DIM, enabled=color)
+    title = style_text("AlohaMini Replay", ANSI_BOLD, enabled=color)
+    if waiting_host:
+        badge = style_text("[WAIT HOST]", ANSI_YELLOW, enabled=color)
+    else:
+        badge = style_text("[PLAYING]", ANSI_GREEN, enabled=color)
+    done = min(max(frame_index + 1, 0), total_frames)
+    pct = int(round(100 * done / total_frames)) if total_frames > 0 else 100
+    header = (
+        f"{title}  {badge}  Ep {episode_index}{sep}"
+        f"{done}/{total_frames} ({pct:>3}%){sep}{_format_mmss(remaining_s)} left"
+    )
+
+    rate_val = (
+        f"{play_hz:5.1f}/{target_hz:g} Hz"
+        if play_hz is not None
+        else f"{'--':>5}/{target_hz:g} Hz"
+    )
+    rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
+    rate_line = f"  {rate_label} {f'play {rate_val}':<16}{sep}speed {speed:.1f}x"
+
+    fresh = (
+        payload is not None
+        and not waiting_host
+        and payload.get("_safety", {}).get("feedback_valid") is True
+    )
+    lift = lift_height_text(payload, spaced=True) if fresh else f"{'n/a':>8}"
+    peak = peak_current_text(payload, compact=True) if fresh else "n/a"
+    body_label = style_text(f"{'Body':<6}", ANSI_CYAN, enabled=color)
+    counters = f"skip {skipped}  timeout {timeouts}"
+    body_line = (
+        f"  {body_label} {f'lift {lift}':<16}{sep}{counters}{sep}peak {peak}"
+    )
+    return [header, rate_line, body_line]
+
+
 def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbose_actions=False):
     """Absolute-time playback with feedback supervision, not per-row ACK blocking.
 
@@ -415,6 +483,8 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
     target_model = target_model or episode.robot_model
     guard = ReplayGuard(client, target_model)
     identity = None
+    panel = LivePanel() if not verbose_actions else None
+    use_panel = bool(panel is not None and panel.is_interactive())
     try:
         snapshot = client.read()
         guard.check(snapshot)
@@ -422,11 +492,12 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
         snapshot = client.read()
         guard.check(snapshot)
         print(f"Replaying episode {episode.index} from {episode.root}", flush=True)
-        print(
-            f"Dataset FPS: {episode.fps:g}; replay rate: {rate:.3f} Hz; "
-            f"expected duration: {len(episode.actions) / rate:.2f}s",
-            flush=True,
-        )
+        if not use_panel:
+            print(
+                f"Dataset FPS: {episode.fps:g}; replay rate: {rate:.3f} Hz; "
+                f"expected duration: {len(episode.actions) / rate:.2f}s",
+                flush=True,
+            )
         started = time.monotonic()
         end = started + len(episode.actions) * interval
         next_frame_t = started
@@ -437,8 +508,44 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
         last_response = started
         watchdog = snapshot.payload["_safety"]["command_watchdog_timeout_s"]
         timeout_count = 0
+        report_started = started
+        report_sent = 0
+        actual_rate_hz: float | None = None
+        last_panel_at = -math.inf
+        last_payload = snapshot.payload
+
+        def _render_replay(now_t: float, *, waiting: bool) -> None:
+            nonlocal last_panel_at
+            if not use_panel:
+                return
+            panel.render(
+                format_replay_panel(
+                    episode_index=episode.index,
+                    frame_index=index,
+                    total_frames=len(episode.actions),
+                    remaining_s=max(0.0, end - now_t),
+                    play_hz=actual_rate_hz,
+                    target_hz=rate,
+                    speed=speed,
+                    skipped=skipped,
+                    timeouts=timeout_count,
+                    payload=last_payload,
+                    waiting_host=waiting,
+                    color=panel.supports_color(),
+                )
+            )
+            last_panel_at = now_t
+
+        _render_replay(started, waiting=False)
         while True:
             now = time.monotonic()
+            if use_panel and now - report_started >= 1.0:
+                actual_rate_hz = report_sent / (now - report_started)
+                report_started = now
+                report_sent = 0
+                _render_replay(now, waiting=snapshot is None)
+            elif use_panel and now - last_panel_at >= 1.0:
+                _render_replay(now, waiting=snapshot is None)
             if snapshot is None:
                 if now >= end:
                     break
@@ -453,6 +560,7 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
                     time.sleep(1 / 50)
                     continue
                 guard.check(snapshot)
+                last_payload = snapshot.payload
                 last_response = time.monotonic()
                 # Recompute the row after receiving, never reuse the loop's old time.
                 continue
@@ -505,6 +613,7 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
                     if first_sequence is None:
                         first_sequence = identity.sequence
                     sent_at = time.monotonic()
+                    report_sent += 1
             next_frame_t = started + (index + 1) * interval
             delay = max(0.0, min(next_frame_t, end) - time.monotonic())
             time.sleep(min(1 / 50, delay))
@@ -515,7 +624,11 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
                 timeout_count += 1
                 continue
             guard.check(snapshot)
+            last_payload = snapshot.payload
             last_response = time.monotonic()
+        if use_panel:
+            _render_replay(min(time.monotonic(), end), waiting=snapshot is None)
+            panel.finish()
         if identity is not None and last_ack_sequence is None:
             logging.warning(
                 "Replay timeline finished without observing a Host command acknowledgement."
@@ -527,6 +640,8 @@ def run_replay(client, episode, *, target_model=None, fps=None, speed=1.0, verbo
             flush=True,
         )
     finally:
+        if panel is not None:
+            panel.finish()
         stop_owned_robot(client, target_model, identity)
 
 

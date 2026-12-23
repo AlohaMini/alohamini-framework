@@ -814,6 +814,53 @@ class HostTimingTests(unittest.TestCase):
         self.assertNotIn("9000", text)
         self.assertNotIn("[HOST TIMING", text)
 
+    def test_host_interactive_tty_renders_fixed_panel_for_currents_and_timing(self):
+        import os
+
+        from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
+
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        host, _ = host_fixture()
+        host._started = True
+        status = replace(host.supervisor.status, phase=HostPhase.READY)
+        clock = SimpleNamespace(now=0.0, loops=0)
+
+        def step():
+            samples = {
+                "arm_left_shoulder_lift": MotorFeedback({"position_raw": 2048}, current_a=-1.45),
+                "lift_axis": MotorFeedback({"position_raw": 2048}, current_a=0.25),
+            }
+            batch = FeedbackBatch("left", status.host_session_id, clock.loops, 0.0, 0.001, samples, {})
+            return CycleResult((batch,), False, status, feedback_valid=True)
+
+        def wait(_duration):
+            clock.now += 0.25
+            clock.loops += 1
+
+        stop = SimpleNamespace(is_set=lambda: clock.loops >= 10, wait=wait)
+        tty_out = FakeTTY()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False),
+            patch.object(host, "step", side_effect=step),
+            patch.object(host, "close"),
+            patch("time.perf_counter", side_effect=lambda: clock.now),
+            contextlib.redirect_stdout(tty_out),
+        ):
+            host.run(stop, profile_timing=True, print_currents=True)
+        text = tty_out.getvalue()
+        self.assertIn("AlohaMini Host  [READY]", text)
+        self.assertIn("Rate   loop", text)
+        self.assertIn("Peak   L.lift -1450mA", text)
+        self.assertIn("Left   pan", text)
+        self.assertIn("Time   obs", text)
+        self.assertNotIn("[HOST CURRENTS", text)
+        self.assertNotIn("[HOST TIMING", text)
+        # Second 1s report overwrites the 6-line panel in place via CUU+CR.
+        self.assertIn("\033[6A\r", text)
+
 
 class CameraPairingTests(unittest.TestCase):
     def test_episode_does_not_backfill_or_reuse_images(self):

@@ -153,7 +153,15 @@ class GripperMonitorTests(unittest.TestCase):
         self.assertIn("peak_current=n/a", stale.getvalue())
 
     def test_live_panel_overwrites_in_place_on_tty_and_stays_plain_on_non_tty(self):
-        from alohamini.apps._terminal_panel import LivePanel, strip_ansi, style_text
+        import logging
+        import termios
+
+        from alohamini.apps._terminal_panel import (
+            LivePanel,
+            strip_ansi,
+            style_text,
+            suppress_terminal_echo,
+        )
 
         class FakeTTY(io.StringIO):
             def isatty(self):
@@ -177,36 +185,145 @@ class GripperMonitorTests(unittest.TestCase):
         with patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": ""}, clear=False):
             self.assertTrue(LivePanel(stream=fake_tty).supports_color())
 
-        # Interactive TTY overwrites in place, clamps visible width with SGR reset, and suspends.
+        # Interactive TTY overwrites in place via CUU+CR, clamps visible width, and suspends.
         tty_buf = io.StringIO()
         tty = LivePanel(stream=tty_buf, interactive=True)
-        with patch("shutil.get_terminal_size", return_value=os.terminal_size((20, 24))):
-            styled_long = style_text("a" * 40, "32", enabled=True)
-            tty.render([styled_long, "row2", "row3"])
-            first = tty_buf.getvalue()
-            self.assertNotIn("\033[3F", first)
-            self.assertIn("\r\033[2K\033[32m" + ("a" * 19) + "\033[0m\n", first)
+        try:
+            with patch("shutil.get_terminal_size", return_value=os.terminal_size((20, 24))):
+                styled_long = style_text("a" * 40, "32", enabled=True)
+                tty.render([styled_long, "row2", "row3"])
+                first = tty_buf.getvalue()
+                self.assertNotIn("\033[3A\r", first)
+                self.assertIn("\r\033[2K\033[32m" + ("a" * 19) + "\033[0m\n", first)
 
-            tty_buf.truncate(0)
-            tty_buf.seek(0)
-            tty.render(["new1", "new2"])
-            second = tty_buf.getvalue()
-            self.assertTrue(second.startswith("\033[3F"))
-            self.assertTrue(second.endswith("\033[J"))
+                tty_buf.truncate(0)
+                tty_buf.seek(0)
+                tty.render(["new1", "new2"])
+                second = tty_buf.getvalue()
+                self.assertTrue(second.startswith("\033[3A\r"))
+                self.assertTrue(second.endswith("\033[J"))
 
-            tty.suspend()
-            tty_buf.truncate(0)
-            tty_buf.seek(0)
-            tty.render(["fresh"])
-            self.assertFalse(tty_buf.getvalue().startswith("\033[2F"))
+                tty.suspend()
+                tty_buf.truncate(0)
+                tty_buf.seek(0)
+                tty.render(["fresh"])
+                self.assertFalse(tty_buf.getvalue().startswith("\033[2A\r"))
 
-        # Zero-column fallback uses 120 - 1 = 119 columns safely.
-        with patch("shutil.get_terminal_size", return_value=os.terminal_size((0, 0))):
-            tty_buf.truncate(0)
-            tty_buf.seek(0)
-            tty.render(["x" * 150])
-            last_row = strip_ansi(tty_buf.getvalue().rstrip("\n").split("\n")[-1])
-            self.assertEqual(last_row, "\033[1F\r\033[2K" + ("x" * 119))
+            # Zero-column fallback uses 120 - 1 = 119 columns safely.
+            with patch("shutil.get_terminal_size", return_value=os.terminal_size((0, 0))):
+                tty_buf.truncate(0)
+                tty_buf.seek(0)
+                tty.render(["x" * 150])
+                last_row = strip_ansi(tty_buf.getvalue().rstrip("\n").split("\n")[-1])
+                self.assertEqual(last_row, "\033[1A\r\r\033[2K" + ("x" * 119))
+
+            # Live kernel TTY width (os.get_terminal_size) overrides stale $COLUMNS.
+            class FakeFdTTY(FakeTTY):
+                def fileno(self):
+                    return 99
+
+            fd_buf = FakeFdTTY()
+            fd_panel = LivePanel(stream=fd_buf, interactive=True)
+            try:
+                with (
+                    patch.dict(os.environ, {"COLUMNS": "120"}, clear=False),
+                    patch("os.get_terminal_size", return_value=os.terminal_size((30, 24))),
+                ):
+                    fd_panel.render(["z" * 50])
+                self.assertEqual(
+                    strip_ansi(fd_buf.getvalue().rstrip("\n")),
+                    "\r\033[2K" + ("z" * 29),
+                )
+            finally:
+                fd_panel.finish()
+
+            # Console logging auto-suspends active panels AND delivers messages to stderr.
+            root = logging.getLogger()
+            old_handlers = root.handlers[:]
+            old_level = root.level
+            err_buf = io.StringIO()
+            stream_handler = logging.StreamHandler(err_buf)
+            stream_handler.setLevel(logging.INFO)
+            try:
+                root.setLevel(logging.DEBUG)
+                root.handlers = [stream_handler]
+                with patch("sys.stderr", err_buf):
+                    tty.render(["row1", "row2"])
+                    # Filtered DEBUG message must not falsely suspend the panel.
+                    logging.getLogger("test.panel").debug("ignored debug")
+                    self.assertEqual(tty._rendered_lines, 2)
+                    # Visible WARNING message auto-suspends AND reaches the console stream.
+                    logging.getLogger("test.panel").warning("visible warning")
+                    self.assertEqual(tty._rendered_lines, 0)
+                    self.assertIn("visible warning", err_buf.getvalue())
+
+                # Empty root.handlers preserves logging.lastResort delivery while suspending.
+                last_resort_buf = io.StringIO()
+                root.handlers = []
+                with patch("sys.stderr", last_resort_buf):
+                    tty.render(["row1", "row2"])
+                    logging.getLogger("test.panel").warning("lastResort warning")
+                    self.assertEqual(tty._rendered_lines, 0)
+                    self.assertIn("lastResort warning", last_resort_buf.getvalue())
+
+                # Non-console FileHandler must NOT suspend the interactive panel.
+                with tempfile.TemporaryDirectory() as log_dir:
+                    log_path = Path(log_dir) / "file.log"
+                    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+                    try:
+                        root.handlers = [file_handler]
+                        tty.render(["row1", "row2"])
+                        logging.getLogger("test.panel").warning("file only warning")
+                        self.assertEqual(tty._rendered_lines, 2)
+                    finally:
+                        file_handler.close()
+                    self.assertIn("file only warning", log_path.read_text(encoding="utf-8"))
+            finally:
+                tty.finish()
+                root.handlers = old_handlers
+                root.setLevel(old_level)
+        finally:
+            tty.finish()
+
+        # suppress_terminal_echo clears ECHO|ECHONL, preserves ISIG, restores with TCSAFLUSH.
+        fake_stdin = Mock(isatty=Mock(return_value=True), fileno=Mock(return_value=7))
+        echo_mask = termios.ECHO | getattr(termios, "ECHONL", 0)
+        original_attrs = [0, 0, 0, echo_mask | termios.ISIG | termios.ICANON, 0, 0, []]
+        with (
+            patch("termios.tcgetattr", return_value=list(original_attrs)),
+            patch("termios.tcsetattr") as tcsetattr,
+        ):
+            with self.assertRaises(RuntimeError):
+                with suppress_terminal_echo(fake_stdin):
+                    enter_lflag = tcsetattr.call_args.args[2][3]
+                    self.assertFalse(enter_lflag & echo_mask)
+                    self.assertTrue(enter_lflag & termios.ISIG)
+                    raise RuntimeError("boom")
+            self.assertEqual(tcsetattr.call_count, 2)
+            self.assertEqual(tcsetattr.call_args.args[1], termios.TCSAFLUSH)
+            self.assertEqual(tcsetattr.call_args.args[2], original_attrs)
+
+        # termios.error on tcgetattr degrades safely without raising.
+        with patch("termios.tcgetattr", side_effect=termios.error(25, "not a tty")):
+            with suppress_terminal_echo(fake_stdin):
+                pass
+
+        # run_loop enters suppress_terminal_echo only when interactive with a keyboard.
+        client, keyboard = Mock(client_id="client"), Mock()
+        keyboard.read.return_value = None
+        client.read.return_value = snapshot()
+        with (
+            patch("alohamini.apps.teleoperation.suppress_terminal_echo") as echo_mock,
+            patch("alohamini.apps.teleoperation.TeleopMonitor") as mon_cls,
+            patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        ):
+            mon_cls.return_value.is_interactive.return_value = True
+            run_loop(client, "alohamini2pro", None, keyboard)
+            echo_mock.assert_called_once()
+            echo_mock.reset_mock()
+            mon_cls.return_value.is_interactive.return_value = False
+            run_loop(client, "alohamini2pro", None, keyboard)
+            echo_mock.assert_not_called()
 
     def test_teleop_monitor_renders_fixed_panel_in_place_and_suspends_on_lift_entry(self):
         from alohamini.apps._terminal_panel import strip_ansi
@@ -215,17 +332,7 @@ class GripperMonitorTests(unittest.TestCase):
         payload["_safety"].update(
             {
                 "currents_ma": {"arm_left_shoulder_lift": 410.0},
-                "requested_targets": {
-                    "arm_left_shoulder_lift.pos": 10.0,
-                    "arm_left_gripper.pos": 50.2,
-                },
-                "accepted_targets": {
-                    "arm_left_shoulder_lift.pos": 10.0,
-                    "arm_left_gripper.pos": 50.2,
-                },
-                "gripper_control": {
-                    "arm_left_gripper": {"phase": "moving", "output_limit_fraction": 0.5}
-                },
+                "gripper_holds": {"arm_left_gripper": 0.4},
             }
         )
         with (
@@ -233,56 +340,61 @@ class GripperMonitorTests(unittest.TestCase):
             patch("time.perf_counter", return_value=0.0),
         ):
             monitor = TeleopMonitor(interactive=True, target_hz=50)
-        with (
-            patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
-            patch("time.perf_counter", return_value=1.1),
-            contextlib.redirect_stdout(io.StringIO()) as first_out,
-        ):
-            monitor.update(payload, sent=True, fresh=True, permitted=True)
-        first = first_out.getvalue()
-        self.assertNotIn("\033[5F", first)
-        plain_lines = [
-            line.removeprefix("\r\033[2K")
-            for line in strip_ansi(first).rstrip("\n").split("\n")
-        ]
-        self.assertEqual(len(plain_lines), 5)
-        self.assertEqual(plain_lines[0], "AlohaMini Teleop  [ACTIVE]")
-        # Control rate occupies its own dedicated single line.
-        self.assertIn("Rate   ctrl", plain_lines[1])
-        self.assertIn("/50 Hz", plain_lines[1])
-        self.assertIn("sent", plain_lines[1])
-        self.assertNotIn("lift", plain_lines[1])
-        self.assertIn("Body   lift 100.0 mm", plain_lines[2])
-        self.assertIn("peak L.lift +410mA", plain_lines[2])
-        self.assertIn("Left   lift", plain_lines[3])
-        self.assertIn("grip  +0.20 moving   50%", plain_lines[3])
-        self.assertIn("T/G speed", plain_lines[4])
+        try:
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=1.1),
+                contextlib.redirect_stdout(io.StringIO()) as first_out,
+            ):
+                monitor.update(payload, sent=True, fresh=True, permitted=True)
+            first = first_out.getvalue()
+            self.assertNotIn("\033[4A\r", first)
+            plain_lines = [
+                line.removeprefix("\r\033[2K")
+                for line in strip_ansi(first).rstrip("\n").split("\n")
+            ]
+            # Constant 4-line layout: Header, dedicated Rate, Body, Keys.
+            self.assertEqual(len(plain_lines), 4)
+            self.assertEqual(plain_lines[0], "AlohaMini Teleop  [ACTIVE]")
+            self.assertIn("Rate   loop", plain_lines[1])
+            self.assertIn("/50 Hz", plain_lines[1])
+            self.assertIn("sent", plain_lines[1])
+            self.assertNotIn("lift", plain_lines[1])
+            self.assertIn("Body   lift 100.0 mm", plain_lines[2])
+            self.assertIn("hold 1 grip", plain_lines[2])
+            self.assertIn("peak L.lift +410mA", plain_lines[2])
+            self.assertIn("T/G speed", plain_lines[3])
 
-        # Second render overwrites the 5-line block in place via cursor-up.
-        with (
-            patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
-            patch("time.perf_counter", return_value=2.2),
-            contextlib.redirect_stdout(io.StringIO()) as second_out,
-        ):
-            monitor.update(payload, sent=True, fresh=True, permitted=True)
-        self.assertTrue(second_out.getvalue().startswith("\033[5F"))
+            # Second render overwrites the 4-line block in place via CUU+CR.
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=2.2),
+                contextlib.redirect_stdout(io.StringIO()) as second_out,
+            ):
+                monitor.update(payload, sent=False, fresh=False, permitted=False)
+            self.assertTrue(second_out.getvalue().startswith("\033[4A\r"))
+            self.assertIn("[WAIT FEEDBACK]", second_out.getvalue())
 
-        # Suppressing while LiftHeightEntry is active detaches cursor tracking.
-        with (
-            patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
-            patch("time.perf_counter", return_value=3.3),
-            contextlib.redirect_stdout(io.StringIO()) as suppressed,
-        ):
-            monitor.update(payload, sent=True, fresh=True, permitted=True, suppress_output=True)
-        self.assertEqual(suppressed.getvalue(), "")
-        with (
-            patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
-            patch("time.perf_counter", return_value=3.4),
-            contextlib.redirect_stdout(io.StringIO()) as resumed,
-        ):
-            monitor.update(payload, sent=True, fresh=True, permitted=True, suppress_output=False)
-        self.assertFalse(resumed.getvalue().startswith("\033[5F"))
-        self.assertIn("AlohaMini Teleop", resumed.getvalue())
+            # Suppressing while LiftHeightEntry is active detaches cursor tracking.
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=3.3),
+                contextlib.redirect_stdout(io.StringIO()) as suppressed,
+            ):
+                monitor.update(payload, sent=True, fresh=True, permitted=True, suppress_output=True)
+            self.assertEqual(suppressed.getvalue(), "")
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=3.4),
+                contextlib.redirect_stdout(io.StringIO()) as resumed,
+            ):
+                monitor.update(
+                    payload, sent=True, fresh=True, permitted=True, suppress_output=False
+                )
+            self.assertFalse(resumed.getvalue().startswith("\033[4A\r"))
+            self.assertIn("AlohaMini Teleop", resumed.getvalue())
+        finally:
+            monitor.finish()
 
         # LiftHeightEntry increments output_epoch whenever it writes a message.
         entry = LiftHeightEntry()

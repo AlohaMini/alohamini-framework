@@ -12,6 +12,7 @@ import time
 from contextlib import ExitStack
 
 from alohamini._validation import finite_number
+from alohamini.apps._terminal_panel import suppress_terminal_echo, suspend_for_external_write
 from alohamini.apps.teleop_monitor import TeleopMonitor
 from alohamini.client import HostClient, control_feedback_valid
 from alohamini.client import control_session_compatible as _same_control_session
@@ -93,7 +94,8 @@ class LiftHeightEntry:
                     message = f"Lift height (mm): {self._text}"
                     end = ""
             if message is not None:
-                print(f"\r\033[K{message}", end=end, flush=True)
+                with suspend_for_external_write():
+                    print(f"\r\033[K{message}", end=end, flush=True)
                 self._output_epoch += 1
 
 
@@ -442,7 +444,10 @@ def run_loop(
         for m in get_robot_model(robot_model).actuators
         if m.name.startswith("arm_")
     }
+    echo_stack = ExitStack()
     try:
+        if keyboard is not None and monitor.is_interactive():
+            echo_stack.enter_context(suppress_terminal_echo())
         while not stop.is_set():
             t0 = time.perf_counter()
             if client is None:
@@ -573,6 +578,7 @@ def run_loop(
             # Same per-cycle sleep as source precise_sleep on Linux, cancellable.
             stop.wait(max(1.0 / fps - (time.perf_counter() - t0), 0.0))
     finally:
+        echo_stack.close()
         monitor.finish()
         mapper.reset()
         if client is not None:

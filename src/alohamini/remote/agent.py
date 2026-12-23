@@ -20,6 +20,16 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from alohamini._validation import finite_number
+from alohamini.apps._terminal_panel import (
+    ANSI_BOLD,
+    ANSI_CYAN,
+    ANSI_DIM,
+    ANSI_GREEN,
+    ANSI_YELLOW,
+    LivePanel,
+    style_text,
+)
+from alohamini.apps.teleop_monitor import lift_height_text, peak_current_text
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
 from alohamini.client import HostClient, control_feedback_valid, wait_for_cameras
 from alohamini.errors import ProtocolError
@@ -314,6 +324,46 @@ def _response(link):
     return result
 
 
+def format_remote_panel(
+    *,
+    sent_hz: float,
+    target_hz: float,
+    remaining_s: float,
+    rtt_s: float | None,
+    skipped: int,
+    expired: int,
+    payload: dict | None = None,
+    color: bool = False,
+) -> list[str]:
+    """Build a compact fixed status panel for cloud remote inference on interactive TTYs."""
+    sep = style_text("  |  ", ANSI_DIM, enabled=color)
+    title = style_text("AlohaMini Inference", ANSI_BOLD, enabled=color)
+    if remaining_s < 0.2:
+        badge = style_text("[LOW BUFFER]", ANSI_YELLOW, enabled=color)
+    else:
+        badge = style_text("[RUNNING]", ANSI_GREEN, enabled=color)
+    rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
+    rate_line = f"  {rate_label} sent {sent_hz:5.1f}/{target_hz:g} Hz"
+
+    rtt_text = (
+        f"{round(rtt_s * 1000):>3d} ms"
+        if rtt_s is not None and math.isfinite(rtt_s)
+        else "  n/a"
+    )
+    link_label = style_text(f"{'Link':<6}", ANSI_CYAN, enabled=color)
+    link_line = (
+        f"  {link_label} {f'buf {remaining_s:4.2f} s':<16}{sep}"
+        f"rtt {rtt_text}{sep}skip {skipped}  expired {expired}"
+    )
+
+    fresh = payload is not None and payload.get("_safety", {}).get("feedback_valid") is True
+    lift = lift_height_text(payload, spaced=True) if fresh else f"{'n/a':>8}"
+    peak = peak_current_text(payload, compact=True) if fresh else "n/a"
+    body_label = style_text(f"{'Body':<6}", ANSI_CYAN, enabled=color)
+    body_line = f"  {body_label} {f'lift {lift}':<16}{sep}peak {peak}"
+    return [f"{title}  {badge}", rate_line, link_line, body_line]
+
+
 def run_session(
     client,
     link,
@@ -426,6 +476,7 @@ def run_session(
         last_ack_s = None
         acknowledged = 0
         report_at, report_sent = origin + 1.0, 0
+        panel = LivePanel()
         while clock() - origin < duration_s:
             delay = next_tick_time - clock()
             if delay > 0:
@@ -519,16 +570,33 @@ def run_session(
             last_tick = tick
             if now >= report_at:
                 elapsed = now - (report_at - 1.0)
-                print(
-                    f"[REMOTE] sent_hz={(stats['sent'] - report_sent) / elapsed:.1f} "
-                    f"remaining_s={buffer.remaining_s(now):.3f} "
-                    f"observation_to_result_s={buffer.last_round_trip_s:.3f} "
-                    f"skipped={buffer.skipped} expired_chunks={buffer.expired}",
-                    flush=True,
-                )
+                sent_hz = (stats["sent"] - report_sent) / elapsed
+                if panel.is_interactive():
+                    panel.render(
+                        format_remote_panel(
+                            sent_hz=sent_hz,
+                            target_hz=fps,
+                            remaining_s=buffer.remaining_s(now),
+                            rtt_s=buffer.last_round_trip_s,
+                            skipped=buffer.skipped,
+                            expired=buffer.expired,
+                            payload=snapshot.payload,
+                            color=panel.supports_color(),
+                        )
+                    )
+                else:
+                    print(
+                        f"[REMOTE] sent_hz={sent_hz:.1f} "
+                        f"remaining_s={buffer.remaining_s(now):.3f} "
+                        f"observation_to_result_s={buffer.last_round_trip_s:.3f} "
+                        f"skipped={buffer.skipped} expired_chunks={buffer.expired}",
+                        flush=True,
+                    )
                 report_at, report_sent = now + 1.0, stats["sent"]
         return stats
     finally:
+        if "panel" in locals():
+            panel.finish()
         stop_owned_robot(client, robot_model, identity)
         # Best effort only: hardware stop never waits for the cloud.
         try:

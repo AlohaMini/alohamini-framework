@@ -62,6 +62,22 @@ def short_motor_label(motor: str) -> str:
     return _SHORT_SPECIAL_MOTORS.get(motor, motor)
 
 
+def hold_status_text(payload: dict[str, Any] | None, *, fresh: bool) -> str:
+    """Format arm stall and gripper clamp holds in plain operator-facing words."""
+    if not fresh or payload is None:
+        return "n/a"
+    safety = payload.get("_safety", {})
+    arms = len(safety.get("joint_holds", {}))
+    grippers = len(safety.get("gripper_holds", {}))
+    if arms == 0 and grippers == 0:
+        return "none"
+    if arms == 0:
+        return f"{grippers} grip"
+    if grippers == 0:
+        return f"{arms} arm"
+    return f"{arms}a/{grippers}g"
+
+
 def _tracking_entries(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract finite accepted-vs-measured motor entries in command units."""
     safety = payload.get("_safety", {})
@@ -189,44 +205,6 @@ def lift_height_text(payload, *, spaced: bool = False) -> str:
     return f"{value:5.1f} mm" if spaced else f"{value:.1f}mm"
 
 
-def _format_arm_row(
-    side_label: str,
-    prefix: str,
-    entries: list[dict[str, Any]],
-    *,
-    color: bool,
-) -> str | None:
-    arm_entries = [entry for entry in entries if entry["motor"].startswith(prefix)]
-    if not arm_entries:
-        return None
-    joints = [entry for entry in arm_entries if not entry["motor"].endswith("gripper")]
-    grippers = [entry for entry in arm_entries if entry["motor"].endswith("gripper")]
-    parts: list[str] = []
-    if joints:
-        worst = max(joints, key=lambda item: item["abs_gap"])
-        joint_name = short_joint_name(worst["motor"])
-        curr = "   n/a" if worst["current"] is None else f"{worst['current']:+5.0f}mA"
-        parts.append(f"{joint_name:<6} {worst['gap']:+6.2f} {curr:>7}")
-    if grippers:
-        grip = max(grippers, key=lambda item: item["abs_gap"])
-        phase = grip["grip_phase"] or ""
-        output = (
-            f"{round(grip['grip_output'] * 100):>3}%"
-            if grip["grip_output"] is not None
-            else ""
-        )
-        if phase and output:
-            parts.append(f"grip {grip['gap']:+6.2f} {phase:<7} {output}")
-        elif phase:
-            parts.append(f"grip {grip['gap']:+6.2f} {phase:<7}")
-        else:
-            curr = "   n/a" if grip["current"] is None else f"{grip['current']:+5.0f}mA"
-            parts.append(f"grip {grip['gap']:+6.2f} {curr:>7}")
-    sep = style_text("  |  ", ANSI_DIM, enabled=color)
-    label = style_text(f"{side_label:<6}", ANSI_CYAN, enabled=color)
-    return f"  {label} {sep.join(parts)}"
-
-
 def format_teleop_panel(
     *,
     loop_hz: float,
@@ -238,47 +216,31 @@ def format_teleop_panel(
     target_hz: float | None = None,
     color: bool = False,
 ) -> list[str]:
-    """Build compact, aligned status lines for interactive TTY teleoperation."""
-    safety = payload.get("_safety", {})
+    """Build a constant-height 4-line status panel for interactive TTY teleoperation."""
     badge_text, badge_color = _TELEOP_BADGES.get(state, (f"[{state.upper()}]", ANSI_YELLOW))
     title = style_text("AlohaMini Teleop", ANSI_BOLD, enabled=color)
     badge = style_text(badge_text, badge_color, enabled=color)
     sep = style_text("  |  ", ANSI_DIM, enabled=color)
 
     if target_hz is not None and math.isfinite(target_hz) and target_hz > 0:
-        ctrl_text = f"ctrl {loop_hz:5.1f}/{target_hz:g} Hz"
+        loop_text = f"loop {loop_hz:5.1f}/{target_hz:g} Hz"
     else:
-        ctrl_text = f"ctrl {loop_hz:5.1f} Hz"
+        loop_text = f"loop {loop_hz:5.1f} Hz"
     rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
-    rate_line = f"  {rate_label} {ctrl_text:<16}{sep}sent {sent_hz:5.1f} Hz"
+    rate_line = f"  {rate_label} {loop_text:<16}{sep}sent {sent_hz:5.1f} Hz"
 
     lift = lift_height_text(payload, spaced=True) if fresh else f"{'n/a':>8}"
-    if fresh:
-        j_holds = len(safety.get("joint_holds", {}))
-        if "gripper_holds" in safety:
-            holds_text = f"{j_holds}/{len(safety['gripper_holds'])}"
-        else:
-            holds_text = str(j_holds)
-    else:
-        holds_text = "n/a"
+    hold_text = hold_status_text(payload, fresh=fresh)
     peak = peak_current_text(payload, compact=True) if currents_fresh else "n/a"
     body_label = style_text(f"{'Body':<6}", ANSI_CYAN, enabled=color)
-    body_line = f"  {body_label} {f'lift {lift}':<16}{sep}holds {holds_text:<4}{sep}peak {peak}"
+    body_line = f"  {body_label} {f'lift {lift}':<16}{sep}hold {hold_text:<7}{sep}peak {peak}"
 
-    lines = [f"{title}  {badge}", rate_line, body_line]
-    if fresh:
-        entries = _tracking_entries(payload)
-        for side_label, prefix in (("Left", "arm_left_"), ("Right", "arm_right_")):
-            arm_line = _format_arm_row(side_label, prefix, entries, color=color)
-            if arm_line is not None:
-                lines.append(arm_line)
     keys_line = style_text(f"  {'Keys':<6} {_TELEOP_KEYS_HINT}", ANSI_DIM, enabled=color)
-    lines.append(keys_line)
-    return lines
+    return [f"{title}  {badge}", rate_line, body_line, keys_line]
 
 
 class TeleopMonitor:
-    """Render rates, lift, peak current, and largest gaps in place at most once per second."""
+    """Render rates, lift, holds, and peak current in place at most once per second."""
 
     def __init__(self, *, interactive: bool | None = None, target_hz: float | None = None):
         self._panel = LivePanel(interactive=interactive)
@@ -286,6 +248,9 @@ class TeleopMonitor:
         self._started_at = time.perf_counter()
         self._cycles = 0
         self._sent = 0
+
+    def is_interactive(self) -> bool:
+        return self._panel.is_interactive()
 
     def suspend(self) -> None:
         """Detach cursor tracking before external logs or prompts print."""

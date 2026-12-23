@@ -24,8 +24,10 @@ from alohamini.apps._terminal_panel import (
     ANSI_YELLOW,
     LivePanel,
     style_text,
+    suppress_terminal_echo,
+    suspend_for_external_write,
 )
-from alohamini.apps.teleop_monitor import lift_height_text, peak_current_text
+from alohamini.apps.teleop_monitor import hold_status_text, lift_height_text, peak_current_text
 from alohamini.apps.teleoperation import (
     KeyboardInput,
     KeyboardTargets,
@@ -175,15 +177,18 @@ class RecordingKeyboard(KeyboardInput):
             with self._lock:
                 if name == "right":
                     self._output_epoch += 1
-                    print("Right arrow key pressed. Exiting loop...", flush=True)
+                    with suspend_for_external_write():
+                        print("Right arrow key pressed. Exiting loop...", flush=True)
                     self.events["exit_early"] = True
                 elif name in ("left", "r", "R"):
                     self._output_epoch += 1
-                    print("Rerecord requested. Ending the current episode...", flush=True)
+                    with suspend_for_external_write():
+                        print("Rerecord requested. Ending the current episode...", flush=True)
                     self.events.update(rerecord_episode=True, exit_early=True)
                 elif name in ("esc", "q"):
                     self._output_epoch += 1
-                    print("Escape key pressed. Stopping data recording...", flush=True)
+                    with suspend_for_external_write():
+                        print("Escape key pressed. Stopping data recording...", flush=True)
                     self.events.update(stop_recording=True, exit_early=True)
         super().update(name, pressed)
 
@@ -245,35 +250,31 @@ def format_recording_panel(
         header_parts.append(f"{frames} frames")
     header = f"{title}  {badge}  {sep.join(header_parts)}"
 
-    ctrl_text = (
-        f"{actual_control_hz:5.1f}/{target_control_hz} Hz"
+    loop_text = (
+        f"loop {actual_control_hz:5.1f}/{target_control_hz} Hz"
         if actual_control_hz is not None
-        else f"{'--':>5}/{target_control_hz} Hz"
+        else f"loop {'--':>5}/{target_control_hz} Hz"
     )
     rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
     if is_recording:
-        cap_text = (
+        save_text = (
             f"{actual_fps:5.1f}/{fps} FPS"
             if actual_fps is not None
             else f"{'--':>5}/{fps} FPS"
         )
-        rate_line = f"  {rate_label} {f'ctrl {ctrl_text}':<16}{sep}cap {cap_text}"
+        rate_line = f"  {rate_label} {loop_text:<16}{sep}save {save_text}"
     else:
-        rate_line = f"  {rate_label} ctrl {ctrl_text}"
+        rate_line = f"  {rate_label} {loop_text}"
 
-    if payload is not None and fresh:
-        safety = payload.get("_safety", {})
-        lift = lift_height_text(payload, spaced=True)
-        j_holds = len(safety.get("joint_holds", {}))
-        if "gripper_holds" in safety:
-            holds_text = f"{j_holds}/{len(safety['gripper_holds'])}"
-        else:
-            holds_text = str(j_holds)
-        peak = peak_current_text(payload, compact=True)
-    else:
-        lift, holds_text, peak = f"{'n/a':>8}", "n/a", "n/a"
+    lift = (
+        lift_height_text(payload, spaced=True)
+        if (payload is not None and fresh)
+        else f"{'n/a':>8}"
+    )
+    hold_text = hold_status_text(payload, fresh=fresh)
+    peak = peak_current_text(payload, compact=True) if (payload is not None and fresh) else "n/a"
     body_label = style_text(f"{'Body':<6}", ANSI_CYAN, enabled=color)
-    body_line = f"  {body_label} {f'lift {lift}':<16}{sep}holds {holds_text:<4}{sep}peak {peak}"
+    body_line = f"  {body_label} {f'lift {lift}':<16}{sep}hold {hold_text:<7}{sep}peak {peak}"
 
     lines = [header, rate_line, body_line]
     if timing_line:
@@ -410,7 +411,10 @@ def record_loop(
             )
         )
 
+    echo_stack = ExitStack()
     try:
+        if keyboard is not None and panel.is_interactive():
+            echo_stack.enter_context(suppress_terminal_echo())
         if fixed_targets:
             client.set_recording_cameras(False)
             identity = restore(
@@ -723,6 +727,7 @@ def record_loop(
                 report_started = loop_done_t
     finally:
         primary = sys.exc_info()[1]
+        echo_stack.close()
         panel.finish()
         mapper.reset()
         try:
@@ -878,6 +883,7 @@ def record(
         events = keyboard.events
         while recorded_episodes < num_episodes and not events["stop_recording"]:
             episode_number = dataset.num_episodes + 1
+            session_total_episodes = dataset.num_episodes + (num_episodes - recorded_episodes)
             dataset.begin_episode()
             print(
                 f"Episode {episode_number} recording started. "
@@ -896,7 +902,7 @@ def record(
                 metadata=metadata,
                 dataset=dataset,
                 episode_number=episode_number,
-                total_episodes=num_episodes,
+                total_episodes=session_total_episodes,
                 profile_timing=profile_timing,
                 lift_entry=lift_entry,
                 on_frame=on_frame,
@@ -922,7 +928,7 @@ def record(
                     lift_entry=lift_entry,
                     metadata=metadata,
                     episode_number=episode_number,
-                    total_episodes=num_episodes,
+                    total_episodes=session_total_episodes,
                     on_frame=on_frame,
                     **({"fixed_dimensions": fixed_config} if fixed_config else {}),
                 )
