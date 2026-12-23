@@ -27,6 +27,11 @@ from alohamini.model import get_robot_model
 
 @dataclass(frozen=True)
 class JointCoordinate:
+    """Linear reversible view between URDF coordinates and a fixed model range.
+
+    Feedback encoding stays unclipped so overshoot and calibration drift remain
+    observable; target decoding strictly rejects values outside standard bounds.
+    """
     name: str
     host_field: str
     unit: str
@@ -50,12 +55,14 @@ class JointCoordinate:
         )
 
     def encode(self, position):
+        """Map a physical joint position into standard units without clipping."""
         finite_number(position, self.name)
         return self.standard_min + (position - self.position_at_min) * (
             self.standard_max - self.standard_min
         ) / (self.position_at_max - self.position_at_min)
 
     def decode(self, target):
+        """Map a bounded standard target into physical units; reject out-of-range."""
         finite_number(target, self.name)
         if not self.standard_min <= target <= self.standard_max:
             raise ValueError(f"{self.name}: target exceeds fixed standard range")
@@ -245,9 +252,16 @@ class TargetProjection:
 class DeviceJointSpace:
     """Bind one model standard to one machine's post-offset encoders.
 
-    Device travel may narrow the admissible targets, never rescale the standard.
-    Incoming metadata must still match the binding. Prefer raw post-offset tick
-    feedback when available, since Host normalized feedback may already saturate.
+    Each arm joint anchors a single-turn post-offset ``reference_tick`` to
+    ``reference_position_rad`` via ``EncoderCalibration``. ``JointPositionDecoder``
+    unwraps sequential single-turn readings continuously across wrap boundaries
+    (valid while inter-sample motion stays under half a joint period) and resets
+    on Host calibration changes so stale turn counts cannot leak across sessions.
+
+    Feedback stays unclipped (preferring raw post-offset ticks over Host
+    normalized values that may saturate), while commanded targets are bounded by
+    the intersection of model limits, command inset, encoder limits, and Host
+    tick ranges without rescaling the model standard.
     """
 
     def __init__(self, standard, encoders, lift, robot_metadata):
@@ -354,9 +368,11 @@ class DeviceJointSpace:
         return cls(standard, encoders, lift, robot_metadata)
 
     def reset(self):
+        """Clear sequential encoder unwrapping state after reconnects or stream gaps."""
         self.decoder.reset()
 
     def positions_from_observation(self, observation, *, robot_metadata, post_offset_ticks=None):
+        """Decode unclipped URDF positions, unwrapping single-turn ticks continuously."""
         self.validate_host(robot_metadata)
         if post_offset_ticks is None:
             ticks = {
@@ -416,6 +432,9 @@ class DeviceJointSpace:
                 raise ValueError(f"{name}: no executable interval remains")
             if upper - lower > encoder.joint_period_rad + 1e-10:
                 raise ValueError(f"{name}: projection requires an unambiguous encoder branch")
+            # Enumerate all single-turn wrap branches whose [range_min, range_max]
+            # window overlaps [lower, upper] in post-offset tick space, and pick
+            # the closest representable angle within tolerance (default max_projection_rad).
             scale = encoder.direction * encoder.joint_period_rad / encoder.ticks_per_revolution
             raw = [
                 encoder.reference_tick + (q - encoder.reference_position_rad) / scale
@@ -447,6 +466,7 @@ class DeviceJointSpace:
         return TargetProjection(dict(positions), applied)
 
     def host_targets_from_positions(self, positions, *, robot_metadata):
+        """Convert bounded URDF positions to Host wire units via reference-tick offsets."""
         self.validate_host(robot_metadata)
         # Validate model endpoints independently of the narrower machine bounds.
         self.standard.decode_targets(self.standard.encode_positions(positions))

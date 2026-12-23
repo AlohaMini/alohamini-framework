@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from AlohaMini alohamini_host.py and camera_buffer.py.
-"""50 Hz Host with bounded ZMQ work and pre-encoded camera caches."""
+"""50 Hz Host with bounded ZMQ work, supervisor control, and pre-encoded camera caches."""
 
 from __future__ import annotations
 
@@ -13,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict
 
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
 from alohamini.calibration.servo import MotorCalibration
 from alohamini.errors import ProtocolError
 from alohamini.kinematics import OmniBaseKinematics
@@ -24,6 +24,16 @@ from alohamini.protocol import (
     command_target_keys,
     decode_command,
     encode_reply,
+)
+from alohamini.runtime._terminal_panel import (
+    ANSI_BOLD,
+    ANSI_CYAN,
+    ANSI_DIM,
+    ANSI_GREEN,
+    ANSI_YELLOW,
+    LivePanel,
+    short_motor_label,
+    style_text,
 )
 from alohamini.runtime.arm_contact import ArmJointSpec
 from alohamini.runtime.arm_control import ArmController, PositionFeedforward
@@ -53,6 +63,171 @@ def _fault_message(status: HostStatus) -> str | None:
         f"{reason}; current={trip.current_a:.3f} A; threshold={trip.limit_a:.3f} A; "
         f"duration>={trip.duration_s:.3f} s"
     )
+
+
+_CURRENT_SHORT_LABELS = {
+    "shoulder_pan": "pan",
+    "shoulder_lift": "lift",
+    "elbow_flex": "elbow",
+    "wrist_flex": "w_flex",
+    "wrist_yaw": "w_yaw",
+    "wrist_roll": "w_roll",
+    "gripper": "grip",
+    "base_left_wheel": "fl",
+    "base_back_wheel": "back",
+    "base_right_wheel": "fr",
+    "lift_axis": "lift",
+}
+
+
+def format_host_currents_report(model: RobotModel, peak_currents_ma: Mapping[str, float]) -> str:
+    """Format grouped 1-second signed peak currents across all model actuators."""
+    best_motor: str | None = None
+    best_value: float | None = None
+    best_abs = -1.0
+    for motor in model.actuators:
+        raw = peak_currents_ma.get(motor.name)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        value = float(raw)
+        if not math.isfinite(value):
+            continue
+        magnitude = abs(value)
+        if magnitude > best_abs:
+            best_abs = magnitude
+            best_motor = motor.name
+            best_value = value
+    peak_text = (
+        f"{best_motor}:{best_value:+.0f}mA"
+        if best_motor is not None and best_value is not None
+        else "n/a"
+    )
+
+    def _entry(motor_name: str, short_key: str) -> str:
+        label = _CURRENT_SHORT_LABELS.get(short_key, short_key)
+        raw = peak_currents_ma.get(motor_name)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return f"{label}=n/a"
+        value = float(raw)
+        return f"{label}=n/a" if not math.isfinite(value) else f"{label}={value:+.0f}"
+
+    left, right, body = [], [], []
+    for motor in model.actuators:
+        name = motor.name
+        if name.startswith("arm_left_"):
+            left.append(_entry(name, name.removeprefix("arm_left_")))
+        elif name.startswith("arm_right_"):
+            right.append(_entry(name, name.removeprefix("arm_right_")))
+        else:
+            body.append(_entry(name, name))
+    lines = [f"[HOST CURRENTS 1s-peak mA] peak={peak_text}"]
+    if left:
+        lines.append(f"  left : {' '.join(left)}")
+    if right:
+        lines.append(f"  right: {' '.join(right)}")
+    if body:
+        lines.append(f"  body : {' '.join(body)}")
+    return "\n".join(lines)
+
+
+def format_host_panel(
+    model: RobotModel,
+    *,
+    phase: str,
+    owner: str | None,
+    loop_hz: float,
+    target_hz: int = 50,
+    overruns: int = 0,
+    dropped: int = 0,
+    rejected: int = 0,
+    peak_currents_ma: Mapping[str, float] | None = None,
+    timing_averages_ms: Mapping[str, float] | None = None,
+    camera_summaries: Sequence[str] = (),
+    color: bool = False,
+) -> list[str]:
+    """Build a compact fixed status panel for Host monitoring on interactive TTYs."""
+    sep = style_text("  |  ", ANSI_DIM, enabled=color)
+    title = style_text("AlohaMini Host", ANSI_BOLD, enabled=color)
+    badge_color = ANSI_GREEN if phase in ("active", "ready") else ANSI_YELLOW
+    badge = style_text(f"[{phase.upper()}]", badge_color, enabled=color)
+    owner_text = f"owner {owner}" if owner else "idle"
+    header = f"{title}  {badge}  {owner_text}"
+    if peak_currents_ma is not None:
+        header += f"{sep}1s peak (mA)"
+
+    rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
+    rate_line = (
+        f"  {rate_label} {f'loop {loop_hz:5.1f}/{target_hz} Hz':<16}"
+        f"{sep}overruns {overruns}  drop {dropped}  rej {rejected}"
+    )
+    lines = [header, rate_line]
+
+    if peak_currents_ma is not None:
+        best_motor: str | None = None
+        best_value: float | None = None
+        best_abs = -1.0
+        for motor in model.actuators:
+            raw = peak_currents_ma.get(motor.name)
+            if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            value = float(raw)
+            if not math.isfinite(value):
+                continue
+            if abs(value) > best_abs:
+                best_abs = abs(value)
+                best_motor = motor.name
+                best_value = value
+        peak_text = (
+            f"{short_motor_label(best_motor)} {best_value:+.0f}mA"
+            if best_motor is not None and best_value is not None
+            else "n/a"
+        )
+
+        def _fmt_ma(name: str) -> str:
+            raw = peak_currents_ma.get(name)
+            if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return "n/a"
+            value = float(raw)
+            return "n/a" if not math.isfinite(value) else f"{value:+.0f}"
+
+        lift_val = _fmt_ma("lift_axis")
+        lift_text = f"{lift_val}mA" if lift_val != "n/a" else "n/a"
+        base_parts = [
+            f"{_CURRENT_SHORT_LABELS.get(motor.name, motor.name)}:{_fmt_ma(motor.name)}"
+            for motor in model.actuators
+            if motor.name.startswith("base_")
+        ]
+        base_text = " ".join(base_parts) if base_parts else "n/a"
+        peak_label = style_text(f"{'Peak':<6}", ANSI_CYAN, enabled=color)
+        lines.append(
+            f"  {peak_label} {peak_text:<16}{sep}lift {lift_text:<7}{sep}base {base_text}"
+        )
+
+        for side_label, prefix in (("Left", "arm_left_"), ("Right", "arm_right_")):
+            items = [
+                f"{_CURRENT_SHORT_LABELS.get(m.name.removeprefix(prefix), m.name)}:"
+                f"{_fmt_ma(m.name)}"
+                for m in model.actuators
+                if m.name.startswith(prefix)
+            ]
+            if items:
+                arm_label = style_text(f"{side_label:<6}", ANSI_CYAN, enabled=color)
+                lines.append(f"  {arm_label} {' '.join(items)}")
+
+    if timing_averages_ms is not None:
+        time_label = style_text(f"{'Time':<6}", ANSI_CYAN, enabled=color)
+        lines.append(
+            f"  {time_label} obs {timing_averages_ms.get('robot_observation', 0.0):.1f} | "
+            f"act {timing_averages_ms.get('robot_action', 0.0):.1f} | "
+            f"bus L {timing_averages_ms.get('left_bus', 0.0):.1f} "
+            f"R {timing_averages_ms.get('right_bus', 0.0):.1f} | "
+            f"send {timing_averages_ms.get('response_send', 0.0):.1f} | "
+            f"loop {timing_averages_ms.get('loop', 0.0):.1f} ms"
+        )
+    if camera_summaries:
+        cams_label = style_text(f"{'Cams':<6}", ANSI_CYAN, enabled=color)
+        lines.append(f"  {cams_label} {' | '.join(camera_summaries)}")
+    return lines
 
 
 class RecordingCameraBuffer:
@@ -201,7 +376,13 @@ class NativeHost:
                 lift=lift,
             ),
         )
-        self.supervisor = HostSupervisor(devices, model.actuators, control=self.control)
+        self.supervisor = HostSupervisor(
+            devices,
+            model.actuators,
+            control=self.control,
+            max_transient_feedback_misses=2,
+            max_transient_feedback_gap_s=0.10,
+        )
         self._cameras = dict(cameras or {})
         if len(self._cameras) > 16 or any(
             not isinstance(name, str) or not name or len(name) > 64 or name.startswith("_")
@@ -527,14 +708,22 @@ class NativeHost:
         lo, hi = limits["soft_min_mm"] / 1000, limits["soft_max_mm"] / 1000
         for received, height in reversed(tuple(self._rgbd_heights)):
             if received <= stamp:
-                if stamp - received <= MAX_LIFT_AGE_S and lo <= height <= hi:
+                if (
+                    stamp - received <= MAX_LIFT_AGE_S
+                    and lo - LIFT_FEEDBACK_TOLERANCE_M - 1e-12
+                    <= height
+                    <= hi + LIFT_FEEDBACK_TOLERANCE_M + 1e-12
+                ):
                     return LiftSample(self.model.model_id, height, lo, hi, stamp - received)
                 break
         return None
 
     def _payload(self, result: CycleResult) -> dict:
         status = result.status
-        feedback_valid = status.phase in (HostPhase.READY, HostPhase.ACTIVE)
+        feedback_valid = result.feedback_valid and status.phase in (
+            HostPhase.READY,
+            HostPhase.ACTIVE,
+        )
         holds = {
             name.removesuffix(".pos"): value
             for name, value in self._wire_positions(self.control.arms.contact_holds).items()
@@ -742,7 +931,11 @@ class NativeHost:
             result = self.supervisor.cycle(poll_command=poll_command)
             if self._rgbd_heights is not None:
                 height = self.control.base_lift.lift_height_m
-                if height is None or result.status.phase not in (HostPhase.READY, HostPhase.ACTIVE):
+                if (
+                    height is None
+                    or not result.feedback_valid
+                    or result.status.phase not in (HostPhase.READY, HostPhase.ACTIVE)
+                ):
                     self._rgbd_heights.clear()
                 else:
                     for batch in result.feedback:
@@ -856,19 +1049,30 @@ class NativeHost:
                     raise
 
     def run(
-        self, stop_event: threading.Event | None = None, *, profile_timing: bool = False
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        profile_timing: bool = False,
+        print_currents: bool = False,
     ) -> None:
         """Run at 50 Hz without catch-up bursts; faults and exceptions end the session."""
+        if type(profile_timing) is not bool or type(print_currents) is not bool:
+            raise ValueError("profile_timing and print_currents must be booleans")
         stop = stop_event if stop_event is not None else threading.Event()
         try:
             if not self._started:
                 self.start()
             deadline = time.monotonic()
             timing_report_start_t = time.perf_counter()
+            current_report_start_t = timing_report_start_t
             timing_loop_count = timing_command_count = 0
+            panel_loop_count = 0
             timing_totals_ms: dict[str, float] = {}
             action_timing_totals_ms: dict[str, float] = {}
+            current_peaks_ma: dict[str, float] = {}
             camera_report_stats = {}
+            panel = LivePanel() if (print_currents or profile_timing) else None
+            use_panel = bool(panel is not None and panel.is_interactive())
             homing_phase = self.control.base_lift.lift_homing_phase
             if homing_phase is None:
                 logger.info("Waiting for commands...")
@@ -892,27 +1096,96 @@ class NativeHost:
                 sleep_started = time.perf_counter()
                 stop.wait(max(0.0, deadline - time.monotonic()))
                 loop_done_t = time.perf_counter()
+                if not print_currents and not profile_timing:
+                    continue
+                panel_loop_count += 1
+                if print_currents and result.feedback_valid:
+                    for batch in result.feedback:
+                        for name, sample in batch.samples.items():
+                            if sample.current_a is None:
+                                continue
+                            ma = sample.current_a * 1000.0
+                            if name not in current_peaks_ma or abs(ma) > abs(
+                                current_peaks_ma[name]
+                            ):
+                                current_peaks_ma[name] = ma
+                if profile_timing:
+                    # Accumulate per-cycle timings and emit averages once per second.
+                    loop_timings_ms = {
+                        **self.timing_ms,
+                        "sleep": (loop_done_t - sleep_started) * 1e3,
+                        "loop": (loop_done_t - loop_start_t) * 1e3,
+                    }
+                    for name, value_ms in loop_timings_ms.items():
+                        timing_totals_ms[name] = timing_totals_ms.get(name, 0.0) + value_ms
+                    timing_loop_count += 1
+                    if result.command_applied:
+                        action_timings = {
+                            **self.control.timing_ms,
+                            "total": self.timing_ms["robot_action"],
+                        }
+                        for name, value_ms in action_timings.items():
+                            action_timing_totals_ms[name] = (
+                                action_timing_totals_ms.get(name, 0.0) + value_ms
+                            )
+                        timing_command_count += 1
+                if use_panel:
+                    panel_elapsed_s = loop_done_t - timing_report_start_t
+                    if panel_elapsed_s >= 1.0:
+                        averages = (
+                            {
+                                name: total / timing_loop_count
+                                for name, total in timing_totals_ms.items()
+                            }
+                            if profile_timing and timing_loop_count
+                            else None
+                        )
+                        cam_summaries: list[str] = []
+                        if profile_timing:
+                            for name, camera in self._cameras.items():
+                                if not hasattr(camera, "timing_stats"):
+                                    continue
+                                stats = camera.timing_stats()
+                                previous = camera_report_stats.get(name, dict.fromkeys(stats, 0))
+                                count = stats["frames"] - previous["frames"]
+                                if count > 0:
+                                    encode = (stats["encode_ms"] - previous["encode_ms"]) / count
+                                    cam_fps = count / panel_elapsed_s
+                                    cam_summaries.append(
+                                        f"{name} {cam_fps:.0f}FPS ({encode:.1f}ms)"
+                                    )
+                                camera_report_stats[name] = stats
+                        panel.render(
+                            format_host_panel(
+                                self.model,
+                                phase=result.status.phase.value,
+                                owner=result.status.control_owner,
+                                loop_hz=panel_loop_count / panel_elapsed_s,
+                                overruns=self._overruns,
+                                dropped=self._dropped_responses,
+                                rejected=self._rejected,
+                                peak_currents_ma=current_peaks_ma if print_currents else None,
+                                timing_averages_ms=averages,
+                                camera_summaries=cam_summaries,
+                                color=panel.supports_color(),
+                            )
+                        )
+                        current_peaks_ma.clear()
+                        timing_report_start_t = loop_done_t
+                        current_report_start_t = loop_done_t
+                        panel_loop_count = timing_loop_count = timing_command_count = 0
+                        timing_totals_ms.clear()
+                        action_timing_totals_ms.clear()
+                    continue
+                if print_currents and loop_done_t - current_report_start_t >= 1.0:
+                    print(
+                        format_host_currents_report(self.model, current_peaks_ma),
+                        flush=True,
+                    )
+                    current_peaks_ma.clear()
+                    current_report_start_t = loop_done_t
                 if not profile_timing:
                     continue
-                # Accumulation/report cadence retained from alohamini_host.py.
-                loop_timings_ms = {
-                    **self.timing_ms,
-                    "sleep": (loop_done_t - sleep_started) * 1e3,
-                    "loop": (loop_done_t - loop_start_t) * 1e3,
-                }
-                for name, value_ms in loop_timings_ms.items():
-                    timing_totals_ms[name] = timing_totals_ms.get(name, 0.0) + value_ms
-                timing_loop_count += 1
-                if result.command_applied:
-                    action_timings = {
-                        **self.control.timing_ms,
-                        "total": self.timing_ms["robot_action"],
-                    }
-                    for name, value_ms in action_timings.items():
-                        action_timing_totals_ms[name] = (
-                            action_timing_totals_ms.get(name, 0.0) + value_ms
-                        )
-                    timing_command_count += 1
                 timing_elapsed_s = loop_done_t - timing_report_start_t
                 if timing_elapsed_s >= 1.0:
                     averages = {
@@ -986,7 +1259,11 @@ class NativeHost:
                     timing_totals_ms.clear()
                     action_timing_totals_ms.clear()
         except BaseException as exc:
+            if "panel" in locals() and panel is not None:
+                panel.finish()
             self._close_after_error(exc)
             raise
         else:
+            if "panel" in locals() and panel is not None:
+                panel.finish()
             self.close()

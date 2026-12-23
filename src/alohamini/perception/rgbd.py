@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 from alohamini._validation import finite_number, identifier
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
 
 MAX_RGBD_SKEW_MS = 1000 / 60  # Half a frame at the D435i's 30 Hz capture rate.
 MAX_LIFT_AGE_S = 0.04  # Two 50 Hz feedback cycles, measured on the Host clock.
@@ -26,7 +27,9 @@ class LiftSample:
             finite_number(value, "lift sample")
         if (
             not self.minimum_m < self.maximum_m
-            or not self.minimum_m <= self.height_m <= self.maximum_m
+            or not self.minimum_m - LIFT_FEEDBACK_TOLERANCE_M - 1e-12
+            <= self.height_m
+            <= self.maximum_m + LIFT_FEEDBACK_TOLERANCE_M + 1e-12
         ):
             raise ValueError("Lift feedback outside physical range")
         if not 0 <= self.age_s <= MAX_LIFT_AGE_S:

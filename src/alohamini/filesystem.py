@@ -1,4 +1,4 @@
-"""录制、训练和环境同步共用的文件锁及落盘操作。"""
+"""Shared file locking and directory fsync helpers for recording, training, and env sync."""
 
 import errno
 import os
@@ -32,7 +32,7 @@ if os.name != "nt":
 
 
 def lock_file(stream, *, exclusive=True, blocking=False):
-    """锁定已打开的文件，关闭文件时释放。"""
+    """Lock an open file descriptor; the lock is released when the file is closed."""
     if os.name != "nt":
         flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         fcntl.flock(stream, flags if blocking else flags | fcntl.LOCK_NB)
@@ -44,7 +44,7 @@ def lock_file(stream, *, exclusive=True, blocking=False):
         return
     error = ctypes.get_last_error()
     if error == 33:
-        raise BlockingIOError(errno.EAGAIN, "文件锁正被使用")
+        raise BlockingIOError(errno.EAGAIN, "File lock is already held")
     raise ctypes.WinError(error)
 
 
@@ -59,7 +59,7 @@ def unlock_file(stream):
 
 def sync_directory(path):
     if os.name == "nt":
-        # Windows 的普通文件描述符不能打开目录，文件内容继续由写入方刷盘。
+        # Windows file descriptors cannot open directories; callers still fsync written files.
         return
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:

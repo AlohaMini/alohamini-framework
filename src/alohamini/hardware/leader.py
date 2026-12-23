@@ -1,6 +1,6 @@
 # Copyright 2026 The HuggingFace Inc. team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from SOLeader and BiSOLeader; local calibration and STS transport.
+# Bimanual passive leader interface using local calibration and STS transport.
 """Passive bimanual leaders using the deployed per-arm calibration files."""
 
 import logging
@@ -87,7 +87,7 @@ class BimanualLeader:
         for side, port in self._ports.items():
             if side not in active_sides:
                 continue
-            # The old BiSOLeader stores <id>_left/right.json with unprefixed joints.
+            # Per-arm leader calibration uses <id>_left/right.json with unprefixed joint names.
             filename = (
                 directory / paths.calibration_file("teleoperators", f"{leader_id}_{side}").name
             )

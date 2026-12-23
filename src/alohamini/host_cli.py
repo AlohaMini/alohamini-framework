@@ -102,6 +102,15 @@ def add_device_commands(commands):
         help="每秒打印 Host、总线、动作和相机耗时，默认关闭",
     )
     host.add_argument(
+        "--print_currents",
+        "--print-currents",
+        type=parse_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="每秒打印全机各电机 1 秒峰值电流（mA），默认关闭",
+    )
+    host.add_argument(
         "--use_degrees", action="store_true", help="关节使用旧角度模式，夹爪仍为 0–100"
     )
     host.add_argument(
@@ -224,6 +233,6 @@ def run_device_command(args):
                 }
             ),
         )
-        robot.run(profile_timing=args.profile_timing)
+        robot.run(profile_timing=args.profile_timing, print_currents=args.print_currents)
         return 0
     return None
