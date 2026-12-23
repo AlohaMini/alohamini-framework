@@ -1,0 +1,8 @@
+schema_version: 1
+supported_models:
+- alohamini2pro
+- alohamini2edu
+camera_module: alohamini_usb_wide_rgb_640x480
+note: Shared model-default camera intrinsics and URDF-aligned extrinsics for AlohaMini2Pro
+  and AlohaMini2EDU (identical RGB camera modules and URDF camera mounts). Models
+  with different mounts can override under models/<model>/config/cameras/.

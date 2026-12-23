@@ -9,9 +9,13 @@ import numpy as np
 from alohamini.calibration.camera_extrinsics import (
     load_extrinsic_document,
     parent_camera_matrix,
+    resolve_extrinsic_path,
 )
 from alohamini.calibration.camera_info import (
+    bundled_camera_calibration_dir,
+    is_default_camera_calibration_dir,
     load_camera_info_document,
+    resolve_camera_info_path,
     validate_frame_against_camera_info,
 )
 from alohamini.model import get_robot_model
@@ -26,6 +30,9 @@ from .state import Pose
 def mounting(ext, model, camera):
     if ext.get("robot_model", model) != model:
         raise ValueError(f"{camera}: calibration robot_model differs from Host")
+    supported = ext.get("supported_robot_models")
+    if supported is not None and (not isinstance(supported, list) or model not in supported):
+        raise ValueError(f"{camera}: calibration does not support robot_model {model!r}")
     link = ext.get("mount_link")
     robot = get_robot_model(model)
     if link is None:
@@ -63,7 +70,24 @@ class Rectifier:
         folder = Path(folder).expanduser()
         if camera not in CAMERA_NAMES:
             raise ValueError(f"Unknown VLN camera: {camera}")
-        raw = load_camera_info_document(folder / "intrinsics" / f"{camera}.yaml")
+        raw_path = resolve_camera_info_path(folder, camera)
+        rect_path = resolve_camera_info_path(folder, camera, rectified=True)
+        ext_path = resolve_extrinsic_path(folder, camera)
+        has_local = raw_path is not None or rect_path is not None or ext_path is not None
+        if not has_local and is_default_camera_calibration_dir(folder):
+            bundled = bundled_camera_calibration_dir(model)
+            if bundled is not None:
+                b_raw = resolve_camera_info_path(bundled, camera)
+                b_ext = resolve_extrinsic_path(bundled, camera)
+                if b_raw is not None and b_ext is not None:
+                    raw_path = b_raw
+                    rect_path = resolve_camera_info_path(bundled, camera, rectified=True)
+                    ext_path = b_ext
+        if raw_path is None:
+            raise FileNotFoundError(folder / "intrinsics" / f"{camera}.yaml")
+        if ext_path is None:
+            raise FileNotFoundError(folder / "extrinsics" / f"{camera}.yaml")
+        raw = load_camera_info_document(raw_path)
         validate_frame_against_camera_info(raw, camera, 640, 480)
         distortion_model = raw["distortion_model"]
         if (
@@ -75,8 +99,7 @@ class Rectifier:
         self.distortion_model = distortion_model
         K0 = np.array(raw["camera_matrix"]["data"], float).reshape(3, 3)
         D = np.array(raw["distortion_coefficients"]["data"], float)
-        rect_path = folder / "intrinsics" / f"{camera}_rectified.yaml"
-        if rect_path.exists():
+        if rect_path is not None:
             intr = load_camera_info_document(rect_path)
             validate_frame_against_camera_info(intr, camera, 640, 480)
         else:
@@ -87,7 +110,7 @@ class Rectifier:
                     "distortion_coefficients": {"data": [0.] * len(D)},
                     "rectification": {"K_new": projection[:, :3].tolist(),
                                       "K_original": K0.tolist(), "distortion_original": D.tolist()}}
-        ext = load_extrinsic_document(folder / "extrinsics" / f"{camera}.yaml")
+        ext = load_extrinsic_document(ext_path)
         rect = intr.get("rectification")
         if (
             not isinstance(rect, dict)

@@ -12,6 +12,10 @@ from alohamini._validation import finite_number
 from alohamini.agents.types import arm_status, move_feedback, tcp_rotation
 from alohamini.apps.evaluation import run_evaluation
 from alohamini.apps.replay import ReplayGuard, TargetRanges
+from alohamini.calibration.camera_extrinsics import (
+    load_extrinsic_document,
+    resolve_camera_calibration_pair,
+)
 from alohamini.calibration.joint_space import DeviceJointSpace, StandardJointSpace
 from alohamini.calibration.reference import reference_coordinates
 from alohamini.client import HostClient, control_feedback_valid, wait_for_cameras
@@ -19,6 +23,7 @@ from alohamini.datasets.record import state_names
 from alohamini.kinematics.arm import SerialArmKinematics
 from alohamini.model.cameras import CAMERA_NAMES
 from alohamini.model.joint_spec import ModelJointSpecification
+from alohamini.paths import WorkspacePaths
 from alohamini.runtime.control_defaults import CONTROL_FPS, CONTROL_PERIOD_S
 from alohamini.runtime.host_motion import (
     BASE_VELOCITY_FIELDS,
@@ -87,26 +92,55 @@ class Backend:
         self.table = None
         paths = {}
         if calibration is not None:
-            calibration = Path(calibration).expanduser()
-            config = yaml.safe_load(calibration.read_text(encoding="utf-8"))
-            if not isinstance(config, dict) or config.get("robot_model") != robot_model:
-                raise ValueError("Calibration robot_model differs from the requested model")
-            if "table_z_m" in config and config["table_z_m"] is not None:
-                self.table = config["table_z_m"]
-                finite_number(self.table, "table_z_m")
-            cameras_config = config.get("cameras", {})
-            if not isinstance(cameras_config, dict):
-                raise ValueError("Expected camera calibration mappings")
-            for name, entries in cameras_config.items():
-                if (
-                    name not in CAMERA_NAMES
-                    or not isinstance(entries, dict)
-                    or any(not isinstance(v, str) or not v for v in entries.values())
-                ):
-                    raise ValueError("Expected a Host camera name mapped to calibration paths")
-                paths[name] = {
-                    k: calibration.parent / Path(v).expanduser() for k, v in entries.items()
-                }
+            if isinstance(calibration, str) and calibration == "default":
+                workspace_cameras = WorkspacePaths().calibration / "cameras"
+                for name in cameras.values():
+                    if name == RGBD:
+                        # Leave RealSense unset so it uses serial-first default_camera_transform().
+                        continue
+                    pair = resolve_camera_calibration_pair(
+                        workspace_cameras,
+                        name,
+                        robot_model=robot_model,
+                        fallback_to_default=True,
+                    )
+                    if pair is not None:
+                        ext_doc = load_extrinsic_document(pair[1])
+                        ext_model = ext_doc.get("robot_model")
+                        if ext_model is not None and ext_model != robot_model:
+                            raise ValueError(
+                                f"{name}: calibration robot_model ({ext_model}) differs from "
+                                f"requested model ({robot_model})"
+                            )
+                        supported = ext_doc.get("supported_robot_models")
+                        if supported is not None and (
+                            not isinstance(supported, list) or robot_model not in supported
+                        ):
+                            raise ValueError(
+                                f"{name}: calibration does not support robot_model ({robot_model})"
+                            )
+                        paths[name] = {"intrinsics": pair[0], "extrinsics": pair[1]}
+            else:
+                calibration = Path(calibration).expanduser()
+                config = yaml.safe_load(calibration.read_text(encoding="utf-8"))
+                if not isinstance(config, dict) or config.get("robot_model") != robot_model:
+                    raise ValueError("Calibration robot_model differs from the requested model")
+                if "table_z_m" in config and config["table_z_m"] is not None:
+                    self.table = config["table_z_m"]
+                    finite_number(self.table, "table_z_m")
+                cameras_config = config.get("cameras", {})
+                if not isinstance(cameras_config, dict):
+                    raise ValueError("Expected camera calibration mappings")
+                for name, entries in cameras_config.items():
+                    if (
+                        name not in CAMERA_NAMES
+                        or not isinstance(entries, dict)
+                        or any(not isinstance(v, str) or not v for v in entries.values())
+                    ):
+                        raise ValueError("Expected a Host camera name mapped to calibration paths")
+                    paths[name] = {
+                        k: calibration.parent / Path(v).expanduser() for k, v in entries.items()
+                    }
         self.rgb = {
             role: Camera(name, paths.get(name)) for role, name in cameras.items() if name != RGBD
         }

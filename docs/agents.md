@@ -127,7 +127,7 @@ In `alohamini agent mcp`, these exceptions are returned as structured MCP tool e
 
 ### Camera calibration (optional)
 
-Pass `--calibration calibration.yaml` when 3D projection (`to_world`, `measure`) is needed. Paths are relative to the YAML file.
+Pass `--calibration default` to use local calibration under `~/Alohamini_workspace/calibration/cameras/` with automatic fallback to the shared bundled 5-camera defaults (`models/cameras/`), or pass `--calibration calibration.yaml` when custom paths or `table_z_m` are needed. Paths inside a YAML file are relative to the YAML file.
 
 ```yaml
 robot_model: alohamini2pro

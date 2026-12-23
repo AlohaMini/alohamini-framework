@@ -1194,3 +1194,115 @@ def test_intrinsic_solver_prunes_outlier_views_and_enforces_equidistant_charuco_
     bad_min = {**charuco_board, "minimum_charuco_corners": 2}
     with pytest.raises(ValueError, match="between 4"):
         env["effective_board_config"](bad_min, "plumb_bob")
+
+
+def test_intrinsic_solver_fix_k3_flag_and_validation(tmp_path, monkeypatch):
+    main = script("calibrate_camera_intrinsics")
+    rng = np.random.default_rng(42)
+    obj = np.zeros((54, 1, 3), np.float32)
+    obj[:, 0, :2] = np.mgrid[0:9, 0:6].T.reshape(-1, 2) * 0.025
+    true_k = np.array([[380.0, 0.0, 320.0], [0.0, 380.0, 240.0], [0.0, 0.0, 1.0]])
+    true_d = np.array([-0.31, 0.08, 0.0, 0.0, 0.0], dtype=np.float64)
+    detections = []
+    for index in range(20):
+        points, _ = cv2.projectPoints(
+            obj,
+            rng.uniform(-0.45, 0.45, 3),
+            rng.uniform([-0.22, -0.16, 0.24], [0.02, 0.02, 0.42]),
+            true_k,
+            true_d,
+        )
+        detections.append((tmp_path / f"{index:02d}.jpg", BoardDetection(obj, points, 54)))
+    # Add subpixel noise so free-k3 fits a nonzero k3 while --fix-k3 pins k3=0.0.
+    noisy_detections = [
+        (
+            p,
+            BoardDetection(
+                det.object_points,
+                det.image_points + rng.normal(0.0, 0.1, det.image_points.shape).astype(np.float32),
+                det.point_count,
+            ),
+        )
+        for p, det in detections
+    ]
+    monkeypatch.setitem(
+        main.__globals__, "detect_points", lambda *args: ((640, 480), noisy_detections, [])
+    )
+
+    output = tmp_path / "intrinsics_k3_0.yaml"
+    assert (
+        invoke(
+            monkeypatch,
+            main,
+            "--capture-dir",
+            tmp_path,
+            "--board",
+            BOARD,
+            "--camera",
+            "forward",
+            "--frame-id",
+            "forward_camera_optical",
+            "--model",
+            "plumb_bob",
+            "--fix-k3",
+            "--min-frames",
+            "10",
+            "--output",
+            output,
+        )
+        == 0
+    )
+    doc = load_camera_info_document(output)
+    assert doc["distortion_coefficients"]["data"][4] == 0.0
+    assert doc["calibration_report"]["fix_k3"] is True
+    assert doc["calibration_report"]["rms_px"] < 0.6
+
+    # When plumb_bob without --fix-k3 folds, the error message must guide users to --fix-k3.
+    monkeypatch.setitem(
+        main.__globals__,
+        "calibrate_with_pruning",
+        lambda dets, size, model, **kw: (
+            dets,
+            0.4,
+            np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]),
+            np.array([[-0.35, 0.0, 0.0, 0.0, 0.0]]),
+            [0.4] * len(dets),
+            [],
+        ),
+    )
+    with pytest.raises(ValueError, match="retry with --fix-k3"):
+        invoke(
+            monkeypatch,
+            main,
+            "--capture-dir",
+            tmp_path,
+            "--board",
+            BOARD,
+            "--camera",
+            "forward",
+            "--frame-id",
+            "forward_camera_optical",
+            "--model",
+            "plumb_bob",
+            "--min-frames",
+            "10",
+            "--output",
+            tmp_path / "folded.yaml",
+        )
+
+    with pytest.raises(ValueError, match="--fix-k3 only applies"):
+        invoke(
+            monkeypatch,
+            main,
+            "--capture-dir",
+            tmp_path,
+            "--board",
+            BOARD,
+            "--camera",
+            "forward",
+            "--frame-id",
+            "forward_camera_optical",
+            "--model",
+            "equidistant",
+            "--fix-k3",
+        )

@@ -46,7 +46,9 @@ def effective_board_config(board: dict, model: str) -> tuple[dict, int | None]:
     return board, configured
 
 
-def _fit_intrinsics(detections, image_size: tuple[int, int], model: str):
+def _fit_intrinsics(
+    detections, image_size: tuple[int, int], model: str, *, fix_k3: bool = False
+):
     object_points = [detection.object_points.astype(np.float64) for _, detection in detections]
     image_points = [detection.image_points.astype(np.float64) for _, detection in detections]
     if model == "equidistant":
@@ -68,8 +70,9 @@ def _fit_intrinsics(detections, image_size: tuple[int, int], model: str):
     else:
         pinhole_objects = [value.reshape(-1, 3).astype(np.float32) for value in object_points]
         pinhole_images = [value.reshape(-1, 1, 2).astype(np.float32) for value in image_points]
+        flags = cv2.CALIB_FIX_K3 if fix_k3 else 0
         rms, matrix, distortion, rvecs, tvecs = cv2.calibrateCamera(
-            pinhole_objects, pinhole_images, image_size, None, None
+            pinhole_objects, pinhole_images, image_size, None, None, flags=flags
         )
     errors = projection_errors(
         object_points, image_points, rvecs, tvecs, matrix, distortion, model
@@ -86,6 +89,7 @@ def calibrate_with_pruning(
     *,
     min_valid_images: int,
     max_view_error_px: float,
+    fix_k3: bool = False,
 ):
     """Fit intrinsics and iteratively drop the worst outlier view above max_view_error_px."""
     active = list(detections)
@@ -101,7 +105,9 @@ def calibrate_with_pruning(
             raise ValueError(
                 f"only {len(active)} valid calibration targets; need {min_valid_images}"
             )
-        rms, matrix, distortion, errors = _fit_intrinsics(active, image_size, model)
+        rms, matrix, distortion, errors = _fit_intrinsics(
+            active, image_size, model, fix_k3=fix_k3
+        )
         if max_view_error_px <= 0.0:
             break
         worst_idx = int(np.argmax(errors))
@@ -298,6 +304,11 @@ def main() -> int:
     parser.add_argument("--camera", type=camera_name, required=True)
     parser.add_argument("--frame-id", required=True)
     parser.add_argument("--model", choices=("equidistant", "plumb_bob"), default="plumb_bob")
+    parser.add_argument(
+        "--fix-k3",
+        action="store_true",
+        help="fix radial distortion k3=0 for plumb_bob wide-angle lenses to prevent corner folding",
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument(
         "--min-valid-images",
@@ -317,6 +328,8 @@ def main() -> int:
         raise ValueError("at least three valid images are required")
     if not math.isfinite(args.max_view_error_px) or args.max_view_error_px < 0.0:
         raise ValueError("max-view-error-px must be finite and non-negative")
+    if args.fix_k3 and args.model != "plumb_bob":
+        raise ValueError("--fix-k3 only applies to --model plumb_bob")
     args.output = result_path(args.camera, "intrinsics", args.output)
     args.capture_dir = args.capture_dir.expanduser()
 
@@ -361,8 +374,17 @@ def main() -> int:
         args.model,
         min_valid_images=args.min_valid_images,
         max_view_error_px=args.max_view_error_px,
+        fix_k3=args.fix_k3,
     )
-    validate_intrinsics(matrix, distortion, image_size, args.model)
+    try:
+        validate_intrinsics(matrix, distortion, image_size, args.model)
+    except ValueError as exc:
+        if args.model == "plumb_bob" and not args.fix_k3 and "fold" in str(exc):
+            raise ValueError(
+                f"{exc}; retry with --fix-k3 (recommended for wide-angle plumb_bob lenses) "
+                "or --model equidistant"
+            ) from exc
+        raise
     document = {
         "image_width": image_size[0],
         "image_height": image_size[1],
@@ -396,6 +418,11 @@ def main() -> int:
                 else {}
             ),
             "valid_images": len(detections),
+            **(
+                {"fix_k3": True}
+                if args.fix_k3
+                else {}
+            ),
             "rms_px": float(rms),
             "mean_per_image_rms_px": float(np.mean(errors)),
             "max_per_image_rms_px": float(np.max(errors)),

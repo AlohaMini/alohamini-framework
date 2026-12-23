@@ -35,7 +35,10 @@ def _parser():
         metavar="ROLE[=NAME]",
         help="EmbodiChain: add left_wrist or right_wrist to head. Host: map ROLE=NAME. Repeatable.",
     )
-    mcp.add_argument("--calibration", type=Path)
+    mcp.add_argument(
+        "--calibration",
+        help="Calibration YAML path, or 'default' for workspace/bundled model calibration",
+    )
     mcp.add_argument(
         "--allow-motion",
         action="store_true",
@@ -63,7 +66,10 @@ def _parser():
         metavar="ROLE[=NAME]",
         help="EmbodiChain: add left_wrist or right_wrist to head. Host: map ROLE=NAME. Repeatable.",
     )
-    run.add_argument("--calibration", type=Path)
+    run.add_argument(
+        "--calibration",
+        help="Calibration YAML path, or 'default' for workspace/bundled model calibration",
+    )
     run.add_argument(
         "--allow-motion",
         action="store_true",

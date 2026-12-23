@@ -994,3 +994,101 @@ def test_host_backend_cameras_retries_transient_wifi_image_timeout(fake):
         views = robot.cameras()
     assert views["head"].rgb.shape == (8, 12, 3)
     assert attempts == {"refresh": 1, "read": 1}
+
+
+def test_host_backend_calibration_default_uses_workspace_then_bundled(fake, tmp_path, monkeypatch):
+    from alohamini.calibration.camera_info import bundled_camera_calibration_dir
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    robot_default = host.Backend(
+        "fake",
+        MODEL,
+        cameras={"head": "forward", "right_wrist": "wrist_right"},
+        calibration="default",
+    )
+    assert robot_default.rgb["head"].info is not None
+    assert robot_default.rgb["head"].info["status"] == "accepted_model_default"
+    assert robot_default.rgb["head"].parent == "front_camera"
+    assert robot_default.rgb["right_wrist"].info is not None
+    assert robot_default.rgb["right_wrist"].parent == "right_camera"
+
+    # Local workspace override takes precedence when both intrinsics and extrinsics exist.
+    ws_cam = tmp_path / "calibration" / "cameras"
+    (ws_cam / "intrinsics").mkdir(parents=True)
+    (ws_cam / "extrinsics").mkdir(parents=True)
+    bundled = bundled_camera_calibration_dir(MODEL)
+    assert bundled is not None
+    local_intr = yaml.safe_load((bundled / "intrinsics/forward.yaml").read_text())
+    local_intr["status"] = "accepted_local_test"
+    local_ext = yaml.safe_load((bundled / "extrinsics/forward.yaml").read_text())
+    local_ext["status"] = "accepted_local_test"
+    (ws_cam / "intrinsics/forward.yaml").write_text(yaml.safe_dump(local_intr))
+    (ws_cam / "extrinsics/forward.yaml").write_text(yaml.safe_dump(local_ext))
+
+    robot_override = host.Backend(
+        "fake",
+        MODEL,
+        cameras={"head": "forward", "right_wrist": "wrist_right"},
+        calibration="default",
+    )
+    assert robot_override.rgb["head"].info["status"] == "accepted_local_test"
+    assert robot_override.rgb["right_wrist"].info["status"] == "accepted_model_default"
+
+    # Half-populated local workspace fails fast rather than mixing local and bundled files.
+    (ws_cam / "extrinsics/forward.yaml").unlink()
+    with pytest.raises(ValueError, match="incomplete local calibration"):
+        host.Backend("fake", MODEL, cameras={"head": "forward"}, calibration="default")
+
+    # Cross-model workspace extrinsic must fail fast under calibration="default".
+    wrong_ext = dict(local_ext, robot_model="alohamini2edu")
+    (ws_cam / "extrinsics/forward.yaml").write_text(yaml.safe_dump(wrong_ext))
+    with pytest.raises(ValueError, match="robot_model"):
+        host.Backend("fake", MODEL, cameras={"head": "forward"}, calibration="default")
+    (ws_cam / "intrinsics/forward.yaml").unlink()
+    (ws_cam / "extrinsics/forward.yaml").unlink()
+
+    # Under calibration="default", forward_d435i stays unbound for serial-first RealSense lookup.
+    robot_rgbd = host.Backend(
+        "fake",
+        MODEL,
+        cameras={"head": "forward_d435i", "right_wrist": "wrist_right"},
+        calibration="default",
+    )
+    assert robot_rgbd.depth is not None and robot_rgbd.depth.pose is None
+    assert robot_rgbd.rgb["right_wrist"].info["status"] == "accepted_model_default"
+
+    # End-to-end Backend.cameras() works with 640x480 Host frames using bundled calibration.
+    fake.data["_robot_metadata"]["cameras"] = ["forward", "wrist_right"]
+    frame_640 = cv2.imencode(".jpg", np.full((480, 640, 3), 120, np.uint8))[1].tobytes()
+    orig_refresh = fake.refresh
+
+    def refresh_640(**kwargs):
+        snap = orig_refresh(**kwargs)
+        now = snap.payload["_host_timing"]["state_sample_finished_monotonic_s"]
+        snap.payload["_host_timing"]["camera_capture_monotonic_s"] = {
+            "forward": now,
+            "wrist_right": now,
+        }
+        imgs = (
+            {"forward": frame_640, "wrist_right": frame_640}
+            if kwargs.get("include_images")
+            else {}
+        )
+        return HostSnapshot(snap.payload, imgs, snap.request_started_s, snap.received_s)
+
+    fake.refresh = refresh_640
+    fake.read = refresh_640
+    with robot_default:
+        views = robot_default.cameras()
+    assert views["head"].rgb.shape == (480, 640, 3)
+    assert views["head"].K is not None and views["head"].world_from_camera is not None
+    assert views["right_wrist"].rgb.shape == (480, 640, 3)
+    assert (
+        views["right_wrist"].K is not None and views["right_wrist"].world_from_camera is not None
+    )
+
+    # A literal file path "./default" must NOT trigger the "default" preset.
+    parsed = cli._parser().parse_args(
+        ["mcp", "--backend", "host", "--host", "fake", "--calibration", "./default"]
+    )
+    assert parsed.calibration == "./default" and parsed.calibration != "default"

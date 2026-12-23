@@ -13,7 +13,32 @@ from pathlib import Path
 
 import yaml
 
+from .camera_info import (
+    bundled_camera_calibration_dir,
+    check_contained_calibration_file,
+    resolve_camera_info_path,
+    validate_robot_model_name,
+)
+
 _CAMERA_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _resolve_extrinsic_in_root(
+    calibration_dir: Path, camera: str, serial: str | None
+) -> Path | None:
+    root = calibration_dir.expanduser() / "extrinsics"
+    candidates = (
+        (root / camera / f"{serial}.yaml", root / f"{camera}.yaml")
+        if serial is not None
+        else (root / f"{camera}.yaml",)
+    )
+    for candidate in candidates:
+        found = check_contained_calibration_file(
+            calibration_dir, "extrinsics", candidate, label="Extrinsic"
+        )
+        if found is not None:
+            return found
+    return None
 
 
 def resolve_extrinsic_path(
@@ -21,12 +46,16 @@ def resolve_extrinsic_path(
     camera: str,
     *,
     serial: str | None = None,
+    robot_model: str | None = None,
+    fallback_to_default: bool = False,
 ) -> Path | None:
     """Resolve an extrinsic YAML under ``<calibration_dir>/extrinsics``.
 
     When ``serial`` is given, prefer ``extrinsics/<camera>/<serial>.yaml`` and
     fall back to ``extrinsics/<camera>.yaml`` only when that file exists.
     When ``serial`` is omitted, look only for ``extrinsics/<camera>.yaml``.
+    When no local file exists and ``fallback_to_default`` is True with
+    ``robot_model`` set, fall back to ``models/<robot_model>/config/cameras``.
     """
     if not isinstance(camera, str) or not _CAMERA_NAME_RE.fullmatch(camera):
         raise ValueError(f"Invalid camera name: {camera!r}")
@@ -34,22 +63,48 @@ def resolve_extrinsic_path(
         not isinstance(serial, str) or not serial or not serial.isascii() or not serial.isalnum()
     ):
         raise ValueError(f"Invalid camera serial: {serial!r}")
-    root = Path(calibration_dir).expanduser() / "extrinsics"
-    extrinsics_root = root.resolve()
-    candidates = (
-        (root / camera / f"{serial}.yaml", root / f"{camera}.yaml")
-        if serial is not None
-        else (root / f"{camera}.yaml",)
-    )
-    for candidate in candidates:
-        if candidate.exists() or candidate.is_symlink():
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(extrinsics_root):
-                raise ValueError(
-                    f"Extrinsic path escapes calibration_dir/extrinsics: {candidate}"
-                )
-            if resolved.is_file():
-                return candidate
+    model = validate_robot_model_name(robot_model, required=fallback_to_default)
+    local = _resolve_extrinsic_in_root(Path(calibration_dir), camera, serial)
+    if local is not None:
+        return local
+    if fallback_to_default and model is not None:
+        bundled = bundled_camera_calibration_dir(model)
+        if bundled is not None:
+            return _resolve_extrinsic_in_root(bundled, camera, serial)
+    return None
+
+
+def resolve_camera_calibration_pair(
+    calibration_dir: Path | str,
+    camera: str,
+    *,
+    robot_model: str | None = None,
+    fallback_to_default: bool = False,
+) -> tuple[Path, Path] | None:
+    """Resolve a consistent ``(intrinsics, extrinsics)`` pair from one root.
+
+    Workspace files take precedence as a unit so local intrinsics are never
+    silently mixed with bundled extrinsics (or vice versa).
+    """
+    model = validate_robot_model_name(robot_model, required=fallback_to_default)
+    local_dir = Path(calibration_dir).expanduser()
+    local_intr = resolve_camera_info_path(local_dir, camera)
+    local_rect = resolve_camera_info_path(local_dir, camera, rectified=True)
+    local_ext = resolve_extrinsic_path(local_dir, camera)
+    if local_intr is not None and local_ext is not None:
+        return local_intr, local_ext
+    if local_intr is not None or local_rect is not None or local_ext is not None:
+        raise ValueError(
+            f"{camera}: incomplete local calibration under {local_dir} "
+            "(provide both intrinsics and extrinsics)"
+        )
+    if fallback_to_default and model is not None:
+        bundled = bundled_camera_calibration_dir(model)
+        if bundled is not None:
+            b_intr = resolve_camera_info_path(bundled, camera)
+            b_ext = resolve_extrinsic_path(bundled, camera)
+            if b_intr is not None and b_ext is not None:
+                return b_intr, b_ext
     return None
 
 

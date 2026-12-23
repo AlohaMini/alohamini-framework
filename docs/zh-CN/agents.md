@@ -127,7 +127,7 @@ with Backend("PI_IP", "alohamini2pro", cameras={"head": "forward"}, allow_motion
 
 ### 相机标定（可选）
 
-需要三维投影（`to_world`、`measure`）时附加 `--calibration calibration.yaml`，文件中路径相对于 YAML 文件：
+需要三维投影（`to_world`、`measure`）时，可传 `--calibration default` 自动优先读取本机 `~/Alohamini_workspace/calibration/cameras/` 并在缺失时回退到仓库随附的共享 5 路默认标定（`models/cameras/`），或传 `--calibration calibration.yaml` 指定自定义路径与 `table_z_m`（文件中路径相对于 YAML 文件）：
 
 ```yaml
 robot_model: alohamini2pro

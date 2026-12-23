@@ -412,3 +412,144 @@ def test_extrinsics_node_resolves_camera_name_relative_path_and_validates_matrix
     bad_path.write_text(yaml.safe_dump(bad_matrix_doc))
     with pytest.raises(ValueError, match="disagree"):
         load_extrinsic(bad_path)
+
+
+def test_camera_and_extrinsics_nodes_fallback_to_bundled_model_defaults(
+    ros, publisher, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path))
+    ws_cameras = tmp_path / "calibration" / "cameras"
+
+    # Default workspace with no local files falls back automatically under use_model_defaults='auto'.
+    node = ros(
+        AlohaMiniCameraNode,
+        host="127.0.0.1",
+        port=publisher[1],
+        calibration_dir=str(ws_cameras),
+    )
+    for cam in ("forward", "chest", "backward", "wrist_left", "wrist_right"):
+        assert node.camera_info_documents[cam] is not None
+        assert node.camera_info_documents[cam]["status"] == "accepted_model_default"
+        assert cam in node.info_publishers
+    assert node.camera_info_documents["forward_d435i"] is None
+
+    with patch("alohamini_camera.extrinsics_node.StaticTransformBroadcaster") as broadcaster:
+        ros(
+            CameraExtrinsicsNode,
+            calibration_dir=str(ws_cameras),
+            extrinsics_csv="forward,chest,wrist_left,wrist_right",
+        )
+    published = broadcaster.return_value.sendTransform.call_args.args[0]
+    assert [m.child_frame_id for m in published] == [
+        "forward_camera_optical",
+        "chest_camera_optical",
+        "left_camera_optical",
+        "right_camera_optical",
+    ]
+
+    # A local candidate file in workspace is NOT bypassed by bundled defaults.
+    intr_dir = ws_cameras / "intrinsics"
+    intr_dir.mkdir(parents=True)
+    cand = camera_info()
+    cand["status"] = "candidate_intrinsics_requires_review"
+    (intr_dir / "forward.yaml").write_text(yaml.safe_dump(cand))
+    node_cand = ros(
+        AlohaMiniCameraNode,
+        host="127.0.0.1",
+        port=publisher[1],
+        calibration_dir=str(ws_cameras),
+    )
+    assert node_cand.camera_info_documents["forward"] is None
+    assert "forward" not in node_cand.info_publishers
+    assert node_cand.camera_info_documents["chest"]["status"] == "accepted_model_default"
+
+    # Explicit use_model_defaults='false' and boolean False disable bundled fallback.
+    for val in ("false", False):
+        node_off = ros(
+            AlohaMiniCameraNode,
+            host="127.0.0.1",
+            port=publisher[1],
+            calibration_dir=str(ws_cameras),
+            use_model_defaults=val,
+        )
+        assert not node_off.info_publishers
+
+    # Single-component '<camera>.yaml' entries also fall back cleanly (matching docs/ros2.md).
+    with patch("alohamini_camera.extrinsics_node.StaticTransformBroadcaster") as broadcaster:
+        ros(
+            CameraExtrinsicsNode,
+            calibration_dir=str(ws_cameras),
+            extrinsics_csv="forward.yaml,wrist_right.yaml",
+        )
+    published_yaml = broadcaster.return_value.sendTransform.call_args.args[0]
+    assert [m.child_frame_id for m in published_yaml] == [
+        "forward_camera_optical",
+        "right_camera_optical",
+    ]
+
+    # Extrinsics node rejects invalid robot_model and respects use_model_defaults=False.
+    with patch("alohamini_camera.extrinsics_node.StaticTransformBroadcaster"):
+        with pytest.raises(ValueError):
+            ros(
+                CameraExtrinsicsNode,
+                calibration_dir=str(ws_cameras),
+                robot_model="bogus_model",
+                extrinsics_csv="forward",
+            )
+        with pytest.raises(FileNotFoundError):
+            ros(
+                CameraExtrinsicsNode,
+                calibration_dir=str(ws_cameras),
+                use_model_defaults=False,
+                extrinsics_csv="forward",
+            )
+
+
+@pytest.mark.parametrize("defaults_arg", ["false", "true"])
+def test_camera_launch_accepts_boolean_string_use_model_defaults(
+    publisher, tmp_path, monkeypatch, defaults_arg
+):
+    from ament_index_python.packages import get_package_share_directory
+    from launch import LaunchDescription, LaunchService
+    from launch.actions import (
+        EmitEvent,
+        IncludeLaunchDescription,
+        RegisterEventHandler,
+        TimerAction,
+    )
+    from launch.event_handlers import OnProcessExit
+    from launch.events import Shutdown
+    from launch.launch_description_sources import PythonLaunchDescriptionSource
+
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "83")
+    monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path / "logs"))
+    entry = Path(get_package_share_directory("alohamini_camera")) / "launch/camera.launch.py"
+    exits = []
+    service = LaunchService()
+    service.include_launch_description(
+        LaunchDescription(
+            [
+                RegisterEventHandler(
+                    OnProcessExit(on_exit=lambda event, context: exits.append(event.returncode))
+                ),
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(str(entry)),
+                    launch_arguments={
+                        "host": "127.0.0.1",
+                        "port": str(publisher[1]),
+                        "cameras": "[forward]",
+                        "calibration_dir": str(tmp_path),
+                        "use_model_defaults": defaults_arg,
+                        "enable_extrinsics": "true" if defaults_arg == "true" else "false",
+                        "extrinsics": "forward" if defaults_arg == "true" else "",
+                    }.items(),
+                ),
+                TimerAction(
+                    period=1.0, actions=[EmitEvent(event=Shutdown(reason="test complete"))]
+                ),
+            ]
+        )
+    )
+    assert service.run() == 0
+    assert exits and all(code == 0 for code in exits)

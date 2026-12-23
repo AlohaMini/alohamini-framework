@@ -19,6 +19,7 @@ import rclpy
 import zmq
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from PIL import Image as PilImage
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
@@ -30,6 +31,8 @@ from alohamini.paths import WorkspacePaths
 from .camera_info import (
     camera_info_is_accepted,
     load_camera_info_document,
+    resolve_camera_info_path,
+    resolve_use_model_defaults,
     validate_frame_against_camera_info,
 )
 from .protocol import CameraFrame, parse_camera_message
@@ -69,6 +72,10 @@ class AlohaMiniCameraNode(Node):
         self.declare_parameter("port", 5557)
         self.declare_parameter("camera_names", ["auto"])
         self.declare_parameter("calibration_dir", str(WorkspacePaths().calibration / "cameras"))
+        self.declare_parameter("robot_model", "alohamini2pro")
+        self.declare_parameter(
+            "use_model_defaults", "auto", ParameterDescriptor(dynamic_typing=True)
+        )
         self.declare_parameter("publish_raw", True)
         self.declare_parameter("timestamp_mode", "receipt")
         self.declare_parameter("max_transport_latency_ms", 250.0)
@@ -76,6 +83,11 @@ class AlohaMiniCameraNode(Node):
         calibration_dir = Path(str(self.get_parameter("calibration_dir").value)).expanduser()
         if not calibration_dir.is_absolute():
             raise ValueError("calibration_dir must be an absolute directory")
+        robot_model, fallback_to_default = resolve_use_model_defaults(
+            self.get_parameter("use_model_defaults").value,
+            calibration_dir,
+            str(self.get_parameter("robot_model").value),
+        )
         requested = self.get_parameter("camera_names").value or []
         if not isinstance(requested, (list, tuple)) or any(
             not isinstance(name, str) for name in requested
@@ -123,9 +135,17 @@ class AlohaMiniCameraNode(Node):
             configured_path = str(
                 self.get_parameter(f"{camera_name}.camera_info_url").value
             ).strip()
-            default_path = calibration_dir / "intrinsics" / default_file
-            info_path = Path(configured_path).expanduser() if configured_path else default_path
-            if configured_path or info_path.is_file():
+            info_path = (
+                Path(configured_path).expanduser()
+                if configured_path
+                else resolve_camera_info_path(
+                    calibration_dir,
+                    camera_name,
+                    robot_model=robot_model,
+                    fallback_to_default=fallback_to_default,
+                )
+            )
+            if configured_path or info_path is not None:
                 document = load_camera_info_document(info_path)
                 if document["frame_id"] != frame_id or document["camera_name"] != camera_name:
                     raise ValueError(
