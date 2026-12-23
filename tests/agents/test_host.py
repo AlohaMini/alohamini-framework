@@ -360,7 +360,11 @@ def test_no_false_success_without_motion_and_ack(fake, config, cause, error):
     setattr(fake, cause, True)
     with backend(config, motion=True) as robot, pytest.raises(error):
         robot.gripper("left", 0.5)
-    assert fake.sent and fake.sent[-1]["theta.vel"] == 0
+    assert fake.sent
+    if cause == "stuck":
+        assert fake.sent[-1] == {IDLE_LEASE: 1}
+    else:
+        assert fake.sent[-1]["theta.vel"] == 0
 
 
 @pytest.mark.parametrize("idle", [False, True])
@@ -377,7 +381,7 @@ def test_host_validation_after_command_is_not_an_ik_refusal(fake, config, monkey
         tools = RobotTools(robot, Vision(), "move")
         with pytest.raises(RuntimeError, match="Invalid joint feedback"):
             tools.goto("left", TARGET, pitch=90, yaw=0, roll=0)
-    assert len(fake.sent) >= 2 and fake.sent[-1]["theta.vel"] == 0
+    assert len(fake.sent) >= 2 and fake.sent[-1] == {IDLE_LEASE: 1}
 
 
 def test_policy_uses_evaluator_and_checks_commands(fake, config):

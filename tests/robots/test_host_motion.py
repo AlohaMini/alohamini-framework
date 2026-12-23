@@ -260,7 +260,9 @@ def test_host_motion_control_session_refusal_vs_interruption(monkeypatch):
         )
         control.confirm()
         control.send_command({"x.vel": 5.0}, based_on=control.snapshot)
-    assert len(client.sent) >= 2 and client.sent[-1]["theta.vel"] == 0
+    assert len(client.sent) == 2 and client.sent[-1] == {IDLE_LEASE: 1}
+    assert client.status["phase"] == "ready"
+    assert client.status["target_source"] == "idle"
 
 
 def test_host_motion_execute_joint_trajectory_ramps_and_validates(monkeypatch):

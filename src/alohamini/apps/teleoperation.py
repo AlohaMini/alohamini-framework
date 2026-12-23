@@ -19,7 +19,7 @@ from alohamini.errors import ResponseTimeoutError
 from alohamini.hardware.leader import BimanualLeader
 from alohamini.inputs.keyboard import BASE_SPEED_LEVELS
 from alohamini.model import get_robot_model
-from alohamini.protocol import HostSnapshot, decode_command_context
+from alohamini.protocol import IDLE_LEASE, HostSnapshot, decode_command_context
 from alohamini.runtime.handover import measured_hold_targets
 
 logger = logging.getLogger(__name__)
@@ -262,8 +262,56 @@ def ready_units(snapshot: HostSnapshot, robot_model: str, client_id: str) -> dic
     return units
 
 
+def _send_and_confirm_idle(client, identity, snapshot, *, after_stop: bool) -> None:
+    """Send IDLE_LEASE and wait briefly for Host to enter supervised READY."""
+    verb = "Idle handoff" if after_stop else "Idle stop"
+    suffix = " after stop" if after_stop else ""
+    fallback_effect = "release control" if after_stop else "stop motion"
+    try:
+        idle = client.send_command({IDLE_LEASE: 1}, based_on=snapshot)
+        if idle is None:
+            logger.warning(
+                "%s was not sent%s; Host watchdog will %s after command timeout.",
+                verb,
+                suffix,
+                fallback_effect,
+            )
+            return
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            reply = client.read().payload["_safety"]
+            if (
+                reply.get("host_session_id") != identity.host_session_id
+                or reply.get("control_epoch") != identity.control_epoch
+                or reply.get("control_owner") not in (None, client.client_id)
+            ):
+                return
+            command = reply.get("command", {})
+            if (
+                command.get("client_id") == client.client_id
+                and command.get("sequence") == idle.sequence
+                and reply.get("phase") == "ready"
+                and reply.get("target_source") == "idle"
+            ):
+                return
+        logger.warning(
+            "%s was not confirmed%s; Host watchdog will %s after command timeout.",
+            verb,
+            suffix,
+            fallback_effect,
+        )
+    except Exception as exc:
+        logger.warning(
+            "%s%s did not complete: %s; Host watchdog will %s on disconnect.",
+            verb,
+            suffix,
+            exc,
+            fallback_effect,
+        )
+
+
 def stop_owned_robot(client, robot_model, identity):
-    """Best-effort measured hold/zero, only for this unchanged control lease."""
+    """Best-effort measured hold/zero and idle handoff for this unchanged control lease."""
     if identity is None or identity.client_id != client.client_id:
         return
     try:
@@ -275,8 +323,28 @@ def stop_owned_robot(client, robot_model, identity):
             or safety.get("control_epoch") != identity.control_epoch
         ):
             return
-        # A prefetched reply can precede our first command's ownership claim.
-        # A newer sequence on the same lease also supersedes that in-flight command.
+        # On supporting Hosts where this client already holds the lease, a single
+        # IDLE_LEASE atomically stops motion (measured arm hold + zero base/lift
+        # velocity) and transitions to supervised READY without watchdog expiry.
+        if (
+            snapshot.robot_model == robot_model
+            and not safety.get("fault")
+            and safety.get("supports_idle_lease") is True
+            and safety.get("control_owner") == client.client_id
+            and safety.get("phase") in ("ready", "active")
+            and decode_command_context(snapshot.payload, client_id=client.client_id) is not None
+        ):
+            if (
+                safety.get("phase") == "ready"
+                and safety.get("target_source") == "idle"
+                and safety.get("command", {}).get("sequence") == identity.sequence
+            ):
+                return
+            _send_and_confirm_idle(client, identity, snapshot, after_stop=False)
+            return
+        # A prefetched reply can precede our first command's ownership claim, or
+        # the Host may predate IDLE_LEASE. Send explicit measured hold targets
+        # first to supersede any in-flight command, then hand off to idle if supported.
         units = ready_units(snapshot, robot_model, client.client_id)
         if units is None:
             return
@@ -294,17 +362,32 @@ def stop_owned_robot(client, robot_model, identity):
             )
             return
         deadline = time.monotonic() + 0.3
+        confirmed_snapshot = None
         while time.monotonic() < deadline:
-            reply = client.read().payload["_safety"]
+            reply_snapshot = client.read()
+            reply = reply_snapshot.payload["_safety"]
             command = reply.get("command", {})
             if (
                 command.get("client_id") == client.client_id
                 and command.get("sequence") == stopped.sequence
             ):
-                return
-        logger.warning(
-            "Stop target was not confirmed; Host watchdog will stop motion after command timeout."
-        )
+                confirmed_snapshot = reply_snapshot
+                break
+        if confirmed_snapshot is None:
+            logger.warning(
+                "Stop target was not confirmed; "
+                "Host watchdog will stop motion after command timeout."
+            )
+            return
+        confirmed_safety = confirmed_snapshot.payload["_safety"]
+        if (
+            confirmed_safety.get("supports_idle_lease") is True
+            and confirmed_safety.get("control_owner") == client.client_id
+            and confirmed_safety.get("host_session_id") == identity.host_session_id
+            and confirmed_safety.get("control_epoch") == identity.control_epoch
+            and confirmed_safety.get("phase") == "active"
+        ):
+            _send_and_confirm_idle(client, identity, confirmed_snapshot, after_stop=True)
     except Exception as exc:
         logger.warning(
             "Stop request did not complete: %s; Host watchdog will stop motion on disconnect.", exc

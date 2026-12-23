@@ -827,9 +827,8 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(final["command"]["sequence"], count + 1)
         self.assertEqual(final["watchdog_events"], 0)
         self.assertEqual(final["joint_hold_events"], 0)
-        self.assertTrue(
-            all(final["requested_targets"][key] == 0 for key in ("x.vel", "y.vel", "theta.vel"))
-        )
+        self.assertEqual(final["phase"], "ready")
+        self.assertEqual(final["target_source"], "idle")
         self.assertTrue(
             all(self.serials["/dev/test-left"].get(i, 46, 2) == 0 for i in (8, 9, 10, 11))
         )
@@ -863,16 +862,15 @@ class HostIntegrationTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             run_replay(self.client, episode)
-        self.assertEqual(send.call_count, 4)  # Three frames plus measured hold/zero.
+        self.assertEqual(send.call_count, 4)  # Three frames plus supervised idle stop.
         for call, expected in zip(send.call_args_list[:3], actions, strict=True):
             self.assertEqual(call.args[0], dict(zip(names, expected, strict=True)))
         final = self.client.read().payload["_safety"]
         self.assertEqual(final["command"]["sequence"], 4)
         self.assertEqual(final["watchdog_events"], 0)
         self.assertEqual(final["joint_hold_events"], 0)
-        self.assertTrue(
-            all(final["requested_targets"][key] == 0 for key in ("x.vel", "y.vel", "theta.vel"))
-        )
+        self.assertEqual(final["phase"], "ready")
+        self.assertEqual(final["target_source"], "idle")
         self.assertTrue(
             all(self.serials["/dev/test-left"].get(i, 46, 2) == 0 for i in (8, 9, 10, 11))
         )
@@ -1323,6 +1321,32 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(self.host.supervisor.status.watchdog_events, 1)
         self.assertIsNone(self.host.supervisor.status.control_owner)
         self.assertEqual(self.serials["/dev/test-left"].get(11, 46, 2), 0)
+
+    def test_stop_owned_robot_hands_off_idle_without_watchdog_expiry(self):
+        from alohamini.apps.teleoperation import stop_owned_robot
+
+        self.serials["/dev/test-left"].set(11, 69, 2, 50)
+        self.hooks.put(self.host.begin_lift_homing)
+        state = self.wait_for(lambda p: p["_safety"]["lift_homing_phase"] == "complete")
+        identity = self.client.send_command(
+            {"x.vel": 0.1, "arm_left_shoulder_pan.pos": 10}, based_on=state
+        )
+        active = self.wait_for(
+            lambda p: p["_safety"]["command"].get("sequence") == identity.sequence
+        )
+        self.assertEqual(active.payload["_safety"]["phase"], "active")
+        self.assertNotEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
+
+        with self.assertNoLogs("alohamini.runtime.host", level="WARNING"):
+            stop_owned_robot(self.client, "alohamini2pro", identity)
+            self.client.close()
+            self.assertEqual(self.host.supervisor.status.phase, HostPhase.READY)
+            self.assertEqual(self.host.supervisor.status.watchdog_events, 0)
+            self.assertEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
+            time.sleep(active.payload["_safety"]["command_watchdog_timeout_s"] + 0.15)
+        self.assertEqual(self.host.supervisor.status.watchdog_events, 0)
+        self.assertIsNone(self.host.supervisor.status.control_owner)
+        self.assertEqual(self.host._target_source, "idle")
 
     def test_unchanged_stationary_targets_keep_responses_and_command_lease_alive(self):
         state = self.client.read()

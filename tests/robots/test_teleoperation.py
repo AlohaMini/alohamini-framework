@@ -1199,6 +1199,100 @@ class TeleoperationTests(unittest.TestCase):
         self.assertEqual(targets["x.vel"], 0)
         self.assertEqual(targets["lift_axis.height_mm"], 100)
 
+    def test_stop_hands_off_idle_lease_when_supported(self):
+        # Owned active lease on a supporting Host uses a single atomic IDLE_LEASE.
+        client = Mock(client_id="client")
+        active, confirmed_idle = snapshot(), snapshot()
+        active.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "active",
+            }
+        )
+        confirmed_idle.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "ready",
+                "target_source": "idle",
+                "command": {"client_id": "client", "sequence": 8},
+            }
+        )
+        client.read.side_effect = [active, confirmed_idle]
+        client.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        client.send_command.assert_called_once_with({"control.idle": 1}, based_on=active)
+
+        # Prefetched snapshot before first command ACK sends measured hold first, then IDLE_LEASE.
+        client2 = Mock(client_id="client")
+        prefetched, confirmed_stop, confirmed_idle2 = snapshot(), snapshot(), snapshot()
+        prefetched.payload["_safety"].update({"supports_idle_lease": True, "control_owner": None})
+        confirmed_stop.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "active",
+                "command": {"client_id": "client", "sequence": 2},
+            }
+        )
+        confirmed_idle2.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "ready",
+                "target_source": "idle",
+                "command": {"client_id": "client", "sequence": 3},
+            }
+        )
+        client2.read.side_effect = [prefetched, confirmed_stop, confirmed_idle2]
+        client2.send_command.side_effect = [
+            CommandIdentity("client", 2, "session", 0),
+            CommandIdentity("client", 3, "session", 0),
+        ]
+        stop_owned_robot(client2, "alohamini2pro", CommandIdentity("client", 1, "session", 0))
+        self.assertEqual(client2.send_command.call_count, 2)
+        self.assertEqual(len(client2.send_command.call_args_list[0].args[0]), 18)
+        self.assertEqual(client2.send_command.call_args_list[1].args[0], {"control.idle": 1})
+        self.assertIs(client2.send_command.call_args_list[1].kwargs["based_on"], confirmed_stop)
+
+    def test_stop_warns_cleanly_when_idle_handoff_is_not_sent(self):
+        client = Mock(client_id="client")
+        first, confirmed_stop = snapshot(), snapshot()
+        first.payload["_safety"].update({"supports_idle_lease": True, "control_owner": None})
+        confirmed_stop.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "active",
+                "command": {"client_id": "client", "sequence": 8},
+            }
+        )
+        client.read.side_effect = [first, confirmed_stop]
+        client.send_command.side_effect = [CommandIdentity("client", 8, "session", 0), None]
+        with self.assertLogs("alohamini.apps.teleoperation", level="WARNING") as logs:
+            stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        self.assertEqual(client.send_command.call_count, 2)
+        self.assertIn("Idle handoff was not sent after stop", logs.output[0])
+
+    def test_stop_skips_idle_handoff_when_lease_changed_after_stop(self):
+        client = Mock(client_id="client")
+        first, confirmed_stop = snapshot(), snapshot()
+        first.payload["_safety"].update({"supports_idle_lease": True, "control_owner": None})
+        confirmed_stop.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "control_epoch": 1,
+                "phase": "active",
+                "command": {"client_id": "client", "sequence": 8},
+            }
+        )
+        client.read.side_effect = [first, confirmed_stop]
+        client.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        client.send_command.assert_called_once()
+
     def test_stop_projects_one_tick_lift_bounce_and_falls_back_to_lift_stop_on_overrun(self):
         from alohamini.runtime.handover import measured_hold_targets
 
