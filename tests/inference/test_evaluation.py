@@ -883,6 +883,142 @@ def test_runtime_summary_distinguishes_constant_targets_from_no_commands(setup):
     assert "target_changes=0" in output.getvalue()
 
 
+def test_run_evaluation_interactive_tty_renders_fixed_panel(setup, monkeypatch):
+    from alohamini.apps.evaluation import evaluate, format_evaluation_panel
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    clock, client, policy, _ = setup
+    client.state.payload["_safety"]["currents_ma"] = {"arm_left_shoulder_lift": -620.0}
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("NO_COLOR", "1")
+    tty_out = FakeTTY()
+    with (
+        patch("alohamini.apps.evaluation.suppress_terminal_echo") as echo_mock,
+        contextlib.redirect_stdout(tty_out),
+    ):
+        assert (
+            run_evaluation(
+                client,
+                policy,
+                "alohamini2pro",
+                duration_s=2.2,
+                episode_number=1,
+                total_episodes=3,
+            )
+            > 50
+        )
+    echo_mock.assert_not_called()
+    text = tty_out.getvalue()
+    assert "AlohaMini Evaluate  [EVAL]  Ep 1/3" in text
+    assert "Rate   eval" in text
+    assert "Body   lift 100.0 mm" in text
+    assert "hold none" in text
+    assert "peak L.lift -620mA" in text
+    assert "Starting evaluation" not in text
+    assert "[EVAL] select_hz=" not in text
+    assert "\033[3A\r" in text
+
+    # DAgger mode enables echo suppression on TTY, surfaces aligning/ready/human/paused badges,
+    # and tears down echo + panel before stop_owned_robot.
+    for phase_name, expected_badge in (
+        ("aligning", "[ALIGNING]"),
+        ("ready", "[READY]"),
+        ("human", "[HUMAN]"),
+        ("paused", "[PAUSED]"),
+    ):
+        panel_lines = format_evaluation_panel(
+            mode=phase_name,
+            remaining_s=15.0,
+            fps=30,
+            episode_number=1,
+            total_episodes=2,
+            payload=client.state.payload,
+            fresh=True,
+            show_dagger_keys=True,
+        )
+        assert expected_badge in panel_lines[0]
+        assert any("Space pause/resume" in line for line in panel_lines)
+
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def record_echo():
+        events.append("echo_enter")
+        try:
+            yield
+        finally:
+            events.append("echo_exit")
+
+    intervention = Mock(phase="aligning", stopped=False, recording=False)
+    intervention.action.return_value = None
+    intervention.handle_events.side_effect = lambda *_a, **_kw: setattr(
+        intervention, "phase", "aligning"
+    )
+    tty_dagger = FakeTTY()
+    with (
+        patch("alohamini.apps.evaluation.suppress_terminal_echo", side_effect=record_echo),
+        patch(
+            "alohamini.apps.evaluation.stop_owned_robot",
+            side_effect=lambda *_a, **_kw: events.append("stop"),
+        ),
+        contextlib.redirect_stdout(tty_dagger),
+    ):
+        run_evaluation(
+            client,
+            policy,
+            "alohamini2pro",
+            duration_s=1.2,
+            intervention=intervention,
+        )
+    assert events == ["echo_enter", "echo_exit", "stop"]
+    assert "[ALIGNING]" in tty_dagger.getvalue()
+    assert "Space pause/resume" in tty_dagger.getvalue()
+
+    # Inter-episode reset uses fixed TTY LivePanel on TTY and \r\033[2K[RESET] on non-TTY,
+    # without polling client.read() on non-TTY.
+    for is_tty in (True, False):
+        reset_clock = [0.0]
+
+        def monotonic_tick():
+            reset_clock[0] += 0.35
+            return reset_clock[0]
+
+        fake_client = Mock(client_id=client.client_id)
+        fake_client.__enter__ = Mock(return_value=fake_client)
+        fake_client.__exit__ = Mock(return_value=False)
+        fake_client.connect_control.return_value = client.state
+        fake_client.refresh.return_value = client.state
+        buf = FakeTTY() if is_tty else io.StringIO()
+        with (
+            patch("alohamini.apps.evaluation.HostClient", return_value=fake_client),
+            patch("alohamini.apps.evaluation.run_evaluation", return_value=10),
+            patch("alohamini.apps.evaluation.time.monotonic", side_effect=monotonic_tick),
+            patch("alohamini.apps.evaluation.time.sleep"),
+            contextlib.redirect_stdout(buf),
+        ):
+            evaluate(
+                "127.0.0.1",
+                "alohamini2pro",
+                policy_factory=lambda: policy,
+                num_episodes=2,
+                episode_time_s=1.0,
+                reset_time_s=1.5,
+            )
+        out = buf.getvalue()
+        if is_tty:
+            assert "AlohaMini Evaluate  [RESET]  Ep 1/2" in out
+            assert "Body   lift 100.0 mm" in out
+            assert fake_client.refresh.call_count >= 1
+            fake_client.read.assert_not_called()
+        else:
+            assert "\r\033[2K[RESET] " in out
+            fake_client.read.assert_not_called()
+            fake_client.refresh.assert_not_called()
+
+
 def test_contact_warning_and_release_do_not_pause_evaluation(setup, caplog):
     clock, client, policy, _ = setup
     read = client.read

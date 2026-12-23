@@ -844,6 +844,7 @@ class HostTimingTests(unittest.TestCase):
         tty_out = FakeTTY()
         with (
             patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False),
+            patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 24))),
             patch.object(host, "step", side_effect=step),
             patch.object(host, "close"),
             patch("time.perf_counter", side_effect=lambda: clock.now),
@@ -854,7 +855,14 @@ class HostTimingTests(unittest.TestCase):
         self.assertIn("AlohaMini Host  [READY]", text)
         self.assertIn("Rate   loop", text)
         self.assertIn("Peak   L.lift -1450mA", text)
-        self.assertIn("Left   pan", text)
+        self.assertIn("lift +250mA", text)
+        self.assertIn("base fl:n/a back:n/a fr:n/a", text)
+        self.assertIn("Left   pan:", text)
+        self.assertIn("elbow:", text)
+        self.assertIn("w_flex:", text)
+        self.assertIn("w_yaw:", text)
+        self.assertIn("w_roll:", text)
+        self.assertIn("grip:n/a", text)
         self.assertIn("Time   obs", text)
         self.assertNotIn("[HOST CURRENTS", text)
         self.assertNotIn("[HOST TIMING", text)

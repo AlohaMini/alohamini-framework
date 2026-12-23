@@ -130,17 +130,6 @@ def format_host_currents_report(model: RobotModel, peak_currents_ma: Mapping[str
     return "\n".join(lines)
 
 
-_HOST_ARM_COMPACT = {
-    "shoulder_pan": "pan",
-    "shoulder_lift": "lift",
-    "elbow_flex": "elb",
-    "wrist_flex": "wf",
-    "wrist_yaw": "wy",
-    "wrist_roll": "wr",
-    "gripper": "grp",
-}
-
-
 def format_host_panel(
     model: RobotModel,
     *,
@@ -164,7 +153,7 @@ def format_host_panel(
     owner_text = f"owner {owner}" if owner else "idle"
     header = f"{title}  {badge}  {owner_text}"
     if peak_currents_ma is not None:
-        header += f"{sep}1s peak mA"
+        header += f"{sep}1s peak (mA)"
 
     rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
     rate_line = (
@@ -197,31 +186,33 @@ def format_host_panel(
         def _fmt_ma(name: str) -> str:
             raw = peak_currents_ma.get(name)
             if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
-                return " n/a"
+                return "n/a"
             value = float(raw)
-            return " n/a" if not math.isfinite(value) else f"{value:+4.0f}"
+            return "n/a" if not math.isfinite(value) else f"{value:+.0f}"
 
-        lift_ma = _fmt_ma("lift_axis").strip()
+        lift_val = _fmt_ma("lift_axis")
+        lift_text = f"{lift_val}mA" if lift_val != "n/a" else "n/a"
         base_parts = [
-            _fmt_ma(motor.name).strip()
+            f"{_CURRENT_SHORT_LABELS.get(motor.name, motor.name)}:{_fmt_ma(motor.name)}"
             for motor in model.actuators
             if motor.name.startswith("base_")
         ]
-        base_text = "/".join(base_parts) if base_parts else "n/a"
+        base_text = " ".join(base_parts) if base_parts else "n/a"
         peak_label = style_text(f"{'Peak':<6}", ANSI_CYAN, enabled=color)
         lines.append(
-            f"  {peak_label} {peak_text:<16}{sep}lift {lift_ma:>5}{sep}base {base_text}"
+            f"  {peak_label} {peak_text:<16}{sep}lift {lift_text:<7}{sep}base {base_text}"
         )
 
         for side_label, prefix in (("Left", "arm_left_"), ("Right", "arm_right_")):
             items = [
-                f"{_HOST_ARM_COMPACT.get(m.name.removeprefix(prefix), m.name)} {_fmt_ma(m.name)}"
+                f"{_CURRENT_SHORT_LABELS.get(m.name.removeprefix(prefix), m.name)}:"
+                f"{_fmt_ma(m.name)}"
                 for m in model.actuators
                 if m.name.startswith(prefix)
             ]
             if items:
                 arm_label = style_text(f"{side_label:<6}", ANSI_CYAN, enabled=color)
-                lines.append(f"  {arm_label} {'  '.join(items)}")
+                lines.append(f"  {arm_label} {' '.join(items)}")
 
     if timing_averages_ms is not None:
         time_label = style_text(f"{'Time':<6}", ANSI_CYAN, enabled=color)
