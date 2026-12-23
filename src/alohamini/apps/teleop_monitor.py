@@ -6,7 +6,7 @@ import math
 import time
 from typing import Any
 
-from alohamini.apps._terminal_panel import (
+from alohamini.runtime._terminal_panel import (
     ANSI_BOLD,
     ANSI_CYAN,
     ANSI_DIM,
@@ -14,27 +14,12 @@ from alohamini.apps._terminal_panel import (
     ANSI_RED,
     ANSI_YELLOW,
     LivePanel,
+    short_motor_label,
     style_text,
 )
+from alohamini.runtime._terminal_panel import short_joint_name as short_joint_name
 
 _TELEOP_KEYS_HINT = "WASD/ZX base | U/J lift | H height | T/G speed | Esc quit"
-
-_SHORT_JOINT_NAMES = {
-    "shoulder_pan": "pan",
-    "shoulder_lift": "lift",
-    "elbow_flex": "elbow",
-    "wrist_flex": "w_flex",
-    "wrist_yaw": "w_yaw",
-    "wrist_roll": "w_roll",
-    "gripper": "grip",
-}
-
-_SHORT_SPECIAL_MOTORS = {
-    "base_left_wheel": "base.L",
-    "base_back_wheel": "base.B",
-    "base_right_wheel": "base.R",
-    "lift_axis": "lift",
-}
 
 _TELEOP_BADGES = {
     "active": ("[ACTIVE]", ANSI_GREEN),
@@ -42,24 +27,6 @@ _TELEOP_BADGES = {
     "waiting_send": ("[WAIT SEND]", ANSI_YELLOW),
     "control_unavailable": ("[NO CONTROL]", ANSI_RED),
 }
-
-
-def short_joint_name(motor: str) -> str:
-    """Return a compact joint token for an arm motor name."""
-    for prefix in ("arm_left_", "arm_right_"):
-        if motor.startswith(prefix):
-            suffix = motor.removeprefix(prefix)
-            return _SHORT_JOINT_NAMES.get(suffix, suffix)
-    return _SHORT_SPECIAL_MOTORS.get(motor, motor)
-
-
-def short_motor_label(motor: str) -> str:
-    """Return a concise, human-scannable motor label for interactive status panels."""
-    if motor.startswith("arm_left_"):
-        return f"L.{short_joint_name(motor)}"
-    if motor.startswith("arm_right_"):
-        return f"R.{short_joint_name(motor)}"
-    return _SHORT_SPECIAL_MOTORS.get(motor, motor)
 
 
 def hold_status_text(payload: dict[str, Any] | None, *, fresh: bool) -> str:

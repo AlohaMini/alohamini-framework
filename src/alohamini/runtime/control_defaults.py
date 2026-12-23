@@ -1,6 +1,7 @@
 """Single source of truth for shared Host motion, tracking, and safety defaults."""
 
-from alohamini.inputs.keyboard import BASE_SPEED_LEVELS
+# Keyboard and interactive base speed levels in Host command units (m/s per axis, deg/s).
+BASE_SPEED_LEVELS = ((0.15, 45), (0.20, 60), (0.25, 75))
 
 CONTROL_FPS = 30
 CONTROL_PERIOD_S = 1 / CONTROL_FPS

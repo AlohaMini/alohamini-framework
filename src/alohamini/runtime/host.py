@@ -12,16 +12,6 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict
 
-from alohamini.apps._terminal_panel import (
-    ANSI_BOLD,
-    ANSI_CYAN,
-    ANSI_DIM,
-    ANSI_GREEN,
-    ANSI_YELLOW,
-    LivePanel,
-    style_text,
-)
-from alohamini.apps.teleop_monitor import short_motor_label
 from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
 from alohamini.calibration.servo import MotorCalibration
 from alohamini.errors import ProtocolError
@@ -34,6 +24,16 @@ from alohamini.protocol import (
     command_target_keys,
     decode_command,
     encode_reply,
+)
+from alohamini.runtime._terminal_panel import (
+    ANSI_BOLD,
+    ANSI_CYAN,
+    ANSI_DIM,
+    ANSI_GREEN,
+    ANSI_YELLOW,
+    LivePanel,
+    short_motor_label,
+    style_text,
 )
 from alohamini.runtime.arm_contact import ArmJointSpec
 from alohamini.runtime.arm_control import ArmController, PositionFeedforward
