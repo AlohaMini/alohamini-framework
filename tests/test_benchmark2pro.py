@@ -1187,7 +1187,7 @@ def test_auto_reset_runs_real_fixed_restore_and_converges(tmp_path, monkeypatch)
         patch("alohamini.apps.evaluation.run_evaluation", side_effect=fake_run_eval),
         patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock.now),
         patch("alohamini.fixed.time.sleep", side_effect=clock.sleep),
-        patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        patch("alohamini.apps.teleoperation.stop_owned_robot") as stop_reset,
         contextlib.redirect_stdout(stdout_buf),
         contextlib.redirect_stderr(stderr_buf),
     ):
@@ -1212,7 +1212,325 @@ def test_auto_reset_runs_real_fixed_restore_and_converges(tmp_path, monkeypatch)
     last_reset_cmd = client.sent[-1][1]
     assert last_reset_cmd["arm_left_shoulder_pan.pos"] == pytest.approx(initial_pan, abs=0.5)
     assert last_reset_cmd["lift_axis.height_mm"] == pytest.approx(initial_lift, abs=0.5)
+    # Post-restore measured hold cleanup MUST run with the exact returned lease identity!
+    stop_reset.assert_called_once_with(client, "alohamini2pro", client.sent[-1][2])
     # judge_fn scored both episodes honestly as S3 (clean_failure, SR=0) without fabricating S4!
     assert res["trial_count"] == 2 and res["pending_count"] == 0
     recs = load_results_jsonl(out_dir / "results.jsonl")
     assert all(r.sr == 0 and r.stage == "S3" and r.timing_source == "wall_clock" for r in recs)
+
+    # auto_reset=False MUST NOT call _capture_initial_reset_config unnecessarily!
+    clock2 = Clock()
+    client2 = _ContextEvaluationClient(clock2)
+    with (
+        patch("alohamini.client.HostClient", return_value=client2),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock2.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=3),
+        patch("alohamini.benchmark.runner._capture_initial_reset_config") as capture_mock,
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy,
+            dataset_name="no_auto_reset_ds",
+            model_name="ACT",
+            card_ids=["T1-L0-01"],
+            auto_reset=False,
+            output_dir=tmp_path / "no_reset_out",
+            non_interactive=True,
+        )
+    capture_mock.assert_not_called()
+
+
+def test_t2_non_interactive_zero_action_and_live_post_retract_photo(tmp_path, monkeypatch):
+    """Verify G3 zero-action T2 gets zero free points, and non-interactive T2 uses retract photo."""
+    import cv2
+
+    from alohamini.benchmark.runner import run_benchmark2pro
+
+    strokes = [((60, 70), (260, 70), (20, 20, 20)), ((60, 140), (260, 140), (20, 20, 20))]
+    dirty_bgr = _make_whiteboard_image(strokes=strokes)
+    clean_bgr = _make_whiteboard_image(strokes=[])
+    dirty_rgb = cv2.cvtColor(dirty_bgr, cv2.COLOR_BGR2RGB)
+    clean_rgb = cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2RGB)
+    names = state_names("alohamini2pro")
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+
+    # Case A: Zero-action policy on T2 (clearance = 0.0, l_actual = 0.0) in non-interactive mode.
+    # MUST NOT fabricate S2 (25 free points)! Must go to pending_annotations.jsonl with r=0.0.
+    clock_a = Clock()
+
+    class StaticDirtyPhotoClient(_ContextEvaluationClient):
+        def read(self, *, include_images=False):
+            self.clock.sleep(0.02)
+            snap = super().read(include_images=include_images)
+            if include_images:
+                snap.images = {"left_wrist": clean_rgb, "forward": dirty_rgb}
+            return snap
+
+    client_a = StaticDirtyPhotoClient(clock_a)
+    policy_a = Mock()
+    policy_a.task = "wipe"
+    policy_a.robot_metadata = copy.deepcopy(client_a.state.payload["_robot_metadata"])
+    policy_a.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    def zero_motion_eval(_cli, _pol, _rm, *, dataset=None, **_kw):
+        from alohamini.datasets.record import motor_feedback_frame
+
+        # Dataset records zero joint motion (L_actual = 0.0).
+        if dataset is not None:
+            fb = motor_feedback_frame(dataset.features, {})
+            for _ in range(4):
+                dataset.add_frame(
+                    {"observation.state": [0.0] * len(names), "action": [0.0] * len(names), **fb},
+                    {},
+                    {},
+                )
+        return 4
+
+    out_a = tmp_path / "t2_zero_out"
+    with (
+        patch("alohamini.client.HostClient", return_value=client_a),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock_a.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock_a.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock_a.sleep),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=zero_motion_eval),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        res_a = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy_a,
+            dataset_name="t2_zero_ds",
+            model_name="ZeroPol",
+            card_ids=["T2-L0-01"],
+            auto_reset=True,
+            output_dir=out_a,
+            non_interactive=True,
+        )
+    assert res_a["trial_count"] == 0 and res_a["pending_count"] == 1
+    assert not (out_a / "results.jsonl").exists()
+    pending_a = [
+        json.loads(line)
+        for line in (out_a / "pending_annotations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(pending_a) == 1
+    assert pending_a[0]["stage"] is None and pending_a[0]["status"] == "pending_judgment"
+    assert pending_a[0]["clearance_ratio"] == pytest.approx(0.0, abs=0.05)
+
+    # Case B: Non-interactive T2 with real arm motion + unobstructed post-retract live photo!
+    # Dataset boundary frames remain dirty (simulating arm occlusion before retract), while
+    # client.read(include_images=True) returns clean_rgb AFTER _reset_robot_to_initial retracts!
+    clock_b = Clock()
+
+    class RetractPhotoClient(_ContextEvaluationClient):
+        def __init__(self, clk):
+            super().__init__(clk)
+            self.retracted = False
+
+        def read(self, *, include_images=False):
+            self.clock.sleep(0.02)
+            snap = super().read(include_images=include_images)
+            if include_images:
+                snap.images = {"forward": clean_rgb if self.retracted else dirty_rgb}
+            return snap
+
+        def send_command(self, action, *, based_on):
+            submitted = super().send_command(action, based_on=based_on)
+            for k, v in action.items():
+                if k in self.state.payload:
+                    self.state.payload[k] = float(v)
+            if abs(self.state.payload["arm_left_shoulder_pan.pos"]) < 0.5:
+                self.retracted = True
+            return submitted
+
+    client_b = RetractPhotoClient(clock_b)
+    policy_b = Mock()
+    policy_b.task = "wipe"
+    policy_b.robot_metadata = copy.deepcopy(client_b.state.payload["_robot_metadata"])
+    policy_b.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    def moving_wipe_eval(cli, _pol, _rm, *, dataset=None, **_kw):
+        from alohamini.datasets.record import motor_feedback_frame
+
+        cli.state.payload["arm_left_shoulder_pan.pos"] = 6.0
+        cli.retracted = False
+        if dataset is not None:
+            fb = motor_feedback_frame(dataset.features, {})
+            for step in range(4):
+                st = [0.0] * len(names)
+                st[0] = float(step * 2.0)
+                dataset.add_frame({"observation.state": st, "action": st, **fb}, {}, {})
+        return 4
+
+    out_b = tmp_path / "t2_retract_out"
+    with (
+        patch("alohamini.client.HostClient", return_value=client_b),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock_b.now),
+        patch("alohamini.fixed.time.monotonic", side_effect=lambda: clock_b.now),
+        patch("alohamini.fixed.time.sleep", side_effect=clock_b.sleep),
+        patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=moving_wipe_eval),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        res_b = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy_b,
+            dataset_name="t2_retract_ds",
+            model_name="WipePol",
+            card_ids=["T2-L0-01"],
+            auto_reset=True,
+            output_dir=out_b,
+            non_interactive=True,
+        )
+    assert client_b.retracted is True
+    assert res_b["trial_count"] == 1 and res_b["pending_count"] == 0
+    recs_b = load_results_jsonl(out_b / "results.jsonl")
+    assert recs_b[0].sr == 1 and recs_b[0].stage == "S4" and recs_b[0].clearance_ratio >= 0.90
+
+
+def test_non_interactive_resume_pending_dedup_and_null_safe_score_merge(tmp_path, monkeypatch):
+    """Verify --benchmark-resume skips pending cards, upserts dedup, and score-dataset merges."""
+    from alohamini.benchmark.runner import backfill_result, run_benchmark2pro, score_saved_dataset
+
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(tmp_path / "ws"))
+    out_dir = tmp_path / "shared_out"
+    names = state_names("alohamini2pro")
+
+    # Pre-seed out_dir with an already-scored T2 result that score_saved_dataset MUST preserve.
+    backfill_result(
+        out_dir,
+        model_name="ACT",
+        card_id="T2-L0-01",
+        stage="S4",
+        t_actual_s=28.0,
+        l_actual=8.5,
+        clearance_ratio=0.94,
+    )
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    policy = Mock()
+    policy.task = "pick"
+    policy.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+    policy.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+
+    def record_eval(_cli, _pol, _rm, *, dataset=None, **_kw):
+        from alohamini.datasets.record import motor_feedback_frame
+
+        if dataset is not None:
+            fb = motor_feedback_frame(dataset.features, {})
+            for step in range(4):
+                st = [0.0] * len(names)
+                st[0] = float(step * 1.5)
+                dataset.add_frame({"observation.state": st, "action": st, **fb}, {}, {})
+        return 4
+
+    # Run 1: T1-L0-01 -> creates 1 pending annotation.
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=record_eval) as eval1,
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        r1 = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy,
+            dataset_name="pending_ds_1",
+            model_name="ACT",
+            card_ids=["T1-L0-01"],
+            auto_reset=False,
+            output_dir=out_dir,
+            non_interactive=True,
+        )
+    assert eval1.call_count == 1 and r1["pending_count"] == 1
+
+    # Run 2 (resume=True) on [T1-L0-01, T1-L0-02]: MUST skip pending T1-L0-01!
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=record_eval) as eval2,
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        r2 = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy,
+            dataset_name="pending_ds_2",
+            model_name="ACT",
+            card_ids=["T1-L0-01", "T1-L0-02"],
+            auto_reset=False,
+            output_dir=out_dir,
+            non_interactive=True,
+            resume=True,
+        )
+    assert eval2.call_count == 1 and r2["pending_count"] == 2
+
+    # Run 3 (resume=False) on [T1-L0-01]: MUST upsert in place (still 2 unique rows, no dups).
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", side_effect=record_eval),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        r3 = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=lambda: policy,
+            dataset_name="pending_ds_3",
+            model_name="ACT",
+            card_ids=["T1-L0-01"],
+            auto_reset=False,
+            output_dir=out_dir,
+            non_interactive=True,
+            resume=False,
+        )
+    assert r3["pending_count"] == 2
+    pending_rows = [
+        json.loads(line)
+        for line in (out_dir / "pending_annotations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [row["card_id"] for row in pending_rows] == ["T1-L0-01", "T1-L0-02"]
+
+    # Score pending_ds_2 (episode 0 = T1-L0-02) with explicit JSON nulls in optional fields!
+    null_ann = tmp_path / "null_fields_ann.jsonl"
+    null_ann.write_text(
+        json.dumps(
+            {
+                "episode_index": 0,
+                "card_id": "T1-L0-02",
+                "model_name": "ACT",
+                "round_index": None,
+                "stage": "S4",
+                "t_actual_s": None,
+                "l_actual": None,
+                "l_demo": None,
+                "retries": None,
+                "timing_source": None,
+                "safety_violation": None,
+                "task_violations": None,
+                "total_items": None,
+                "source": None,
+                "notes": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ds2 = tmp_path / "ws" / "datasets" / "pending_ds_2"
+    merged = score_saved_dataset(ds2, null_ann, output_dir=out_dir)
+    # Pre-existing T2-L0-01 result MUST be preserved alongside newly scored T1-L0-02!
+    assert merged["trial_count"] == 2
+    final_recs = load_results_jsonl(out_dir / "results.jsonl")
+    assert {r.card_id for r in final_recs} == {"T2-L0-01", "T1-L0-02"}
+    t1_rec = next(r for r in final_recs if r.card_id == "T1-L0-02")
+    assert t1_rec.sr == 1
+    assert t1_rec.l_actual is not None and t1_rec.l_actual > 0
+    assert t1_rec.l_demo == pytest.approx(3.1473, abs=1e-4)
+    assert t1_rec.timing_source in ("safety_monotonic", "parquet_timestamp", "parquet_frames")

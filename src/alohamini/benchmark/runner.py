@@ -19,6 +19,7 @@ from .dataset_metrics import (
 )
 from .excel_export import write_summary_xlsx
 from .scoring import (
+    WHITEBOARD_SUCCESS_THRESHOLD,
     EpisodeOutcome,
     EpisodeScore,
     aggregate_results,
@@ -39,6 +40,7 @@ from .suite import (
     load_suite,
 )
 from .vision import (
+    _pick_camera_name,
     compute_dataset_whiteboard_clearance,
     compute_whiteboard_clearance,
     load_episode_boundary_frames,
@@ -250,8 +252,42 @@ def _upsert_record(records: list[EpisodeScore], new_rec: EpisodeScore) -> list[E
     return updated
 
 
+def _pending_key(entry: Mapping) -> tuple[str, int, str]:
+    return (
+        str(entry.get("model_name", "")),
+        int(entry.get("round_index", 1)),
+        str(entry.get("card_id", "")),
+    )
+
+
+def _upsert_pending(pending: list[dict], new_item: dict) -> list[dict]:
+    """Upsert pending annotation keyed by (model_name, round_index, card_id) without duplicates."""
+    key = _pending_key(new_item)
+    updated: list[dict] = []
+    replaced = False
+    for entry in pending:
+        if _pending_key(entry) == key:
+            updated.append(new_item)
+            replaced = True
+        else:
+            updated.append(entry)
+    if not replaced:
+        updated.append(new_item)
+    return updated
+
+
+def _write_pending_jsonl(pending: Sequence[Mapping], path: Path) -> None:
+    if not pending:
+        if path.exists():
+            path.unlink()
+        return
+    with path.open("w", encoding="utf-8") as p_stream:
+        for entry in pending:
+            p_stream.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+
+
 def _capture_live_camera_bgr(client, camera: str | None) -> tuple | None:
-    """Capture a live BGR frame after robot stops (for unobstructed T2 whiteboard check)."""
+    """Capture a live BGR frame (prefers forward/overhead board camera for unobstructed T2 CV)."""
     try:
         import cv2
         import numpy as np
@@ -260,7 +296,7 @@ def _capture_live_camera_bgr(client, camera: str | None) -> tuple | None:
         images = getattr(snap, "images", None)
         if not isinstance(images, Mapping) or not images:
             return None
-        chosen = camera if camera in images else next(iter(images))
+        chosen = _pick_camera_name(list(images), camera)
         raw = images[chosen]
         arr = np.asarray(raw)
         if arr.ndim == 3 and arr.shape[2] >= 3:
@@ -422,13 +458,22 @@ def run_benchmark2pro(
     )
     out_root.mkdir(parents=True, exist_ok=True)
     results_path = out_root / "results.jsonl"
-    # Preserve existing results in out_root so per-task runs safely share one output dir.
+    # Preserve existing results and pending items so per-task & resumed runs share one output dir.
     existing_records: list[EpisodeScore] = (
         load_results_jsonl(results_path) if results_path.is_file() else []
     )
-    completed_keys = (
-        {(r.model_name, r.round_index, r.card_id) for r in existing_records} if resume else set()
-    )
+    pending_entries: list[dict] = []
+    pending_path = out_root / "pending_annotations.jsonl"
+    if pending_path.is_file():
+        for raw_ln in pending_path.read_text(encoding="utf-8").splitlines():
+            raw_ln = raw_ln.strip()
+            if raw_ln:
+                pending_entries = _upsert_pending(pending_entries, json.loads(raw_ln))
+
+    completed_keys: set[tuple[str, int, str]] = set()
+    if resume:
+        completed_keys |= {(r.model_name, r.round_index, r.card_id) for r in existing_records}
+        completed_keys |= {_pending_key(entry) for entry in pending_entries}
 
     ds_name = dataset_name or f"benchmark2pro_{stamp}"
     ds_path = WorkspacePaths().dataset(ds_name)
@@ -437,13 +482,6 @@ def run_benchmark2pro(
 
     evaluation_context = capture_policy(policy)
     records: list[EpisodeScore] = list(existing_records)
-    pending_entries: list[dict] = []
-    pending_path = out_root / "pending_annotations.jsonl"
-    if pending_path.is_file():
-        for raw_ln in pending_path.read_text(encoding="utf-8").splitlines():
-            raw_ln = raw_ln.strip()
-            if raw_ln:
-                pending_entries.append(json.loads(raw_ln))
     manifest_entries: list[dict] = []
 
     with ExitStack() as cleanup:
@@ -463,7 +501,9 @@ def run_benchmark2pro(
         _bind_calibration(policy, initial)
         check_calibration(policy.robot_metadata, initial)
         _capture_current_targets(policy, initial, client.client_id)
-        initial_reset_config = _capture_initial_reset_config(initial, robot_model)
+        initial_reset_config = (
+            _capture_initial_reset_config(initial, robot_model) if auto_reset else None
+        )
         live_metadata = initial.payload["_robot_metadata"]
         fixed_config = getattr(policy, "fixed_dimensions", None)
         if not isinstance(fixed_config, Mapping):
@@ -546,6 +586,11 @@ def run_benchmark2pro(
                 else:
                     dataset.task = card.prompt
                 episode_index = dataset.num_episodes
+                live_before = (
+                    _capture_live_camera_bgr(client, whiteboard_camera)
+                    if card.requires_whiteboard_cv
+                    else None
+                )
                 dataset.begin_episode()
 
                 stop_event = threading.Event()
@@ -640,9 +685,22 @@ def run_benchmark2pro(
                             out_root / "whiteboard_debug" / f"r{round_idx}_{card.card_id}.png"
                         )
                         wb = None
-                        if not non_interactive:
-                            live_after = _capture_live_camera_bgr(client, whiteboard_camera)
-                            if live_after is not None:
+                        after_cam_pref = (
+                            whiteboard_camera
+                            if whiteboard_camera is not None
+                            else (None if live_before is None else live_before[1])
+                        )
+                        live_after = _capture_live_camera_bgr(client, after_cam_pref)
+                        if live_after is not None:
+                            if live_before is not None and live_before[1] == live_after[1]:
+                                wb = compute_whiteboard_clearance(
+                                    live_before[0],
+                                    live_after[0],
+                                    roi=roi_tuple,
+                                    camera=live_after[1],
+                                    debug_output=debug_img,
+                                )
+                            else:
                                 ep_dir = ds_path / "episodes" / f"episode_{episode_index:06d}"
                                 if ep_dir.is_dir():
                                     first_bgr, _, cam_used = load_episode_boundary_frames(
@@ -704,9 +762,14 @@ def run_benchmark2pro(
                             "retries": int(auto_retries or 0),
                             "notes": "non-interactive-safety-stop",
                         }
-                    elif card.requires_whiteboard_cv and auto_clearance is not None:
+                    elif (
+                        card.requires_whiteboard_cv
+                        and auto_clearance is not None
+                        and auto_clearance >= WHITEBOARD_SUCCESS_THRESHOLD
+                        and (l_actual is None or l_actual > 1e-3)
+                    ):
                         parsed = {
-                            "stage": "S4" if auto_clearance >= 0.85 else "S2",
+                            "stage": "S4",
                             "safety_violation": 0,
                             "task_violations": 0,
                             "completed_items": None,
@@ -716,7 +779,7 @@ def run_benchmark2pro(
                             "notes": "non-interactive-whiteboard-cv",
                         }
                     else:
-                        # Never fabricate S4 / SR=1 when no objective verifier exists!
+                        # Never fabricate S4 / SR=1 or partial S2 (25 pts) without a verifier!
                         pending_unverified = True
                         parsed = {}
                 else:
@@ -760,6 +823,7 @@ def run_benchmark2pro(
                         "t_actual_s": t_actual,
                         "l_actual": l_actual,
                         "l_demo": l_demo,
+                        "clearance_ratio": auto_clearance,
                         "frame_count": frame_count,
                         "frame_duration_s": frame_dur,
                         "effective_fps": eff_fps,
@@ -768,12 +832,8 @@ def run_benchmark2pro(
                         "retries": int(auto_retries or 0),
                         "dataset_root": str(ds_path),
                     }
-                    pending_entries.append(pending_item)
-                    with pending_path.open("w", encoding="utf-8") as p_stream:
-                        for entry in pending_entries:
-                            p_stream.write(
-                                json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n"
-                            )
+                    pending_entries = _upsert_pending(pending_entries, pending_item)
+                    _write_pending_jsonl(pending_entries, pending_path)
                     manifest_entries.append(
                         {
                             "episode_index": episode_index,
@@ -839,6 +899,12 @@ def run_benchmark2pro(
                 )
                 scored = score_episode(outcome, card=card)
                 records = _upsert_record(records, scored)
+                scored_key = (scored.model_name, scored.round_index, scored.card_id)
+                if any(_pending_key(entry) == scored_key for entry in pending_entries):
+                    pending_entries = [
+                        entry for entry in pending_entries if _pending_key(entry) != scored_key
+                    ]
+                    _write_pending_jsonl(pending_entries, pending_path)
                 manifest_entries.append(
                     {
                         "episode_index": episode_index,
@@ -1062,14 +1128,22 @@ def score_saved_dataset(
             target_count=card.target_count,
             robot_model=robot_model,
         )
-        t_actual = float(item.get("t_actual_s", metrics.duration_s))
-        l_actual = item.get("l_actual", metrics.path_length)
+        raw_t = item.get("t_actual_s")
+        t_actual = float(raw_t) if raw_t is not None else metrics.duration_s
+        raw_l = item.get("l_actual")
+        l_actual = float(raw_l) if raw_l is not None else metrics.path_length
         ref = refs.get(card.task_id)
-        l_demo = item.get("l_demo", None if ref is None else ref.median_l_demo)
+        raw_l_demo = item.get("l_demo")
+        l_demo = (
+            float(raw_l_demo)
+            if raw_l_demo is not None
+            else (None if ref is None else ref.median_l_demo)
+        )
         auto_retries = metrics.auto_retries
+        raw_retries = item.get("retries")
         retries_val = int(
-            item["retries"]
-            if "retries" in item and item["retries"] is not None
+            raw_retries
+            if raw_retries is not None
             else (auto_retries if auto_retries is not None else 0)
         )
 
@@ -1091,23 +1165,29 @@ def score_saved_dataset(
             )
         timing_src = str(
             item.get("timing_source")
-            or ("annotation" if "t_actual_s" in item else metrics.timing_source)
+            or ("annotation" if raw_t is not None else metrics.timing_source)
         )
+        raw_round = item.get("round_index")
+        raw_safety = item.get("safety_violation")
+        raw_task_v = item.get("task_violations")
+        raw_total = item.get("total_items")
+        raw_source = item.get("source")
+        raw_notes = item.get("notes")
 
         outcome = EpisodeOutcome(
             card_id=card.card_id,
             task_id=card.task_id,
             tier=card.tier,
             model_name=str(item.get("model_name") or model_name or root.name),
-            round_index=int(item.get("round_index", 1)),
+            round_index=1 if raw_round is None else int(raw_round),
             stage=str(raw_stage),
             t_actual_s=t_actual,
-            safety_violation=int(item.get("safety_violation", 0)),
-            task_violations=int(item.get("task_violations", 0)),
+            safety_violation=0 if raw_safety is None else int(raw_safety),
+            task_violations=0 if raw_task_v is None else int(raw_task_v),
             l_actual=None if l_actual is None else float(l_actual),
             l_demo=None if l_demo is None else float(l_demo),
             completed_items=item.get("completed_items"),
-            total_items=int(item.get("total_items", card.target_count)),
+            total_items=card.target_count if raw_total is None else int(raw_total),
             clearance_ratio=None if clearance is None else float(clearance),
             retries=retries_val,
             effective_fps=metrics.effective_fps,
@@ -1119,23 +1199,30 @@ def score_saved_dataset(
             grasp_attempts=metrics.grasp_attempts,
             episode_index=ep_idx,
             dataset_root=str(root),
-            source=str(item.get("source", source)),
-            notes=str(item.get("notes", "")),
+            source=source if raw_source is None else str(raw_source),
+            notes="" if raw_notes is None else str(raw_notes),
         )
         scored_records.append(score_episode(outcome, card=card))
 
-    results_path = write_results_jsonl(scored_records, out_root / "results.jsonl")
-    csv_path = write_summary_csv(scored_records, out_root / "summary.csv")
-    summary = aggregate_results(scored_records, cards=cards)
+    results_path = out_root / "results.jsonl"
+    existing_records: list[EpisodeScore] = (
+        load_results_jsonl(results_path) if results_path.is_file() else []
+    )
+    records = list(existing_records)
+    for rec in scored_records:
+        records = _upsert_record(records, rec)
+    write_results_jsonl(records, results_path)
+    csv_path = write_summary_csv(records, out_root / "summary.csv")
+    summary = aggregate_results(records, cards=cards)
     md_path = out_root / "summary.md"
     md_path.write_text(render_summary_markdown(summary), encoding="utf-8")
-    xlsx_path = write_summary_xlsx(scored_records, out_root / "summary.xlsx", cards=cards)
+    xlsx_path = write_summary_xlsx(records, out_root / "summary.xlsx", cards=cards)
     return {
         "output_dir": str(out_root),
         "results_jsonl": str(results_path),
         "summary_csv": str(csv_path),
         "summary_md": str(md_path),
         "summary_xlsx": str(xlsx_path),
-        "trial_count": len(scored_records),
+        "trial_count": len(records),
         "summary": summary,
     }
