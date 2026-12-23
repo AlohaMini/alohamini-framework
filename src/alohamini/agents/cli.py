@@ -294,8 +294,9 @@ def _mcp(args):
             skills=skills,
         )
         tools.refresh()
+        allow_motion = bool(args.allow_motion) if args.backend == "host" else True
         server = AlohaMiniMcpServer(
-            tools, backend_name=args.backend, allow_motion=bool(args.allow_motion)
+            tools, backend_name=args.backend, allow_motion=allow_motion
         )
         return serve_stdio(server)
 

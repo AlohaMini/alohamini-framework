@@ -2,20 +2,18 @@
 
 [English](../agents.md) | **简体中文**
 
-[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini` 环境。`alohamini agent` 通过**同一套底层控制栈**将各类 RUA、外部编程／MCP 智能体以及 Python 脚本接入 AlohaMini 真机（`host`）或 EmbodiChain 仿真（`embodichain`）：
-
-`alohamini.runtime`（`control_defaults`、`host_motion`）→ `alohamini.agents.backends.host.Backend` → `alohamini.agents.tools.RobotTools`
+[安装智能体依赖](install.md#机器人智能体)后，在 PC 激活 `alohamini` 环境。`alohamini agent` 将各类 RUA、外部 MCP／编程智能体以及 Python 脚本接入 AlohaMini 真机（`host`）或 EmbodiChain 仿真（`embodichain`）。
 
 | 接入方式 | 接口 | 适用对象 |
 |---|---|---|
-| 单步 MCP 插座 | `alohamini agent mcp` | 通过 stdio 接入的外部多模态／编程智能体（纯薄透传到 `RobotTools`，不另写控制逻辑） |
-| 直接 Python 后端 | `alohamini.agents.backends.host.Backend` + `RobotTools` | 在仓库内直接写 Python 的开发者与编程智能体 |
+| 单步 MCP 服务 | `alohamini agent mcp` | 通过 stdio 接入的外部多模态／编程智能体 |
+| 直接 Python 后端 | `alohamini.agents.backends.host.Backend` | 直接从 Python 调用全身控制接口的开发者与脚本 |
 | 模型网关推理 | `alohamini agent run --api-base --model` | `fast_rua`、`ora`、`neso` |
 | 本地模型推理 | `alohamini agent run --local-model` | `fast_rua` |
 
-全部平台原生接口（Python 后端、`RobotTools`、ORA、Neso 与 MCP）统一使用 REP-103 **`base_link`** 坐标系（+X 向前、+Y 向左、+Z 向上；单位为米和度）。`fast_rua` 内部自动转换到其预训练坐标系（+X 向右、+Y 向前、+Z 向上）。
+全部平台原生接口在 Host 上使用 REP-103 **`base_link`** 坐标系（EmbodiChain 为 `world`，均为 +X 向前、+Y 向左、+Z 向上；单位为米和度）。`fast_rua` 内部自动转换到其预训练坐标系（+X 向右、+Y 向前、+Z 向上）。
 
-底层协议、坐标系细节、共享限速／容差默认值及完整错误语义以[客户端接口参考](host-protocol.md)为单一真值。
+底层通信协议、Host 运行时默认限值与低层 `HostClient` 接口见[客户端接口参考](host-protocol.md)；内部模块结构见 [src/alohamini/agents/README.md](../../src/alohamini/agents/README.md)。
 
 ## 真机运行（Host）
 
@@ -24,13 +22,13 @@
 ### 运行与安全契约
 
 - **默认只读**：不加 `--allow-motion`（`allow_motion=False`）时仅允许读取状态、看图与 `dry_run=True` 预检。
-- **一次性现场授权**：在操作员现场监护下传入 `--allow-motion`（`allow_motion=True`）即开启全身控制（双臂、夹爪、升降与底盘）。可结合 `look` 最新画面小步闭环推进，无需每步停下确认；树莓派 Host 底层持续执行关节软限位、过流／力矩保护、步长保护与 2 s 看门狗（具体限值与错误码见[客户端接口参考](host-protocol.md#坐标系运行时原语与默认限值)）。
-- **零强制 YAML**：看图与全身运动均不需要桌面高度或相机标定 YAML。回位（`home`）保持夹爪开度不变。
+- **一次性现场授权**：在操作员现场监护下传入 `--allow-motion`（`allow_motion=True`）即开启全身控制（双臂、夹爪、升降与底盘）。可结合 `look` 最新画面小步闭环推进，无需每步停下确认；树莓派 Host 底层持续执行关节软限位、过流／力矩保护与 2 s 看门狗，PC 侧 `HostControlSession` 同时执行单拍步长保护（具体默认值见[客户端接口参考](host-protocol.md#坐标系运行时原语与默认限值)）。
+- **相机与桌面标定 YAML 可选**：依托 Host 参考标定即可直接读取状态、看图并执行全身运动；仅在需要三维投影（`to_world`、`measure`）时提供标定 YAML。回位（`home`）保持夹爪开度不变。
 - **多路相机**：`--camera 角色=相机名` 可重复指定 Host 已开启的多路相机（必含 `head`）。
 
 ### 单步 MCP 服务
 
-面向需要持久连接、按步看图并下发动作的外部智能体，将 `RobotTools` 暴露为标准 stdio MCP 插座：
+面向需要持久连接、按步看图并下发动作的外部智能体，启动标准 stdio MCP 服务：
 
 ```bash
 alohamini agent mcp --backend host \
@@ -38,27 +36,39 @@ alohamini agent mcp --backend host \
   --allow-motion
 ```
 
-服务全部透传至 `RobotTools`（`get_robot_info`、`get_state`、返回内联 JPEG 图像的 `look`、`move_arm`、`move_arms`、`set_gripper`、`set_lift`、`move_base`、`home`、`wait`、配合 `--skills` 的可选 `run_policy`），并通过 `alohamini_control_guide` 提供由 `alohamini.agents.host_prompt` 统一组装的真机控制契约。去掉 `--allow-motion` 为只读模式；改为 `--backend embodichain --task reach` 可在仿真中调试。
+服务提供单步工具（`get_robot_info`、`get_state`、返回内联 JPEG 图像的 `look`、`move_arm`、`move_arms`、`set_gripper`、`set_lift`、`move_base`、`home`、`wait`，配合 `--skills` 可选 `run_policy`），并通过 `initialize` 与 `prompts/get`（`alohamini_control_guide`）提供随会话类型适配的控制说明。去掉 `--allow-motion` 进入真机只读模式；改为 `--backend embodichain --task reach` 可在仿真中开启运动进行调试。
 
 ### 直接 Python 调用
 
-人类开发者或在仓库内直接写代码的外部智能体可直接复用同一套 `Backend` + `RobotTools`（同样无需桌面 YAML）：
+在 Python 中直接调用同一套全身控制后端：
 
 ```python
 from alohamini.agents.backends.host import Backend
-from alohamini.agents.tools import RobotTools
-from alohamini.agents.vision import Vision
 
 with Backend("PI_IP", "alohamini2pro", cameras={"head": "forward"}, allow_motion=True) as robot:
-    tools = RobotTools(robot, Vision(), instruction="Inspect and nudge")
-    state = tools.dispatch("state", [], {})
-    tools.dispatch("look", ["all"], {})
-    tools.dispatch("goto", ["left"], {"by": [0.0, 0.0, 0.03], "dry_run": True})
-    tools.dispatch("set_lift", [state["lift_m"]], {})
-    tools.dispatch("move_base", [0.1, 0.0, 0.0], {"duration_s": 0.4})
+    state = robot.state()
+    views = robot.cameras()
+    x, y, z = state["left"]["xyz"]
+    robot.goto("left", [x, y, z + 0.03], dry_run=True)
+    robot.set_lift(state["lift_m"])
+    robot.move_base(0.1, 0.0, 0.0, duration_s=0.4)
 ```
 
-如需更底层的 ZMQ 状态读取、原始 `*.pos` 流式控制或自定义 `HostControlSession` 循环，见[客户端接口参考](host-protocol.md)中的 `HostClient` 与 `alohamini.runtime.host_motion`。
+如需相对增量 `by=[dx, dy, dz]`、网格叠加图像或 SAM3／三维投影辅助方法，可将 `robot` 包装为 `RobotTools(robot, Vision(), instruction=...)`。如需更底层的 ZMQ 状态读取、原始 `*.pos` 流式控制或自定义 `HostControlSession` 循环，见[客户端接口参考](host-protocol.md)中的 `HostClient` 与 `alohamini.runtime.host_motion`。
+
+### 工具与 MCP 错误语义
+
+智能体后端、沙箱代码单元（`Cells`／`LocalCells`）与 `alohamini agent mcp` 严格区分“未动即拒”与“运动中断”：
+
+| 异常类型 | 含义 | 处理语义 |
+| --- | --- | --- |
+| `ValueError`、`TypeError` | 参数无效、目标越界或 IK 无解（**尚未排队发送任何命令**） | 未发生物理运动，调整参数后即可重试 |
+| `PermissionError` | 在只读 Host 会话（`allow_motion=False`）下请求运动 | 未发生物理运动；确认现场授权后加 `--allow-motion` 启动 |
+| `NotExecuted`、`NotFound`、`Blocked`、`Dropped`、`RobotError` | 可恢复的机器人或视觉工具失败（定义于 `alohamini.agents._cell_robot`，由 `cells.py` 重导出） | 结合报错信息与最新画面小步纠偏 |
+| `TimeoutError` | 已排队命令或空闲移交未在超时内得到 Host 确认 | `HostControlSession` 自动下发停机保护；继续前须重新检查状态与链路 |
+| `RuntimeError` | 反馈过期、Host 会话／标定／升降参考变化、跟踪失败或命令下发后的校验失败 | `HostControlSession` 自动下发停机保护；硬件或会话故障时停止并上报 |
+
+在 `alohamini agent mcp` 中，上述异常统一封装为结构化 MCP 工具错误（`{"isError": true, "content": [{"type": "text", "text": "{\"error\": ..., \"error_type\": ...}"}]}`），不会关闭 JSON-RPC stdio 连接。
 
 ### 真机模型推理
 
@@ -109,7 +119,7 @@ checkpoint 路径相对于 JSON 文件，执行时沿用其 FPS 并校验标定�
 alohamini perception sam3
 ```
 
-运行时加 `--sam3-url http://127.0.0.1:18300`。跨机使用时在 PC 保持 `ssh -N -L 18300:127.0.0.1:18300 USER@SERVER`。
+运行 `agent run` 或 `agent mcp` 时加 `--sam3-url http://127.0.0.1:18300`。跨机使用时在 PC 保持 `ssh -N -L 18300:127.0.0.1:18300 USER@SERVER`。
 
 ### Fast-RUA 本地推理
 

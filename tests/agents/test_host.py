@@ -606,9 +606,12 @@ def test_mcp_server_single_step_whole_body_and_inline_images(fake):
 
 
 def test_shared_host_prompt_reused_by_mcp_and_structured_agents(fake):
+    from types import SimpleNamespace
+
     from alohamini.agents import host_prompt, mcp_server
     from alohamini.agents.neso import Neso
     from alohamini.agents.ora import Ora
+    from alohamini.perception.projection import CameraView
 
     assert not hasattr(mcp_server, "MCP_CONTROL_GUIDE")
     with backend(motion=True) as robot:
@@ -617,12 +620,143 @@ def test_shared_host_prompt_reused_by_mcp_and_structured_agents(fake):
         server = mcp_server.AlohaMiniMcpServer(tools, backend_name="host", allow_motion=True)
         init = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         instructions = init["result"]["instructions"]
-        assert host_prompt.HOST_SAFETY_RULES in instructions
+        assert host_prompt.HOST_HARDWARE_CONTEXT in instructions
         assert host_prompt.HOST_AUTHORIZATION_NOTE in instructions
-        assert "docs/agents.md" in instructions and "docs/host-protocol.md" in instructions
+        assert host_prompt.HOST_RECOVERY_GUIDANCE in instructions
+        assert host_prompt.HOST_SAFETY_RULES in instructions
+        assert "allow_motion=True" in instructions
+        assert "docs/agents.md" not in instructions
+        assert "docs/host-protocol.md" not in instructions
         for agent in (Ora("http://unused", "model"), Neso("http://unused", "model")):
             prompt = agent.prompt(tools)
             assert host_prompt.HOST_SAFETY_RULES in prompt
+            assert "dry_run=True" not in prompt
+            assert "`look`" not in prompt
+
+    with backend(motion=False) as robot:
+        tools = RobotTools(robot, Vision(), "inspect")
+        tools.refresh()
+        server = mcp_server.AlohaMiniMcpServer(tools, backend_name="host", allow_motion=False)
+        init = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        instructions = init["result"]["instructions"]
+        assert host_prompt.HOST_READ_ONLY_NOTE in instructions
+        assert host_prompt.HOST_HARDWARE_CONTEXT in instructions
+        assert host_prompt.HOST_AUTHORIZATION_NOTE not in instructions
+        assert "allow_motion=False" in instructions
+        info_reply = server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "get_robot_info", "arguments": {}},
+            }
+        )
+        info = json.loads(info_reply["result"]["content"][0]["text"])
+        assert info["backend"] == "host" and info["allow_motion"] is False
+        assert info["frame"] == "base_link"
+        for agent in (Ora("http://unused", "model"), Neso("http://unused", "model")):
+            prompt = agent.prompt(tools)
+            assert host_prompt.HOST_READ_ONLY_NOTE in prompt
+            assert host_prompt.HOST_AUTHORIZATION_NOTE not in prompt
+
+    # EmbodiChain simulation sessions must enable motion and omit physical-Host warnings.
+    sim_view = CameraView(np.zeros((8, 12, 3), np.uint8), np.eye(3), np.eye(4), None)
+    sim_backend = SimpleNamespace(
+        describe=lambda: "AlohaMini2 Pro simulation.",
+        action_contract=lambda: {"robot_model": "alohamini2pro", "frame": "world"},
+        state=lambda: {"step": 0},
+        cameras=lambda: {"head": sim_view},
+        goto=lambda *a, **kw: {},
+        move_arms=lambda *a, **kw: {},
+        gripper=lambda *a, **kw: {},
+        home=lambda *a, **kw: {},
+        wait=lambda *a, **kw: {},
+    )
+    sim_tools = RobotTools(sim_backend, Vision(), "reach")
+    sim_tools.refresh()
+    sim_server = mcp_server.AlohaMiniMcpServer(
+        sim_tools, backend_name="embodichain", allow_motion=False
+    )
+    assert sim_server.allow_motion is True
+    sim_init = sim_server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    sim_instructions = sim_init["result"]["instructions"]
+    assert "Simulation session with motion enabled" in sim_instructions
+    assert "allow_motion=True" in sim_instructions
+    assert "REP-103 `world`" in sim_instructions
+    assert host_prompt.HOST_RECOVERY_GUIDANCE in sim_instructions
+    assert "Read-only" not in sim_instructions
+    assert "Raspberry Pi Host" not in sim_instructions
+    assert host_prompt.HOST_AUTHORIZATION_NOTE not in sim_instructions
+    assert "move_base" not in sim_instructions
+    assert "docs/agents.md" not in sim_instructions
+    sim_tools_reply = sim_server.handle(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+    )
+    sim_tool_schemas = {t["name"]: t for t in sim_tools_reply["result"]["tools"]}
+    assert {"get_robot_info", "move_arm", "move_arms", "to_world"} <= set(sim_tool_schemas)
+    sim_schemas_json = json.dumps(sim_tools_reply["result"]["tools"])
+    assert "base_link" not in sim_schemas_json
+    for name in ("get_robot_info", "move_arm", "move_arms", "to_world"):
+        assert "world" in json.dumps(sim_tool_schemas[name])
+    sim_info_reply = sim_server.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_robot_info", "arguments": {}},
+        }
+    )
+    sim_info = json.loads(sim_info_reply["result"]["content"][0]["text"])
+    assert sim_info["backend"] == "embodichain"
+    assert sim_info["allow_motion"] is True
+    assert sim_info["frame"] == "world"
+    for agent in (Ora("http://unused", "model"), Neso("http://unused", "model")):
+        sim_prompt = agent.prompt(sim_tools)
+        assert host_prompt.HOST_SAFETY_RULES not in sim_prompt
+        assert host_prompt.HOST_READ_ONLY_NOTE not in sim_prompt
+
+
+def test_mcp_cli_enables_motion_for_simulation(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from alohamini.agents import cli as agents_cli
+    from alohamini.agents import mcp_server
+    from alohamini.perception.projection import CameraView
+
+    sim_view = CameraView(np.zeros((8, 12, 3), np.uint8), None, None, None)
+    sim_backend = SimpleNamespace(
+        instruction="reach",
+        describe=lambda: "AlohaMini2 Pro simulation.",
+        action_contract=lambda: {"robot_model": "alohamini2pro", "frame": "world"},
+        state=lambda: {"step": 0},
+        cameras=lambda: {"head": sim_view},
+        goto=lambda *a, **kw: {},
+        gripper=lambda *a, **kw: {},
+        home=lambda *a, **kw: {},
+        wait=lambda *a, **kw: {},
+    )
+    captured = {}
+
+    def fake_serve(server):
+        captured["backend_name"] = server.backend_name
+        captured["allow_motion"] = server.allow_motion
+        return 0
+
+    monkeypatch.setattr(agents_cli, "_backend", lambda args: nullcontext(sim_backend))
+    monkeypatch.setattr(mcp_server, "serve_stdio", fake_serve)
+    args = SimpleNamespace(
+        backend="embodichain",
+        allow_motion=False,
+        sam3_url=None,
+        skills=None,
+        robot_model=None,
+        device="auto",
+        task="reach",
+        max_calls=100,
+    )
+    assert agents_cli._mcp(args) == 0
+    assert captured == {"backend_name": "embodichain", "allow_motion": True}
 
 
 def test_camera_binding(fake, config):

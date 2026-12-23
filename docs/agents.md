@@ -2,20 +2,18 @@
 
 **English** | [简体中文](zh-CN/agents.md)
 
-[Install the agent dependencies](install.md#robot-agents) and activate `alohamini` on the PC. `alohamini agent` connects Robot-Use Agents (RUAs), external coding/MCP agents, and Python callers to physical AlohaMini hardware (`host`) or EmbodiChain simulation (`embodichain`) through **one shared control stack**:
-
-`alohamini.runtime` (`control_defaults`, `host_motion`) → `alohamini.agents.backends.host.Backend` → `alohamini.agents.tools.RobotTools`
+[Install the agent dependencies](install.md#robot-agents) and activate `alohamini` on the PC. `alohamini agent` connects Robot-Use Agents (RUAs), external MCP/coding agents, and Python scripts to physical AlohaMini hardware (`host`) or EmbodiChain simulation (`embodichain`).
 
 | Entry mode | Interface | Intended callers |
 |---|---|---|
-| Single-step MCP socket | `alohamini agent mcp` | External multimodal and coding agents over stdio (thin passthrough over `RobotTools`, no separate control logic) |
-| Direct Python backend | `alohamini.agents.backends.host.Backend` + `RobotTools` | Developers and coding agents writing Python directly in this repo |
+| Single-step MCP server | `alohamini agent mcp` | External multimodal and coding agents over stdio |
+| Direct Python backend | `alohamini.agents.backends.host.Backend` | Developers and scripts calling whole-body APIs directly from Python |
 | Model gateway | `alohamini agent run --api-base --model` | `fast_rua`, `ora`, `neso` |
 | Local inference | `alohamini agent run --local-model` | `fast_rua` |
 
-All native interfaces (Python backend, `RobotTools`, ORA, Neso, and MCP) use the REP-103 **`base_link`** frame (+X forward, +Y left, +Z up; metres and degrees). `fast_rua` converts internally to its pretrained frame (+X right, +Y forward, +Z up).
+All native interfaces use the REP-103 **`base_link`** frame on Host (`world` in EmbodiChain; both +X forward, +Y left, +Z up; metres and degrees). `fast_rua` translates internally to its pretrained frame (+X right, +Y forward, +Z up).
 
-For exact coordinate conventions, shared runtime limits/tolerances, low-level `HostClient` ZMQ transport, and error semantics, see the single source of truth in [Client API Reference](host-protocol.md).
+For the wire protocol, Host runtime limits/tolerances, and low-level `HostClient` API, see [Client API Reference](host-protocol.md). For internal module architecture, see [src/alohamini/agents/README.md](../src/alohamini/agents/README.md).
 
 ## Native Host
 
@@ -24,13 +22,13 @@ For exact coordinate conventions, shared runtime limits/tolerances, low-level `H
 ### Operating & safety contract
 
 - **Read-only by default**: omit `--allow-motion` (`allow_motion=False`) to inspect state, cameras, and `dry_run=True` previews safely.
-- **One-time on-site authorization**: passing `--allow-motion` (`allow_motion=True`) enables whole-body control (arms, grippers, lift, and base) under on-site operator supervision. Proceed in small checked steps using fresh visual feedback (`look`) without pausing for per-step confirmation; the Raspberry Pi Host continuously enforces joint soft limits, current/torque protection, step clamps, and a 2 s watchdog (exact limits and error contract in [Client API Reference](host-protocol.md#coordinate-frame-runtime-primitives-and-default-limits)).
-- **Zero mandatory YAML**: no tabletop height or camera calibration YAML is required to look or execute whole-body moves. Returning `home` preserves gripper openings.
+- **One-time on-site authorization**: passing `--allow-motion` (`allow_motion=True`) enables whole-body control (arms, grippers, lift, and base) under on-site operator supervision. Proceed in small checked steps using fresh visual feedback (`look`) without pausing for per-step confirmation; the Raspberry Pi Host continuously enforces joint soft limits, current/torque protection, and a 2 s watchdog, while the PC-side `HostControlSession` enforces per-command step clamps (exact defaults in [Client API Reference](host-protocol.md#coordinate-frame-runtime-primitives-and-default-limits)).
+- **Optional calibration YAML**: state inspection, camera observation, and whole-body motion work directly with Host reference calibration; camera and table YAML is needed only for 3D projection (`to_world`, `measure`). Returning `home` preserves gripper openings.
 - **Cameras**: repeat `--camera ROLE=NAME` to attach additional views enabled on the Host (`head` is required).
 
 ### Single-step MCP server
 
-Start a persistent stdio MCP socket over `RobotTools` for external agents:
+Start a persistent stdio MCP server for external agents:
 
 ```bash
 alohamini agent mcp --backend host \
@@ -38,27 +36,39 @@ alohamini agent mcp --backend host \
   --allow-motion
 ```
 
-The socket forwards directly to `RobotTools` (`get_robot_info`, `get_state`, `look` with inline JPEG images, `move_arm`, `move_arms`, `set_gripper`, `set_lift`, `move_base`, `home`, `wait`, optional `run_policy` with `--skills`) and serves the shared physical-Host prompt (`alohamini_control_guide`, assembled from `alohamini.agents.host_prompt`). Omit `--allow-motion` for read-only inspection, or switch to `--backend embodichain --task reach` to test in simulation.
+The server exposes single-step tools (`get_robot_info`, `get_state`, `look` with inline JPEG images, `move_arm`, `move_arms`, `set_gripper`, `set_lift`, `move_base`, `home`, `wait`, plus optional `run_policy` with `--skills`) and serves session-aware instructions via `initialize` and `prompts/get` (`alohamini_control_guide`). Omit `--allow-motion` for read-only Host inspection, or switch to `--backend embodichain --task reach` to run with motion enabled in simulation.
 
 ### Direct Python backend
 
-Developers and coding agents working directly in Python use the exact same `Backend` and `RobotTools` layer (no tabletop YAML required):
+Call the same whole-body backend directly from Python:
 
 ```python
 from alohamini.agents.backends.host import Backend
-from alohamini.agents.tools import RobotTools
-from alohamini.agents.vision import Vision
 
 with Backend("PI_IP", "alohamini2pro", cameras={"head": "forward"}, allow_motion=True) as robot:
-    tools = RobotTools(robot, Vision(), instruction="Inspect and nudge")
-    state = tools.dispatch("state", [], {})
-    tools.dispatch("look", ["all"], {})
-    tools.dispatch("goto", ["left"], {"by": [0.0, 0.0, 0.03], "dry_run": True})
-    tools.dispatch("set_lift", [state["lift_m"]], {})
-    tools.dispatch("move_base", [0.1, 0.0, 0.0], {"duration_s": 0.4})
+    state = robot.state()
+    views = robot.cameras()
+    x, y, z = state["left"]["xyz"]
+    robot.goto("left", [x, y, z + 0.03], dry_run=True)
+    robot.set_lift(state["lift_m"])
+    robot.move_base(0.1, 0.0, 0.0, duration_s=0.4)
 ```
 
-For lower-level ZMQ state reads, raw `*.pos` streaming, or custom `HostControlSession` loops, use `alohamini.client.HostClient` and `alohamini.runtime.host_motion` documented in [Client API Reference](host-protocol.md).
+Wrap `robot` in `RobotTools(robot, Vision(), instruction=...)` when you also need relative `by=[dx, dy, dz]` offsets, image grid overlays, or SAM3/3D projection helpers. For lower-level ZMQ state reads, raw `*.pos` streaming, or custom `HostControlSession` loops, see `HostClient` and `alohamini.runtime.host_motion` in [Client API Reference](host-protocol.md).
+
+### Tool and MCP error semantics
+
+Agent backends, sandbox cells (`Cells`/`LocalCells`), and `alohamini agent mcp` distinguish pre-motion refusals from in-flight faults:
+
+| Exception | Meaning | Handling |
+| --- | --- | --- |
+| `ValueError`, `TypeError` | Invalid argument, out-of-range target, or unsolvable IK detected **before** any command is queued | No motion occurred; adjust parameters and retry |
+| `PermissionError` | Motion requested on a read-only Host session (`allow_motion=False`) | No motion occurred; restart with `--allow-motion` when authorized |
+| `NotExecuted`, `NotFound`, `Blocked`, `Dropped`, `RobotError` | Recoverable robot or vision tool failures (defined in `alohamini.agents._cell_robot`, re-exported by `cells.py`) | Inspect the error and fresh image, then adjust |
+| `TimeoutError` | Host did not confirm a queued command or idle handoff within timeout | `HostControlSession` stops owned motion; inspect state/link before continuing |
+| `RuntimeError` | Stale feedback, Host session/calibration/lift-reference change, tracking failure, or post-command validation fault | `HostControlSession` stops owned motion; stop and report hardware/session faults |
+
+In `alohamini agent mcp`, these exceptions are returned as structured MCP tool errors (`{"isError": true, "content": [{"type": "text", "text": "{\"error\": ..., \"error_type\": ...}"}]}`) without closing the JSON-RPC stdio stream.
 
 ### Model inference on Host
 

@@ -1,27 +1,38 @@
-"""Single shared physical-Host safety, authorization, and control guidance prompt.
+"""Shared Host hardware context, authorization, and session control prompts.
 
-Reused by the thin stdio MCP server, structured gateway agents (ORA/Neso), and
-Fast-RUA Host task cards so every agent entry point shares one physical-robot
-contract without duplicating separate manuals or control rules.
+Reused by the stdio MCP server, structured gateway agents (ORA/Neso), and
+Fast-RUA Host task cards.
 """
 
 from __future__ import annotations
 
-HOST_AUTHORIZATION_NOTE = (
-    "One-time operator authorization is active; Host hardware joint soft limits, "
-    "current/torque protection and a 2 s watchdog are enforced."
+HOST_HARDWARE_CONTEXT = (
+    "AlohaMini is a lightweight, low-power tabletop/mobile educational and research "
+    "robot driven by hobby-grade servos under on-site operator supervision. "
+    "The Raspberry Pi Host continuously enforces joint soft limits, current/torque "
+    "protection, and a 2 s communication watchdog, while the PC-side HostControlSession "
+    "enforces per-command step clamps."
 )
 
-HOST_AUTHORIZATION_SUMMARY = f"Physical motion enabled. {HOST_AUTHORIZATION_NOTE}"
+HOST_AUTHORIZATION_NOTE = (
+    "One-time operator authorization is active for this session; proceed directly "
+    "in small checked steps using fresh visual feedback without pausing for per-step "
+    "confirmation while Host hardware protection and the 2 s watchdog remain active."
+)
+
+HOST_RECOVERY_GUIDANCE = (
+    "Move in small checked increments (a few centimetres per step) and inspect fresh "
+    "camera images before and after key actions. If a move misses or is rejected, "
+    "inspect the error and updated image and adjust rather than halting immediately; "
+    "stop and report only on hardware faults or when repeated adjustments make no progress."
+)
+
+HOST_READ_ONLY_NOTE = (
+    "Read-only Host session: inspect state and camera views only; do not command physical motion."
+)
 
 HOST_SAFETY_RULES = (
-    "AlohaMini is a lightweight, low-power tabletop/mobile robot supervised on site "
-    "by the operator. The Raspberry Pi Host enforces joint soft limits, current/torque "
-    "protection, step clamps and a 2 s communication watchdog. "
-    "No tabletop or camera calibration YAML is required to observe cameras or move. "
-    "When motion is enabled, one-time operator authorization is active for this session: "
-    "proceed in small checked steps with fresh visual feedback (look) without pausing to "
-    "ask for permission before normal moves. Use dry_run=True to preview uncertain moves."
+    f"{HOST_HARDWARE_CONTEXT} {HOST_AUTHORIZATION_NOTE} {HOST_RECOVERY_GUIDANCE}"
 )
 
 
@@ -32,31 +43,58 @@ def build_host_control_prompt(
     allow_motion: bool,
     tool_names: tuple[str, ...] | list[str] = (),
 ) -> str:
-    """Assemble concise base_link session instructions from the shared Host contract."""
-    cameras = ", ".join(tools.views) if tools.views else "head"
-    mode_line = (
-        HOST_AUTHORIZATION_SUMMARY
-        if allow_motion
-        else "Read-only session: inspect state/cameras and use dry_run=True only; do not move."
+    """Assemble concise session instructions for physical Host or simulation MCP sessions."""
+    is_host = backend_name == "host"
+    effective_motion = bool(allow_motion) if is_host else True
+    contract = (
+        tools.backend.action_contract()
+        if hasattr(tools.backend, "action_contract")
+        else None
     )
+    frame = (contract or {}).get("frame") or ("base_link" if is_host else "world")
+    cameras = ", ".join(tools.views) if tools.views else "head"
+    has_base = "move_base" in tool_names or hasattr(tools.backend, "move_base")
+
     lines = [
         "# AlohaMini Control Contract",
         "",
-        "- Frame: native REP-103 `base_link` (+X forward, +Y left, +Z up; metres and degrees).",
-        f"- Safety & authorization: {HOST_SAFETY_RULES}",
-        f"- Session: backend={backend_name}, allow_motion={allow_motion}, cameras=[{cameras}].",
-        f"- Mode: {mode_line}",
-        f"- Backend: {tools.describe()}",
+        f"- Frame: REP-103 `{frame}` (+X forward, +Y left, +Z up; metres and degrees).",
+        f"- Session: backend={backend_name}, allow_motion={effective_motion}, cameras=[{cameras}].",
     ]
+    if is_host and effective_motion:
+        lines.extend(
+            [
+                "- Mode: Physical motion enabled.",
+                f"- Safety & authorization: {HOST_SAFETY_RULES}",
+            ]
+        )
+    elif is_host:
+        lines.extend(
+            [
+                f"- Mode: {HOST_READ_ONLY_NOTE} Use `dry_run=True` to preview IK without moving.",
+                f"- Hardware: {HOST_HARDWARE_CONTEXT}",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "- Mode: Simulation session with motion enabled; "
+                "no physical hardware is connected.",
+                f"- Workflow: {HOST_RECOVERY_GUIDANCE}",
+            ]
+        )
+
+    lines.append(f"- Backend: {tools.describe()}")
     if tool_names:
         lines.append(f"- Tools: {', '.join(tool_names)}.")
-    lines.extend(
-        [
-            "- Workflow: inspect state and call `look` before/after key actions; move in small "
-            "checked steps (`by=[dx, dy, dz]` or absolute `xyz`); `move_base` stops automatically "
-            "after `duration_s`; `home` preserves gripper openings.",
-            "- Reference specs: `docs/agents.md` (high-level Agent/MCP/Python entry) and "
-            "`docs/host-protocol.md` (protocol, limits, tolerances, error contract).",
-        ]
-    )
+
+    if effective_motion:
+        motion_notes = (
+            "Call `look` before/after key actions; use `move_arm` with relative "
+            "`by=[dx, dy, dz]` or absolute `xyz`, and `dry_run=True` to preview "
+            "uncertain moves; `home` preserves gripper openings"
+        )
+        if has_base:
+            motion_notes += "; `move_base` stops automatically after `duration_s`"
+        lines.append(f"- MCP workflow: {motion_notes}.")
     return "\n".join(lines)

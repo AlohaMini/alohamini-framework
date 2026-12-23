@@ -8,11 +8,11 @@
 
 ## 坐标系、运行时原语与默认限值
 
-全部平台原生接口（`HostClient`、`alohamini.runtime`、ROS 2、`alohamini.agents.backends.host`、`RobotTools` 与 MCP）统一采用 REP-103 **`base_link`** 坐标系：**+X 向前、+Y 向左、+Z 向上**，单位为米和度（Fast-RUA 内部自动转换到其预训练坐标系）。
+全部平台原生接口（`HostClient`、`alohamini.runtime`、ROS 2 与原生智能体后端）统一采用 REP-103 **`base_link`** 坐标系：**+X 向前、+Y 向左、+Z 向上**，单位为米和度（Fast-RUA 内部自动转换到其预训练坐标系）。
 
-AlohaMini 为轻量低功率桌面／移动机器人，在操作员现场监护下运行。默认仅只读查询；显式开启运动即代表操作员已完成本次会话的一次性现场授权，树莓派 Host 底层持续执行关节软限位、过流／力矩保护与 2 s 通信看门狗。每次工具调用结束后，`HostControlSession` 通过 `IDLE_LEASE`（`_idle_lease=1`）交回受监护空闲态，异常时自动触发停机保护。
+AlohaMini 为轻量低功率桌面／移动机器人，在操作员现场监护下运行。默认仅只读查询；显式开启运动即代表操作员已完成本次会话的一次性现场授权，树莓派 Host 底层持续执行关节软限位、过流／力矩保护与 2 s 通信看门狗。在运动段结束或等待间隙，`HostControlSession` 通过 `IDLE_LEASE`（`{"control.idle": 1}`）交回受监护空闲态，异常时自动触发停机保护。
 
-高层 Python 控制器与智能体共用 `alohamini.runtime.host_motion` 中的同一套控制原语（`HostControlSession`、`execute_joint_trajectory`、`execute_lift_move`、`execute_base_motion`），并统一引用 `alohamini.runtime.control_defaults` 中的单一真值常量（同时被 `RobotCommands` 与 `TCPTrackingConfig` 复用）：
+高层 Python 控制器共用 `alohamini.runtime.host_motion` 中的同一套控制原语（`HostControlSession`、`execute_joint_trajectory`、`execute_lift_move`、`execute_base_motion`），并统一引用 `alohamini.runtime.control_defaults` 中的单一真值常量（同时被 `RobotCommands` 与 `TCPTrackingConfig` 复用）：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -20,6 +20,7 @@ AlohaMini 为轻量低功率桌面／移动机器人，在操作员现场监护�
 | 机械臂关节／TCP 线速度上限 | `1.5 rad/s` / `0.2 m/s` | `MAX_JOINT_VELOCITY_RAD_S`、`MAX_TCP_LINEAR_VELOCITY_M_S` |
 | 单拍关节／TCP 步长保护 | `0.20 rad` / `0.05 m` | `HostControlSession` 中的 `MAX_JOINT_STEP_RAD`、`MAX_TCP_STEP_M` |
 | 机械臂跟踪误差／到位容差 | `0.35 rad` / `0.03 rad` | `ARM_TRACKING_ERROR_RAD`、`ARM_GOAL_TOLERANCE_RAD` |
+| 机械臂／夹爪边界裕度 | `2.0°` 机械臂指令内缩（夹爪 `0°`） / `±2.0°` 反馈容差 | `joint_spec.json` 中的 `command_inset_deg`（仅机械臂）与 `feedback_tolerance_deg`（机械臂与夹爪）；小幅外侧测量抖动经投影处理，不篡改原始读数 |
 | 升降速度／到位容差 | `0.04 m/s` / `0.003 m`（`3 mm`） | `LIFT_SPEED_M_S`、`LIFT_GOAL_TOLERANCE_M`；回零边界 `±1 mm` 抖动经 `project_lift_feedback` 投影 |
 | 交互式底盘速度上限 | `±0.25 m/s`（x/y）、`±75 deg/s`（theta） | `MAX_BASE_XY_M_S`、`MAX_BASE_THETA_DEG_S`（源自 `BASE_SPEED_LEVELS[-1]`）；`execute_base_motion` 结束前强制确认零速停帧再移交 `IDLE_LEASE` |
 | 策略底盘速度上限 | `±0.5 m/s`（x/y）、`±120 deg/s`（theta） | `HostControlSession` 中的 `POLICY_MAX_BASE_XY_M_S`、`POLICY_MAX_BASE_THETA_DEG_S` |
@@ -112,6 +113,16 @@ Host 看门狗超时为 2 秒。只有完成硬件写入的有效命令可续期
 
 使用 `_motor_feedback` 前检查版本、读取时间和有效值，缺失字段不补零。
 
+`_safety` 中的关键诊断字段包括 `phase`、`fault`、`current_trip`、`feedback_valid`、`control_owner`、`control_epoch`、`watchdog_active`、`joint_holds`、`gripper_holds`、`currents_ma` 与 `lift_reference_valid`。当 `_motor_feedback` 报告非零飞特 STS `packet_error` 位掩码时，各位含义如下：
+
+| 位掩码 | 含义 |
+| --- | --- |
+| `0x01` | 输入电压异常（供电电压超出舵机设定范围） |
+| `0x02` | 角度限位异常 |
+| `0x04` | 过温异常 |
+| `0x08` | 过流（OverEle）异常 |
+| `0x20` | 过载异常 |
+
 `client.software_version` 返回包含 `pc`、`host` 和 `status` 的独立副本。仅根据 Python 源码摘要判断 `matching` 或 `different`，缺少摘要时为 `unconfirmed`。首次收到响应前、读取超时、连接失效或调用 `close()` 后，状态为 `unconfirmed`，`host` 为 `None`。下一次成功读取会刷新结果。更新代码后请重启对应进程以刷新本地版本信息。
 
 控制权限沿用 `_safety.version=1`。版本缺失或不支持时，客户端可读取状态，但不能发送控制命令。两端均提供 `_software.control_sha256` 时，客户端单独比较硬件、运行时、标定、模型加载与协议等 Python 源码。控制代码差异会告警，仅训练或策略源码变化只影响 `status`。摘要不包含机型资产和现场标定数据，不授予控制权限。旧端缺少控制摘要时沿用完整源码检查。
@@ -126,19 +137,18 @@ Host 看门狗超时为 2 秒。只有完成硬件写入的有效命令可续期
 
 `ProtocolError` 表示协议错误；`ModelMismatchError` 表示型号不符；`ResponseTimeoutError` 表示超时；`alohamini.errors.ConnectionError` 表示传输错误；`CommandRejectedError` 表示客户端当前条件不允许发送。读取错误不返回上一帧。
 
-### 运行时、智能体与 MCP 错误契约
+### `HostControlSession` 运行时错误
 
-高层控制栈（`alohamini.runtime.host_motion`、`alohamini.agents.backends.host`、`RobotTools`、`Cells`/`LocalCells` 与 `mcp_server`）严格区分“未动即拒”与“运动中断”：
+`alohamini.runtime.host_motion` 严格区分“未动即拒”与“运动中断”：
 
 | 异常类型 | 含义 | 处理语义 |
 | --- | --- | --- |
-| `ValueError`、`TypeError` | 参数无效、目标越界或 IK 无解（**尚未排队发送任何命令**） | 未发生物理运动，可直接调整目标后重试 |
-| `PermissionError` | 在只读会话（`allow_motion=False`）下请求运动 | 未发生物理运动；确认现场授权后加 `--allow-motion` 启动 |
-| `NotExecuted`、`NotFound`、`Blocked`、`Dropped`、`RobotError` | 可恢复的机器人／视觉工具失败，由 `alohamini.agents._cell_robot` 唯一定义（`cells.py` 重导出），不继承自 `ValueError` | 返回给代码单元或智能体，结合最新画面纠偏 |
+| `ValueError`、`TypeError` | 参数无效或目标越界（**尚未排队发送任何命令**） | 未发生物理运动，调整参数后即可重试 |
+| `PermissionError` | 调用方写门控（`ensure_writable`）拒绝写入 | 未发生物理运动；确认授权后开启写权限 |
 | `TimeoutError` | 已排队命令或空闲移交未在超时内得到 Host 确认 | `HostControlSession` 自动下发停机保护；继续前须重新检查状态与链路 |
 | `RuntimeError` | 反馈过期、Host 会话／标定／升降参考变化、跟踪失败，或**已发命令后**触发的校验失败（`Host motion interrupted`） | `HostControlSession` 自动下发停机保护，绝不误报为未动拒识 |
 
-在 `alohamini agent mcp` 中，上述异常统一封装为标准 MCP 工具错误（`isError: true`，附带 `error` 与 `error_type` 字段），不会触发 JSON-RPC 连接断开。
+高层智能体、沙箱代码单元与 MCP 工具错误封装见[机器人智能体](agents.md#工具与-mcp-错误语义)。
 
 ### 资源边界
 

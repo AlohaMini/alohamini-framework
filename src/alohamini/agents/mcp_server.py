@@ -37,7 +37,20 @@ class AlohaMiniMcpServer:
     def __init__(self, tools, *, backend_name: str, allow_motion: bool):
         self.tools = tools
         self.backend_name = backend_name
-        self.allow_motion = allow_motion
+        self.allow_motion = bool(allow_motion) if backend_name == "host" else True
+
+    def _action_contract(self) -> dict[str, Any] | None:
+        return (
+            self.tools.backend.action_contract()
+            if hasattr(self.tools.backend, "action_contract")
+            else None
+        )
+
+    def _frame(self) -> str:
+        contract = self._action_contract()
+        return (contract or {}).get("frame") or (
+            "base_link" if self.backend_name == "host" else "world"
+        )
 
     def _instructions(self) -> str:
         return build_host_control_prompt(
@@ -49,6 +62,7 @@ class AlohaMiniMcpServer:
 
     def tool_definitions(self) -> list[dict[str, Any]]:
         handlers = self.tools.handlers
+        frame = self._frame()
         arm_pose_schema = {
             "type": "object",
             "properties": {
@@ -58,8 +72,8 @@ class AlohaMiniMcpServer:
                     "minItems": 3,
                     "maxItems": 3,
                     "description": (
-                        "Absolute target [x, y, z] in metres "
-                        "(base_link: +X forward, +Y left, +Z up)."
+                        f"Absolute target [x, y, z] in metres "
+                        f"({frame}: +X forward, +Y left, +Z up)."
                     ),
                 },
                 "pitch": {
@@ -76,7 +90,7 @@ class AlohaMiniMcpServer:
             {
                 "name": "get_robot_info",
                 "description": (
-                    "Read backend description, base_link frame, cameras, "
+                    f"Read backend description, {frame} frame, cameras, "
                     "motion mode and available skills."
                 ),
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -112,7 +126,7 @@ class AlohaMiniMcpServer:
                 "name": "move_arm",
                 "description": (
                     "Move one arm ('left' or 'right') to absolute xyz or by "
-                    "relative offset [dx, dy, dz] in base_link metres."
+                    f"relative offset [dx, dy, dz] in {frame} metres."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -191,7 +205,7 @@ class AlohaMiniMcpServer:
                     "name": "move_arms",
                     "description": (
                         "Move left and/or right arms simultaneously to target TCP poses "
-                        "in base_link."
+                        f"in {frame}."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -288,7 +302,7 @@ class AlohaMiniMcpServer:
                 {
                     "name": "to_world",
                     "description": (
-                        "Project a calibrated camera pixel [u, v] to base_link 3D "
+                        f"Project a calibrated camera pixel [u, v] to {frame} 3D "
                         "using depth, plane z, or stereo pair."
                     ),
                     "inputSchema": {
@@ -321,16 +335,15 @@ class AlohaMiniMcpServer:
             if name == "get_robot_info":
                 if not self.tools.views:
                     self.tools.refresh()
+                contract = self._action_contract()
                 info = {
                     "backend": self.backend_name,
                     "allow_motion": self.allow_motion,
-                    "frame": "base_link",
+                    "frame": self._frame(),
                     "axes": "+X forward, +Y left, +Z up",
                     "cameras": list(self.tools.views),
                     "description": self.tools.describe(),
-                    "action_contract": self.tools.backend.action_contract()
-                    if hasattr(self.tools.backend, "action_contract")
-                    else None,
+                    "action_contract": contract,
                     "skills": list(self.tools.skills.entries) if self.tools.skills else [],
                 }
                 return {"content": [_json_text(info)]}
@@ -473,7 +486,7 @@ class AlohaMiniMcpServer:
                         {
                             "name": "alohamini_control_guide",
                             "description": (
-                                "Concise base_link whole-body control guide for external "
+                                "Concise whole-body control guide for external "
                                 "multimodal/coding agents on AlohaMini."
                             ),
                         }
@@ -483,7 +496,7 @@ class AlohaMiniMcpServer:
                 if params.get("name") != "alohamini_control_guide":
                     raise KeyError(f"Unknown prompt {params.get('name')!r}")
                 result = {
-                    "description": "AlohaMini base_link whole-body MCP control guide",
+                    "description": "AlohaMini whole-body MCP control guide",
                     "messages": [
                         {
                             "role": "user",
