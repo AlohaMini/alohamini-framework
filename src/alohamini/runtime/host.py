@@ -885,6 +885,25 @@ class NativeHost:
         payload["_host_timing"]["camera_capture_monotonic_s"] = {
             name: pair[0] for name, pair in selected.items()
         }
+        states = {}
+        details = {}
+        for name, camera in self._cameras.items():
+            health = self._camera_health(camera, now)
+            if health is not None:
+                cam_state, cam_detail = health
+                if name in errors and cam_state in ("ready", "starting", "waking"):
+                    cam_state = "error"
+                    cam_detail = errors[name]
+                states[name] = cam_state
+                if cam_detail:
+                    details[name] = cam_detail
+            elif name in errors:
+                states[name] = "error"
+                details[name] = errors[name]
+            elif name in selected:
+                states[name] = "ready"
+            else:
+                states[name] = "unavailable"
         payload["_camera_status"] = {
             "unavailable": [
                 name
@@ -892,6 +911,8 @@ class NativeHost:
                 if not histories[name] or now - histories[name][-1][0] > 0.5
             ],
             "errors": errors,
+            "states": states,
+            **({"details": details} if details else {}),
         }
         return {name: pair[1] for name, pair in selected.items()}
 
@@ -1048,6 +1069,51 @@ class NativeHost:
                 else:
                     raise
 
+    @staticmethod
+    def _camera_health(camera, now: float) -> tuple[str, str | None] | None:
+        status_fn = getattr(camera, "status", None)
+        if not callable(status_fn):
+            return None
+        try:
+            result = status_fn(now=now)
+        except Exception:
+            return None
+        if (
+            isinstance(result, tuple)
+            and len(result) == 2
+            and isinstance(result[0], str)
+            and (result[1] is None or isinstance(result[1], str))
+        ):
+            return result
+        return None
+
+    def _log_camera_startup_summary(self) -> None:
+        """Log a non-blocking snapshot of camera readiness when Host enters ready state."""
+        if not self._cameras:
+            return
+        now = time.monotonic()
+        parts = []
+        all_ready = True
+        degraded = False
+        for name, camera in self._cameras.items():
+            health = self._camera_health(camera, now)
+            cam_state, cam_detail = health if health is not None else ("ready", None)
+            if cam_state != "ready":
+                all_ready = False
+                if cam_state not in ("starting", "waking"):
+                    degraded = True
+                parts.append(
+                    f"{name}={cam_state} ({cam_detail})" if cam_detail else f"{name}={cam_state}"
+                )
+            else:
+                parts.append(f"{name}=ready")
+        if all_ready:
+            logger.info("Cameras ready: %s", ", ".join(self._cameras))
+        elif degraded:
+            logger.warning("Camera status: %s", ", ".join(parts))
+        else:
+            logger.info("Camera status: %s", ", ".join(parts))
+
     def run(
         self,
         stop_event: threading.Event | None = None,
@@ -1075,6 +1141,7 @@ class NativeHost:
             use_panel = bool(panel is not None and panel.is_interactive())
             homing_phase = self.control.base_lift.lift_homing_phase
             if homing_phase is None:
+                self._log_camera_startup_summary()
                 logger.info("Waiting for commands...")
             while not stop.is_set():
                 loop_start_t = time.perf_counter()
@@ -1085,6 +1152,7 @@ class NativeHost:
                 if phase != homing_phase:
                     if phase == "complete":
                         logger.info("Lift axis homed to 0mm.")
+                        self._log_camera_startup_summary()
                         logger.info("Waiting for commands...")
                     homing_phase = phase
                 now = time.monotonic()
