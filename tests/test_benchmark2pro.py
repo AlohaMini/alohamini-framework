@@ -2413,3 +2413,29 @@ def test_startup_wizard_auditor_edge_cases(tmp_path, monkeypatch):
     assert "原生权重专属参数" in edge_txt
     assert "无交集" in edge_txt
     assert "输入无效，请按回车或 y 开始" in edge_txt
+
+
+def test_capture_live_camera_bgr_decodes_host_jpeg_bytes():
+    from types import SimpleNamespace
+
+    import cv2
+    import numpy as np
+
+    from alohamini.benchmark.runner import _capture_live_camera_bgr
+
+    # Real Host 5556 JPEG wire convention encodes an RGB array via OpenCV imencode:
+    # pure red in RGB is (255, 0, 0), which decodes to BGR (0, 0, 255).
+    rgb_red = np.zeros((16, 24, 3), dtype=np.uint8)
+    rgb_red[:, :, 0] = 255
+    ok, encoded = cv2.imencode(".jpg", rgb_red, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    assert ok
+    snap = SimpleNamespace(images={"forward": encoded.tobytes()})
+    client = SimpleNamespace(refresh=lambda *, include_images=False: snap)
+
+    result = _capture_live_camera_bgr(client, "forward", timeout_s=0.2)
+    assert result is not None
+    bgr, chosen = result
+    assert chosen == "forward"
+    assert bgr.shape == (16, 24, 3)
+    assert int(bgr[8, 12, 2]) > 230  # Red channel in BGR
+    assert int(bgr[8, 12, 0]) < 25  # Blue channel in BGR

@@ -11,6 +11,7 @@ AlohaMini 双臂移动机器人的控制、数据采集与算法开发平台。�
 - [安装](docs/zh-CN/install.md)：PC、树莓派、策略扩展与仿真环境。
 - [AlohaMini 使用手册](docs/zh-CN/alohamini.md)：型号、接线、标定、Host、遥操与本地数采。
 - [训练与部署](docs/zh-CN/training.md)：数据选择与转换、策略训练、离线检查、云端推理与真机评估。
+- [AlohaMini-Bench 基准评测（`benchmark2pro`）](docs/zh-CN/benchmark.md)：36+4 标准化题卡真机评测、交互式启动引导、白板视觉验收、离线数据集计分与 Excel 汇总。
 - [ROS2](docs/zh-CN/ros2.md)：整机状态、相机、运动控制与 MoveIt。
 - [EDU 导航](docs/zh-CN/ros2-navigation.md)：雷达、IMU、建图与自主导航。
 - [仿真指南](docs/zh-CN/simulation.md)介绍 EmbodiChain 任务、数据生成、真机轨迹对照，以及 MuJoCo、ManiSkill 和 RoboTwin 的使用方法。

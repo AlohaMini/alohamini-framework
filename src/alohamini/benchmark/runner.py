@@ -1170,7 +1170,7 @@ def _capture_live_camera_bgr(
 
         from alohamini.errors import ResponseTimeoutError
 
-        read_fn = getattr(client, "refresh", client.read)
+        read_fn = getattr(client, "refresh", None) or client.read
         deadline = time.monotonic() + timeout_s
         while True:
             try:
@@ -1181,9 +1181,14 @@ def _capture_live_camera_bgr(
             if isinstance(images, Mapping) and images:
                 chosen = _pick_camera_name(list(images), camera)
                 raw = images[chosen]
-                arr = np.asarray(raw)
+                if isinstance(raw, (bytes, bytearray, memoryview)):
+                    from alohamini.datasets.images import decode_host_image
+
+                    arr = decode_host_image(bytes(raw))
+                else:
+                    arr = np.asarray(raw)
                 if arr.ndim == 3 and arr.shape[2] >= 3:
-                    # Host snapshots use RGB; OpenCV expects BGR.
+                    # Host snapshots decode to RGB; OpenCV expects BGR.
                     bgr = cv2.cvtColor(arr[:, :, :3].astype(np.uint8), cv2.COLOR_RGB2BGR)
                     return bgr, chosen
             if time.monotonic() >= deadline:
