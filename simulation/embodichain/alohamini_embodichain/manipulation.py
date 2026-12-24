@@ -225,6 +225,16 @@ class Manipulation:
         indices = [self.world.names.index(side + "_gripper") for side in angles]
         self._ramp(indices, np.array(list(angles.values())), seconds)
 
+    def set_lift(self, height_m: float, seconds: float = 1.0):
+        finite_number(height_m, "Lift height")
+        index = self.world.names.index("vertical_move")
+        lo, hi = self.world.command_limits.get(
+            "vertical_move", self.world.space.joints["vertical_move"].position_limits
+        )
+        if not np.float32(lo) <= np.float32(height_m) <= np.float32(hi):
+            raise ValueError(f"Lift target {height_m} m outside [{lo}, {hi}] m")
+        self._ramp([index], np.array([height_m], dtype=float), seconds)
+
     def _home_joints(self, sides, *, preserve_grip):
         names = [
             name
@@ -234,28 +244,45 @@ class Manipulation:
         ]
         return names, [self.world.names.index(name) for name in names]
 
-    def home_status(self, window, sides=("left", "right"), *, preserve_grip=False):
+    def home_status(
+        self, window, sides=("left", "right"), *, preserve_grip=False, include_lift=False
+    ):
         names, indices = self._home_joints(sides, preserve_grip=preserve_grip)
-        error = np.max(np.abs(np.stack(window)[:, indices] - self.start[indices]), axis=0)
+        samples = np.stack(window)
+        error = np.max(np.abs(samples[:, indices] - self.start[indices]), axis=0)
         worst = int(np.argmax(error))
         tolerance = float(np.deg2rad(2.0))
-        return {
-            "reached": bool(error[worst] <= tolerance),
+        reached = bool(error[worst] <= tolerance)
+        status = {
+            "reached": reached,
             "worst_joint": names[worst],
             "max_joint_error_rad": float(error[worst]),
             "tolerance_rad": tolerance,
         }
+        if include_lift:
+            lift_idx = self.world.names.index("vertical_move")
+            lift_err = float(np.max(np.abs(samples[:, lift_idx] - self.start[lift_idx])))
+            lift_tol = 0.005
+            status["reached"] = bool(reached and lift_err <= lift_tol)
+            status["lift_error_m"] = lift_err
+            status["lift_tolerance_m"] = lift_tol
+        return status
 
-    def return_to_start(self, sides=("left", "right"), *, preserve_grip=False):
+    def return_to_start(self, sides=("left", "right"), *, preserve_grip=False, include_lift=False):
         """Return selected joints to their initial targets and verify measured posture."""
         _, indices = self._home_joints(sides, preserve_grip=preserve_grip)
         self._ramp(indices, self.start[indices], 1.6)
+        if include_lift:
+            lift_idx = self.world.names.index("vertical_move")
+            self._ramp([lift_idx], np.array([self.start[lift_idx]]), 1.0)
         self.hold(0.25)
         window = []
         for _ in range(SETTLING_FRAMES):
             self.hold(1 / FPS)
             window.append(self.world.joints())
-        return self.home_status(window, sides, preserve_grip=preserve_grip)
+        return self.home_status(
+            window, sides, preserve_grip=preserve_grip, include_lift=include_lift
+        )
 
     def _gripper(self, side, angle, seconds):
         index = self.world.names.index(side + "_gripper")

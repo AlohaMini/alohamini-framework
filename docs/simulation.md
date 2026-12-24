@@ -15,9 +15,10 @@ Run all commands from the repository root inside `conda activate alohamini` (exc
 | `reach` | Move the right TCP 7 cm above the blue block without moving the block over 6 mm. |
 | `push` | Push the blue block completely into the orange goal zone. |
 | `color-sort` | Sort 1–4 printed blocks into matching baskets using one arm, both arms, or a tabletop handover. |
+| `mug-tree` | Grasp the red mug on the lowered desk, raise the lift axis (`300 → 450 mm`), hang its handle on the top-left peg, and return home. |
 | `tangram` | Insert the circle, pentagon, and square pieces into their matching board slots in order. |
 
-Prepare the 3MF print kits once into `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets` (override with `--asset-dir`):
+Prepare the 3MF print kits once into `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets` (override with `--asset-dir`; `mug-tree` ships bundled assets and optionally accepts `--mug-tree` + `--mug`):
 
 | Option | Model | Spec |
 | --- | --- | --- |
@@ -30,7 +31,7 @@ Prepare the 3MF print kits once into `$ALOHAMINI_WORKSPACE/simulation/embodichai
 alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
   --blocks blocks.3mf --basket basket.3mf
 
-# Quick start (works for reach, push, color-sort, and tangram)
+# Quick start (works for reach, push, color-sort, mug-tree, and tangram)
 alohamini sim demo color-sort
 alohamini sim collect color-sort --episodes 7 --output ~/Alohamini_workspace/datasets/sim_color_sort
 alohamini sim collect --recipe examples/simulation/color_sort.json \
@@ -74,7 +75,7 @@ alohamini sim demo tangram --replay
 
 | Task group | Default `--coordinates` | Default `--cameras` | Recorded fields |
 | --- | --- | --- | --- |
-| `color-sort` | `host` | `alohamini4` | 18-dim Host `action`/`observation.state` (14 normalized arm/gripper + 3 fixed base vel + 600 mm lift), 15-dim `simulation.qpos`/`simulation.target`, and four 640×480 MP4 streams (`forward`, `chest`, `wrist_left`, `wrist_right`) |
+| `color-sort`, `mug-tree` | `host` | `alohamini4` | 18-dim Host `action`/`observation.state` (14 normalized arm/gripper + 3 fixed base vel + lift `600 mm` fixed for `color-sort` or dynamic `300–450 mm` for `mug-tree`), 15-dim `simulation.qpos`/`simulation.target`, and four 640×480 MP4 streams (`forward`, `chest`, `wrist_left`, `wrist_right`) |
 | `reach`, `push`, `tangram` | `urdf` | `workspace` | 15-dim URDF `action`/`observation.state` (rad, m) and one `workspace` RGB image stream |
 
 - **Host coordinates (`--coordinates host`)**: quantizes commands to reference encoder ticks, interpolates linearly across the 10 physics substeps, and keeps shoulder lift / elbow flex at least 2° inside folded limits. Drive limits and interpolation settings are recorded in `meta/simulation.json`.

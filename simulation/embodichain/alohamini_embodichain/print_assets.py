@@ -93,6 +93,11 @@ def load_kit(asset_dir, task, *, required=()):
                 f"Incomplete {task} kit: {kit.path(name)}. "
                 "Run alohamini sim prepare-assets with the original prints."
             )
+    if task == "mug-tree" and not sorted((kit.directory / "mug_collision").glob("part_*.obj")):
+        raise FileNotFoundError(
+            f"Incomplete mug-tree kit: missing mug_collision/part_*.obj in {kit.directory}. "
+            "Run alohamini sim prepare-assets --mug-tree ... --mug ... with the original prints."
+        )
     return kit
 
 
@@ -149,6 +154,7 @@ def _export_mug_tree_kit(tree_path: Path, mug_path: Path, directory: Path):
         base_v, base_t = _load_3mf_object(archive, "3D/Objects/object_1.model")
         branch_v, branch_t = _load_3mf_object(archive, "3D/Objects/object_2.model")
         pole_v, pole_t = _load_3mf_object(archive, "3D/Objects/object_8.model")
+    # CAD assembly sockets (millimetres) for the physical 6-peg mug tree print.
     base_pos = base_v + np.array([0.0, 0.0, 11.0])
     pole_pos = pole_v + np.array([0.0, 0.0, 157.0])
     branch_root = branch_v + np.array([21.650635123252869, 0.0, 12.5])
@@ -174,6 +180,11 @@ def _export_mug_tree_kit(tree_path: Path, mug_path: Path, directory: Path):
         trimesh.repair.fix_normals(part)
     tree_mesh = trimesh.util.concatenate(parts)
     tree_mesh.apply_translation([0.0, 0.0, -float(tree_mesh.bounds[0, 2])])
+    expected_tree = _PARTS["mug-tree"]["mug_tree"]["mug_tree"][1]
+    if not np.allclose(tree_mesh.extents, expected_tree, atol=0.002, rtol=0):
+        raise ValueError(
+            f"{tree_path.name}: unexpected mug tree dimensions: {tree_mesh.extents.tolist()}"
+        )
     tree_mesh.export(
         directory / "mug_tree.obj", include_color=False, include_texture=False, digits=9
     )
@@ -183,6 +194,9 @@ def _export_mug_tree_kit(tree_path: Path, mug_path: Path, directory: Path):
         mug_mesh.apply_scale(0.001)
     mug_mesh.apply_translation([0.0, 0.0, -float(mug_mesh.bounds[0, 2])])
     trimesh.repair.fix_normals(mug_mesh)
+    expected_mug = _PARTS["mug-tree"]["mug"]["mug"][1]
+    if not np.allclose(mug_mesh.extents, expected_mug, atol=0.002, rtol=0):
+        raise ValueError(f"{mug_path.name}: unexpected mug dimensions: {mug_mesh.extents.tolist()}")
     mug_mesh.export(directory / "mug.obj", include_color=False, include_texture=False, digits=6)
 
     hulls = coacd.run_coacd(

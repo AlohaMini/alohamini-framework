@@ -15,9 +15,10 @@
 | `reach` | 右爪保持起始开度，将 TCP 移到蓝色方块顶面上方 7 cm，方块位移不超过 6 mm。 |
 | `push` | 将蓝色方块完整推入橙色目标区。 |
 | `color-sort` | 按筐内样例颜色分拣 1–4 块积木，支持单臂、双臂和桌面交接。 |
+| `mug-tree` | 在降高桌面夹持红杯壁，动态升起升降轴（`300 → 450 mm`），将杯耳挂上顶层左钩后归位。 |
 | `tangram` | 左臂依次将圆形、五边形、方形拼块旋转并放入对应凹槽。 |
 
-按需准备 3MF 打印件，默认存放在 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`（可用 `--asset-dir` 指定）：
+按需准备 3MF 打印件，默认存放在 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`（可用 `--asset-dir` 指定；`mug-tree` 已内嵌资产，也可用 `--mug-tree` + `--mug` 覆盖）：
 
 | 参数 | 作品 | 打印规格 |
 | --- | --- | --- |
@@ -30,7 +31,7 @@
 alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
   --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
 
-# 最简启动（适用于 reach / push / color-sort / tangram）
+# 最简启动（适用于 reach / push / color-sort / mug-tree / tangram）
 alohamini sim demo color-sort
 alohamini sim collect color-sort --episodes 7 --output ~/Alohamini_workspace/datasets/sim_color_sort
 alohamini sim collect --recipe examples/simulation/color_sort.json \
@@ -74,7 +75,7 @@ alohamini sim demo tangram --replay
 
 | 任务组 | 默认 `--coordinates` | 默认 `--cameras` | 保存字段 |
 | --- | --- | --- | --- |
-| `color-sort` | `host` | `alohamini4` | 18 维 Host `action`/`observation.state`（14 归一化臂爪 + 3 固定底盘速度 + 600 mm 升降）、15 维 `simulation.qpos`/`simulation.target`，以及四路 640×480 MP4（`forward`、`chest`、`wrist_left`、`wrist_right`） |
+| `color-sort`、`mug-tree` | `host` | `alohamini4` | 18 维 Host `action`/`observation.state`（14 归一化臂爪 + 3 固定底盘速度 + 升降轴：`color-sort` 固定 `600 mm`、`mug-tree` 动态 `300–450 mm`）、15 维 `simulation.qpos`/`simulation.target`，以及四路 640×480 MP4（`forward`、`chest`、`wrist_left`、`wrist_right`） |
 | `reach`、`push`、`tangram` | `urdf` | `workspace` | 15 维 URDF `action`/`observation.state`（rad、m）与单路 `workspace` RGB 图像 |
 
 - **Host 坐标（`--coordinates host`）**：指令按参考编码器刻度量化并在 10 个物理子步间线性插值，肩抬与肘屈距折叠限位至少留 2°。插值方式与驱动上限记录在 `meta/simulation.json`。

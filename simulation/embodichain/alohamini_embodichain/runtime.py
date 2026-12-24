@@ -289,7 +289,8 @@ def open_world(
             for values in (props.stiffness, props.damping, props.max_effort):
                 values.pop("wheel[1-3]_joint", None)
         if host_coordinates is None and getattr(scene, "host_commands", False):
-            host_coordinates = HostCoordinates(MODEL, space.joints, pose["vertical_move"])
+            lift_target = None if getattr(scene, "dynamic_lift", False) else pose["vertical_move"]
+            host_coordinates = HostCoordinates(MODEL, space.joints, lift_target)
         if parked and host_coordinates is not None:
             limits = host_drive_limits()
             props.max_velocity = limits["velocity"].copy()
