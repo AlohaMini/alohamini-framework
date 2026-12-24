@@ -52,7 +52,13 @@ def box(size, color):
     return CubeCfg(size=list(size), visual_material=VisualMaterialCfg(base_color=[*color, 1.0]))
 
 
-def make_scene(task, seed, ordinal, asset_dir=None):
+def make_scene(task, seed, ordinal, asset_dir=None, sort=None):
+    if task == "color-sort":
+        from .color_sort import make_scene as make_sort
+
+        return make_sort(asset_dir, seed, ordinal, sort)
+    if sort is not None:
+        raise ValueError("Sorting options require color-sort")
     if task in PRINTED_TASKS:
         return printed_task(task).make_scene(asset_dir, seed, ordinal)
     if task not in TASKS:

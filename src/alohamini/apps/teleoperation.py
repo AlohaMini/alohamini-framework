@@ -1,6 +1,6 @@
 # Copyright 2024-2026 The HuggingFace Inc. team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from teleoperate_bi.py, AlohaMiniClient keyboard mapping and teleop_monitor.py.
+# Bimanual leader and keyboard teleoperation loop with low-rate terminal monitor.
 """Leader/keyboard teleoperation in Host command units."""
 
 import logging
@@ -12,6 +12,7 @@ import time
 from contextlib import ExitStack
 
 from alohamini._validation import finite_number
+from alohamini.apps._terminal_panel import suppress_terminal_echo, suspend_for_external_write
 from alohamini.apps.teleop_monitor import TeleopMonitor
 from alohamini.client import HostClient, control_feedback_valid
 from alohamini.client import control_session_compatible as _same_control_session
@@ -19,7 +20,7 @@ from alohamini.errors import ResponseTimeoutError
 from alohamini.hardware.leader import BimanualLeader
 from alohamini.inputs.keyboard import BASE_SPEED_LEVELS
 from alohamini.model import get_robot_model
-from alohamini.protocol import HostSnapshot, decode_command_context
+from alohamini.protocol import IDLE_LEASE, HostSnapshot, decode_command_context
 from alohamini.runtime.handover import measured_hold_targets
 
 logger = logging.getLogger(__name__)
@@ -30,11 +31,24 @@ class LiftHeightEntry:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._output_epoch = 0
         self.reset()
 
     def reset(self):
         with self._lock:
             self._limits = self._text = self._target = None
+
+    @property
+    def active(self) -> bool:
+        """Whether an interactive height prompt is currently awaiting digits."""
+        with self._lock:
+            return self._text is not None
+
+    @property
+    def output_epoch(self) -> int:
+        """Monotonic counter incremented whenever this prompt writes to stdout."""
+        with self._lock:
+            return self._output_epoch
 
     def target(self, lower, upper, *, manual):
         with self._lock:
@@ -79,8 +93,10 @@ class LiftHeightEntry:
                 if message is None:
                     message = f"Lift height (mm): {self._text}"
                     end = ""
-        if message is not None:
-            print(f"\r\033[K{message}", end=end, flush=True)
+            if message is not None:
+                with suspend_for_external_write():
+                    print(f"\r\033[K{message}", end=end, flush=True)
+                self._output_epoch += 1
 
 
 class KeyboardInput:
@@ -99,7 +115,10 @@ class KeyboardInput:
             or os.environ.get("WAYLAND_DISPLAY")
             or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
         ):
-            raise RuntimeError("键盘遥操需要 X11 桌面；仅用主臂时加 --no_keyboard。")
+            raise RuntimeError(
+                "Keyboard teleoperation requires an X11 desktop; "
+                "pass --no_keyboard to use leader arms only."
+            )
         from pynput import keyboard
 
         def update(key, pressed):
@@ -112,7 +131,7 @@ class KeyboardInput:
         self._listener.start()
         if getattr(self._listener, "IS_TRUSTED", True) is False:
             self.close()
-            raise RuntimeError("键盘监听缺少系统输入权限。")
+            raise RuntimeError("Keyboard listener lacks system input permissions.")
         return self
 
     def __exit__(self, *_exc):
@@ -139,7 +158,7 @@ class KeyboardInput:
                 return None
             if self._listener is None or not self._listener.is_alive():
                 self._pressed.clear()
-                raise RuntimeError("键盘监听已停止，遥操退出。")
+                raise RuntimeError("Keyboard listener stopped; exiting teleoperation.")
             return set(self._pressed)
 
     def close(self):
@@ -253,8 +272,56 @@ def ready_units(snapshot: HostSnapshot, robot_model: str, client_id: str) -> dic
     return units
 
 
+def _send_and_confirm_idle(client, identity, snapshot, *, after_stop: bool) -> None:
+    """Send IDLE_LEASE and wait briefly for Host to enter supervised READY."""
+    verb = "Idle handoff" if after_stop else "Idle stop"
+    suffix = " after stop" if after_stop else ""
+    fallback_effect = "release control" if after_stop else "stop motion"
+    try:
+        idle = client.send_command({IDLE_LEASE: 1}, based_on=snapshot)
+        if idle is None:
+            logger.warning(
+                "%s was not sent%s; Host watchdog will %s after command timeout.",
+                verb,
+                suffix,
+                fallback_effect,
+            )
+            return
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            reply = client.read().payload["_safety"]
+            if (
+                reply.get("host_session_id") != identity.host_session_id
+                or reply.get("control_epoch") != identity.control_epoch
+                or reply.get("control_owner") not in (None, client.client_id)
+            ):
+                return
+            command = reply.get("command", {})
+            if (
+                command.get("client_id") == client.client_id
+                and command.get("sequence") == idle.sequence
+                and reply.get("phase") == "ready"
+                and reply.get("target_source") == "idle"
+            ):
+                return
+        logger.warning(
+            "%s was not confirmed%s; Host watchdog will %s after command timeout.",
+            verb,
+            suffix,
+            fallback_effect,
+        )
+    except Exception as exc:
+        logger.warning(
+            "%s%s did not complete: %s; Host watchdog will %s on disconnect.",
+            verb,
+            suffix,
+            exc,
+            fallback_effect,
+        )
+
+
 def stop_owned_robot(client, robot_model, identity):
-    """Best-effort measured hold/zero, only for this unchanged control lease."""
+    """Best-effort measured hold/zero and idle handoff for this unchanged control lease."""
     if identity is None or identity.client_id != client.client_id:
         return
     try:
@@ -266,28 +333,75 @@ def stop_owned_robot(client, robot_model, identity):
             or safety.get("control_epoch") != identity.control_epoch
         ):
             return
-        # A prefetched reply can precede our first command's ownership claim.
-        # A newer sequence on the same lease also supersedes that in-flight command.
+        # On supporting Hosts where this client already holds the lease, a single
+        # IDLE_LEASE atomically stops motion (measured arm hold + zero base/lift
+        # velocity) and transitions to supervised READY without watchdog expiry.
+        if (
+            snapshot.robot_model == robot_model
+            and not safety.get("fault")
+            and safety.get("supports_idle_lease") is True
+            and safety.get("control_owner") == client.client_id
+            and safety.get("phase") in ("ready", "active")
+            and decode_command_context(snapshot.payload, client_id=client.client_id) is not None
+        ):
+            if (
+                safety.get("phase") == "ready"
+                and safety.get("target_source") == "idle"
+                and safety.get("command", {}).get("sequence") == identity.sequence
+            ):
+                return
+            _send_and_confirm_idle(client, identity, snapshot, after_stop=False)
+            return
+        # A prefetched reply can precede our first command's ownership claim, or
+        # the Host may predate IDLE_LEASE. Send explicit measured hold targets
+        # first to supersede any in-flight command, then hand off to idle if supported.
         units = ready_units(snapshot, robot_model, client.client_id)
         if units is None:
             return
-        targets = measured_hold_targets(snapshot, [*units, "lift_axis.height_mm"])
+        try:
+            targets = measured_hold_targets(snapshot, [*units, "lift_axis.height_mm"])
+        except ValueError:
+            # If the lift overran past feedback tolerance, stop it explicitly
+            # without driving it back while still holding the arms and base.
+            targets = measured_hold_targets(snapshot, units)
+            targets["lift_axis.stop"] = 1.0
         stopped = client.send_command(targets, based_on=snapshot)
         if stopped is None:
-            logger.warning("停止目标未发送；Host watchdog 将在命令超时后停止运动。")
+            logger.warning(
+                "Stop target was not sent; Host watchdog will stop motion after command timeout."
+            )
             return
         deadline = time.monotonic() + 0.3
+        confirmed_snapshot = None
         while time.monotonic() < deadline:
-            reply = client.read().payload["_safety"]
+            reply_snapshot = client.read()
+            reply = reply_snapshot.payload["_safety"]
             command = reply.get("command", {})
             if (
                 command.get("client_id") == client.client_id
                 and command.get("sequence") == stopped.sequence
             ):
-                return
-        logger.warning("未确认停止目标；Host watchdog 将在命令超时后停止运动。")
+                confirmed_snapshot = reply_snapshot
+                break
+        if confirmed_snapshot is None:
+            logger.warning(
+                "Stop target was not confirmed; "
+                "Host watchdog will stop motion after command timeout."
+            )
+            return
+        confirmed_safety = confirmed_snapshot.payload["_safety"]
+        if (
+            confirmed_safety.get("supports_idle_lease") is True
+            and confirmed_safety.get("control_owner") == client.client_id
+            and confirmed_safety.get("host_session_id") == identity.host_session_id
+            and confirmed_safety.get("control_epoch") == identity.control_epoch
+            and confirmed_safety.get("phase") == "active"
+        ):
+            _send_and_confirm_idle(client, identity, confirmed_snapshot, after_stop=True)
     except Exception as exc:
-        logger.warning("停止请求未完成：%s；Host watchdog 负责断联停止。", exc)
+        logger.warning(
+            "Stop request did not complete: %s; Host watchdog will stop motion on disconnect.", exc
+        )
 
 
 def run_loop(
@@ -318,7 +432,8 @@ def run_loop(
         raise ValueError("Teleoperation needs a leader or keyboard")
     stop = stop_event if stop_event is not None else threading.Event()
     mapper = KeyboardTargets(lift_entry)
-    monitor = TeleopMonitor()
+    monitor = TeleopMonitor(target_hz=fps)
+    last_entry_epoch = lift_entry.output_epoch if lift_entry is not None else 0
     identity = context = previous = None
     debug_report_t = -math.inf
     timeout_report_t = -math.inf
@@ -329,7 +444,10 @@ def run_loop(
         for m in get_robot_model(robot_model).actuators
         if m.name.startswith("arm_")
     }
+    echo_stack = ExitStack()
     try:
+        if keyboard is not None and monitor.is_interactive():
+            echo_stack.enter_context(suppress_terminal_echo())
         while not stop.is_set():
             t0 = time.perf_counter()
             if client is None:
@@ -362,7 +480,8 @@ def run_loop(
                     and now - waiting_since >= 0.5
                     and now - timeout_report_t >= 1.0
                 ):
-                    logger.warning("等待 Host 新反馈，暂不发送动作：%s", exc)
+                    monitor.suspend()
+                    logger.warning("Waiting for fresh Host feedback; pausing action sends: %s", exc)
                     timeout_report_t = now
                     timeout_warned = True
                 if not cached_valid:
@@ -372,7 +491,8 @@ def run_loop(
                     continue
                 snapshot = previous
             if new_response and timeout_warned:
-                logger.info("Host 反馈恢复，继续遥操。")
+                monitor.suspend()
+                logger.info("Host feedback recovered; resuming teleoperation.")
             if new_response:
                 waiting_since = None
                 timeout_warned = False
@@ -388,21 +508,25 @@ def run_loop(
                 # The old lease is no longer ours: cleanup must not claim a new one.
                 identity = None
                 if safety.get("host_session_id") != context[0]:
-                    raise RuntimeError("Host 已重启或会话已更换，请重新启动遥操。")
+                    raise RuntimeError("Host restarted or session changed; restart teleoperation.")
                 if units is None or not _same_control_session(previous, snapshot, client.client_id):
                     raise RuntimeError(
-                        f"Host 控制状态已改变：{context} → {current_context}；"
-                        f"owner={safety.get('control_owner')}，请检查 Host 日志。"
+                        f"Host control state changed: {context} -> {current_context}; "
+                        f"owner={safety.get('control_owner')}. Check Host logs."
                     )
                 mapper.reset()
                 # Source teleoperation resumes on valid feedback. Sample the
                 # current leader/keys below, never replay the pre-timeout action.
-                logger.info("Host 响应恢复，重新采样主臂和按键，继续遥操。")
+                monitor.suspend()
+                logger.info(
+                    "Host response recovered; resampling leader arms and keys to resume "
+                    "teleoperation."
+                )
                 context = current_context
             previous = snapshot
-            # Source AlohaMiniClient replenishes before local input processing.
-            # Refill the bounded window if transport backpressure delayed a send.
-            # The real client already replenishes before decoding the response.
+            # Refill the bounded request window before local input processing if
+            # transport backpressure delayed a send (HostClient also prefetches
+            # before decoding replies).
             client.prefetch()
             sent = False
             if units is None:
@@ -414,7 +538,16 @@ def run_loop(
                     break
                 if not control_feedback_valid(snapshot):
                     mapper.reset()
-                    monitor.update(snapshot.payload, sent=False, fresh=False, permitted=False)
+                    if lift_entry is not None and lift_entry.output_epoch != last_entry_epoch:
+                        monitor.suspend()
+                        last_entry_epoch = lift_entry.output_epoch
+                    monitor.update(
+                        snapshot.payload,
+                        sent=False,
+                        fresh=False,
+                        permitted=False,
+                        suppress_output=bool(lift_entry is not None and lift_entry.active),
+                    )
                     stop.wait(max(1.0 / fps - (time.perf_counter() - t0), 0.0))
                     continue
                 action.update(mapper.targets(keys, snapshot.payload, now=time.monotonic()))
@@ -425,6 +558,9 @@ def run_loop(
                     identity = submitted
                     context = current_context
                     sent = True
+            if lift_entry is not None and lift_entry.output_epoch != last_entry_epoch:
+                monitor.suspend()
+                last_entry_epoch = lift_entry.output_epoch
             monitor.update(
                 snapshot.payload,
                 sent=sent,
@@ -434,12 +570,16 @@ def run_loop(
                     and safety.get("lift_reference_valid") is True
                 ),
                 permitted=units is not None,
+                suppress_output=bool(lift_entry is not None and lift_entry.active),
+                currents_fresh=(new_response and safety.get("feedback_valid") is True),
             )
             if sent and on_frame is not None:
                 on_frame(snapshot, action)
             # Same per-cycle sleep as source precise_sleep on Linux, cancellable.
             stop.wait(max(1.0 / fps - (time.perf_counter() - t0), 0.0))
     finally:
+        echo_stack.close()
+        monitor.finish()
         mapper.reset()
         if client is not None:
             stop_owned_robot(client, robot_model, identity)
@@ -463,9 +603,11 @@ def teleoperate(
     tracking=False,
 ):
     if no_leader and no_keyboard:
-        raise ValueError("不能同时关闭主臂与键盘。")
+        raise ValueError("Cannot disable both leader arms and keyboard.")
     if tracking and no_robot:
-        raise ValueError("--tracking 需要真实 Host 反馈，不能与 --no_robot 一起使用。")
+        raise ValueError(
+            "--tracking requires live Host feedback and cannot be used with --no_robot."
+        )
     finite_number(fps, "teleoperation fps")
     if not 0 < fps <= 50:
         raise ValueError("Teleoperation fps must be in (0, 50]")

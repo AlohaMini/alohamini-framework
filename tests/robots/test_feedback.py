@@ -191,11 +191,35 @@ class FeedbackReaderTests(unittest.TestCase):
         self.assertEqual(result.samples["joint_1"].registers["status_raw"], 0)
         self.assertIn("0x29", result.failures["joint_1"])
         self.assertIn("Input voltage error", result.failures["joint_1"])
+        self.assertIn("OverEle error", result.failures["joint_1"])
+        self.assertIn("Overload error", result.failures["joint_1"])
+        self.assertIn("12.4V", result.failures["joint_1"])
         self.assertIn(
             "Servo reported input voltage outside its configured limits; "
             "check voltage at the servo and configured voltage limits",
             result.failures["joint_1"],
         )
+
+    def test_decode_servo_error_handles_multi_bit_unknown_and_invalid_inputs(self):
+        from alohamini.hardware.feetech import decode_servo_error, format_servo_error
+
+        self.assertEqual(decode_servo_error(0), ())
+        self.assertEqual(
+            decode_servo_error(0x25),
+            ("Input voltage error", "Overheat error", "Overload error"),
+        )
+        self.assertEqual(
+            decode_servo_error(0x41),
+            ("Input voltage error", "Unknown error bits 0x40"),
+        )
+        self.assertEqual(format_servo_error(0), "")
+        self.assertIn("measured 11.8V", format_servo_error(0x01, voltage_raw=118))
+        self.assertIn("measured 0.0V", format_servo_error(0x01, voltage_raw=0))
+        self.assertNotIn("measured", format_servo_error(0x01, voltage_raw=True))
+        self.assertNotIn("measured", format_servo_error(0x01, voltage_raw=300))
+        for bad in (True, -1, 256, 1.5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode_servo_error(bad)
 
     def test_corrupt_wrong_and_duplicate_packets_do_not_replace_samples(self):
         corrupt = packet(1)[:-1] + bytes([packet(1)[-1] ^ 1])

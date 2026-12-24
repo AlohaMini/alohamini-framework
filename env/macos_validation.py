@@ -15,10 +15,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = {
     "serial": [
-        "test_macos_serial.py", "test_feetech_packet_port.py",
+        "platform/test_macos_serial.py", "robots/test_feetech_packet_port.py",
         "robots/test_calibration_procedure.py",
-        "test_encoding_process.py::test_native_resident_memory_is_positive",
-        "test_encoding_process.py::test_parent_pipe_closure_exits_child_without_linux_prctl",
+        "robots/test_usb_setup.py::test_capture_assigns_sides_by_insertion_without_reading_motor_ports",
+        "robots/test_usb_setup.py::test_ambiguous_insertion_and_duplicate_serials_are_rejected",
+        "recording/test_encoding_process.py::test_native_resident_memory_is_positive",
+        "recording/test_encoding_process.py::test_parent_pipe_closure_exits_child_without_linux_prctl",
     ],
     "communication": [
         "robots/test_client.py", "robots/test_protocol.py",
@@ -45,15 +47,15 @@ SUITES = {
         "recording/test_recording_stats_resume.py",
     ],
     "video": [
-        "test_encoding_process.py", "recording/test_recording_background_video.py",
+        "recording/test_encoding_process.py", "recording/test_recording_background_video.py",
         "recording/test_recording_video_timing.py",
         "recording/test_recording_video_validation.py",
         "recording/test_recording_video_statistics.py",
-        "test_video_backend_selection.py",
+        "recording/test_video_backend_selection.py",
     ],
     "training": [
-        "test_macos.py", "test_macos_hardware.py", "test_macos_training.py",
-        "test_macos_coordinates.py",
+        "platform/test_macos.py", "platform/test_macos_hardware.py",
+        "platform/test_macos_training.py", "platform/test_macos_coordinates.py",
         "training/test_training_precision.py", "training/test_loss_metrics.py",
         "training/test_validation_loading.py", "training/test_training_logging.py",
         "training/test_ema.py", "training/test_policy_normalization.py",

@@ -2,6 +2,7 @@ import contextlib
 import copy
 import io
 import json
+import logging
 import sys
 import tempfile
 from pathlib import Path
@@ -67,7 +68,7 @@ def test_rtc_episode_waits_for_first_plan_and_stops_before_worker_cleanup(setup)
 
     from alohamini.learning.trajectory_execution import TrajectoryExecutor
     from alohamini.trajectory import DenseActionPlan
-    from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+    from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
 
     clock, client, policy, stop = setup
     policy.fps, policy.names, policy.task = 30, state_names("alohamini2pro"), "pick"
@@ -421,10 +422,10 @@ def test_expired_inference_waits_for_fresh_policy_cameras_on_recovery(setup, rec
             assert 1 - 1 / 30 <= clock.now - reads[0] <= 1
         policy.select_action.assert_called_once()
         assert not client.sent
-    assert "已丢弃本次动作" in caplog.text and "生成耗时 2.550s" in caplog.text
+    assert "discarded action" in caplog.text and "inference 2.550s" in caplog.text
 
 
-def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):
+def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup, caplog):
     clock, client, policy, _ = setup
     read = client.read
 
@@ -435,7 +436,7 @@ def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):
         return read(**kwargs)
 
     client.read = intermittent
-    with patch("builtins.input") as prompt:
+    with caplog.at_level(logging.INFO), patch("builtins.input") as prompt:
         assert run_evaluation(client, policy, "alohamini2pro", duration_s=1.8) > 1
     assert client.sent[0][0] < 0.1
     # Brief loss can reuse bounded feedback; prolonged loss pauses sending.
@@ -443,6 +444,8 @@ def test_prolonged_feedback_loss_pauses_then_automatically_resumes(setup):
     assert not any(1.0 <= sent_at < 1.5 for sent_at, _, _ in client.sent)
     assert policy.reset.call_count >= 2
     prompt.assert_not_called()
+    resumed = [r for r in caplog.records if "Evaluation resumed sending actions." in r.message]
+    assert resumed and all(r.levelno == logging.INFO for r in resumed)
 
 
 def test_joint_hold_and_release_keep_policy_running_without_confirmation(setup):
@@ -652,6 +655,26 @@ def test_camera_loss_after_first_policy_action_raises_without_retrying(setup):
     assert image_reads == 2
     policy.select_action.assert_called_once()
     assert len(client.sent) == 1
+
+
+def test_missing_policy_camera_error_includes_structured_host_state(setup):
+    _, client, policy, _ = setup
+    client.state.payload["_robot_metadata"]["cameras"] = ["wrist_left"]
+    client.state.payload["_host_timing"] = {"camera_capture_monotonic_s": {}}
+    client.state.payload["_camera_status"] = {
+        "unavailable": ["wrist_left"],
+        "errors": {},
+        "states": {"wrist_left": "reconnecting"},
+        "details": {"wrist_left": "Reconnecting /dev/am_camera_wrist_left"},
+    }
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Missing policy camera: wrist_left "
+            r"\(reconnecting: Reconnecting /dev/am_camera_wrist_left\)"
+        ),
+    ):
+        run_evaluation(client, policy, "alohamini2pro", fps=30, duration_s=0.1)
 
 
 def test_camera_state_skew_warns_but_keeps_advancing_actions(setup, caplog):
@@ -880,6 +903,142 @@ def test_runtime_summary_distinguishes_constant_targets_from_no_commands(setup):
     assert "target_changes=0" in output.getvalue()
 
 
+def test_run_evaluation_interactive_tty_renders_fixed_panel(setup, monkeypatch):
+    from alohamini.apps.evaluation import evaluate, format_evaluation_panel
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    clock, client, policy, _ = setup
+    client.state.payload["_safety"]["currents_ma"] = {"arm_left_shoulder_lift": -620.0}
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("NO_COLOR", "1")
+    tty_out = FakeTTY()
+    with (
+        patch("alohamini.apps.evaluation.suppress_terminal_echo") as echo_mock,
+        contextlib.redirect_stdout(tty_out),
+    ):
+        assert (
+            run_evaluation(
+                client,
+                policy,
+                "alohamini2pro",
+                duration_s=2.2,
+                episode_number=1,
+                total_episodes=3,
+            )
+            > 50
+        )
+    echo_mock.assert_not_called()
+    text = tty_out.getvalue()
+    assert "AlohaMini Evaluate  [EVAL]  Ep 1/3" in text
+    assert "Rate   eval" in text
+    assert "Body   lift 100.0 mm" in text
+    assert "hold none" in text
+    assert "peak L.lift -620mA" in text
+    assert "Starting evaluation" not in text
+    assert "[EVAL] select_hz=" not in text
+    assert "\033[3A\r" in text
+
+    # DAgger mode enables echo suppression on TTY, surfaces aligning/ready/human/paused badges,
+    # and tears down echo + panel before stop_owned_robot.
+    for phase_name, expected_badge in (
+        ("aligning", "[ALIGNING]"),
+        ("ready", "[READY]"),
+        ("human", "[HUMAN]"),
+        ("paused", "[PAUSED]"),
+    ):
+        panel_lines = format_evaluation_panel(
+            mode=phase_name,
+            remaining_s=15.0,
+            fps=30,
+            episode_number=1,
+            total_episodes=2,
+            payload=client.state.payload,
+            fresh=True,
+            show_dagger_keys=True,
+        )
+        assert expected_badge in panel_lines[0]
+        assert any("Space pause/resume" in line for line in panel_lines)
+
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def record_echo():
+        events.append("echo_enter")
+        try:
+            yield
+        finally:
+            events.append("echo_exit")
+
+    intervention = Mock(phase="aligning", stopped=False, recording=False)
+    intervention.action.return_value = None
+    intervention.handle_events.side_effect = lambda *_a, **_kw: setattr(
+        intervention, "phase", "aligning"
+    )
+    tty_dagger = FakeTTY()
+    with (
+        patch("alohamini.apps.evaluation.suppress_terminal_echo", side_effect=record_echo),
+        patch(
+            "alohamini.apps.evaluation.stop_owned_robot",
+            side_effect=lambda *_a, **_kw: events.append("stop"),
+        ),
+        contextlib.redirect_stdout(tty_dagger),
+    ):
+        run_evaluation(
+            client,
+            policy,
+            "alohamini2pro",
+            duration_s=1.2,
+            intervention=intervention,
+        )
+    assert events == ["echo_enter", "echo_exit", "stop"]
+    assert "[ALIGNING]" in tty_dagger.getvalue()
+    assert "Space pause/resume" in tty_dagger.getvalue()
+
+    # Inter-episode reset uses fixed TTY LivePanel on TTY and \r\033[2K[RESET] on non-TTY,
+    # without polling client.read() on non-TTY.
+    for is_tty in (True, False):
+        reset_clock = [0.0]
+
+        def monotonic_tick():
+            reset_clock[0] += 0.35
+            return reset_clock[0]
+
+        fake_client = Mock(client_id=client.client_id)
+        fake_client.__enter__ = Mock(return_value=fake_client)
+        fake_client.__exit__ = Mock(return_value=False)
+        fake_client.connect_control.return_value = client.state
+        fake_client.refresh.return_value = client.state
+        buf = FakeTTY() if is_tty else io.StringIO()
+        with (
+            patch("alohamini.apps.evaluation.HostClient", return_value=fake_client),
+            patch("alohamini.apps.evaluation.run_evaluation", return_value=10),
+            patch("alohamini.apps.evaluation.time.monotonic", side_effect=monotonic_tick),
+            patch("alohamini.apps.evaluation.time.sleep"),
+            contextlib.redirect_stdout(buf),
+        ):
+            evaluate(
+                "127.0.0.1",
+                "alohamini2pro",
+                policy_factory=lambda: policy,
+                num_episodes=2,
+                episode_time_s=1.0,
+                reset_time_s=1.5,
+            )
+        out = buf.getvalue()
+        if is_tty:
+            assert "AlohaMini Evaluate  [RESET]  Ep 1/2" in out
+            assert "Body   lift 100.0 mm" in out
+            assert fake_client.refresh.call_count >= 1
+            fake_client.read.assert_not_called()
+        else:
+            assert "\r\033[2K[RESET] " in out
+            fake_client.read.assert_not_called()
+            fake_client.refresh.assert_not_called()
+
+
 def test_contact_warning_and_release_do_not_pause_evaluation(setup, caplog):
     clock, client, policy, _ = setup
     read = client.read
@@ -891,15 +1050,19 @@ def test_contact_warning_and_release_do_not_pause_evaluation(setup, caplog):
         return read(**kwargs)
 
     client.read = protected
-    assert run_evaluation(client, policy, "alohamini2pro", duration_s=0.2) > 0
+    with caplog.at_level(logging.INFO):
+        assert run_evaluation(client, policy, "alohamini2pro", duration_s=0.2) > 0
     assert client.sent[0][0] < 0.1
     policy.reset.assert_called_once()
-    assert (
-        len([r for r in caplog.records if "Host 报告关节保持：arm_left_elbow_flex" in r.message])
-        == 1
-    )
-    assert any("Host 关节保持报告已清除" in r.message for r in caplog.records)
-    assert not any("暂停发送" in r.message for r in caplog.records)
+    hold_warnings = [
+        r
+        for r in caplog.records
+        if "Host reported joint hold: arm_left_elbow_flex" in r.message
+    ]
+    assert len(hold_warnings) == 1 and hold_warnings[0].levelno == logging.WARNING
+    cleared = [r for r in caplog.records if "Host joint hold report cleared" in r.message]
+    assert len(cleared) == 1 and cleared[0].levelno == logging.INFO
+    assert not any("pausing action" in r.message for r in caplog.records)
 
 
 @pytest.mark.parametrize("drive_mode", [0, 1])
@@ -1190,3 +1353,40 @@ def test_save_failure_during_policy_failure_does_not_hide_original_error(setup):
                 )
     dataset.close.assert_called_once()
     connection.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "argv,target",
+    [
+        (
+            [
+                "replay",
+                "--dataset",
+                "demo",
+                "--host",
+                "127.0.0.1",
+                "--robot_model",
+                "alohamini2pro",
+            ],
+            "alohamini.apps.replay.replay",
+        ),
+        (
+            [
+                "record",
+                "--dataset",
+                "demo",
+                "--host",
+                "127.0.0.1",
+                "--robot_model",
+                "alohamini2pro",
+                "--task",
+                "pick",
+            ],
+            "alohamini.apps.recording.record",
+        ),
+    ],
+)
+def test_cli_replay_and_record_configure_info_logging(argv, target):
+    with patch(target), patch("alohamini.cli.logging.basicConfig") as basic_config:
+        assert main(argv) == 0
+    basic_config.assert_called_once_with(level=logging.INFO, format="%(message)s")

@@ -7,7 +7,7 @@ import numpy as np
 from alohamini.learning.metrics import MetricSpec, loss_count
 from alohamini.learning.processor import Processor
 from alohamini.policies.diffusion.adapter import DiffusionAlgorithm
-from alohamini.trajectory_execution import PlanCapabilities
+from alohamini.trajectory.execution import PlanCapabilities
 
 from .configuration_bspline import BSplineConfig
 

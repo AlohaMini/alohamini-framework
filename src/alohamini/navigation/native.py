@@ -1,4 +1,18 @@
-"""Native Host control loop. Only this thread reads feedback and submits commands."""
+"""Native Host control loop. Only this thread reads feedback and submits commands.
+
+Coordinate frames and safety gating:
+- Wheel feedback and chassis commands use ``base_link`` body velocity
+  (``x_m_s`` forward, ``y_m_s`` left, ``yaw_rad_s`` CCW), bounded by
+  ``config["limits"]`` and validated against the model's low-speed profile
+  (``actuator_enabled`` + ``BaseOutput`` output interlock).
+- Odometry and metric obstacle grids live in ``odom``; ``base_link`` reference
+  waypoints are anchored to ``odom`` at capture time inside ``Controller``.
+- Host lift height (``lift_axis.height_mm``) maps to URDF ``vertical_move`` (m)
+  via ``lift_conversion`` so RGB/depth extrinsics track vertical mast motion.
+- Motion requires preflight readiness (fresh wheels, cameras, map, reference),
+  measured standstill, and explicit approval before arming ``RobotCommands``;
+  exiting while armed always runs ``confirm_stop``.
+"""
 
 import math
 import select
@@ -24,6 +38,7 @@ from .timing import HostTimeline
 
 
 def lift_conversion(snapshot):
+    """Build the Host mm -> URDF ``vertical_move`` (m) mapping from Host soft limits."""
     joint = ModelJointSpecification.from_model(snapshot.robot_model).joints["vertical_move"]
     limits = snapshot.payload["_robot_metadata"]["lift_axis"]
     return LiftCalibration.from_joint(
@@ -32,6 +47,7 @@ def lift_conversion(snapshot):
 
 
 def wheels_still(velocity, control):
+    """Return True when measured ``base_link`` planar and yaw speeds are below stop thresholds."""
     return (
         math.hypot(velocity.x_m_s, velocity.y_m_s) <= control["still_linear_m_s"]
         and abs(velocity.yaw_rad_s) <= control["still_angular_rad_s"]
@@ -39,6 +55,13 @@ def wheels_still(velocity, control):
 
 
 def confirm_stop(client, gate, timeline, control, log, *, wait_for_release=False):
+    """Verify zero-command acceptance, sustained wheel standstill, and optional lease release.
+
+    Drains ``RobotCommands.finish()``, requires fresh wheel feedback within
+    standstill thresholds for ``stop_confirm_s``, and if ``wait_for_release``
+    is set waits for the Host watchdog to drop ``control_owner`` while faulting
+    immediately on any wheel motion.
+    """
     gate.finish(client, timeout=1.0)
     diag = gate.diagnostics()
     if diag["stop_pending"] or diag["command_fault"]:
@@ -94,6 +117,7 @@ def confirm_stop(client, gate, timeline, control, log, *, wait_for_release=False
 
 
 def terminal_approval():
+    """Nonblocking stdin gate requiring ``GO`` to arm chassis actuation; other input aborts."""
     if not select.select([sys.stdin], [], [], 0)[0]:
         return False
     if sys.stdin.readline().strip() != "GO":
@@ -111,6 +135,12 @@ def run(
     approval=terminal_approval,
     wait_for_release=False,
 ):
+    """Execute the preflight -> approval/arm -> gated control -> confirmed-stop loop.
+
+    Enforces immutable Host session/epoch/calibration/lift-reference context,
+    camera/map/reference TTL deadlines, and a 0.105 m protective clearance
+    abort while armed. Never sends motion in ``dry_run`` or ``check_only`` mode.
+    """
     observe_only = args.dry_run or check_only
     config = getattr(args, "resolved_config", None)
     if config is None:
@@ -206,11 +236,16 @@ def run(
                     v = feedback.velocity
                     still = wheels_still(v, core.c)
                     camera_deadline = (
-                        min(perception.accepted.get(cam, -math.inf) for cam in config["cameras"]["obstacle_grid"])
+                        min(
+                            perception.accepted.get(cam, -math.inf)
+                            for cam in config["cameras"]["obstacle_grid"]
+                        )
                         + core.c["map_ttl_s"]
                     )
                     waypoint = config["cameras"]["waypoint"]
-                    camera_deadline = min(camera_deadline, perception.last.get(waypoint, -math.inf) + 0.45)
+                    camera_deadline = min(
+                        camera_deadline, perception.last.get(waypoint, -math.inf) + 0.45
+                    )
                     cameras_ready = tick.now < camera_deadline
                     ready = (
                         lift.baseline is not None

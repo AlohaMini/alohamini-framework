@@ -60,12 +60,6 @@
       "imported_sha256": "9031f442bb327ff5463dd74157f465670837313fa9969c7b8d6f8e970af4feb0"
     },
     {
-      "path": "meshes/collision/arm_base_vhacd.stl",
-      "source_path": "meshes/collision/arm_base_vhacd.stl",
-      "source_sha256": "773088ef3625b4c4022e54f88bd566a69e6371cc87ef9354cdc8bfa1315d8d63",
-      "imported_sha256": "773088ef3625b4c4022e54f88bd566a69e6371cc87ef9354cdc8bfa1315d8d63"
-    },
-    {
       "path": "meshes/collision/fixed_jaw_vhacd.stl",
       "source_path": "meshes/collision/fixed_jaw_vhacd.stl",
       "source_sha256": "fc691458592c01ffa4ae1bacca777f28e0180b9fa82bf10e10ba57c5e994d6e0",
@@ -120,12 +114,6 @@
       "imported_sha256": "1e8a16cd66585d9431bc7d8ed484d67131386d7a30425259087cc98a5618314f"
     },
     {
-      "path": "meshes/collision/lower_arm_vhacd.stl",
-      "source_path": "meshes/collision/lower_arm_vhacd.stl",
-      "source_sha256": "b0dfc9aabf57877d0b956bc0c312c7c94f458107a9683d5c1dc2d7b22e21713d",
-      "imported_sha256": "b0dfc9aabf57877d0b956bc0c312c7c94f458107a9683d5c1dc2d7b22e21713d"
-    },
-    {
       "path": "meshes/collision/moving_jaw_vhacd_00.stl",
       "source_path": "meshes/collision/moving_jaw_vhacd_00.stl",
       "source_sha256": "0da7c8d1b18b6454e4a34b56a055503a47c943fe3faef567bd72362c2c1822f8",
@@ -160,36 +148,6 @@
       "source_path": "meshes/collision/moving_jaw_vhacd_05.stl",
       "source_sha256": "88d2b8700b62c58590e5eb98ecb3163a437220f47fe6a21244f0ba82615c1035",
       "imported_sha256": "88d2b8700b62c58590e5eb98ecb3163a437220f47fe6a21244f0ba82615c1035"
-    },
-    {
-      "path": "meshes/collision/rotation_pitch_vhacd.stl",
-      "source_path": "meshes/collision/rotation_pitch_vhacd.stl",
-      "source_sha256": "e9d0bd018a6e9b15c429410dab05b4a4453cdd8161e6ce4004ebdd4dbf1c56c0",
-      "imported_sha256": "e9d0bd018a6e9b15c429410dab05b4a4453cdd8161e6ce4004ebdd4dbf1c56c0"
-    },
-    {
-      "path": "meshes/collision/upper_arm_vhacd.stl",
-      "source_path": "meshes/collision/upper_arm_vhacd.stl",
-      "source_sha256": "3f44cf0df5a62e786067b585dcc9c52c6a0220069d5607fa664b1d010a5e5e40",
-      "imported_sha256": "3f44cf0df5a62e786067b585dcc9c52c6a0220069d5607fa664b1d010a5e5e40"
-    },
-    {
-      "path": "meshes/collision/wrist_camera_vhacd.stl",
-      "source_path": "meshes/collision/wrist_camera_vhacd.stl",
-      "source_sha256": "eaa6f9c251e6768f9ed17d6f9132f6da4ba72ee0f8ada79494ef4637ac25891a",
-      "imported_sha256": "eaa6f9c251e6768f9ed17d6f9132f6da4ba72ee0f8ada79494ef4637ac25891a"
-    },
-    {
-      "path": "meshes/collision/wrist_pitch_roll_vhacd.stl",
-      "source_path": "meshes/collision/wrist_pitch_roll_vhacd.stl",
-      "source_sha256": "8a623fda5365e8a8b639b77818dbe4947824501b6c3a4af85c2d8de7bfaeb39f",
-      "imported_sha256": "8a623fda5365e8a8b639b77818dbe4947824501b6c3a4af85c2d8de7bfaeb39f"
-    },
-    {
-      "path": "meshes/collision/wrist_yaw_vhacd.stl",
-      "source_path": "meshes/collision/wrist_yaw_vhacd.stl",
-      "source_sha256": "66afca76602ba797a75a6faaf5f2c94b59e88209cc05a467202b2095c290bebf",
-      "imported_sha256": "66afca76602ba797a75a6faaf5f2c94b59e88209cc05a467202b2095c290bebf"
     },
     {
       "path": "meshes/visual/Link2_dp.STL",
@@ -368,6 +326,48 @@
   ],
   "physical_model_manifest": "config/physical_model.json",
   "historical_imports": [
+    {
+      "path": "meshes/collision/arm_base_vhacd.stl",
+      "source_path": "meshes/collision/arm_base_vhacd.stl",
+      "source_sha256": "773088ef3625b4c4022e54f88bd566a69e6371cc87ef9354cdc8bfa1315d8d63",
+      "imported_sha256": "773088ef3625b4c4022e54f88bd566a69e6371cc87ef9354cdc8bfa1315d8d63"
+    },
+    {
+      "path": "meshes/collision/lower_arm_vhacd.stl",
+      "source_path": "meshes/collision/lower_arm_vhacd.stl",
+      "source_sha256": "b0dfc9aabf57877d0b956bc0c312c7c94f458107a9683d5c1dc2d7b22e21713d",
+      "imported_sha256": "b0dfc9aabf57877d0b956bc0c312c7c94f458107a9683d5c1dc2d7b22e21713d"
+    },
+    {
+      "path": "meshes/collision/rotation_pitch_vhacd.stl",
+      "source_path": "meshes/collision/rotation_pitch_vhacd.stl",
+      "source_sha256": "e9d0bd018a6e9b15c429410dab05b4a4453cdd8161e6ce4004ebdd4dbf1c56c0",
+      "imported_sha256": "e9d0bd018a6e9b15c429410dab05b4a4453cdd8161e6ce4004ebdd4dbf1c56c0"
+    },
+    {
+      "path": "meshes/collision/upper_arm_vhacd.stl",
+      "source_path": "meshes/collision/upper_arm_vhacd.stl",
+      "source_sha256": "3f44cf0df5a62e786067b585dcc9c52c6a0220069d5607fa664b1d010a5e5e40",
+      "imported_sha256": "3f44cf0df5a62e786067b585dcc9c52c6a0220069d5607fa664b1d010a5e5e40"
+    },
+    {
+      "path": "meshes/collision/wrist_camera_vhacd.stl",
+      "source_path": "meshes/collision/wrist_camera_vhacd.stl",
+      "source_sha256": "eaa6f9c251e6768f9ed17d6f9132f6da4ba72ee0f8ada79494ef4637ac25891a",
+      "imported_sha256": "eaa6f9c251e6768f9ed17d6f9132f6da4ba72ee0f8ada79494ef4637ac25891a"
+    },
+    {
+      "path": "meshes/collision/wrist_pitch_roll_vhacd.stl",
+      "source_path": "meshes/collision/wrist_pitch_roll_vhacd.stl",
+      "source_sha256": "8a623fda5365e8a8b639b77818dbe4947824501b6c3a4af85c2d8de7bfaeb39f",
+      "imported_sha256": "8a623fda5365e8a8b639b77818dbe4947824501b6c3a4af85c2d8de7bfaeb39f"
+    },
+    {
+      "path": "meshes/collision/wrist_yaw_vhacd.stl",
+      "source_path": "meshes/collision/wrist_yaw_vhacd.stl",
+      "source_sha256": "66afca76602ba797a75a6faaf5f2c94b59e88209cc05a467202b2095c290bebf",
+      "imported_sha256": "66afca76602ba797a75a6faaf5f2c94b59e88209cc05a467202b2095c290bebf"
+    },
     {
       "path": "urdf/alohamini2pro_kinematic.urdf",
       "source_path": "urdf/alohamini2pro_kinematic.urdf",

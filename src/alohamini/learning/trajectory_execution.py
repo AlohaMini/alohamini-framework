@@ -12,12 +12,12 @@ from alohamini.trajectory import (
     committed_prefix,
     plan_from_dict,
 )
-from alohamini.trajectory_execution import prediction_timing
+from alohamini.trajectory.execution import prediction_timing
 
 
 def prepare_execution(policy, config=None, *, control_fps=None, blend_steps=None):
     """Select protection from checkpoint action semantics, scheduling separately."""
-    from alohamini.trajectory_execution import ExecutionConfig
+    from alohamini.trajectory.execution import ExecutionConfig
 
     if isinstance(policy, TrajectoryExecutor):
         return policy
@@ -91,7 +91,7 @@ class TrajectoryExecutor:
         self.execution_timing = None
         self.tcp_tracker = None
         if self.policy.plan_capabilities.kinds == ("tcp",):
-            from alohamini.tcp_execution import TCPTracker
+            from alohamini.trajectory.tcp_execution import TCPTracker
 
             self.tcp_tracker = TCPTracker(fps=self.fps, settings=self.settings.tcp_tracking)
         self.task_at_reset = getattr(self.policy, "task", None)
@@ -266,7 +266,7 @@ class TrajectoryExecutor:
             raise RuntimeError("Trajectory plan exhausted or expired")
         # Subtracting a large clock origin can round just below a valid start.
         if tcp:
-            from alohamini.tcp_execution import TCPTracker
+            from alohamini.trajectory.tcp_execution import TCPTracker
 
             if self.tcp_tracker is None:
                 self.tcp_tracker = TCPTracker(fps=self.fps, settings=self.settings.tcp_tracking)

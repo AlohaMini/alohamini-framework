@@ -2,7 +2,11 @@
   "schema_version": 1,
   "asset_revision": 10,
   "model_id": "alohamini2edu",
-  "default_cameras": ["forward_left", "forward_right", "wrist_right"],
+  "default_cameras": [
+    "forward_left",
+    "forward_right",
+    "wrist_right"
+  ],
   "actuators": [
     {
       "name": "arm_left_shoulder_pan",

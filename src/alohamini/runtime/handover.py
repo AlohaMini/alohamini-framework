@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from alohamini._validation import finite_number
 from alohamini.calibration.encoder import HostPositionUnits
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M, project_lift_feedback
 
 VELOCITIES = ("x.vel", "y.vel", "theta.vel")
 
@@ -19,7 +20,22 @@ def arm_position_units(snapshot):
 
 def measured_hold_targets(snapshot, names):
     """Hold the named position channels at feedback and stop all base motion."""
-    targets = {name: float(snapshot.payload[name]) for name in names if name not in VELOCITIES}
+    targets = {}
+    for name in names:
+        if name in VELOCITIES:
+            continue
+        raw = snapshot.payload[name]
+        finite_number(raw, name)
+        targets[name] = float(raw)
+    if "lift_axis.height_mm" in targets:
+        lift = snapshot.payload.get("_robot_metadata", {}).get("lift_axis")
+        if isinstance(lift, dict) and "soft_min_mm" in lift and "soft_max_mm" in lift:
+            targets["lift_axis.height_mm"] = project_lift_feedback(
+                targets["lift_axis.height_mm"],
+                lift["soft_min_mm"],
+                lift["soft_max_mm"],
+                tolerance=LIFT_FEEDBACK_TOLERANCE_M * 1000.0,
+            )
     targets.update(dict.fromkeys(VELOCITIES, 0.0))
     return targets
 

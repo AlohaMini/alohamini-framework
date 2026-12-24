@@ -78,10 +78,10 @@ def test_generated_layout_replays_by_seed_and_ordinal():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native RGB capture uses CUDA")
-@pytest.mark.parametrize("task", ["reach", "push"])
-def test_collection_reads_back_the_task_actions(tmp_path, task):
+@pytest.mark.parametrize("task,coordinates", [("reach", None), ("push", None), ("push", "host")])
+def test_collection_reads_back_the_task_actions(tmp_path, task, coordinates):
     root = tmp_path / task
-    collect(root, task, 42, 0, 1)
+    collect(root, task, 42, 0, 1, coordinates=coordinates)
     meta = json.loads((root / "meta/simulation.json").read_text())
     episode = meta["episodes"][0]
     assert episode["success"]
@@ -92,6 +92,12 @@ def test_collection_reads_back_the_task_actions(tmp_path, task):
     assert len(rows) == episode["frames"] == (63 if task == "reach" else 162)
     names = info["features"]["action"]["names"]
     assert names == info["features"]["observation.state"]["names"]
+    if coordinates == "host":
+        # Raising the lift by 60 mm still has to keep the sweep in reach.
+        assert len(names) == 18 and episode["block_travel_xy_m"] >= 0.07
+        assert all(r["action"][names.index("lift_axis.height_mm")] == 600 for r in rows)
+        assert episode["initial_joint_positions"]["vertical_move"] == 0.6
+        return
     for name, angle in ModelJointSpecification.from_model(MODEL).capture_positions.items():
         assert rows[0]["action"][names.index(name)] == pytest.approx(angle)
     gripper = names.index("right_gripper")
@@ -168,7 +174,7 @@ def test_grasp_center_is_preserved_when_the_planner_suggests_a_new_pitch():
     backend.motion = SimpleNamespace(plan_tcp=plan, frames=0)
     for invalid in (0, 0.1, float("nan"), True):
         assert not tools.goto("left", center, grasp_width_m=invalid, dry_run=True)["reachable"]
-        with pytest.raises(ValueError):
+        with pytest.raises(NotExecuted):
             tools.goto("left", center, grasp_width_m=invalid)
         with pytest.raises(ValueError):
             tools.gripper("left", "close", grasp_width_m=invalid)
@@ -268,6 +274,18 @@ def test_jaw_contact_requires_opposing_pressure_and_ignores_invalid_rows():
     for _ in range(3):
         contacts.update(world)
     assert contacts.ticks == {"left": 3, "right": 0}
+    assert contacts.held_ids == {"left": {9}, "right": set()}
+    data["user_ids"][0, 1, 0] = 10
+    contacts.update(world)
+    assert not contacts.held_ids["left"]  # Pressure on two different objects is not a grasp.
+    assert contacts.ticks["left"] == 0
+    data["user_ids"][0, 0, 1] = 10
+    contacts.update(world)
+    assert contacts.ticks["left"] == 1
+    data["user_ids"][0, 0, 1] = 9
+    data["user_ids"][0, 1, 0] = 9
+    contacts.update(world)
+    assert contacts.ticks["left"] == 1
     data["impulse"][0, 1] = 0
     contacts.update(world)
     assert contacts.ticks["left"] == 0
@@ -275,6 +293,67 @@ def test_jaw_contact_requires_opposing_pressure_and_ignores_invalid_rows():
     data["normal"][0, 1, 1] = -1
     contacts.update(world)
     assert contacts.ticks["left"] == 0
+
+
+def test_contact_limits_survive_carry_and_repeated_close_until_release(monkeypatch):
+    from alohamini_embodichain import agent
+
+    from alohamini.agents.structured import grip
+    from alohamini.agents.tools import RobotTools
+    from alohamini.agents.vision import Vision
+
+    # Simulate one object between the left pads and an unloaded right jaw.
+    measured = np.full(2, -0.75)
+    contacts = SimpleNamespace(
+        ticks={"left": 0, "right": 0}, held_ids={"left": set(), "right": set()}
+    )
+    sent = []
+
+    def command(target):
+        sent.append(target.copy())
+        measured[:] = target
+        measured[0] = min(measured[0], -0.25)
+
+    def update(world):
+        loaded = measured[0] == -0.25
+        contacts.held_ids["left"] = {12} if loaded else set()
+        contacts.ticks["left"] = contacts.ticks["left"] + 1 if loaded else 0
+
+    contacts.update = update
+    world = SimpleNamespace(
+        names=["left_gripper", "right_gripper"],
+        indices=[0, 1],
+        drive=torch.tensor(measured[None]),
+        joints=measured.copy,
+        robot=SimpleNamespace(
+            cfg=SimpleNamespace(control_parts={"left_arm": [], "right_arm": []}),
+            get_qvel=lambda name: np.zeros(1),
+        ),
+        command=command,
+        sim=SimpleNamespace(update=lambda **kw: None),
+        link_pose=lambda link: np.eye(4),
+    )
+    monkeypatch.setattr(agent, "open_world", lambda *a, **kw: nullcontext(world))
+    monkeypatch.setattr(agent, "_JawContacts", lambda world: contacts)
+    monkeypatch.setattr(agent, "TabletopScore", lambda *a: SimpleNamespace(observe=lambda: None))
+    with agent.Backend("reach") as backend:
+        tools = RobotTools(backend, Vision(), "Pick")
+        result = grip(tools, {"left": "close", "right": "close"})
+        assert result["left"]["holding"] and not result["right"]["holding"]
+        assert result["left"]["goal"] == 0 and result["left"]["opening"] > 0.5
+        limit = sent[-1][0]
+        assert -0.25 < limit < -0.18
+        assert sent[-1][1] == pytest.approx(0.32)
+        start = len(sent)
+        backend.gripper("left", 0)
+        monkeypatch.setattr(
+            backend.motion, "plan_tcp", lambda *a, **kw: ("line", [0], [[0.32]] * 4)
+        )
+        backend.goto("left", [0, 0, 0], pitch=0, yaw=-90, grip=1, dry_run=True)
+        backend.goto("left", [0, 0, 0], pitch=0, yaw=-90, grip=0)
+        assert all(q[0] == limit for q in sent[start:])
+        assert backend.gripper("left", 1)["holding"] is False
+        assert sent[-1][0] == pytest.approx(-0.75)
 
 
 def test_carry_reports_a_lost_grasp_even_when_the_close_command_is_repeated():
@@ -352,9 +431,16 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
     from alohamini_embodichain.agent import Backend
 
     from alohamini.agents.vision import Vision
+    from alohamini.simulation.description import Description
 
     with Backend("reach", seed=42, cameras=("head", "left_wrist", "right_wrist")) as backend:
         before = backend.state()
+        description = Description(get_robot_model(MODEL), inertial_only=True)
+        robot = backend.world.robot
+        for side in ("left", "right"):
+            name = side + "_gripper"
+            effort = robot.get_joint_drive(joint_ids=[robot.joint_names.index(name)])[2].item()
+            assert effort == pytest.approx(description.joints[name].effort)
         assert backend.action_contract() == {
             "robot_model": "alohamini2pro",
             "frame": "world",
@@ -454,9 +540,10 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
         assert move["at"] == pytest.approx(plan["target"], abs=0.003)
         step = backend.state()["step"]
         closing = tools.dispatch("gripper", ["right", "close"], {})
-        # A full stroke is speed limited to 2 rad/s. No extra settling ticks.
-        assert closing["steps"] == backend.state()["step"] - step == int(np.ceil(FPS * 1.07 / 2))
-        assert closing["holding"] is not True
+        stroke = int(np.ceil(FPS * 1.07 / 2))
+        assert closing["steps"] == backend.state()["step"] - step
+        assert stroke < closing["steps"] <= stroke + round(0.30 * FPS)
+        assert closing["holding"] is False and closing["opening"] < 0.05
         settled = tools.dispatch("wait", [5], {})
         assert settled["step"] == step + closing["steps"] + 5
         assert settled["right"]["holding"] is False
@@ -464,7 +551,7 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
 
         tools.gripper("right", "open")
         measured = tools.gripper("right", "close", grasp_width_m=0.025)
-        assert 0 < measured["goal"] < 1 and measured["holding"] is not True
+        assert 0 < measured["goal"] < 1 and measured["holding"] is False
         assert tools.wait(16)["right"]["holding"] is False
         with pytest.raises(NotExecuted, match="holding"):
             tools.goto("right", by=[0, 0, 0.02], require_holding=True)
@@ -486,15 +573,16 @@ def test_interactive_reach_uses_optical_depth_and_measured_motion():
         )
         step = backend.state()["step"]
         both = tools.dispatch("set_grippers", [{"left": 1, "right": 0}, 1.0], {})
-        assert both["step"] == backend.state()["step"] == step + FPS
+        assert both["step"] == backend.state()["step"]
+        assert FPS < both["step"] - step <= FPS + round(0.30 * FPS)
         assert both["left"]["opening"] > 0.95 and both["right"]["opening"] < 0.05
         from alohamini.agents.types import ControlStepLimit
 
         backend.enable_step_budget()
         assert backend.state()["step_limit"] == 80 * FPS
-        backend.step_limit = both["step"] + 2
+        backend.step_limit = both["step"] + stroke + 1
         with pytest.raises(ControlStepLimit):
-            backend.wait(10)
+            backend.gripper("left", 0)
         assert backend.state()["step"] == backend.step_limit
 
 

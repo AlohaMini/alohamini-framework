@@ -92,7 +92,12 @@ class RecordingVideoEncoder:
         try:
             _write(self.directory / "config.json", config)
             process_options = (
-                {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.BELOW_NORMAL_PRIORITY_CLASS}
+                {
+                    "creationflags": (
+                        subprocess.CREATE_NEW_PROCESS_GROUP
+                        | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+                    )
+                }
                 if os.name == "nt"
                 else {"start_new_session": True}
             )
@@ -103,7 +108,8 @@ class RecordingVideoEncoder:
                     stdin=subprocess.PIPE,
                     stdout=log,
                     stderr=log,
-                    # 把中断交给录制进程处理，编码器可以读完已经提交的帧。
+                    # Isolate the encoder from terminal interrupts so the recorder
+                    # controls shutdown and the encoder can drain committed frames.
                     **process_options,
                 )
             self._monitor = threading.Thread(
@@ -316,7 +322,7 @@ def _worker(config_path):
             import resource
 
             if sys.platform.startswith("linux"):
-                # DATA 约束可写分配，允许 CUDA 保留大的虚拟地址空间。
+                # RLIMIT_DATA caps writable heap while allowing CUDA large virtual reservations.
                 budget = config["memory_mib"] * 1024**2
                 _, hard = resource.getrlimit(resource.RLIMIT_DATA)
                 budget = budget if hard == resource.RLIM_INFINITY else min(budget, hard)

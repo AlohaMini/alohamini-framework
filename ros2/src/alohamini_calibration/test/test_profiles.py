@@ -42,6 +42,9 @@ def test_packaged_presets_resolve_board_and_explicit_overrides(camera, monkeypat
     assert args.preset_document["calibration_type"] == (
         "eye_in_hand" if camera.startswith("wrist") else "eye_to_hand"
     )
+    assert args.preset_document["minimum_samples"] >= 15
+    assert args.preset_document["minimum_translation_delta_m"] > 0.0
+    assert args.preset_document["minimum_rotation_delta_deg"] > 0.0
 
 
 def test_capture_uses_preset_and_saves_effective_configuration(tmp_path, monkeypatch):
@@ -109,6 +112,28 @@ def test_capture_uses_preset_and_saves_effective_configuration(tmp_path, monkeyp
     assert manifest["hand_eye_preset"]["board"] == "board.yaml"
     assert (args.output / "board.yaml").is_file()
 
+    # Passing --board alongside --preset overrides the preset board in board.yaml.
+    checkerboard = PACKAGE / "config/cameras/boards/checkerboard_9x6_25mm.yaml"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "capture",
+            "--preset",
+            "wrist_right",
+            "--board",
+            str(checkerboard),
+            "--no-preview",
+            "--output",
+            str(tmp_path / "override"),
+        ],
+    )
+    assert main() == 0
+    overridden = yaml.safe_load((tmp_path / "override/board.yaml").read_text())
+    assert overridden["target_type"] == "checkerboard"
+    # Module import itself must not eagerly require OpenCV (for --no-preview without board).
+    assert "cv2" not in env
+
 
 def test_import_preserves_bytes_status_and_never_overwrites(tmp_path):
     importer = runpy.run_path(str(PACKAGE / "scripts/import_calibration"))["import_profile"]
@@ -142,3 +167,79 @@ def test_import_rejects_symlinks_without_creating_output(tmp_path):
     with pytest.raises(ValueError, match="symbolic link"):
         importer(source, tmp_path / "output")
     assert not (tmp_path / "output").exists()
+
+
+def test_review_profile_scans_serial_bound_extrinsics_and_joint_hand_eye(tmp_path):
+    review = runpy.run_path(str(PACKAGE / "scripts/import_calibration"))["review_profile"]
+    ext_dir = tmp_path / "cameras/extrinsics/forward_d435i"
+    ext_dir.mkdir(parents=True)
+    identity_tf = {
+        "xyz_m": [0.1, 0.0, 0.2],
+        "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0],
+        "matrix": [
+            [1.0, 0.0, 0.0, 0.1],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.2],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    valid_serial = {
+        "status": "accepted_hand_eye",
+        "camera_name": "forward_d435i",
+        "realsense_serial": "12345",
+        "parent_frame": "base_link",
+        "mount_link": "front_camera",
+        "optical_frame": "forward_d435i_camera_optical",
+        "T_parent_from_camera_optical": identity_tf,
+        "T_mount_link_from_camera_optical": identity_tf,
+    }
+    (ext_dir / "12345.yaml").write_text(yaml.safe_dump(valid_serial))
+    (ext_dir / "99999.yaml").write_text(
+        yaml.safe_dump({**valid_serial, "realsense_serial": "12345"})
+    )
+    (ext_dir / "77777.yaml").write_text(
+        yaml.safe_dump(
+            {
+                **valid_serial,
+                "status": "accepted_joint_hand_eye",
+                "realsense_serial": "77777",
+                "requires_coupled_joint_offsets": True,
+            }
+        )
+    )
+
+    joint_dir = tmp_path / "cameras/joint_hand_eye"
+    joint_dir.mkdir(parents=True)
+    (joint_dir / "candidate.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "status": "candidate_requires_independent_check",
+                "coupled_candidate": {"base_link_from_optical": identity_tf["matrix"]},
+                "extrinsic_candidate": {
+                    **valid_serial,
+                    "status": "candidate_joint_hand_eye",
+                    "mount_link": "base_link",
+                    "requires_coupled_joint_offsets": True,
+                },
+            }
+        )
+    )
+    (joint_dir / "broken.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "status": "candidate_requires_independent_check",
+                "extrinsic_candidate": {"status": "candidate_joint_hand_eye"},
+            }
+        )
+    )
+    (joint_dir / "rejected.yaml").write_text(yaml.safe_dump({"status": "rejected"}))
+
+    issues = {item["path"]: item["reason"] for item in review(tmp_path)}
+    assert "cameras/extrinsics/forward_d435i/12345.yaml" not in issues
+    assert "does not match filename" in issues["cameras/extrinsics/forward_d435i/99999.yaml"]
+    assert (
+        "coupled joint offsets" in issues["cameras/extrinsics/forward_d435i/77777.yaml"]
+    )
+    assert "Unactivated coupled joint_hand_eye" in issues["cameras/joint_hand_eye/candidate.yaml"]
+    assert "T_mount_link_from_camera_optical" in issues["cameras/joint_hand_eye/broken.yaml"]
+    assert "Rejected" in issues["cameras/joint_hand_eye/rejected.yaml"]

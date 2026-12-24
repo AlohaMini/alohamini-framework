@@ -16,9 +16,25 @@ from dataclasses import asdict
 from pathlib import Path
 
 from alohamini._validation import finite_number
+from alohamini.apps._terminal_panel import (
+    ANSI_BOLD,
+    ANSI_CYAN,
+    ANSI_DIM,
+    ANSI_GREEN,
+    ANSI_YELLOW,
+    LivePanel,
+    style_text,
+    suppress_terminal_echo,
+)
 from alohamini.apps.replay import TargetRanges, check_calibration
+from alohamini.apps.teleop_monitor import hold_status_text, lift_height_text, peak_current_text
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
-from alohamini.client import CameraReadiness, HostClient, control_feedback_valid
+from alohamini.client import (
+    CameraReadiness,
+    HostClient,
+    control_feedback_valid,
+    format_missing_cameras,
+)
 from alohamini.datasets.record import (
     HOST_REQUEST_SEMANTICS,
     LocalDataset,
@@ -29,7 +45,7 @@ from alohamini.datasets.record import (
 from alohamini.errors import ResponseTimeoutError
 from alohamini.paths import WorkspacePaths
 from alohamini.protocol import IDLE_LEASE
-from alohamini.trajectory_execution import ExecutionConfig
+from alohamini.trajectory.execution import ExecutionConfig
 
 _CAMERA_WARMUP_S = 1.0
 _IDLE_ACK_TIMEOUT_S = 1.0
@@ -90,9 +106,9 @@ class EvaluationGuard:
     def check(self, snapshot):
         safety = snapshot.payload["_safety"]
         if self.context is not None and safety["host_session_id"] != self.context[0]:
-            raise RuntimeError("Host 已重启；评估停止。")
+            raise RuntimeError("Host restarted; evaluation stopped.")
         if safety.get("control_owner") not in (None, self.client.client_id):
-            raise RuntimeError("控制权由其他客户端持有；评估停止。")
+            raise RuntimeError("Another client holds control ownership; evaluation stopped.")
         events = safety.get("joint_hold_events")
         if type(events) is not int or events < 0:
             raise ValueError("Host is missing a valid joint protection counter")
@@ -105,13 +121,15 @@ class EvaluationGuard:
             or now - self._last_hold_warning >= 5.0
         ):
             logging.warning(
-                "Host 报告关节保持：%s；评估继续提交目标。"
-                "当前 Host 不应对普通关节锁位，请检查 Host 版本。",
+                "Host reported joint hold: %s; evaluation continues submitting targets. "
+                "Current Host should not latch regular joints; check the Host version.",
                 ", ".join(holds),
             )
             self._last_hold_warning = now
         elif not holds and (self._held_joints or events != self._hold_events):
-            logging.warning("Host 关节保持报告已清除（累计 %d 次）；评估继续。", events)
+            logging.info(
+                "Host joint hold report cleared (%d total); evaluation continues.", events
+            )
         self._held_joints, self._hold_events = holds, events
         self.ready = ready_units(
             snapshot, self.robot_model, self.client.client_id
@@ -119,9 +137,9 @@ class EvaluationGuard:
         self.reason = None
         if not self.ready:
             if not control_feedback_valid(snapshot):
-                self.reason = "Host 反馈中断或过期"
+                self.reason = "Host feedback interrupted or stale"
             else:
-                self.reason = "Host 尚未提供可控制的整机反馈"
+                self.reason = "Host has not yet provided controllable full-robot feedback"
 
 
 def _bind_calibration(policy, snapshot):
@@ -139,15 +157,20 @@ def _bind_calibration(policy, snapshot):
     path = directory / f"calibration-transfer-{time.time_ns()}.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     if report.get("mode") == "model_coordinates":
-        logging.info("已核对相同型号坐标，绑定当前设备标定：%s", path)
+        logging.info(
+            "Verified matching model coordinates; bound current device calibration: %s", path
+        )
     elif report.get("mode") == "legacy_normalized":
         logging.warning(
-            "旧数据归一化部署：按声明的动作单位使用当前 Host 标定；原始标定仍未知。部署记录：%s",
+            "Legacy normalized deployment: using current Host calibration with declared "
+            "action units; original calibration remains unknown. Deployment record: %s",
             path,
         )
     else:
         logging.warning(
-            "跨机归一化模式：使用新机器的关节范围，不保证原末端/相机位姿。标定对照：%s", path
+            "Cross-robot normalized mode: using target robot joint ranges; original "
+            "end-effector/camera poses are not guaranteed. Calibration diff: %s",
+            path,
         )
 
 
@@ -215,8 +238,97 @@ def _confirm_first_action(observation, current, fixed_targets, metadata):
     return True
 
 
+_DAGGER_KEYS_HINT = "Space pause/resume | Tab takeover | Esc quit"
+
+
+def _format_mmss(remaining_s: float) -> str:
+    total = max(0, math.ceil(remaining_s))
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def format_evaluation_panel(
+    *,
+    mode: str,
+    remaining_s: float,
+    fps: int,
+    eval_hz: float | None = None,
+    sent_hz: float | None = None,
+    changed: int | None = None,
+    commands: int | None = None,
+    episode_number: int | None = None,
+    total_episodes: int | None = None,
+    payload: dict | None = None,
+    fresh: bool = False,
+    show_dagger_keys: bool = False,
+    color: bool = False,
+) -> list[str]:
+    """Build a compact fixed status panel for policy evaluation and reset on TTYs."""
+    sep = style_text("  |  ", ANSI_DIM, enabled=color)
+    title = style_text("AlohaMini Evaluate", ANSI_BOLD, enabled=color)
+    mode_key = mode.lower()
+    if mode_key == "eval":
+        badge = style_text("[EVAL]", ANSI_GREEN, enabled=color)
+    elif mode_key == "human":
+        badge = style_text("[HUMAN]", ANSI_CYAN, enabled=color)
+    else:
+        badge = style_text(f"[{mode_key.upper()}]", ANSI_YELLOW, enabled=color)
+
+    header_parts: list[str] = []
+    if episode_number is not None:
+        ep_text = (
+            f"Ep {episode_number}/{total_episodes}"
+            if total_episodes is not None
+            else f"Ep {episode_number}"
+        )
+        header_parts.append(ep_text)
+    header_parts.append(f"{_format_mmss(remaining_s)} left")
+    if commands is not None and mode_key != "reset":
+        header_parts.append(f"{commands} cmds")
+    header = f"{title}  {badge}  {sep.join(header_parts)}"
+
+    lines = [header]
+    if mode_key != "reset":
+        eval_text = (
+            f"eval {eval_hz:5.1f}/{fps} Hz"
+            if eval_hz is not None
+            else f"eval {'--':>5}/{fps} Hz"
+        )
+        sent_text = f"sent {sent_hz:5.1f} Hz" if sent_hz is not None else f"sent {'--':>5} Hz"
+        rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
+        rate_line = f"  {rate_label} {eval_text:<16}{sep}{sent_text}"
+        if changed is not None:
+            rate_line += f"{sep}changed {changed}"
+        lines.append(rate_line)
+
+    lift = (
+        lift_height_text(payload, spaced=True)
+        if (payload is not None and fresh)
+        else f"{'n/a':>8}"
+    )
+    hold_text = hold_status_text(payload, fresh=fresh)
+    peak = peak_current_text(payload, compact=True) if (payload is not None and fresh) else "n/a"
+    body_label = style_text(f"{'Body':<6}", ANSI_CYAN, enabled=color)
+    lines.append(f"  {body_label} {f'lift {lift}':<16}{sep}hold {hold_text:<7}{sep}peak {peak}")
+    if show_dagger_keys and mode_key != "reset":
+        lines.append(style_text(f"  {'Keys':<6} {_DAGGER_KEYS_HINT}", ANSI_DIM, enabled=color))
+    return lines
+
+
 def run_evaluation(
-    client, policy, robot_model, *, fps=30, duration_s=60, dataset=None, intervention=None
+    client,
+    policy,
+    robot_model,
+    *,
+    fps=30,
+    duration_s=60,
+    dataset=None,
+    intervention=None,
+    stop_event=None,
+    on_episode_start=None,
+    on_episode_end=None,
+    episode_number=None,
+    total_episodes=None,
 ):
     """Run one episode. The caller owns the client, policy and optional open dataset.
 
@@ -263,9 +375,9 @@ def run_evaluation(
         nonlocal wait_reason
         if reason != wait_reason:
             if reason is None:
-                logging.warning("评估恢复发送动作。")
+                logging.info("Evaluation resumed sending actions.")
             else:
-                logging.warning("%s；暂停发送动作，等待恢复。", reason)
+                logging.warning("%s; pausing action transmission until recovery.", reason)
             wait_reason = reason
 
     def checked_read(*, images=False, fresh=False):
@@ -278,7 +390,9 @@ def run_evaluation(
                 if images and not last_snapshot.images:
                     return None  # A state-only handshake cannot supply the first policy image.
                 if time.monotonic() - last_timeout_warning >= 5.0:
-                    logging.warning("Host 响应超时；使用上次有效反馈继续评估。")
+                    logging.warning(
+                        "Host response timed out; continuing evaluation with last valid feedback."
+                    )
                     last_timeout_warning = time.monotonic()
                 # Keep the original timestamps; cached reads never renew blind control.
                 return last_snapshot
@@ -329,6 +443,7 @@ def run_evaluation(
                 client,
                 robot_model,
                 fixed_config,
+                cancelled=(stop_event.is_set if stop_event is not None else None),
                 expected_metadata=live_metadata,
                 expected_snapshot=initial,
             )
@@ -339,10 +454,14 @@ def run_evaluation(
                 identity = None
         policy.reset()
         started = time.monotonic()
+        if on_episode_start is not None:
+            on_episode_start(started)
         deadline = started + duration_s
         first_action_deadline = started + budgets.startup_timeout_s
 
         def episode_ended():
+            if stop_event is not None and stop_event.is_set():
+                return True
             now = time.monotonic()
             if now >= deadline:
                 return True
@@ -372,27 +491,80 @@ def run_evaluation(
                 if not missing:
                     return True
                 if time.monotonic() + waiting.retry_period_s >= until:
-                    raise ValueError("Missing policy camera: " + ", ".join(missing))
+                    raise ValueError(
+                        "Missing policy camera: " + format_missing_cameras(current, missing)
+                    )
                 time.sleep(waiting.retry_period_s)
             return False
 
         camera_startup_deadline = min(deadline, started + _CAMERA_WARMUP_S)
         camera_startup = CameraReadiness(policy_cameras, fps=fps)
-        print("Starting evaluation", flush=True)
+        panel = LivePanel()
+        use_panel = panel.is_interactive()
+        echo_stack = ExitStack()
+        if use_panel and intervention is not None:
+            echo_stack.enter_context(suppress_terminal_echo())
+        if not use_panel:
+            print("Starting evaluation", flush=True)
         restart_pending = False
         report_started = started
         selected = submitted_count = changed = 0
         last_action = None
+        last_eval_hz = last_sent_hz = last_changed = None
         watchdog_events = initial.payload["_safety"].get("watchdog_events", 0)
+
+        def _render_eval_panel(now_t: float) -> None:
+            if not use_panel:
+                return
+            phase = getattr(intervention, "phase", None) if intervention is not None else None
+            if wait_reason is not None:
+                mode = "waiting"
+            elif phase in ("human", "paused", "aligning", "ready"):
+                mode = phase
+            else:
+                mode = "eval"
+            snap_payload = last_snapshot.payload if last_snapshot is not None else None
+            fresh = (
+                last_snapshot is not None
+                and wait_reason is None
+                and guard.ready
+                and snap_payload.get("_safety", {}).get("feedback_valid") is True
+            )
+            panel.render(
+                format_evaluation_panel(
+                    mode=mode,
+                    remaining_s=max(0.0, deadline - now_t),
+                    fps=fps,
+                    eval_hz=last_eval_hz,
+                    sent_hz=last_sent_hz,
+                    changed=last_changed,
+                    commands=commands,
+                    episode_number=episode_number,
+                    total_episodes=total_episodes,
+                    payload=snap_payload,
+                    fresh=fresh,
+                    show_dagger_keys=intervention is not None,
+                    color=panel.supports_color(),
+                )
+            )
+
+        _render_eval_panel(started)
         while not episode_ended():
             loop_started = time.monotonic()
-            if loop_started - report_started >= 2.0:
+            report_window_s = 1.0 if use_panel else 2.0
+            if loop_started - report_started >= report_window_s:
                 elapsed = loop_started - report_started
-                print(
-                    f"[EVAL] select_hz={selected / elapsed:.1f} "
-                    f"sent_hz={submitted_count / elapsed:.1f} target_changes={changed}",
-                    flush=True,
-                )
+                last_eval_hz = selected / elapsed
+                last_sent_hz = submitted_count / elapsed
+                last_changed = changed
+                if use_panel:
+                    _render_eval_panel(loop_started)
+                else:
+                    print(
+                        f"[EVAL] select_hz={last_eval_hz:.1f} "
+                        f"sent_hz={last_sent_hz:.1f} target_changes={changed}",
+                        flush=True,
+                    )
                 report_started = loop_started
                 selected = submitted_count = changed = 0
             previous_context = guard.context
@@ -400,7 +572,7 @@ def run_evaluation(
             if episode_ended():
                 break
             if observation is None or not guard.ready:
-                report_wait(guard.reason or "Host 反馈中断或过期")
+                report_wait(guard.reason or "Host feedback interrupted or stale")
                 if intervention is not None and not restart_pending:
                     intervention.feedback_lost(last_snapshot, policy, dataset)
                 if intervention is not None:
@@ -449,7 +621,9 @@ def run_evaluation(
                 else:
                     missing = [name for name in policy_cameras if name not in observation.images]
                 if missing:
-                    raise ValueError("Missing policy camera: " + ", ".join(missing))
+                    raise ValueError(
+                        "Missing policy camera: " + format_missing_cameras(observation, missing)
+                    )
                 timing = observation.payload.get("_host_timing", {})
                 stamps = timing.get("camera_capture_monotonic_s", {})
                 # Camera/state skew is a diagnostic, not a policy queue reset.
@@ -497,15 +671,18 @@ def run_evaluation(
                 if episode_ended():
                     break
                 if not confirmed:
-                    report_wait("首次动作前需要重新确认整机反馈与控制权")
+                    report_wait(
+                        "Need to reconfirm full-robot feedback and control ownership "
+                        "before first action"
+                    )
                     restart_pending = True
                     continue
             age = time.monotonic() - observation.request_started_s
             if not control_feedback_valid(observation) or age >= budgets.max_prediction_age_s:
                 report_wait(
-                    "动作生成结束时观测已过期，已丢弃本次动作"
-                    f"（生成耗时 {inference_finished - inference_started:.3f}s，"
-                    f"观测年龄 {age:.3f}s）"
+                    "Observation expired before action generation finished; discarded action "
+                    f"(inference {inference_finished - inference_started:.3f}s, "
+                    f"observation age {age:.3f}s)"
                 )
                 if intervention is not None and not restart_pending:
                     intervention.feedback_lost(observation, policy, dataset)
@@ -526,7 +703,7 @@ def run_evaluation(
             if submitted is None:
                 # Like the source send_action() path, a dropped send consumes this
                 # tick but does not rewind the policy to the start of its chunk.
-                report_wait("动作暂未入队（发送拥塞或反馈过期）")
+                report_wait("Action not queued (send backpressure or stale feedback)")
                 time.sleep(max(0, min(1 / fps, deadline - time.monotonic())))
                 continue
             report_wait(None)
@@ -593,8 +770,16 @@ def run_evaluation(
             if intervention is not None:
                 intervention.finish_save(dataset)
             time.sleep(max(0, min(loop_started + 1 / fps, deadline) - time.monotonic()))
+        if on_episode_end is not None:
+            on_episode_end(time.monotonic())
+        if use_panel:
+            _render_eval_panel(min(time.monotonic(), deadline))
         return commands
     finally:
+        if "echo_stack" in locals():
+            echo_stack.close()
+        if "panel" in locals():
+            panel.finish()
         try:
             stop_owned_robot(client, robot_model, identity)
         finally:
@@ -712,13 +897,25 @@ def evaluate(
                 from alohamini.apps.collection.dagger import ManualHandover
 
                 intervention = ManualHandover(leader, keyboard, dagger)
-                transition = "对齐/接管" if dagger.handover_mode == "aligned" else "相对接管"
-                print(f"DAgger：Space 暂停/恢复；Tab {transition}/结束纠错；Esc 退出。", flush=True)
+                transition = (
+                    "align/takeover" if dagger.handover_mode == "aligned" else "relative takeover"
+                )
+                print(
+                    f"DAgger: Space pause/resume; Tab {transition}/end correction; Esc quit.",
+                    flush=True,
+                )
             if dataset is not None and intervention is None:
                 dataset.begin_episode()
             print(f"Eval episode {episode + 1} of {num_episodes}", flush=True)
             count = run_evaluation(
-                client, policy, robot_model, fps=fps, duration_s=episode_time_s, dataset=dataset,
+                client,
+                policy,
+                robot_model,
+                fps=fps,
+                duration_s=episode_time_s,
+                dataset=dataset,
+                episode_number=episode + 1,
+                total_episodes=num_episodes,
                 **({"intervention": intervention} if intervention is not None else {}),
             )
             if dataset is not None:
@@ -728,13 +925,55 @@ def evaluate(
                 break
             if episode + 1 < num_episodes:
                 deadline = time.monotonic() + reset_time_s
-                while time.monotonic() < deadline:
-                    print(
-                        f"\r[RESET] {math.ceil(deadline - time.monotonic())}s", end="", flush=True
-                    )
-                    try:
-                        client.read()
-                    except ResponseTimeoutError:
-                        pass
-                    time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-                print(flush=True)
+                reset_panel = LivePanel()
+                last_reset_s = None
+                read_reset = client.refresh if hasattr(client, "refresh") else client.read
+                try:
+                    while True:
+                        remaining_now = deadline - time.monotonic()
+                        if remaining_now <= 0:
+                            break
+                        remaining_int = math.ceil(remaining_now)
+                        if remaining_int != last_reset_s:
+                            if reset_panel.is_interactive():
+                                reset_snap = None
+                                try:
+                                    reset_snap = read_reset()
+                                except ResponseTimeoutError:
+                                    pass
+                                remaining_after = deadline - time.monotonic()
+                                if remaining_after <= 0:
+                                    break
+                                fresh_reset = (
+                                    reset_snap is not None
+                                    and reset_snap.payload.get("_safety", {}).get(
+                                        "feedback_valid"
+                                    )
+                                    is True
+                                )
+                                reset_panel.render(
+                                    format_evaluation_panel(
+                                        mode="reset",
+                                        remaining_s=remaining_after,
+                                        fps=fps,
+                                        episode_number=episode + 1,
+                                        total_episodes=num_episodes,
+                                        payload=reset_snap.payload if reset_snap else None,
+                                        fresh=fresh_reset,
+                                        color=reset_panel.supports_color(),
+                                    )
+                                )
+                                last_reset_s = math.ceil(remaining_after)
+                            else:
+                                print(
+                                    f"\r\033[2K[RESET] {remaining_int}s",
+                                    end="",
+                                    flush=True,
+                                )
+                                last_reset_s = remaining_int
+                        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+                finally:
+                    if reset_panel.is_interactive():
+                        reset_panel.finish()
+                    else:
+                        print(flush=True)

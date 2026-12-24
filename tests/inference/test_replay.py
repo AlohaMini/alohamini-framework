@@ -189,7 +189,7 @@ class ReplayTests(unittest.TestCase):
         self.client.acknowledge = False
         with self.assertLogs(level="WARNING") as messages:
             run_replay(self.client, episode_fixture())
-        self.assertIn("未观察到", messages.output[0])
+        self.assertIn("without observing a Host command acknowledgement", messages.output[0])
         self.assertEqual(len(self.client.sent), 3)
         self.assertLess(self.clock.now, 1.1)
         self.stop.assert_called_once()
@@ -204,7 +204,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_long_replay_requires_ack_progress_but_not_every_row_ack(self):
         self.client.acknowledge = False
-        with self.assertRaisesRegex(RuntimeError, "命令确认未推进"):
+        with self.assertRaisesRegex(RuntimeError, "command acknowledgement did not advance"):
             run_replay(self.client, episode_fixture(90))
         self.assertGreater(len(self.client.sent), 1)
         self.assertLess(len(self.client.sent), 90)
@@ -283,7 +283,7 @@ class ReplayTests(unittest.TestCase):
             return original()
 
         self.client.read = read
-        with self.assertRaisesRegex(RuntimeError, "看门狗时限"):
+        with self.assertRaisesRegex(RuntimeError, "watchdog timeout"):
             run_replay(self.client, episode_fixture(90))
         self.assertEqual(len(self.client.sent), 1)
         self.assertGreaterEqual(self.clock.now - self.client.sent[0][0], 1.0)
@@ -338,7 +338,7 @@ class ReplayTests(unittest.TestCase):
                 current.state.payload["_safety"]["watchdog_events"] += 1
 
         self.client.on_read = timeout
-        with self.assertRaisesRegex(RuntimeError, "保护事件"):
+        with self.assertRaisesRegex(RuntimeError, "safety event changed"):
             run_replay(self.client, episode_fixture())
         self.assertEqual(len(self.client.sent), 1)
 
@@ -563,3 +563,47 @@ class ReplayDatasetTests(unittest.TestCase):
                 )
             self.assertEqual(result, 1)
             client.assert_not_called()
+
+    def test_replay_interactive_tty_renders_fixed_progress_panel(self):
+        import os
+
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        clock = Clock()
+        client = Client(clock)
+        episode = episode_fixture(count=50)
+        tty_out = FakeTTY()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False),
+            patch("alohamini.apps.replay.time.monotonic", side_effect=lambda: clock.now),
+            patch("alohamini.apps.replay.time.sleep", side_effect=clock.sleep),
+            patch("alohamini.apps.replay.stop_owned_robot"),
+            contextlib.redirect_stdout(tty_out),
+        ):
+            run_replay(client, episode)
+        text = tty_out.getvalue()
+        self.assertIn("Replaying episode 0", text)
+        self.assertIn("AlohaMini Replay  [PLAYING]  Ep 0", text)
+        self.assertIn("Rate   play", text)
+        self.assertIn("Body   lift 100.0 mm", text)
+        self.assertIn("\033[3A\r", text)
+        self.assertIn("Replay timeline finished", text)
+
+        # --verbose-actions on interactive TTY keeps plain per-action dump without LivePanel.
+        clock2 = Clock()
+        client2 = Client(clock2)
+        verbose_tty = FakeTTY()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False),
+            patch("alohamini.apps.replay.time.monotonic", side_effect=lambda: clock2.now),
+            patch("alohamini.apps.replay.time.sleep", side_effect=clock2.sleep),
+            patch("alohamini.apps.replay.stop_owned_robot"),
+            contextlib.redirect_stdout(verbose_tty),
+        ):
+            run_replay(client2, episode_fixture(count=3), verbose_actions=True)
+        verbose_text = verbose_tty.getvalue()
+        self.assertIn("replay_bi.action:", verbose_text)
+        self.assertNotIn("AlohaMini Replay", verbose_text)
+        self.assertNotIn("\033[", verbose_text)

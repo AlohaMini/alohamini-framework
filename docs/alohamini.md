@@ -4,7 +4,7 @@
 
 Complete [installation](install.md) first and connect the PC and Raspberry Pi to the same LAN. Replace `<MODEL>` with the actual model and `<PI_IP>` with the Raspberry Pi address below.
 
-The PC examples use Bash on Ubuntu. For other systems, see the [Windows PC guide](windows.md) or the [macOS guide (Chinese)](zh-CN/macos.md).
+The PC examples use Bash on Ubuntu. For other systems, see the [Windows PC guide](windows.md) or the [macOS guide](macos.md).
 
 ## 1. Models and wiring
 
@@ -186,6 +186,7 @@ MJPG preview on `5557` runs at up to 15 fps. Image requests on `5556` use the fu
 | No cameras | `--cameras` without names |
 | Legacy capture for cameras without MJPG | `--no-camera-mjpeg` |
 | Actual rates and timings | `--profile_timing` |
+| Per-motor 1 s peak currents (mA) | `--print-currents` |
 | Serial ports | `--left_port /dev/ttyACM0 --right_port /dev/ttyACM1` |
 | Robot calibration file | `--calibration /absolute/path/AlohaMiniRobot.json` |
 | Tuned right shoulder and elbow PID | `--right-arm-pid tuned` |

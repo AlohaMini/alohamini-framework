@@ -3,12 +3,12 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
-from tests.datasets.test_kinematic_fields import descriptor, joint_state
 
 from alohamini.datasets.kinematic_fields import KinematicFields
-from alohamini.tcp_execution import TCPTrackingConfig
-from alohamini.tcp_reference import TCPReferenceGovernor
-from alohamini.tcp_trajectory import TCPActionPlan
+from alohamini.trajectory.tcp_execution import TCPTrackingConfig
+from alohamini.trajectory.tcp_plan import TCPActionPlan
+from alohamini.trajectory.tcp_reference import TCPReferenceGovernor
+from tests.datasets.test_kinematic_fields import descriptor, joint_state
 
 
 def reference_setup(rotation="rotvec", **settings):

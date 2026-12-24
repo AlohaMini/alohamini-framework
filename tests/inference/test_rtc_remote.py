@@ -11,7 +11,7 @@ from alohamini.protocol import HostSnapshot
 from alohamini.remote.agent import PlanBuffer
 from alohamini.remote.server import _Service
 from alohamini.trajectory import BSplineActionPlan, DenseActionPlan
-from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities, prediction_timing
+from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities, prediction_timing
 
 
 def service():

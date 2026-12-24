@@ -20,7 +20,12 @@ sys.path.insert(0, str(PACKAGE / "scripts"))
 
 from camera_board import load_board  # noqa: E402
 from joint_calibration.capture import MOTORS, Feedback  # noqa: E402
-from joint_calibration.motion import Plan, checked_plan, execute_confirmed  # noqa: E402
+from joint_calibration.motion import (  # noqa: E402
+    Plan,
+    checked_plan,
+    execute_confirmed,
+    request_plan,
+)
 from joint_calibration.simulation import simulate, synthetic  # noqa: E402
 from joint_calibration.solver import ARM, solve  # noqa: E402
 from joint_calibration.vision import board_center  # noqa: E402
@@ -161,3 +166,103 @@ def test_authorization_lifetime(outcome):
             execute_confirmed(commands, plan, poll)
     assert commands.enable.call_count == commands.disable.call_count == int(outcome != "expired")
     assert commands.start_goal.call_count == int(outcome not in ("expired", "drift"))
+
+
+def test_solve_tolerates_one_tick_homed_lift_jitter_and_rejects_large_overrun(rig):
+    model, board = rig
+    samples, _, _ = synthetic(*rig, 0.0)
+    center = board_center(board)
+    one_tick = [
+        replace(s, joints={**s.joints, "vertical_move": -0.131 / 4096}) for s in samples
+    ]
+    result = solve(model, one_tick, center)
+    assert result["status"] == "candidate_requires_independent_check"
+
+    overrun = [replace(s, joints={**s.joints, "vertical_move": -0.005}) for s in samples]
+    with pytest.raises(ValueError, match="vertical_move"):
+        solve(model, overrun, center)
+
+
+def test_request_plan_projects_one_tick_homed_lift_and_rejects_overrun(rig):
+    import math
+
+    from alohamini.model.joint_spec import ModelJointSpecification
+
+    model, _ = rig
+    spec = ModelJointSpecification.from_model(model.robot_model)
+    over_arm = spec.joints[ARM[0]].upper + math.radians(1.5)
+    start = {
+        **dict(zip(ARM, [over_arm, -1.5, 1.5, 0.0, 0.0, 0.0], strict=True)),
+        "vertical_move": -0.131 / 4096,
+    }
+    target = [spec.joints[ARM[0]].upper - 0.05, -1.5, 1.5, 0.0, 0.0, 0.0]
+    req = request_plan(start, target, model=model)
+    joint_state = req.motion_plan_request.start_state.joint_state
+    positions = dict(zip(joint_state.name, joint_state.position, strict=True))
+    assert positions["vertical_move"] == 0.0
+    assert positions[ARM[0]] == pytest.approx(spec.joints[ARM[0]].upper)
+
+    # checked_plan checks values[0] against projected start while preserving raw Plan.start.
+    response = MotionPlanResponse(group_name="right_arm")
+    response.error_code.val = MoveItErrorCodes.SUCCESS
+    path = response.trajectory.joint_trajectory
+    path.joint_names = list(ARM)
+    path.points = [
+        JointTrajectoryPoint(positions=[positions[n] for n in ARM]),
+        JointTrajectoryPoint(positions=target),
+    ]
+    path.points[1].time_from_start.sec = 1
+    plan = checked_plan(response, start, target, model)
+    assert plan.start[ARM[0]] == pytest.approx(over_arm)
+    assert plan.start["vertical_move"] == pytest.approx(-0.131 / 4096)
+
+    overrun = {**start, "vertical_move": -0.005}
+    with pytest.raises(ValueError, match="vertical_move"):
+        request_plan(overrun, target, model=model)
+
+
+def test_joint_hand_eye_bridges_standard_extrinsics_candidate_schema(rig, tmp_path):
+    import numpy as np
+    import yaml
+    from joint_calibration.solver import export_coupled_extrinsic
+
+    from alohamini.calibration.camera_extrinsics import load_extrinsic, parent_camera_matrix
+
+    model, board = rig
+    samples, _, _ = synthetic(*rig, 0.0)
+    center = board_center(board)
+    result = solve(model, samples, center)
+    assert "coupled_candidate" in result and "extrinsic_candidate" in result
+    candidate = result["extrinsic_candidate"]
+    assert candidate["camera_name"] == "forward_d435i"
+    assert candidate["parent_frame"] == "base_link"
+    assert candidate["mount_link"] == "base_link"
+    assert candidate["optical_frame"] == "forward_d435i_camera_optical"
+    assert candidate["calibration_type"] == "eye_to_hand"
+    assert candidate["status"] == "candidate_joint_hand_eye"
+    assert candidate["requires_coupled_joint_offsets"] is True
+
+    exported = export_coupled_extrinsic(result, realsense_serial="998877")
+    assert exported["realsense_serial"] == "998877"
+    assert exported["status"] == "candidate_joint_hand_eye"
+    path = tmp_path / "joint_extrinsic.yaml"
+    path.write_text(yaml.safe_dump(exported))
+
+    # Candidate must stay blocked from standalone installation unless allow_candidate=True.
+    with pytest.raises(ValueError, match="non-accepted"):
+        load_extrinsic(path)
+    parent, child, xyz, quat = load_extrinsic(path, allow_candidate=True)
+    assert (parent, child) == ("base_link", "forward_d435i_camera_optical")
+    matrix = parent_camera_matrix(exported, "base_link", "forward_d435i_camera_optical")
+    np.testing.assert_allclose(
+        matrix, result["coupled_candidate"]["base_link_from_optical"], atol=1e-6
+    )
+    np.testing.assert_allclose(xyz, matrix[:3, 3], atol=1e-6)
+    assert len(quat) == 4
+
+    # Rejected reports cannot produce an extrinsic candidate.
+    samples[-1].camera_board[0, 3] += 0.05
+    rejected = solve(model, samples, center)
+    assert "extrinsic_candidate" not in rejected
+    with pytest.raises(ValueError, match="rejected"):
+        export_coupled_extrinsic(rejected)

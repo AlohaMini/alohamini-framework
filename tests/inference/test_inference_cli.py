@@ -9,7 +9,7 @@ import pytest
 from alohamini.cli import main
 from alohamini.learning.trajectory_execution import TrajectoryExecutor
 from alohamini.remote.cli import main as remote_main
-from alohamini.trajectory_execution import (
+from alohamini.trajectory.execution import (
     ExecutionConfig,
     PlanCapabilities,
     add_inference_arguments,
@@ -321,7 +321,7 @@ def test_missing_tcp_dependencies_fail_before_opening_a_host_for_the_default_syn
         plan_capabilities=PlanCapabilities(kinds=("tcp",)),
     )
     monkeypatch.setattr(
-        "alohamini.tcp_execution.warmup_backend",
+        "alohamini.trajectory.tcp_execution.warmup_backend",
         Mock(side_effect=ImportError("TCP kinematics dependencies missing")),
     )
     client = Mock()

@@ -91,6 +91,7 @@ def test_host_observation_without_calibration(card):
     backend = SimpleNamespace(state=dict, action_contract=dict, _motion=False)
     prompt, message, details = card(backend, {"head": _view(12, calibrated=False)}, host=True)
     assert "finish(status='done'" in prompt and "operator judges success" in prompt
+    assert "2 s watchdog" in prompt and "Do not attempt a blind recovery" not in prompt
     assert "ends by itself" not in prompt and "simulator reports success" not in message
     assert "Read-only" in message and "No arm poses, IK or motion" in message
     assert "robot.camera, robot.to_world and robot.to_pixel are unavailable" in message
@@ -98,18 +99,36 @@ def test_host_observation_without_calibration(card):
     assert details["read_only"] and not details["depth"]
 
 
-def test_host_limits_use_the_model_frame_and_rgb_only_requires_a_plane(card):
+def test_host_motion_without_calibration_or_table(card):
     backend = SimpleNamespace(
         _motion=True,
         state=_arms,
         action_contract=dict,
         control_fps=30,
-        bounds=([0.1, -0.2, 0.4], [0.7, 0.3, 0.9]),
+        spec=SimpleNamespace(joints={"left_pan": SimpleNamespace(command_limits=(-np.pi, 0))}),
+    )
+    prompt, message, details = card(backend, {"head": _view(48, calibrated=False)}, host=True)
+    assert not details["read_only"] and details["table_z"] is None
+    assert "Physical arm motion enabled" in message
+    assert "One-time operator authorization" in message
+    assert "Table height unknown" in message and "by=..." in message
+    assert "World TCP limits" not in message
+    assert "No calibrated views" in message and "by=(dx, dy, dz)" in prompt
+
+
+def test_host_limits_use_the_model_frame_and_rgb_only_requires_a_plane(card):
+    backend = SimpleNamespace(
+        _motion=True,
+        table=0.4,
+        state=_arms,
+        action_contract=dict,
+        control_fps=30,
         spec=SimpleNamespace(joints={"right_pan": SimpleNamespace(command_limits=(-np.pi, 0))}),
     )
     _, message, details = card(backend, {"head": _view(48)}, host=True, sam=True)
     assert not details["read_only"] and "Physical arm motion enabled" in message
-    assert "(-0.3000, 0.1000, 0.4000) to (0.2000, 0.7000, 0.9000)" in message
+    assert "Table top: z = 0.4000 m." in message
+    assert "World TCP limits" not in message
     assert "right: TCP (0.2000, 0.4000, 0.8000)" in message
     assert "pan [-180.00, 0.00]" in message
     assert "30 Hz" in message and "robot.measure is unavailable" in message

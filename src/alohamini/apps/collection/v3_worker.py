@@ -37,7 +37,10 @@ def collection_publisher(root):
                     )
                     last_seen = ids
                 except (OSError, subprocess.SubprocessError) as exc:
-                    print(f"v3 导出待重试，原始回合保存在 {root}（{exc}）。", flush=True)
+                    print(
+                        f"LeRobot v3 export will retry; raw episodes preserved in {root} ({exc}).",
+                        flush=True,
+                    )
                     if not closing:
                         stopped.wait(15)
             if closing:

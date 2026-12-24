@@ -145,20 +145,29 @@ class JointMapper:
                 ):
                     raise ValueError(f"Arm mapping differs from installed Host calibration: {name}")
 
+    def position_bounds(self, name: str) -> tuple[float, float]:
+        encoder = self.encoders[name]
+        if encoder.position_min_rad is not None and encoder.position_max_rad is not None:
+            return encoder.position_min_rad, encoder.position_max_rad
+        side, _, suffix = name.partition("_")
+        joint = "wrist_yaw" if suffix == "wrist_yaw_joint" else suffix
+        entry = self._entry(side, joint)
+        # Preserve the original wrist-roll and gripper command bounds.
+        limits = (
+            (-math.pi, math.pi)
+            if joint == "wrist_roll"
+            else (entry["urdf_open_rad"], entry["urdf_closed_rad"])
+        )
+        return min(limits), max(limits)
+
     def urdf_to_host(self, name: str, position: float, metadata: dict) -> tuple[str, float]:
         self.validate_host(metadata)
         side, _, suffix = name.partition("_")
         joint = "wrist_yaw" if suffix == "wrist_yaw_joint" else suffix
-        entry = self._entry(side, joint)
         encoder = self.encoders[name]
         if encoder.position_min_rad is None:
-            # Preserve the original wrist-roll and gripper command bounds.
-            limits = (
-                (-math.pi, math.pi)
-                if joint == "wrist_roll"
-                else (entry["urdf_open_rad"], entry["urdf_closed_rad"])
-            )
-            encoder = replace(encoder, position_min_rad=min(limits), position_max_rad=max(limits))
+            lower, upper = self.position_bounds(name)
+            encoder = replace(encoder, position_min_rad=lower, position_max_rad=upper)
         tick = encoder.position_to_tick(position)
         motor = f"arm_{side}_{joint}"
         units = metadata["motors"][motor]

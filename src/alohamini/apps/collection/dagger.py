@@ -45,15 +45,15 @@ def add_dagger_arguments(parser):
         "--dagger.handover_mode",
         choices=("aligned", "relative"),
         default=argparse.SUPPRESS,
-        help="接管方式：aligned 手动对齐（默认），relative 从当前位置相对控制",
+        help="Handover mode: aligned (manual alignment, default) or relative (from current pose)",
     )
     for name, help_text in (
-        ("alignment_tolerance_deg", "关节对齐误差，默认 3 度"),
-        ("gripper_tolerance", "夹爪对齐误差，默认 3 个开度百分点"),
-        ("settle_time_s", "关节稳定后使能保持，默认 0.3 秒"),
-        ("hold_output_limit", "主臂保持输出上限比例，默认 0.2"),
-        ("alignment_timeout_s", "对齐及等待接管超时，默认 60 秒"),
-        ("max_joint_velocity_deg_s", "人工关节目标变化速度上限，默认 60 度/秒"),
+        ("alignment_tolerance_deg", "Joint alignment tolerance (default 3 deg)"),
+        ("gripper_tolerance", "Gripper alignment tolerance (default 3 percentage points)"),
+        ("settle_time_s", "Settling time before holding aligned joints (default 0.3 s)"),
+        ("hold_output_limit", "Leader hold output limit ratio (default 0.2)"),
+        ("alignment_timeout_s", "Alignment and handover wait timeout (default 60 s)"),
+        ("max_joint_velocity_deg_s", "Manual joint target slew limit (default 60 deg/s)"),
     ):
         parser.add_argument(
             f"--dagger.{name}", type=float, default=argparse.SUPPRESS, help=help_text
@@ -154,7 +154,7 @@ class ManualHandover:
             dataset.begin_episode()
             dataset.event({"type": "sequence_boundary", "reason": "human_correction_start"})
             self.recording = True
-        self._notice("人工纠错中；Tab 结束并保存。")
+        self._notice("Human correction active; press Tab to end and save.")
 
     def _pause(self, snapshot, policy, dataset):
         # Clearing the inference generation invalidates outstanding cloud/RTC
@@ -167,8 +167,8 @@ class ManualHandover:
             dataset.event({"type": "sequence_boundary", "reason": "human_correction_end"})
             self.recording = False
             self.save_pending = True
-        instruction = "对齐主臂" if self.aligned is not None else "开始相对接管"
-        self._notice(f"已暂停；Tab {instruction}，Space 恢复策略，Esc 退出。")
+        instruction = "align leader arms" if self.aligned is not None else "start relative handover"
+        self._notice(f"Paused; Tab to {instruction}, Space to resume policy, Esc to quit.")
 
     def handle_events(self, snapshot, policy, dataset, *, now, refresh=None):
         self.finish_save(dataset)
@@ -192,9 +192,11 @@ class ManualHandover:
                     self._release()
                     policy.reset()
                     self.phase = "policy"
-                    self._notice("策略恢复；Space 暂停。")
+                    self._notice("Policy resumed; press Space to pause.")
                 elif self.phase == "paused":
-                    self._notice("正在保存纠错；保存完成后按 Space 交还策略。")
+                    self._notice(
+                        "Saving correction; press Space to return control to policy after saving."
+                    )
             elif event == "tab":
                 if self.phase == "paused" and not self.save_pending:
                     if self.aligned is None:
@@ -209,12 +211,14 @@ class ManualHandover:
                         continue
                     self.phase = "aligning"
                     self.aligned.start(now)
-                    self._notice("手动对齐主臂，关节到位后逐个保持；从臂保持不动。")
+                    self._notice(
+                        "Manually align leader arms; joints latch as aligned while followers hold."
+                    )
                 elif self.phase == "ready":
                     # Check every joint again immediately before release.
                     if not self.aligned.confirm(snapshot, now):
                         self._pause(snapshot, policy, dataset)
-                        self._notice("主臂位置已偏移；Tab 重新对齐。")
+                        self._notice("Leader pose drifted; press Tab to realign.")
                         continue
                     self._begin_correction(dataset)
                 elif self.phase == "human":
@@ -232,10 +236,13 @@ class ManualHandover:
         if self.phase in ("aligning", "ready"):
             joint, held, total = self.aligned.align(snapshot, now)
             if joint is not None:
-                self._notice(f"已对齐并保持 {held}/{total}：{joint}")
+                self._notice(f"Aligned and holding {held}/{total}: {joint}")
             if held == total:
                 self.phase = "ready"
-                self._notice("全部到位；扶稳主臂后按 Tab 释放保持并开始纠错。")
+                self._notice(
+                    "All joints aligned; steady leader arms, then press Tab to release hold "
+                    "and begin correction."
+                )
             return dict(self._hold)
         if self.relative is not None:
             pose = self.leader.read(arm_position_units(snapshot))
@@ -267,7 +274,7 @@ class ManualHandover:
                 self._save_executor.shutdown()
                 self._save_future = self._save_executor = None
                 self.save_pending = False
-                self._notice("纠错已保存；Tab 再次接管，Space 交还策略。")
+                self._notice("Correction saved; Tab to intervene again, Space to resume policy.")
 
     def close(self):
         try:

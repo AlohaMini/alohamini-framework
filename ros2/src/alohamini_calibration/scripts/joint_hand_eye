@@ -12,6 +12,7 @@ from calibration_io import result_path, write_result
 from camera_board import load_board
 from joint_calibration.capture import CAMERA, solve_capture
 from joint_calibration.simulation import simulate
+from joint_calibration.solver import export_coupled_extrinsic
 from rclpy.utilities import remove_ros_args
 
 from alohamini.model import get_robot_model
@@ -25,9 +26,19 @@ def main():
     sim.add_argument("--noise-px", type=float, default=0.1)
     live = modes.add_parser("collect", help="Review and execute individual right-arm plans")
     live.add_argument("--host", required=True)
+    live.add_argument(
+        "--export-extrinsic",
+        type=Path,
+        help="Optional path to write the canonical candidate extrinsic YAML",
+    )
     offline = modes.add_parser("solve", help="Recompute a saved capture without motion")
     offline.add_argument("--capture-dir", type=Path, required=True)
     offline.add_argument("--output", type=Path)
+    offline.add_argument(
+        "--export-extrinsic",
+        type=Path,
+        help="Optional path to write the canonical candidate extrinsic YAML",
+    )
     args = parser.parse_args(remove_ros_args(args=sys.argv)[1:])
     model = Description(get_robot_model("alohamini2pro"))
     if args.mode == "solve":
@@ -53,8 +64,19 @@ def main():
         if root is None:
             return 0
     report = solve_capture(root, model)
+    if "coupled_candidate" in report and "extrinsic_candidate" not in report:
+        report["extrinsic_candidate"] = export_coupled_extrinsic(
+            report, realsense_serial=report.get("realsense_serial")
+        )
     path = result_path(CAMERA, "joint_hand_eye", getattr(args, "output", None))
     write_result(path, report)
+    export_path = getattr(args, "export_extrinsic", None)
+    if export_path is not None and "extrinsic_candidate" in report:
+        resolved_export = export_path.expanduser()
+        if resolved_export.exists():
+            raise FileExistsError(resolved_export)
+        write_result(resolved_export, report["extrinsic_candidate"])
+        print(f"Extrinsic candidate | {resolved_export}")
     print(
         f"Check RMS | original {report['baseline']['center_rms_mm']:.2f} mm | "
         f"joint fit {report['joint_fit']['center_rms_mm']:.2f} mm"

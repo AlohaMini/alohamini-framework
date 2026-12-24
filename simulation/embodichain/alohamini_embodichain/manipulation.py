@@ -7,7 +7,7 @@ import torch
 
 from alohamini._validation import finite_number
 
-from .runtime import FPS, SETTLING_FRAMES, SUBSTEPS
+from .runtime import FPS, SETTLING_FRAMES, control_step
 from .viewer import task_viewer_open
 
 _DEFAULT_GRIP_TILT = np.deg2rad(42.0)
@@ -56,12 +56,19 @@ def closing_angle(width, *, overtravel_m=0.004):
     return float(np.clip((0.0275 - width + overtravel_m) / 0.073, -0.60, 0.30))
 
 
+class UnreachablePose(ValueError):
+    """A sampled trajectory has no continuous IK solution within joint limits."""
+
+
 class Manipulation:
-    def __init__(self, world, capture=None, viewer=False, after_step=None):
+    def __init__(
+        self, world, capture=None, viewer=False, after_step=None, *, constrain_target=None
+    ):
         self.world = world
         self.capture = capture
         self.viewer = viewer
         self.after_step = after_step
+        self.constrain_target = constrain_target
         self.frames = 0
         self.target = world.drive[0, world.indices].cpu().numpy().copy()
         self.start = self.target.copy()
@@ -73,10 +80,9 @@ class Manipulation:
 
     def _tick(self):
         self.check_viewer()
-        if self.capture is not None:
-            self.capture(self.world.joints(), self.target.copy(), self.world.rgb())
-        self.world.command(self.target)
-        self.world.sim.update(step=SUBSTEPS, render_final_step=self.viewer)
+        if self.constrain_target is not None:
+            self.constrain_target(self.target)
+        control_step(self.world, self.target, capture=self.capture, viewer=self.viewer)
         self.frames += 1
         if self.after_step is not None:
             self.after_step()
@@ -93,16 +99,27 @@ class Manipulation:
     def _ramp(self, indices, goal, seconds, *, dry_run=False):
         start = self.target[indices].copy()
         if np.any(np.abs(goal - start) > np.pi):
-            raise ValueError(
+            raise UnreachablePose(
                 "Motion would change IK branch and rotate a joint more than half a turn"
             )
         if dry_run:
             return
-        # Smooth joint targets and cap the maximum slope of the cubic interpolant.
-        steps = max(1, round(FPS * seconds), int(np.ceil(FPS * np.max(abs(goal - start)) / 2)))
+        # Keep the nominal 2 rad/s mean rate. The peak slope of 3t² - 2t³
+        # is 1.5, so slower joints can require a longer shared ramp.
+        duration = np.max(abs(goal - start)) / 2
+        if (limits := getattr(self.world, "velocity_limits", None)) is not None:
+            duration = max(duration, np.max(1.5 * abs(goal - start) / limits[indices]))
+        if (accel := getattr(self.world, "acceleration_limits", None)) is not None:
+            # The cubic's peak acceleration occurs at its endpoints.
+            duration = max(duration, np.max(np.sqrt(6 * abs(goal - start) / accel[indices])))
+        steps = max(1, round(FPS * seconds), int(np.ceil(FPS * duration)))
         for i in range(1, steps + 1):
             t = i / steps
-            self.target[indices] = start + (goal - start) * (t * t * (3.0 - 2.0 * t))
+            # Assign the endpoint exactly. Subtract/add cancellation in
+            # float32 can otherwise cross an inward command limit at Home.
+            self.target[indices] = (
+                goal if i == steps else start + (goal - start) * (t * t * (3.0 - 2.0 * t))
+            )
             self._tick()
 
     def _solve(self, side, tip, rotation, *, initial=None):
@@ -116,15 +133,17 @@ class Manipulation:
         seed = torch.as_tensor(seed[None], device=robot.device, dtype=pose.dtype)
         ok, goal = robot.compute_ik(pose[None], joint_seed=seed, name=part)
         if not ok.item():
-            raise ValueError(f"No {side}-arm IK solution at TCP {np.round(tip, 4).tolist()} m")
+            raise UnreachablePose(f"No {side}-arm IK solution at TCP {np.round(tip, 4).tolist()} m")
         goal = goal[0].detach().cpu().numpy()
         if not np.all(np.isfinite(goal)):
             raise ValueError("IK returned a nonfinite joint target")
         for i, q in zip(indices, goal, strict=True):
             joint = self.world.space.joints[self.world.names[i]]
-            lo, hi = joint.position_limits
-            if not lo - 1e-6 <= q <= hi + 1e-6:
-                raise ValueError(f"IK target for {joint.name} exceeds the model limits")
+            lo, hi = getattr(self.world, "command_limits", {}).get(
+                joint.name, joint.position_limits
+            )
+            if not np.float32(lo) <= q <= np.float32(hi):
+                raise UnreachablePose(f"IK target for {joint.name} exceeds the model limits")
         return indices, goal
 
     def plan_tcp(self, side, tip, rotation, *, path, gentle, grip):

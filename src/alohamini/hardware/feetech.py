@@ -27,6 +27,45 @@ _INPUT_VOLTAGE_HINT = (
     "Servo reported input voltage outside its configured limits; "
     "check voltage at the servo and configured voltage limits"
 )
+# Feetech STS protocol status-packet error bits (scservo_sdk ERRBIT_*).
+_SERVO_ERROR_BITS = (
+    (0x01, "Input voltage error"),
+    (0x02, "Angle limit error"),
+    (0x04, "Overheat error"),
+    (0x08, "OverEle error"),
+    (0x20, "Overload error"),
+)
+_KNOWN_SERVO_ERROR_MASK = 0x2F
+
+
+def decode_servo_error(error: int) -> tuple[str, ...]:
+    """Decode every active bit in an STS status packet error byte."""
+    if isinstance(error, bool) or not isinstance(error, int) or not 0 <= error <= 0xFF:
+        raise ValueError("Servo error byte must be an integer in [0, 255]")
+    labels = [label for bit, label in _SERVO_ERROR_BITS if error & bit]
+    unknown = error & ~_KNOWN_SERVO_ERROR_MASK
+    if unknown:
+        labels.append(f"Unknown error bits 0x{unknown:02x}")
+    return tuple(labels)
+
+
+def format_servo_error(error: int, *, voltage_raw: int | None = None) -> str:
+    """Format all active STS error flags, including measured voltage when known."""
+    if isinstance(error, bool) or not isinstance(error, int) or not 0 <= error <= 0xFF:
+        raise ValueError("Servo error byte must be an integer in [0, 255]")
+    if error == 0:
+        return ""
+    detail = ", ".join(decode_servo_error(error))
+    if error & 0x01:
+        if (
+            voltage_raw is not None
+            and not isinstance(voltage_raw, bool)
+            and isinstance(voltage_raw, int)
+            and 0 <= voltage_raw <= 0xFF
+        ):
+            detail += f" (measured {voltage_raw / 10:.1f}V)"
+        detail += f"; {_INPUT_VOLTAGE_HINT}"
+    return detail
 # Name, block offset, width, sign bit to decode in the stored register value.
 _FIELDS = (
     ("position_raw", 0, 2, 15),
@@ -101,7 +140,7 @@ class _PacketPort:
     def writePort(self, packet: list[int]) -> int:
         self._check_deadline()
         if _PLATFORM == "darwin":
-            # 修改写超时会重新配置 macOS 串口，可能丢失这次请求的应答。
+            # Changing write_timeout reconfigures the macOS serial port and can drop this reply.
             timeout = self.serial.write_timeout
             finite_number(timeout, "serial write_timeout")
             if timeout <= 0:
@@ -299,7 +338,7 @@ class FeetechFeedbackReader:
             raise ValueError("Feedback selection must contain distinct configured motors")
         # Optional dependency is loaded only when hardware feedback is requested.
         from scservo_sdk.protocol_packet_handler import protocol_packet_handler
-        from scservo_sdk.scservo_def import COMM_RX_CORRUPT, COMM_SUCCESS
+        from scservo_sdk.scservo_def import COMM_RX_CORRUPT, COMM_RX_TIMEOUT, COMM_SUCCESS
         from serial import SerialTimeoutException
 
         handler = protocol_packet_handler()
@@ -311,6 +350,7 @@ class FeetechFeedbackReader:
         )
         samples, failures = {}, {}
         missing_reason = "Feedback reply missing before deadline"
+        transient_missing = False
         ids_by_name = {name: motor_id for motor_id, name in self._motors.items()}
         ids = [ids_by_name[name] for name in selected]
         sequence = self._sequence
@@ -326,6 +366,7 @@ class FeetechFeedbackReader:
                 )
             else:
                 phase = "reply receive"
+                transient_missing = True
                 # Keep partial packets and the original start time. A second
                 # identical SyncRead could leave an unidentifiable late reply.
                 port.deadline += receive_grace_s
@@ -334,6 +375,7 @@ class FeetechFeedbackReader:
                     if result == COMM_RX_CORRUPT:
                         continue
                     if result != COMM_SUCCESS:
+                        transient_missing = result == COMM_RX_TIMEOUT
                         missing_reason = (
                             f"SyncRead reply receive failed: transport={result}; "
                             f"{handler.getTxRxResult(result)}"
@@ -354,25 +396,35 @@ class FeetechFeedbackReader:
                     )
                     samples[name] = sample
                     if sample.packet_error:
-                        detail = handler.getRxPacketError(sample.packet_error).removeprefix(
-                            "[RxPacketError] "
+                        detail = format_servo_error(
+                            sample.packet_error,
+                            voltage_raw=sample.registers.get("voltage_raw"),
                         )
-                        if sample.packet_error & 0x01:
-                            detail += f"; {_INPUT_VOLTAGE_HINT}"
                         failures[name] = (
                             f"{self._source} ID {ids_by_name[name]}: "
                             f"Servo packet error 0x{sample.packet_error:02x}: {detail}"
                         )
         except (OSError, ValueError) as exc:
+            transient_missing = phase == "reply receive" and isinstance(exc, TimeoutError)
             detail = f"{type(exc).__name__}: {exc}"
             if isinstance(exc, SerialTimeoutException):
                 detail += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
             missing_reason = f"SyncRead {phase} failed: {detail}"
         finally:
             port.is_using = False
+        transient = set()
         for name in selected:
             if name not in samples:
                 failures[name] = missing_reason
+                if transient_missing:
+                    transient.add(name)
         return FeedbackBatch(
-            self._source, self._clock_id, sequence, started, time.monotonic(), samples, failures
+            self._source,
+            self._clock_id,
+            sequence,
+            started,
+            time.monotonic(),
+            samples,
+            failures,
+            transient_failures=frozenset(transient),
         )

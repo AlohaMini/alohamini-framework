@@ -20,15 +20,13 @@ jobs:
     outputs:
       tree: ${{ steps.build.outputs.tree }}
       changed: ${{ steps.build.outputs.changed }}
-    defaults:
-      run:
-        shell: bash -el {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Generate Host distribution
         id: build
+        shell: bash
         run: |
           python3 scripts/build_pi_release.py "$RUNNER_TEMP/pi-release"
           cd "$RUNNER_TEMP/pi-release"
@@ -52,6 +50,7 @@ jobs:
           auto-activate-base: false
       - name: Install and exercise the standalone Host
         if: steps.build.outputs.changed == 'true'
+        shell: bash -el {0}
         run: |
           cd "$RUNNER_TEMP/pi-release"
           bash install.sh

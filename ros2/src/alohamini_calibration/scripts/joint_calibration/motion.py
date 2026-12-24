@@ -7,6 +7,7 @@ import numpy as np
 from moveit_msgs.msg import Constraints, DisplayTrajectory, JointConstraint, MoveItErrorCodes
 from moveit_msgs.srv import GetMotionPlan
 
+from alohamini.model.joint_spec import ModelJointSpecification
 from alohamini.runtime.joint_trajectory import TerminalState, TrajectorySample
 
 from .solver import ARM
@@ -27,13 +28,24 @@ class Plan:
                 raise ValueError("Robot moved. Replan.")
 
 
-def request_plan(start, target):
+def _planning_start(start, model):
+    if model is None:
+        return dict(start)
+    spec = ModelJointSpecification.from_model(model.robot_model)
+    return {
+        name: spec.joints[name].project_feedback(value) if name in spec.joints else value
+        for name, value in start.items()
+    }
+
+
+def request_plan(start, target, *, model=None):
+    projected = _planning_start(start, model)
     request = GetMotionPlan.Request()
     motion = request.motion_plan_request
     motion.group_name = "right_arm"
     motion.start_state.is_diff = True
-    motion.start_state.joint_state.name = list(start)
-    motion.start_state.joint_state.position = list(start.values())
+    motion.start_state.joint_state.name = list(projected)
+    motion.start_state.joint_state.position = list(projected.values())
     motion.allowed_planning_time = 3.0
     motion.num_planning_attempts = 1
     motion.max_velocity_scaling_factor = 0.25
@@ -66,7 +78,8 @@ def checked_plan(response, start, target, model):
         raise ValueError("Expected one complete right-arm path.")
     values = np.array([point.positions for point in path.points], dtype=float)
     times = np.array([p.time_from_start.sec + p.time_from_start.nanosec / 1e9 for p in path.points])
-    initial = np.array([start[n] for n in ARM])
+    projected = _planning_start(start, model)
+    initial = np.array([projected[n] for n in ARM])
     if (
         values.shape != (len(times), len(ARM))
         or not np.isfinite(values).all()
@@ -107,7 +120,7 @@ class Planner:
             model.joints[name].check_position(value)
         if not self.client.service_is_ready() or not self.preview.get_subscription_count():
             raise ValueError("Wait for MoveIt and RViz.")
-        future = self.client.call_async(request_plan(start, target))
+        future = self.client.call_async(request_plan(start, target, model=model))
         deadline = time.monotonic() + 6
         while not future.done():
             poll()

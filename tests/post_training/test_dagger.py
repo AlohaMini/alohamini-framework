@@ -172,7 +172,7 @@ def test_pause_resume_discards_an_inflight_async_plan(handover):
 
     from alohamini.learning.trajectory_execution import TrajectoryExecutor
     from alohamini.trajectory import DenseActionPlan
-    from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+    from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
 
     snapshot, leader, keys, _, dataset, _ = handover
     clock = SimpleNamespace(now=snapshot.request_started_s)

@@ -211,6 +211,23 @@ class MotorDebugTests(unittest.TestCase):
         self.assertEqual(rows[1][1]["Position"], 1234)
         self.assertTrue(any("servo_error=0x01" in error for error in errors))
 
+    def test_multi_bit_servo_error_is_decoded_in_debug_diagnostics(self):
+        self.serial.set(2, 62, 1, 124)
+        self.serial.errors[(2, 2, 3)] = 0x21
+        self.serial.errors[(2, 2, 56)] = 0x21
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            self.module.MotorStateReader("/dev/test-only") as bus,
+        ):
+            _, errors = self.module.collect_states(bus, self.module.probe_scan_ids(bus))
+        self.assertIn("ID=2: servo_error=0x21", output.getvalue())
+        self.assertIn("Input voltage error, Overload error", output.getvalue())
+        matching = [error for error in errors if "servo_error=0x21" in error]
+        self.assertEqual(len(matching), 1)
+        self.assertIn("Input voltage error", matching[0])
+        self.assertIn("Overload error", matching[0])
+        self.assertIn("12.4V", matching[0])
+
     def test_busy_port_fails_without_sending_packets(self):
         with patch.object(self.serial, "open", side_effect=OSError("exclusive lock busy")):
             with contextlib.redirect_stderr(io.StringIO()):

@@ -25,6 +25,8 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument(
                 "calibration_dir", default_value=str(WorkspacePaths().calibration / "cameras")
             ),
+            DeclareLaunchArgument("robot_model", default_value="alohamini2pro"),
+            DeclareLaunchArgument("use_model_defaults", default_value="auto"),
             DeclareLaunchArgument("publish_raw", default_value="true"),
             DeclareLaunchArgument("timestamp_mode", default_value="receipt"),
             DeclareLaunchArgument("enable_extrinsics", default_value="false"),
@@ -42,6 +44,12 @@ def generate_launch_description() -> LaunchDescription:
                         "port": ParameterValue(LaunchConfiguration("port"), value_type=int),
                         "camera_names": LaunchConfiguration("cameras"),
                         "calibration_dir": LaunchConfiguration("calibration_dir"),
+                        "robot_model": ParameterValue(
+                            LaunchConfiguration("robot_model"), value_type=str
+                        ),
+                        "use_model_defaults": ParameterValue(
+                            LaunchConfiguration("use_model_defaults"), value_type=str
+                        ),
                         "publish_raw": ParameterValue(
                             LaunchConfiguration("publish_raw"), value_type=bool
                         ),
@@ -59,6 +67,12 @@ def generate_launch_description() -> LaunchDescription:
                     {
                         "extrinsics_csv": LaunchConfiguration("extrinsics"),
                         "calibration_dir": LaunchConfiguration("calibration_dir"),
+                        "robot_model": ParameterValue(
+                            LaunchConfiguration("robot_model"), value_type=str
+                        ),
+                        "use_model_defaults": ParameterValue(
+                            LaunchConfiguration("use_model_defaults"), value_type=str
+                        ),
                         "allow_candidate": ParameterValue(
                             LaunchConfiguration("allow_candidate_extrinsics"), value_type=bool
                         ),

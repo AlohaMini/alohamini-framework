@@ -16,7 +16,7 @@ from alohamini.paths import WorkspacePaths
 
 @pytest.fixture(autouse=True)
 def linux_alias_environment(monkeypatch):
-    # 本文件的既有用例模拟 udev；不修改进程平台，避免影响 macOS 上的 pytest。
+    # Emulate Linux udev only inside usb_setup without mutating global sys.platform on macOS.
     monkeypatch.setattr(usb_setup, "sys", SimpleNamespace(platform="linux", stdin=sys.stdin))
 
 

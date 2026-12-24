@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from alohamini._validation import finite_number
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M, project_lift_feedback
 from alohamini.client import control_feedback_valid
 from alohamini.runtime.handover import VELOCITIES, measured_hold_targets
 
@@ -173,10 +174,29 @@ def recording_config(root, selection, robot_model, *, resume, reference_info=Non
     return saved, list(targets)
 
 
+def captured_target(snapshot, name):
+    """Expected fixed target captured from a snapshot, projecting within-tolerance lift jitter."""
+    if name in VELOCITIES:
+        return 0.0
+    raw = snapshot.payload[name]
+    finite_number(raw, name)
+    value = float(raw)
+    if name == "lift_axis.height_mm":
+        lift = snapshot.payload.get("_robot_metadata", {}).get("lift_axis")
+        if isinstance(lift, dict) and "soft_min_mm" in lift and "soft_max_mm" in lift:
+            return project_lift_feedback(
+                value,
+                lift["soft_min_mm"],
+                lift["soft_max_mm"],
+                tolerance=LIFT_FEEDBACK_TOLERANCE_M * 1000.0,
+            )
+    return value
+
+
 def capture(snapshot, selected):
     if not control_feedback_valid(snapshot):
         raise ValueError("Fresh feedback required to capture fixed targets")
-    targets = {n: 0.0 if n in VELOCITIES else float(snapshot.payload[n]) for n in selected}
+    targets = {n: captured_target(snapshot, n) for n in selected}
     config = dict(version=1, targets=targets, source="recording_start_feedback")
     validate(config, snapshot.robot_model)
     return config

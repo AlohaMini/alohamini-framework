@@ -179,7 +179,7 @@ git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 
 源码目录依次读取 `--source PATH`、`ALOHAMINI_FAST_RUA_SOURCE` 和工作区的 `tools/Fast-RUA/`。已有对应版本的仓库可直接指定其根目录。
 
-仅[本地推理](agents.md#fast-rua-本地推理)需要下载权重。将 `MODEL` 设为所选型号的完整名称。
+仅[本地推理](../../src/alohamini/agents/fast_rua/README.md#local-inference)需要下载权重。将 `MODEL` 设为所选型号的完整名称。
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'
@@ -246,6 +246,8 @@ alohamini sim demo reach --headless
 ```
 
 首次启动会下载公共仿真资源。[驱动要求](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html)。仅在使用独立仿真环境时，将 `ALOHAMINI_EMBODICHAIN_PYTHON` 设为该环境的 Python 可执行文件。
+
+无桌面的 Ubuntu 服务器若只装了 `nvidia-headless-*`，离屏渲染还需 `libvulkan1`、`libegl1` 和与驱动版本一致的 `libnvidia-gl-<版本>`。遇到 OptiX 错误 `7804` 时，用 `ldconfig -p | grep libnvoptix.so.1` 检查运行环境能否找到驱动库。
 
 ### MuJoCo
 

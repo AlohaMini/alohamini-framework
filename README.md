@@ -11,6 +11,7 @@ Control, data collection, and algorithm development for AlohaMini dual-arm mobil
 - [Installation](docs/install.md): PC, Raspberry Pi, policy extensions, and simulation environments.
 - [AlohaMini user guide](docs/alohamini.md): models, wiring, calibration, Host startup, teleoperation, and local data collection.
 - [Training and deployment](docs/training.md): dataset selection and conversion, policy training, offline checks, remote inference, and hardware evaluation.
+- [AlohaMini-Bench (`benchmark2pro`)](docs/benchmark.md): standardized 36+4 card real-robot evaluation, interactive launch wizard, whiteboard CV verification, offline dataset scoring, and Excel reporting.
 - [ROS 2](docs/ros2.md): robot state, cameras, motion control, and MoveIt.
 - [EDU navigation](docs/ros2-navigation.md): Lidar, IMU, mapping, and autonomous navigation.
 - [Simulation](docs/simulation.md) covers EmbodiChain tasks, dataset generation, real-trace comparison, MuJoCo, ManiSkill and RoboTwin.

@@ -61,6 +61,8 @@ def test_lift_origin_preserves_arm_base_height_and_fixed_camera(model):
 
 def test_base_inverse_and_forward_match_actual_axle_geometry(description):
     kinematics = BaseKinematics(description)
+    # The lowest rim is on wheel 1, whose axle is slightly inclined.
+    assert kinematics.support_height_m == pytest.approx(0.0001110392, abs=1e-9)
     for velocity in (
         BodyVelocity(0.1, 0, 0),
         BodyVelocity(0, 0.1, 0),

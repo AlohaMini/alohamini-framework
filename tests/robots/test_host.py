@@ -511,6 +511,10 @@ class HostLifecycleTests(unittest.TestCase):
         self.assertAlmostEqual(sample.age_s, 0.016)
         self.assertIsNone(host._lift_at_capture(9.99))
         self.assertIsNone(host._lift_at_capture(10.08))
+        host._rgbd_heights.append((10.03, -0.131 / 4096))
+        one_tick = host._lift_at_capture(10.032)
+        self.assertIsNotNone(one_tick)
+        self.assertAlmostEqual(one_tick.height_m, -0.131 / 4096)
         host._rgbd_heights.append((10.035, -0.01))
         self.assertIsNone(host._lift_at_capture(10.036))
 
@@ -623,6 +627,51 @@ class HostLifecycleTests(unittest.TestCase):
         host._states.close.assert_called_once_with(linger=0)
         host._context.term.assert_called_once()
 
+    def test_native_host_tolerates_single_transient_read_timeout_and_marks_feedback_invalid(self):
+        reservations = [socket.socket(), socket.socket()]
+        for reservation in reservations:
+            reservation.bind(("127.0.0.1", 0))
+        command_port, state_port = [s.getsockname()[1] for s in reservations]
+        for reservation in reservations:
+            reservation.close()
+        host, serials = host_fixture(command_port=command_port, state_port=state_port)
+
+        def serial_factory(**_kwargs):
+            class PortSelection:
+                def __setattr__(self, name, value):
+                    if name == "port":
+                        object.__setattr__(self, "selected", serials[value])
+                    else:
+                        setattr(self.selected, name, value)
+
+                def __getattr__(self, name):
+                    return getattr(self.selected, name)
+
+            return PortSelection()
+
+        with patch("serial.Serial", side_effect=serial_factory):
+            host.start()
+            try:
+                good = host.step()
+                self.assertTrue(good.feedback_valid)
+                self.assertTrue(host._payload(good)["_safety"]["feedback_valid"])
+
+                right_bus = host._motor_buses["right"]
+                original_read = right_bus.read_feedback
+                right_bus.read_feedback = Mock(side_effect=TimeoutError("transient usb blip"))
+                missed = host.step()
+                self.assertEqual(missed.status.phase, HostPhase.READY)
+                self.assertFalse(missed.feedback_valid)
+                self.assertFalse(host._payload(missed)["_safety"]["feedback_valid"])
+
+                right_bus.read_feedback = original_read
+                recovered = host.step()
+                self.assertEqual(recovered.status.phase, HostPhase.READY)
+                self.assertTrue(recovered.feedback_valid)
+                self.assertTrue(host._payload(recovered)["_safety"]["feedback_valid"])
+            finally:
+                host.close()
+
     def test_fault_payload_does_not_publish_retained_height_as_valid_feedback(self):
         host, _ = host_fixture()
         host.control.base_lift = Mock(lift_height_m=0.2, measured_base_velocity=None)
@@ -703,6 +752,122 @@ class HostTimingTests(unittest.TestCase):
         output, camera = self.run_host(False)
         self.assertEqual(output, "")
         camera.timing_stats.assert_not_called()
+
+    def test_print_currents_reports_signed_1s_peaks_and_ignores_invalid_feedback(self):
+        from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
+        from alohamini.runtime.host import format_host_currents_report
+
+        # Supports both 6-DOF (alohamini2pro) and 5-DOF (alohamini1), showing n/a if missing.
+        report_v1 = format_host_currents_report(
+            get_robot_model("alohamini1"),
+            {"arm_left_shoulder_lift": -820.0, "lift_axis": 150.0},
+        )
+        self.assertIn("[HOST CURRENTS 1s-peak mA] peak=arm_left_shoulder_lift:-820mA", report_v1)
+        self.assertIn("lift=-820", report_v1)
+        self.assertIn("pan=n/a", report_v1)
+        self.assertNotIn("w_yaw=", report_v1)
+
+        host, _ = host_fixture()
+        host._started = True
+        status = replace(host.supervisor.status, phase=HostPhase.READY)
+        clock = SimpleNamespace(now=0.0, loops=0)
+
+        def make_batch(seq, currents_a):
+            samples = {
+                name: MotorFeedback({"position_raw": 2048}, current_a=val)
+                for name, val in currents_a.items()
+            }
+            return FeedbackBatch("left", status.host_session_id, seq, 0.0, 0.001, samples, {})
+
+        def step():
+            idx = clock.loops
+            if idx == 2:
+                # 1-tick negative spike that drops back before the 1 s report boundary.
+                batch = make_batch(
+                    idx, {"arm_left_shoulder_lift": -1.45, "lift_axis": 0.25}
+                )
+                return CycleResult((batch,), False, status, feedback_valid=True)
+            if idx == 4:
+                # Invalid feedback cycle must NOT pollute reported peaks.
+                batch = make_batch(idx, {"arm_left_shoulder_lift": 9.0, "lift_axis": 8.0})
+                return CycleResult((batch,), False, status, feedback_valid=False)
+            batch = make_batch(idx, {"arm_left_shoulder_lift": 0.10, "lift_axis": 0.05})
+            return CycleResult((batch,), False, status, feedback_valid=True)
+
+        def wait(_duration):
+            clock.now += 0.2
+            clock.loops += 1
+
+        stop = SimpleNamespace(is_set=lambda: clock.loops >= 6, wait=wait)
+        with (
+            patch.object(host, "step", side_effect=step),
+            patch.object(host, "close") as close,
+            patch("time.perf_counter", side_effect=lambda: clock.now),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            host.run(stop, profile_timing=False, print_currents=True)
+        close.assert_called_once()
+        text = output.getvalue()
+        self.assertIn("[HOST CURRENTS 1s-peak mA] peak=arm_left_shoulder_lift:-1450mA", text)
+        self.assertIn("lift=-1450", text)
+        self.assertIn("body : fl=n/a back=n/a fr=n/a lift=+250", text)
+        self.assertNotIn("9000", text)
+        self.assertNotIn("[HOST TIMING", text)
+
+    def test_host_interactive_tty_renders_fixed_panel_for_currents_and_timing(self):
+        import os
+
+        from alohamini.hardware.feedback import FeedbackBatch, MotorFeedback
+
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        host, _ = host_fixture()
+        host._started = True
+        status = replace(host.supervisor.status, phase=HostPhase.READY)
+        clock = SimpleNamespace(now=0.0, loops=0)
+
+        def step():
+            samples = {
+                "arm_left_shoulder_lift": MotorFeedback({"position_raw": 2048}, current_a=-1.45),
+                "lift_axis": MotorFeedback({"position_raw": 2048}, current_a=0.25),
+            }
+            batch = FeedbackBatch("left", status.host_session_id, clock.loops, 0.0, 0.001, samples, {})
+            return CycleResult((batch,), False, status, feedback_valid=True)
+
+        def wait(_duration):
+            clock.now += 0.25
+            clock.loops += 1
+
+        stop = SimpleNamespace(is_set=lambda: clock.loops >= 10, wait=wait)
+        tty_out = FakeTTY()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False),
+            patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 24))),
+            patch.object(host, "step", side_effect=step),
+            patch.object(host, "close"),
+            patch("time.perf_counter", side_effect=lambda: clock.now),
+            contextlib.redirect_stdout(tty_out),
+        ):
+            host.run(stop, profile_timing=True, print_currents=True)
+        text = tty_out.getvalue()
+        self.assertIn("AlohaMini Host  [READY]", text)
+        self.assertIn("Rate   loop", text)
+        self.assertIn("Peak   L.lift -1450mA", text)
+        self.assertIn("lift +250mA", text)
+        self.assertIn("base fl:n/a back:n/a fr:n/a", text)
+        self.assertIn("Left   pan:", text)
+        self.assertIn("elbow:", text)
+        self.assertIn("w_flex:", text)
+        self.assertIn("w_yaw:", text)
+        self.assertIn("w_roll:", text)
+        self.assertIn("grip:n/a", text)
+        self.assertIn("Time   obs", text)
+        self.assertNotIn("[HOST CURRENTS", text)
+        self.assertNotIn("[HOST TIMING", text)
+        # Second 1s report overwrites the 6-line panel in place via CUU+CR.
+        self.assertIn("\033[6A\r", text)
 
 
 class CameraPairingTests(unittest.TestCase):
@@ -823,9 +988,8 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(final["command"]["sequence"], count + 1)
         self.assertEqual(final["watchdog_events"], 0)
         self.assertEqual(final["joint_hold_events"], 0)
-        self.assertTrue(
-            all(final["requested_targets"][key] == 0 for key in ("x.vel", "y.vel", "theta.vel"))
-        )
+        self.assertEqual(final["phase"], "ready")
+        self.assertEqual(final["target_source"], "idle")
         self.assertTrue(
             all(self.serials["/dev/test-left"].get(i, 46, 2) == 0 for i in (8, 9, 10, 11))
         )
@@ -859,16 +1023,15 @@ class HostIntegrationTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             run_replay(self.client, episode)
-        self.assertEqual(send.call_count, 4)  # Three frames plus measured hold/zero.
+        self.assertEqual(send.call_count, 4)  # Three frames plus supervised idle stop.
         for call, expected in zip(send.call_args_list[:3], actions, strict=True):
             self.assertEqual(call.args[0], dict(zip(names, expected, strict=True)))
         final = self.client.read().payload["_safety"]
         self.assertEqual(final["command"]["sequence"], 4)
         self.assertEqual(final["watchdog_events"], 0)
         self.assertEqual(final["joint_hold_events"], 0)
-        self.assertTrue(
-            all(final["requested_targets"][key] == 0 for key in ("x.vel", "y.vel", "theta.vel"))
-        )
+        self.assertEqual(final["phase"], "ready")
+        self.assertEqual(final["target_source"], "idle")
         self.assertTrue(
             all(self.serials["/dev/test-left"].get(i, 46, 2) == 0 for i in (8, 9, 10, 11))
         )
@@ -1224,9 +1387,46 @@ class HostIntegrationTests(unittest.TestCase):
             state = self.client.read(include_images=True)
             self.assertEqual(state.images, {})
             self.assertEqual(state.payload["_camera_status"]["unavailable"], ["forward"])
+            self.assertEqual(state.payload["_camera_status"]["states"], {"forward": "error"})
+            self.assertEqual(
+                state.payload["_camera_status"]["details"], {"forward": "camera unplugged"}
+            )
             self.assertEqual(state.payload["_safety"]["phase"], "ready")
             self.client.send_command({"x.vel": 0}, based_on=state)
             self.wait_for(lambda p: bool(p["_safety"]["command"]))
+
+    def test_camera_status_reports_structured_states_and_startup_summary(self):
+        self.camera.status = Mock(
+            return_value=("reconnecting", "Reconnecting /dev/am_camera_forward")
+        )
+        with patch.object(self.camera, "read_frame_history", return_value=()):
+            state = self.client.read(include_images=True)
+            self.assertEqual(state.payload["_camera_status"]["states"], {"forward": "reconnecting"})
+            self.assertEqual(
+                state.payload["_camera_status"]["details"],
+                {"forward": "Reconnecting /dev/am_camera_forward"},
+            )
+        with self.assertLogs("alohamini.runtime.host", level="WARNING") as logs:
+            self.host._log_camera_startup_summary()
+        self.assertTrue(any("forward=reconnecting" in msg for msg in logs.output))
+
+        # Starting cameras log INFO (not WARNING) on normal non-homing boot.
+        self.camera.status = Mock(return_value=("starting", None))
+        with self.assertLogs("alohamini.runtime.host", level="INFO") as logs:
+            self.host._log_camera_startup_summary()
+        self.assertTrue(any("INFO" in msg and "forward=starting" in msg for msg in logs.output))
+
+        # A broken status() method must never crash Host control or startup summary.
+        self.camera.status = Mock(side_effect=RuntimeError("bad status hook"))
+        state = self.client.read(include_images=True)
+        self.assertEqual(state.payload["_safety"]["phase"], "ready")
+        with self.assertLogs("alohamini.runtime.host", level="INFO"):
+            self.host._log_camera_startup_summary()
+
+        self.camera.status = Mock(return_value=("ready", None))
+        with self.assertLogs("alohamini.runtime.host", level="INFO") as logs:
+            self.host._log_camera_startup_summary()
+        self.assertTrue(any("Cameras ready: forward" in msg for msg in logs.output))
 
     def test_oversized_image_response_does_not_stop_control(self):
         # Lower the message cap rather than allocating oversized real image frames.
@@ -1319,6 +1519,32 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertEqual(self.host.supervisor.status.watchdog_events, 1)
         self.assertIsNone(self.host.supervisor.status.control_owner)
         self.assertEqual(self.serials["/dev/test-left"].get(11, 46, 2), 0)
+
+    def test_stop_owned_robot_hands_off_idle_without_watchdog_expiry(self):
+        from alohamini.apps.teleoperation import stop_owned_robot
+
+        self.serials["/dev/test-left"].set(11, 69, 2, 50)
+        self.hooks.put(self.host.begin_lift_homing)
+        state = self.wait_for(lambda p: p["_safety"]["lift_homing_phase"] == "complete")
+        identity = self.client.send_command(
+            {"x.vel": 0.1, "arm_left_shoulder_pan.pos": 10}, based_on=state
+        )
+        active = self.wait_for(
+            lambda p: p["_safety"]["command"].get("sequence") == identity.sequence
+        )
+        self.assertEqual(active.payload["_safety"]["phase"], "active")
+        self.assertNotEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
+
+        with self.assertNoLogs("alohamini.runtime.host", level="WARNING"):
+            stop_owned_robot(self.client, "alohamini2pro", identity)
+            self.client.close()
+            self.assertEqual(self.host.supervisor.status.phase, HostPhase.READY)
+            self.assertEqual(self.host.supervisor.status.watchdog_events, 0)
+            self.assertEqual(self.serials["/dev/test-left"].get(8, 46, 2), 0)
+            time.sleep(active.payload["_safety"]["command_watchdog_timeout_s"] + 0.15)
+        self.assertEqual(self.host.supervisor.status.watchdog_events, 0)
+        self.assertIsNone(self.host.supervisor.status.control_owner)
+        self.assertEqual(self.host._target_source, "idle")
 
     def test_unchanged_stationary_targets_keep_responses_and_command_lease_alive(self):
         state = self.client.read()

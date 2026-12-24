@@ -54,7 +54,7 @@ def _viewer_executable() -> str:
     if os.name == "nt" and not executable.endswith(".exe"):
         executable += ".exe"
     if not Path(executable).is_file():
-        raise FileNotFoundError(f"找不到 Rerun 预览程序：{executable}")
+        raise FileNotFoundError(f"Rerun viewer executable not found: {executable}")
     return executable
 
 
@@ -69,15 +69,15 @@ def _wait_for_viewer(process: subprocess.Popen, port: int) -> None:
     while True:
         code = process.poll()
         if code is not None:
-            raise RuntimeError(f"Rerun 预览启动失败，退出码：{code}")
+            raise RuntimeError(f"Rerun viewer failed to start (exit code {code})")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"等待 Rerun 预览启动超时：127.0.0.1:{port}")
+            raise TimeoutError(f"Timed out waiting for Rerun viewer to start on 127.0.0.1:{port}")
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=min(0.1, remaining)):
                 code = process.poll()
                 if code is not None:
-                    raise RuntimeError(f"Rerun 预览启动失败，退出码：{code}")
+                    raise RuntimeError(f"Rerun viewer failed to start (exit code {code})")
                 return
         except OSError:
             time.sleep(min(0.02, remaining))
@@ -191,7 +191,9 @@ def init_rerun(
         try:
             shutdown_rerun(type(exc), exc, exc.__traceback__)
         except BaseException as cleanup:
-            logging.warning("Rerun 初始化失败后的清理未完成：%s", cleanup)
+            logging.warning(
+                "Cleanup after Rerun initialization failure did not complete: %s", cleanup
+            )
         raise
 
 
@@ -207,11 +209,11 @@ def shutdown_rerun(_exc_type=None, exc=None, _traceback=None) -> bool:
     try:
         _stop_owned_viewer()
     except BaseException as error:
-        failures.append(("Rerun 预览进程", error))
+        failures.append(("Rerun viewer process", error))
     if failures:
         if exc is not None and all(isinstance(error, Exception) for _, error in failures):
             for label, error in failures:
-                logging.warning("%s清理失败：%s", label, error)
+                logging.warning("%s cleanup failed: %s", label, error)
         else:
             failure = next(
                 (error for _, error in failures if not isinstance(error, Exception)),
@@ -220,9 +222,9 @@ def shutdown_rerun(_exc_type=None, exc=None, _traceback=None) -> bool:
             for label, error in failures:
                 if error is not failure:
                     if hasattr(failure, "add_note"):
-                        failure.add_note(f"{label}清理失败：{error}")
+                        failure.add_note(f"{label} cleanup failed: {error}")
                     else:
-                        logging.warning("%s清理失败：%s", label, error)
+                        logging.warning("%s cleanup failed: %s", label, error)
             raise failure
     return False
 
@@ -412,7 +414,9 @@ class TeleopPreview:
         self._stop.set()
         self._thread.join(timeout=1.0)
         if self._thread.is_alive():
-            logging.warning("遥操预览未及时退出；控制发送已停止。")
+            logging.warning(
+                "Teleop preview did not exit in time; control transmission has stopped."
+            )
 
     def submit(self, snapshot: HostSnapshot | None, action: dict) -> None:
         with self._lock:
@@ -468,7 +472,7 @@ class TeleopPreview:
                                 frame = parse_camera_message(parts)
                             except ValueError as exc:
                                 if started - report_time >= 5.0:
-                                    logging.warning("忽略无效预览图像：%s", exc)
+                                    logging.warning("Ignoring invalid preview image: %s", exc)
                                     report_time = started
                                 continue
                             if (
@@ -488,7 +492,7 @@ class TeleopPreview:
                             _log_camera_jpegs(latest)
                 self._stop.wait(max(0, self._interval - (time.monotonic() - started)))
         except Exception:
-            logging.exception("遥操预览已停止；控制连接不受影响。")
+            logging.exception("Teleop preview stopped; control connection is unaffected.")
         finally:
             if socket is not None:
                 socket.close(linger=0)

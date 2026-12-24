@@ -316,8 +316,14 @@ def test_upstream_grpo_yaml_and_dry_run_guard(tmp_path, launch, monkeypatch):
     assert env["GPU"] == "h100" and env["DRY_RUN"] == "1"
 
 
-def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch):
+@pytest.mark.parametrize(
+    "tasks",
+    [None, ["reach", "push", "color-sort", "tangram"]],
+    ids=["default", "selected"],
+)
+def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch, tasks):
     monkeypatch.setenv("N", "4")
+    monkeypatch.setitem(sys.modules, "alohamini_embodichain", None)
     script = "rl/scripts/_launch_grpo.sh"
     args = [
         "grpo",
@@ -328,10 +334,7 @@ def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch)
         "work",
         "--bench",
         "embodichain",
-        "--tasks",
-        "reach",
-        "color-sort",
-        "tangram",
+        *(["--tasks", *tasks] if tasks else []),
         "--train-seeds",
         "0-2,9",
     ]
@@ -365,7 +368,7 @@ def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch)
     for key, seeds in (("EPISODES", "0-2,9"), ("VAL_EPISODES", "3-5")):
         data = json.loads(Path(env[key]).read_text())
         assert data["data_source"] == "task" and data["env_class"] == config["env_class"]
-        assert data["env"] == {"task": ["reach", "color-sort", "tangram"], "seed": seeds}
+        assert data["env"] == {"task": tasks or ["reach", "push", "color-sort"], "seed": seeds}
     with pytest.raises(ValueError, match="configuration changed"):
         launch(*args, "--val-seeds", "6-7")
 

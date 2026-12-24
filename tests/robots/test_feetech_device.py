@@ -450,6 +450,17 @@ class FeetechDeviceTests(unittest.TestCase):
             self.assertIn("attempts=1", message)
             self.assertEqual([(p[4], p[5]) for p in self.serial.requests], [(3, address)])
 
+    def test_combined_servo_error_reports_all_flags_without_transport_zero(self):
+        self.connect()
+        self.serial.errors[(1, 3, 41)] = 0x21
+        with self.assertRaises(ConnectionError) as caught:
+            self.device._write_register("joint", 41, 1, 100)
+        message = str(caught.exception)
+        self.assertIn("servo_error=0x21", message)
+        self.assertIn("Input voltage error", message)
+        self.assertIn("Overload error", message)
+        self.assertNotIn("transport=0", message)
+
     def test_passive_calibration_keeps_position_and_fault_validation(self):
         device = self.new_device(position_calibrations={}, velocity_limits={})
         device.connect("calibration")
@@ -2154,6 +2165,25 @@ class FeetechDeviceTests(unittest.TestCase):
             self.device._calibration_write("joint", [(11, 2, 3500)])
         self.assertEqual(self.serial.get(1, 55, 1), 1)
 
+    def test_pre_unlock_voltage_error_does_not_duplicate_relock_or_mark_touched(self):
+        device = self.new_device(position_calibrations={}, velocity_limits={})
+        device.connect("calibration")
+        device.disable_torque()
+        with self.assertRaises(ConnectionError) as caught:
+            with device.calibration_session():
+                self.serial.errors[(1, 2, 9)] = 0x01
+                self.serial.errors[(1, 3, 55)] = 0x01
+                self.serial.requests.clear()
+                device._calibration_write("joint", [(9, 2, 0), (11, 2, 4095)])
+        self.assertNotIsInstance(caught.exception, DeviceOperationError)
+        message = str(caught.exception)
+        self.assertIn("Read 9", message)
+        self.assertIn("servo_error=0x01", message)
+        self.assertNotIn("relock:", message)
+        self.assertNotIn("register update:", message)
+        # Untouched motor must not trigger a redundant rollback write after exit.
+        self.assertEqual(sum(p[4] == 3 and p[5] == 9 for p in self.serial.requests), 0)
+
     def test_late_write_ack_does_not_hide_failed_eeprom_transaction(self):
         serial = DelayedRegisterSerial()
         self.factory.return_value = serial
@@ -2175,6 +2205,126 @@ class FeetechDeviceTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "Write 31=123"):
                     device._calibration_write("joint", [(31, 2, 123)])
         self.assertEqual(sum(p[4] == 3 and p[5] == 31 for p in serial.requests), 1)
+
+    def _new_passive_leader_device(self):
+        actuators = [
+            ActuatorSpec("shoulder_pan", "left", 1, "sts3215"),
+            ActuatorSpec("gripper", "left", 2, "sts3215"),
+        ]
+        calibrations = {
+            "shoulder_pan": MotorCalibration(1, 0, 0, 1000, 3000),
+            "gripper": MotorCalibration(2, 0, 0, 1000, 3000),
+        }
+        for motor_id in (1, 2):
+            for address, width, value in (
+                (0, 1, 3),
+                (1, 1, 9),
+                (3, 2, 777),
+                (7, 1, 0),
+                (9, 2, 1000),
+                (11, 2, 3000),
+                (14, 1, 74),
+                (15, 1, 40),
+                (16, 2, 1000),
+                (18, 1, 0x0C),
+                (31, 2, 0),
+                (33, 1, 0),
+                (40, 1, 0),
+                (48, 2, 1000),
+                (55, 1, 1),
+                (56, 2, 1500),
+                (62, 1, 50),
+            ):
+                self.serial.set(motor_id, address, width, value)
+        device = FeetechBusDevice(
+            "/dev/test-leader",
+            actuators,
+            position_calibrations={k: c.encoder_calibration() for k, c in calibrations.items()},
+            velocity_limits={},
+        )
+        return device, calibrations
+
+    def test_passive_leader_full_lifecycle_exempts_pure_voltage_warning_with_one_info_log(self):
+        device, calibrations = self._new_passive_leader_device()
+        for motor_id in (1, 2):
+            for address in (0, 1, 3, 7, 9, 11, 18, 31, 33, 40):
+                self.serial.errors[(motor_id, 2, address)] = 0x01
+            for address in (40, 41, 85):
+                self.serial.errors[(motor_id, 3, address)] = 0x01
+            self.serial.errors[(motor_id, 0x82, 56)] = 0x01
+        with self.assertLogs("alohamini.hardware.feetech_device", level="INFO") as logs:
+            device.connect_passive("leader-session")
+            device.disable_torque()
+            device.verify_calibration(calibrations)
+            device.prepare_passive(calibrations)
+            positions = device.read_positions()
+            self.assertEqual(positions, {"shoulder_pan": 1500, "gripper": 1500})
+            self.assertEqual(device.read_positions(), {"shoulder_pan": 1500, "gripper": 1500})
+            device.disable_torque()
+            device.close()
+        voltage_logs = [
+            record for record in logs.records if "servo_error=0x01" in record.getMessage()
+        ]
+        self.assertEqual(len(voltage_logs), 1)
+        self.assertEqual(voltage_logs[0].levelname, "INFO")
+
+    def test_passive_leader_still_rejects_combined_faults_torque_on_and_eeprom_writes(self):
+        device, calibrations = self._new_passive_leader_device()
+        device.connect_passive("leader-session")
+        device.disable_torque()
+        device.prepare_passive(calibrations)
+
+        # Combined fault (0x21) stays fatal on passive reads, writes, and position sampling.
+        self.serial.errors[(1, 2, 31)] = 0x21
+        with self.assertRaisesRegex(ConnectionError, "servo_error=0x21"):
+            device._read_register("shoulder_pan", 31, 2)
+        self.serial.errors[(1, 3, 41)] = 0x21
+        with self.assertRaisesRegex(ConnectionError, "servo_error=0x21"):
+            device._write_register("shoulder_pan", 41, 1, 254)
+        self.serial.errors[(1, 0x82, 56)] = 0x21
+        with self.assertRaisesRegex(DeviceOperationError, "Overload error"):
+            device.read_positions()
+
+        # Torque-ON write and non-zero torque readback stay fatal even on pure 0x01.
+        self.serial.errors.clear()
+        self.serial.errors[(1, 3, 40)] = 0x01
+        with self.assertRaisesRegex(ConnectionError, "servo_error=0x01"):
+            device._write_register("shoulder_pan", 40, 1, 1)
+        self.serial.errors.clear()
+        self.serial.errors[(1, 2, 40)] = 0x01
+        self.serial.set(1, 40, 1, 1)
+        with self.assertRaisesRegex(ConnectionError, "servo_error=0x01"):
+            device._read_register("shoulder_pan", 40, 1)
+        self.serial.set(1, 40, 1, 0)
+
+        # EEPROM lock / EEPROM writes stay fatal on pure 0x01.
+        self.serial.errors.clear()
+        for address, width, value in ((55, 1, 0), (31, 2, 10), (9, 2, 1000)):
+            self.serial.errors[(1, 3, address)] = 0x01
+            with self.subTest(address=address), self.assertRaisesRegex(
+                ConnectionError, "servo_error=0x01"
+            ):
+                device._write_register("shoulder_pan", address, width, value)
+            self.serial.errors.clear()
+
+        # Handover and position holds stay strictly fault-free (reject pure 0x01).
+        self.serial.errors[(1, 0x82, 56)] = 0x01
+        with self.assertRaisesRegex(DeviceOperationError, "servo_error=0x01"):
+            device.read_handover_positions()
+        with self.assertRaisesRegex(DeviceOperationError, "servo_error=0x01"):
+            device.hold_passive_position("shoulder_pan", output_limit=0.2)
+        device.close()
+
+    def test_active_connect_still_rejects_pure_voltage_warning_on_handshake_and_prep(self):
+        self.serial.errors[(1, 2, 3)] = 0x01
+        with self.assertRaisesRegex(ConnectionError, "servo_error=0x01"):
+            self.device.connect("active-session")
+        self.serial.errors.clear()
+        device, calibrations = self._new_passive_leader_device()
+        device.connect_passive("passive-session")
+        with self.assertRaisesRegex(RuntimeError, "connect_passive"):
+            device.prepare(calibrations)
+        device.close()
 
 
 if __name__ == "__main__":

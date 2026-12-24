@@ -472,9 +472,11 @@ def export_v3(root, *, layout=None):
             _finish(stage, output)
             info = _json(info_path)
             print(
-                f"LeRobot v3 已保存第 {info['total_episodes']} 回合 {episode.name}。",
+                f"LeRobot v3 saved episode #{info['total_episodes']}: {episode.name}.",
                 flush=True,
             )
         if failed:
-            raise ValueError("未导出以下回合，原始文件已保留：" + " | ".join(failed))
+            raise ValueError(
+                "Failed to export episodes; raw files preserved: " + " | ".join(failed)
+            )
         return info

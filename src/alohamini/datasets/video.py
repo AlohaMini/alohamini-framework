@@ -14,6 +14,7 @@ import logging
 import math
 import tempfile
 import time
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 
@@ -22,10 +23,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from alohamini.filesystem import lock_file
 from alohamini.datasets.images import image_path, image_rgb
 from alohamini.datasets.record import _write_json
 from alohamini.datasets.recording_video import encoder_settings
+from alohamini.filesystem import lock_file
 
 _ENCODER_THREADS = 2
 _RECORDING_OPTIONS = encoder_settings("cpu")[1]
@@ -67,8 +68,16 @@ def video_frame_count(path: Path) -> int:
         return sum(1 for _ in container.decode(video=0))
 
 
-def _encode_frames(
-    frames,
+def _encode_frames(frames, path, fps, shape, **settings):
+    with video_frame_writer(path, fps, shape, **settings) as write:
+        count = 0
+        for frame in frames:
+            count = write(frame)
+    return count
+
+
+@contextmanager
+def video_frame_writer(
     path,
     fps,
     shape,
@@ -79,6 +88,7 @@ def _encode_frames(
     timings=None,
     strict_shape=False,
 ):
+    """Yield a synchronous PyAV frame sink returning the running frame count."""
     started = time.perf_counter() if timings is not None else 0.0
     if timings is not None:
         for stage in ("setup_s", "convert_s", "encode_s", "mux_s", "flush_s", "close_s"):
@@ -107,7 +117,8 @@ def _encode_frames(
                 timings[stage] += max(0.0, time.perf_counter() - began - mux_time)
                 timings["mux_s"] += mux_time
 
-        for frame in frames:
+        def write(frame):
+            nonlocal count
             if strict_shape and (frame.height, frame.width) != (shape[0], shape[1]):
                 raise ValueError(f"Camera image size changed at frame {count}")
             began = time.perf_counter() if timings is not None else 0.0
@@ -118,6 +129,9 @@ def _encode_frames(
             began = time.perf_counter() if timings is not None else 0.0
             write_packets(stream.encode(frame), began, "encode_s")
             count += 1
+            return count
+
+        yield write
         if not count:
             raise ValueError("No frames to encode")
         began = time.perf_counter() if timings is not None else 0.0
@@ -125,7 +139,6 @@ def _encode_frames(
         closing = time.perf_counter() if timings is not None else 0.0
     if timings is not None:
         timings["close_s"] = time.perf_counter() - closing
-    return count
 
 
 def finalize_recording_video(

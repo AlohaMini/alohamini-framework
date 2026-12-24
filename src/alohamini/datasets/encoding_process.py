@@ -85,11 +85,11 @@ def resident_bytes(pid):
             return counters.working_set
         finally:
             library.CloseHandle(process)
-    raise OSError(errno.ENOSYS, "无法在此系统读取编码进程内存")
+    raise OSError(errno.ENOSYS, "Encoder process memory reading is unsupported on this OS")
 
 
 def watch_parent(fd, parent_pid):
-    """录制进程是管道唯一写端，异常退出后编码器也能收到 EOF。"""
+    """Watch the parent pipe so the encoder receives EOF and exits if the recorder dies."""
     if os.getppid() != parent_pid:
         raise RuntimeError("Recording parent exited before encoder startup")
 
@@ -100,7 +100,8 @@ def watch_parent(fd, parent_pid):
 
                 handle = msvcrt.get_osfhandle(fd)
                 peek = _kernel().PeekNamedPipe
-                # 这条管道只用来检测父进程退出，避免 Windows CRT 阻塞在标准输入上。
+                # Poll the pipe only for parent-exit detection so the
+                # Windows CRT does not block on stdin.
                 while peek(handle, None, 0, None, None, None):
                     time.sleep(0.1)
                 return

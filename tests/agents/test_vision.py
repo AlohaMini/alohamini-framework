@@ -288,7 +288,7 @@ def test_colour_search_ignores_specks_but_keeps_distinct_objects_and_prompts():
     vision = Vision()
     vision.set_views({"head": head})
     assert [m["area"] for m in vision.find(text="blue")] == [1200, 231]
-    with pytest.raises(ValueError, match="Multiple matches"):
+    with pytest.raises(NotFound, match="Multiple matches"):
         vision.measure("blue")
     assert vision.find(at=[8, 3])[0]["area"] == 7
     assert vision.find(box=[16, 14, 22, 19])[0]["area"] == 1
@@ -354,7 +354,7 @@ def test_missing_calibration_invalid_depth_and_degenerate_rays():
     vision.set_views(views)
     with pytest.raises(ValueError, match="intrinsics"):
         vision.measure(vision.find("uncalibrated", at=[50, 50])[0])
-    with pytest.raises(ValueError, match="depth"):
+    with pytest.raises(NotFound, match="depth"):
         vision.measure(("head", (50, 50)))
     with pytest.raises(ValueError, match="positive"):
         vision.to_world("head", [50, 50])
@@ -604,7 +604,7 @@ def test_estimates_are_explicit_per_frame_and_never_replace_sensor_depth():
     assert calls == [100, 100]
     with pytest.raises(ValueError, match="No measured depth"):
         tools.dispatch("depth", [], {})
-    with pytest.raises(ValueError, match="requires valid depth"):
+    with pytest.raises(NotFound, match="requires valid depth"):
         tools.dispatch("measure", ["blue"], {"cams": "head"})
     assert tools.dispatch("things", [], {}) == [measured]
     assert views["head"].depth is None

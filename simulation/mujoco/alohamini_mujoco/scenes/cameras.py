@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-from functools import cached_property
 
 import mujoco
 import numpy as np
+
+from alohamini.simulation.lens import Lens as OpticalLens
 
 from ..frames import rigid_transform
 
@@ -43,73 +44,7 @@ def model_matrix(model, name, size):
     return np.array([[focal, 0, (width - 1) / 2], [0, focal, (height - 1) / 2], [0, 0, 1]])
 
 
-class Lens:
-    """A frozen numeric calibration snapshot; no external file lookup at runtime."""
-
-    def __init__(self, specification):
-        self.size = tuple(specification["resolution"])
-        if len(self.size) != 2 or any(type(x) is not int or x < 4 for x in self.size):
-            raise ValueError("Camera resolution must be [width, height], each >= 4")
-        self.K = np.array(specification["K"], dtype=float, copy=True)
-        self.D = np.array(specification["D"], dtype=float, copy=True)
-        self.kind = specification["distortion_model"]
-        if (
-            self.K.shape != (3, 3)
-            or not np.isfinite(self.K).all()
-            or not np.isfinite(self.D).all()
-            or self.K[0, 0] <= 0
-            or self.K[1, 1] <= 0
-            or not np.array_equal(self.K[2], [0, 0, 1])
-            or self.K[0, 1] != 0
-            or self.K[1, 0] != 0
-        ):
-            raise ValueError("Camera K must have finite positive focal lengths and zero skew")
-        count = {"plumb_bob": 5, "equidistant": 4}.get(self.kind)
-        if count is None or self.D.shape != (count,):
-            raise ValueError("Use plumb_bob with 5 or equidistant with 4 distortion coefficients")
-        self.K.flags.writeable = self.D.flags.writeable = False
-
-    def rays(self, pixels):
-        import cv2
-
-        uv = np.asarray(pixels, dtype=float).reshape(-1, 1, 2)
-        if self.kind == "equidistant":
-            xy = cv2.fisheye.undistortPoints(uv, self.K, self.D).reshape(-1, 2)
-        else:
-            xy = cv2.undistortPointsIter(
-                uv,
-                self.K,
-                self.D,
-                None,
-                None,
-                (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-10),
-            ).reshape(-1, 2)
-        xyz = np.c_[xy, np.ones(len(xy))].reshape(-1, 1, 3)
-        project = cv2.fisheye.projectPoints if self.kind == "equidistant" else cv2.projectPoints
-        restored = project(xyz, np.zeros(3), np.zeros(3), self.K, self.D)[0]
-        if (
-            not np.isfinite(xy).all()
-            or np.max(np.abs(xy)) > 100
-            or np.max(np.linalg.norm(restored - uv, axis=2)) > 0.1
-        ):
-            raise ValueError(
-                "Camera distortion cannot invert the complete image; review calibration"
-            )
-        return xy
-
-    @cached_property
-    def rendering(self):
-        """Ideal frustum and inverse warp covering every raw pixel, including corners."""
-        width, height = self.size
-        y, x = np.indices((height, width))
-        xy = self.rays(np.stack([x, y], axis=-1))
-        low, high = xy.min(axis=0), xy.max(axis=0)
-        focal = (np.array(self.size) - 3) / (high - low)
-        center = 1 - low * focal
-        K = np.array([[focal[0], 0, center[0]], [0, focal[1], center[1]], [0, 0, 1]])
-        mapping = (xy * focal + center).reshape(height, width, 2).astype(np.float32)
-        return K, mapping
-
+class Lens(OpticalLens):
     def mjcf_attributes(self):
         from ..runtime.model import text
 
@@ -125,12 +60,6 @@ class Lens:
                 [((width - 1) / 2 - K[0, 2]) / height, ((height - 1) / 2 - K[1, 2]) / height]
             ),
         }
-
-    def raw_image(self, ideal_rgb):
-        import cv2
-
-        mapping = self.rendering[1]
-        return cv2.remap(ideal_rgb, mapping[..., 0], mapping[..., 1], cv2.INTER_LINEAR)
 
 
 def add_cameras(root, definitions):

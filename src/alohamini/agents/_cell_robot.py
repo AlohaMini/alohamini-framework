@@ -188,11 +188,24 @@ class Robot:
     def estimate_3d(self, cam="head", *, xy=None, target=None):
         return self._call("estimate_3d", cam, xy=xy, target=target)
 
-    def move_arms(self, poses, seconds=1.0):
-        return self._call("move_arms", poses, seconds=seconds)
+    def move_arms(self, poses, seconds=1.0, *, dry_run=False):
+        kwargs = {"seconds": seconds}
+        if dry_run:
+            kwargs["dry_run"] = True
+        return self._call("move_arms", poses, **kwargs)
 
     def set_grippers(self, openings, seconds=0.45):
         return self._call("set_grippers", openings, seconds=seconds)
+
+    def set_lift(self, height_m, *, seconds=None, dry_run=False):
+        """Move the vertical lift column to height_m (metres)."""
+        return self._call("set_lift", height_m, seconds=seconds, dry_run=dry_run)
+
+    def move_base(self, vx=0.0, vy=0.0, vtheta_deg=0.0, *, duration_s=0.5, dry_run=False):
+        """Drive the omnidirectional base in body-frame m/s and deg/s, then stop."""
+        return self._call(
+            "move_base", vx, vy, vtheta_deg, duration_s=duration_s, dry_run=dry_run
+        )
 
     def run_policy(self, name):
         return self._call("run_policy", name)

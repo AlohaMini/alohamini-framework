@@ -4,7 +4,7 @@
 
 Use the `alohamini` environment on the PC for teleoperation, data collection, and development. Use the lightweight `alohamini_host` environment on the Raspberry Pi for hardware access.
 
-On Ubuntu or Debian, start below. For other PC systems, see the [Windows x64 guide](windows.md) or the [macOS guide (Chinese)](zh-CN/macos.md).
+On Ubuntu or Debian, start below. For other PC systems, see the [Windows x64 guide](windows.md) or the [macOS guide](macos.md).
 
 ## 0. Prepare the repository and environments
 
@@ -179,7 +179,7 @@ git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 
 The checkout root is resolved in order from `--source PATH`, `ALOHAMINI_FAST_RUA_SOURCE` and the workspace's `tools/Fast-RUA/`. You can point to an existing checkout at the same revision.
 
-For [local inference](agents.md#local-fast-rua-inference), set `MODEL` to the full variant name and download the weights.
+For [local inference](../src/alohamini/agents/fast_rua/README.md#local-inference), set `MODEL` to the full variant name and download the weights.
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'
@@ -246,6 +246,8 @@ alohamini sim demo reach --headless
 ```
 
 Shared resources download on first launch. See the [driver requirements](https://dexforce.github.io/EmbodiChain/main/quick_start/install.html). Only set `ALOHAMINI_EMBODICHAIN_PYTHON` when using a separate simulator interpreter.
+
+On a headless Ubuntu server with only `nvidia-headless-*`, install `libvulkan1`, `libegl1` and the matching `libnvidia-gl-<version>` for offscreen rendering. For OptiX error `7804`, run `ldconfig -p | grep libnvoptix.so.1` to check that the driver library is visible.
 
 ### MuJoCo
 

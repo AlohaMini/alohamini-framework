@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from alohamini.paths import WorkspacePaths
+from alohamini.simulation.tasks import EMBODICHAIN_TASKS
 
 from . import local_model_path, source_root
 
@@ -81,7 +82,7 @@ def _parse_args(argv, evaluate):
         sim.add_argument("--sim-python", type=Path)
         sim.add_argument("--sim-gpu", help="Dedicated rendering GPU on each simulator node")
         sim.add_argument("--asset-dir", type=Path)
-        sim.add_argument("--tasks", nargs="+", choices=["reach", "push", "color-sort", "tangram"])
+        sim.add_argument("--tasks", nargs="+", choices=EMBODICHAIN_TASKS)
         sim.add_argument("--train-seeds", help="Comma-separated seeds and inclusive ranges")
         sim.add_argument("--val-seeds", help="Comma-separated seeds and inclusive ranges")
         sim.add_argument("--server-n", type=int, help="Number of Ray simulator slots")

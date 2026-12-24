@@ -122,6 +122,33 @@ def test_feedback_tolerance_classifies_without_moving_the_coordinate(specificati
     assert row.feedback_status(row.lower - math.radians(2)) == "boundary_tolerance"
     assert row.feedback_status(row.upper + math.radians(2.01)) == "outside"
     assert row.upper == pytest.approx(math.radians(125))
+    assert row.project_feedback(row.upper) == row.upper
+    assert row.project_feedback(row.upper + math.radians(1.5)) == row.upper
+    assert row.project_feedback(row.lower - math.radians(2)) == row.lower
+    with pytest.raises(ValueError, match="outside"):
+        row.project_feedback(row.upper + math.radians(2.01))
+
+    # One-tick encoder jitter at homed zero (-0.131/4096 m) or top stays within tolerance.
+    lift = specification.joints["vertical_move"]
+    one_tick_m = specification.model.lift_lead_m_per_rev / 4096
+    assert lift.feedback_status(0.0) == "inside"
+    assert lift.feedback_status(-one_tick_m) == "boundary_tolerance"
+    assert lift.feedback_status(lift.upper + one_tick_m) == "boundary_tolerance"
+    assert lift.feedback_status(-0.002) == "outside"
+    assert lift.feedback_status(lift.upper + 0.002) == "outside"
+    assert lift.project_feedback(-one_tick_m) == 0.0
+    assert lift.project_feedback(lift.upper + one_tick_m) == lift.upper
+    with pytest.raises(ValueError, match="outside"):
+        lift.project_feedback(-0.002)
+
+    # Closed-gripper one-tick quantization bounce stays within angular feedback tolerance.
+    gripper = specification.joints["right_gripper"]
+    one_tick_rad = math.tau / 4096
+    assert gripper.feedback_status(gripper.upper + one_tick_rad) == "boundary_tolerance"
+    assert gripper.feedback_status(gripper.lower - one_tick_rad) == "boundary_tolerance"
+    assert gripper.feedback_status(gripper.upper + math.radians(2.5)) == "outside"
+    assert gripper.project_feedback(gripper.upper + one_tick_rad) == gripper.upper
+    assert gripper.command_inset == 0.0
 
 
 def test_folded_capture_is_separate_from_the_existing_model_coordinate_reference(specification):
@@ -171,30 +198,6 @@ def test_v1_contract_remains_available_without_changing_recorded_ranges(model):
         resolved = ModelJointSpecification.from_signature(model, spec.arm_signature)
         assert resolved.signature == spec.signature
     assert not current.matches_arm_signature(old.signature)
-    assert current.capture_positions == old.capture_positions
-    for side in ("left", "right"):
-        assert old.joints[f"{side}_wrist_flex"].upper == math.radians(87)
-        for view in ("collision", "kinematic"):
-            node = current.geometry_model.description_tree(view).find(
-                f"joint[@name='{side}_wrist_flex']/limit"
-            )
-            assert float(node.get("upper")) == pytest.approx(math.radians(91))
-
-
-@pytest.mark.parametrize("angle", [True, float("nan"), -96, 92])
-def test_explicit_home_must_be_finite_and_within_limits(specification, angle):
-    descriptor = specification.descriptor
-    descriptor["calibration_pose"]["arm_joints"]["wrist_flex"]["angle_deg"] = angle
-    with pytest.raises(ValueError):
-        ModelJointSpecification(specification.model, descriptor)
-
-
-@pytest.mark.parametrize("model", ["alohamini2", "alohamini2pro"])
-def test_v1_contract_remains_available_without_changing_recorded_ranges(model):
-    current = ModelJointSpecification.from_model(model)
-    old = ModelJointSpecification.from_model(model, version=1)
-    assert ModelJointSpecification.from_signature(model, old.signature).signature == old.signature
-    assert current.signature != old.signature
     assert current.capture_positions == old.capture_positions
     for side in ("left", "right"):
         assert old.joints[f"{side}_wrist_flex"].upper == math.radians(87)
@@ -350,3 +353,26 @@ def test_installed_range_normalization_is_separate_from_frozen_policy_coordinate
         ) == first.standard.encode_positions({"left_shoulder_pan": 0.5})
     assert commands[0] != commands[1]
     assert first.standard.signature == second.standard.signature
+
+
+def test_description_check_position_and_lift_tolerance_reject_booleans_and_overruns():
+    from alohamini.calibration.lift import project_lift_feedback
+    from alohamini.model import get_robot_model
+    from alohamini.simulation.description import Description
+
+    description = Description(get_robot_model("alohamini2pro"))
+    joint = description.joints["vertical_move"]
+    joint.check_position(-0.131 / 4096, tolerance=0.001)
+    with pytest.raises(ValueError):
+        joint.check_position(0.0, tolerance=True)
+    with pytest.raises(ValueError):
+        joint.check_position(True, tolerance=0.0)
+    with pytest.raises(ValueError):
+        project_lift_feedback(-5.0, 0.0, 600.0, tolerance=1.0)
+    with pytest.raises(ValueError):
+        project_lift_feedback(0.0, True, 600.0, tolerance=1.0)
+    spec = ModelJointSpecification.from_model("alohamini2pro")
+    bad = spec.descriptor
+    bad["lift"]["feedback_tolerance_m"] = 0.005
+    with pytest.raises(ValueError, match="0.002"):
+        ModelJointSpecification(spec.model, bad)

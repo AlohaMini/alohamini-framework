@@ -1,0 +1,75 @@
+schema_version: 1
+status: accepted_model_default
+calibration_scope: model_default
+calibration_type: eye_to_hand
+supported_robot_models:
+- alohamini2pro
+- alohamini2edu
+camera_name: backward
+parent_frame: base_link
+mount_link: back_camera
+optical_frame: backward_camera_optical
+T_mount_link_from_camera_optical:
+  xyz_m:
+  - 0.0
+  - 0.0
+  - 0.015
+  quaternion_xyzw:
+  - 0.0
+  - 0.0
+  - 0.7071067811865475
+  - 0.7071067811865476
+  matrix:
+  - - 0.0
+    - -1.0
+    - 0.0
+    - 0.0
+  - - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 0.0
+    - 1.0
+    - 0.015
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+T_parent_from_camera_optical:
+  xyz_m:
+  - -0.17715908645993925
+  - 0.0003409275447153623
+  - 1.0851176102570017
+  quaternion_xyzw:
+  - -0.671842684546286
+  - -0.671843532370634
+  - 0.2205128745714956
+  - 0.22051700020997153
+  matrix:
+  - - 6.803199298686859e-07
+    - 0.8054926495495246
+    - -0.5926057639959502
+    - -0.17715908645993925
+  - - 0.9999999999822603
+    - 2.9587397110041055e-06
+    - 5.16964769013223e-06
+    - 0.0003409275447153623
+  - - 5.917479422066935e-06
+    - -0.5926057639889546
+    - -0.8054926495332226
+    - 1.0851176102570017
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+provenance:
+  source: urdf_mount_verified_by_real_calibrations
+  mount_optical_z_offset_m: 0.015
+  lift_height_m_reference: 0.0
+  verification: Upright optical orientation derived from URDF back_camera mount (+Z
+    backward-down look, +Y downward, +X image-right = +Y_base); single-unit rear hand-eye
+    calibration has not yet been performed.
+  note: Shared model-default symmetric extrinsics relative to URDF mount links. Place
+    single-unit hand-eye calibration under ~/Alohamini_workspace/calibration/cameras/extrinsics/
+    to override.

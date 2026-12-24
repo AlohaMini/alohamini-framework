@@ -156,7 +156,7 @@ class AlohaMiniSession(Session):
             return self._call(name, args, kwargs)
         except ControlStepLimit as exc:
             raise Stop(self.over_text()) from exc
-        except (RobotError, NotFound, cells.RobotError) as exc:
+        except (RobotError, NotFound, cells.RobotError, cells.NotFound) as exc:
             raise CallFailed(type(exc).__name__, str(exc)) from exc
         except PermissionError as exc:
             raise CallFailed("RobotError", str(exc)) from exc
@@ -187,8 +187,13 @@ class AlohaMiniSession(Session):
             raise
         except Exception as exc:
             # Host has no tick counter. Only plain argument errors leave its frame valid.
-            # Blocked and Dropped derive from RobotError or ValueError and need fresh feedback.
-            if not self.real or type(exc) not in (TypeError, ValueError, RobotError):
+            # Blocked and Dropped derive from RobotError and need fresh feedback.
+            if not self.real or type(exc) not in (
+                TypeError,
+                ValueError,
+                RobotError,
+                cells.RobotError,
+            ):
                 self._after_motion()
             raise
         if not getattr(result, "dry_run", False):

@@ -15,12 +15,13 @@ from embodichain.lab.sim.cfg import (
     RigidBodyPhysicsCfg,
     RigidObjectCfg,
     VisualElementCfg,
+    VisualObjectCfg,
 )
-from embodichain.lab.sim.material import VisualMaterialCfg
 from embodichain.lab.sim.shapes import CompoundShapeCfg, MeshCfg, MeshCollisionCfg, ShapePartCfg
 from scipy.spatial import ConvexHull
 
 from . import black_studio
+from .appearance import pla_material
 from .runtime import BASE_XYZ, FPS, SETTLING_FRAMES, tabletop_initial_positions
 from .scene import TABLE_Z
 
@@ -31,6 +32,8 @@ GRIP_HEIGHT = 0.035
 _LIFT = 0.025
 _RELEASE_ANGLE = -0.5
 _WITHDRAWAL = 0.04
+_SLOT_PAD_INSET = 0.0004
+_SLOT_PAD_LIFT = 0.00035
 # Keep the measured centre and align the long edge with the robot's lateral axis.
 # Both the printed mesh and the sampled layouts use this board frame.
 BOARD_XY = np.array(BASE_XYZ[:2]) + (0.276, 0.011)
@@ -45,11 +48,23 @@ def _rotation(degrees):
 
 BOARD_ROTATION = _rotation(BOARD_YAW_DEG)
 PIECES = (
-    ("circle", "green_circle", (0.21, 0.65, 0.09), 0.0, 0.0),
+    ("circle", "green_circle", (0.22, 0.65, 0.24), 0.0, 0.0),
     # The tip of the printed pentagon faces away from the tip of its slot in CAD.
-    ("pentagon", "orange_pentagon", (1.0, 0.39, 0.035), BOARD_YAW_DEG - 180, 72.0),
-    ("square", "purple_square", (0.46, 0.17, 0.72), BOARD_YAW_DEG, 90.0),
+    ("pentagon", "orange_pentagon", (0.93, 0.46, 0.13), BOARD_YAW_DEG - 180, 72.0),
+    ("square", "purple_square", (0.47, 0.26, 0.70), BOARD_YAW_DEG, 90.0),
 )
+_BOARD_COLOR = (0.90, 0.895, 0.88)
+_BOARD_SSS_COLOR = (0.90, 0.89, 0.86)
+_PIECE_SSS_COLORS = {
+    "circle": (0.28, 0.74, 0.30),
+    "pentagon": (0.96, 0.56, 0.20),
+    "square": (0.56, 0.35, 0.78),
+}
+_SLOT_PAD_COLORS = {
+    "circle": (0.24, 0.67, 0.25),
+    "pentagon": (0.88, 0.43, 0.12),
+    "square": (0.42, 0.24, 0.64),
+}
 
 
 def _section(mesh, height):
@@ -77,11 +92,47 @@ def _slots(mesh):
     return sorted(holes, key=lambda hull: _centroid(hull)[1])
 
 
-def _visual_mesh(path, color, approximation="convex_hull"):
+def _visual_mesh(path, material, approximation="convex_hull"):
     return MeshCfg(
         fpath=str(path),
-        visual_material=VisualMaterialCfg(base_color=[*color, 1.0]),
+        visual_material=material,
         collision=MeshCollisionCfg(approximation=approximation),
+    )
+
+
+def _slot_pad(name, slot, color, *, is_rt):
+    """Build a visual-only colored inlay flush with the recessed floor of one board slot."""
+    polygon = np.asarray(slot.points[slot.vertices], dtype=np.float64)
+    # ConvexHull orders 2D vertices counterclockwise.
+    center = _centroid(slot)
+    offsets = polygon - center
+    radii = np.linalg.norm(offsets, axis=1, keepdims=True)
+    inset = polygon - offsets / np.maximum(radii, 1e-6) * _SLOT_PAD_INSET
+    z = TABLE_Z + FLOOR + _SLOT_PAD_LIFT
+    n = len(inset)
+    xy = np.vstack([inset, center[None, :]])
+    vertices = np.column_stack([xy, np.full(n + 1, z)]).astype(np.float32)
+    triangles = np.column_stack(
+        [np.full(n, n, dtype=np.int32), np.arange(n, dtype=np.int32), (np.arange(n) + 1) % n]
+    ).astype(np.int32)
+    normals = np.tile(np.array([0.0, 0.0, 1.0], dtype=np.float32), (n + 1, 1))
+    material = pla_material(
+        f"tangram_slot_pad_{name}",
+        color,
+        roughness=0.38,
+        is_rt=is_rt,
+        clearcoat=0.06,
+        clearcoat_roughness=0.24,
+        specular=0.45,
+    )
+    return VisualObjectCfg(
+        uid=f"slot_pad_{name}",
+        shape=MeshCfg(
+            vertices=vertices,
+            triangles=triangles,
+            normals=normals,
+            visual_material=material,
+        ),
     )
 
 
@@ -199,7 +250,19 @@ def make_scene(asset_dir: Path | None, seed: int, ordinal: int):
 
     kit = load_kit(asset_dir, "tangram")
     slots = _slots(kit.mesh("board"))
+    is_rt = TangramScene.studio.is_offline_rt()
     contact = CollisionPropertiesCfg(contact_offset=0.0005, rest_offset=0.0)
+    board_mat = pla_material(
+        "tangram_board",
+        _BOARD_COLOR,
+        roughness=0.37,
+        is_rt=is_rt,
+        clearcoat=0.10,
+        clearcoat_roughness=0.24,
+        specular=0.48,
+        transmission=0.03,
+        transmission_color=_BOARD_SSS_COLOR,
+    )
     entities = [
         *TangramScene.studio.furniture(),
         RigidObjectCfg(
@@ -207,7 +270,7 @@ def make_scene(asset_dir: Path | None, seed: int, ordinal: int):
             body_type="static",
             init_pos=[*BOARD_XY, TABLE_Z],
             init_rot=[0, 0, BOARD_YAW_DEG],
-            shape=_visual_mesh(kit.path("board"), (0.90, 0.90, 0.86), "triangle_mesh"),
+            shape=_visual_mesh(kit.path("board"), board_mat, "triangle_mesh"),
             attrs=RigidBodyPhysicsCfg(collision_props=contact),
         ),
     ]
@@ -230,6 +293,14 @@ def make_scene(asset_dir: Path | None, seed: int, ordinal: int):
         start_yaw = float(yaw + yaw_offset)
         # The pentagon handle is offset from the mesh bounding-box centre.
         xy = center - _rotation(start_yaw) @ handle
+        entities.append(_slot_pad(name, slot, _SLOT_PAD_COLORS[name], is_rt=is_rt))
+        material = pla_material(
+            f"tangram_{uid}",
+            color,
+            is_rt=is_rt,
+            transmission=0.04,
+            transmission_color=_PIECE_SSS_COLORS[name],
+        )
         entities.append(
             RigidObjectCfg(
                 uid=uid,
@@ -237,7 +308,7 @@ def make_scene(asset_dir: Path | None, seed: int, ordinal: int):
                 init_pos=[*xy, TABLE_Z],
                 init_rot=[0, 0, start_yaw],
                 shape=CompoundShapeCfg(parts=[_convex_part(flange), _convex_part(knob)]),
-                visuals=[VisualElementCfg(representation=_visual_mesh(kit.path(name), color))],
+                visuals=[VisualElementCfg(representation=_visual_mesh(kit.path(name), material))],
                 attrs=RigidBodyPhysicsCfg(
                     mass_props=MassPropertiesCfg(mass=0.035),
                     collision_props=contact,
