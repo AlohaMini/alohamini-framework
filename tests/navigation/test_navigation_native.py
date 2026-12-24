@@ -147,10 +147,17 @@ def test_import_uses_deployment_review(tmp_path):
             bundle.write(
                 source / f"extrinsics/{cam}.yaml", f"floor_pair/{cam}-ground-candidate.yaml"
             )
-    review = tmp_path / "review.json"
-    fields = dict(status="accepted_unit_pair", deployment_scope="unit", archive_sha256="incorrect")
-    review.write_text(json.dumps(fields))
+    reviews = Path(__file__).resolve().parents[2] / "examples/navigation/reviews"
+    template = reviews / "ground-plane.example.json"
     target = tmp_path / "installed"
+    with pytest.raises(ValueError, match="accepted deployment review"):
+        install(archive, target, template)
+    assert not target.exists()
+    review = tmp_path / "review.json"
+    fields = json.loads(template.read_text(encoding="utf-8"))
+    fields.update(status="accepted_ground_plane", deployment_scope="unit")
+    fields["archive_sha256"] = "0" * 64
+    review.write_text(json.dumps(fields))
     with pytest.raises(ValueError, match="digest mismatch"):
         install(archive, target, review)
     assert not target.exists()

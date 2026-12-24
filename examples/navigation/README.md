@@ -55,4 +55,12 @@ python3 -m unittest discover -s tests/navigation -p 'test_lightnav_*.py'
 ## Offline checks
 
 Replay an archived trial from the checkout with `python -m examples.navigation.replay_trial --help`.
-To import a reviewed floor-pair archive, pass its deployment review to `import_reviewed_calibration.py ARCHIVE --review REVIEW.json`. The review supplies the accepted status, archive SHA-256 and deployment scope.
+
+For a `forward` and `chest` ground-plane calibration archive, copy the
+[review template](reviews/ground-plane.example.json) to `review.json`.
+Fill in `archive_sha256` and `deployment_scope`. Set `status` to
+`accepted_ground_plane` only after approval.
+
+```bash
+python examples/navigation/import_reviewed_calibration.py calibration.zip --review review.json
+```
