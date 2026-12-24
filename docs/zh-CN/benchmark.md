@@ -28,11 +28,11 @@
 | `T5` | 双臂积木 | 任务理解 | `arm_left`, `arm_right`（14） | 17.8 s | 90 s | 16.2136 | `599.6 mm` | 6 + 2 `S` |
 | `T6` | 杯架挂杯 | 空间感知 | `arm_left`, `arm_right`, `lift_axis`（8） | 20.5 s | 60 s | 4.9210 | `299.8 mm` | 6 |
 
-无需一次性测完全部题卡：可每次只测单个任务、单个档位或几张题卡，随时按 `q` 保存退出，后续指向同一输出目录会自动合并或续测。
+支持按单个任务、单个档位或指定题卡分次评测，随时按 `q` 保存退出，指向同一输出目录自动合并或续测。
 
 ## 真机交互式评测（推荐）
 
-直接启动最小命令，无需记忆长参数或手写 `run.json`：
+启动交互式向导：
 
 ```bash
 alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro
@@ -63,12 +63,11 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro
 
 所有任务 `S0`（`0` 分）表示未有效启动或远离目标。
 
-## 命令行直跑与多权重切换
+## 命令行直跑与多权重清单
 
-需要固定参数复跑或脚本调用时，可直接传入全部参数（省略的项仍会由启动向导补问）：
+需要固定参数复跑或脚本调用时，可直接传入参数（省略项仍由向导补问）：
 
 ```bash
-# 多任务统一权重（或外部策略改用 --policy module:factory）
 alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
   --policy.path ~/Alohamini_workspace/runs/my_policy/checkpoint \
   --device cuda --fps 30 --benchmark2pro \
@@ -76,31 +75,18 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
   --benchmark-repeats 1 --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
 ```
 
-- **常用筛选参数**：`--benchmark-tasks`、`--benchmark-tiers`、`--benchmark-cards`、`--benchmark-desktop-only`、`--benchmark-no-semantic`（无语言输入策略跳过 `S` 卡）、`--benchmark-order card|round`、`--benchmark-resume`（跳过已完成轮次）。
-- **单任务独立权重**：支持三种方式——① 用交互式启动向导的 `m` 模式自动分配并生成 `run_manifest.json`；② 按任务分次运行并共用同一 `--benchmark-output` 与 `--model-name`（按 `(model_name, round_index, card_id)` 自动合并）；③ 直接传入 `--benchmark-manifest run_manifest.json`（需要按任务定制 `fixed_dimensions`、`fixed_current` 或 `initial_pose` 时可直接编辑该 JSON）：
+- **常用参数**：`--policy module:factory`（外部策略）、`--benchmark-tasks`、`--benchmark-tiers`、`--benchmark-cards`、`--benchmark-desktop-only`、`--benchmark-no-semantic`（无语言策略跳过 `S` 卡）、`--benchmark-order card|round`、`--benchmark-resume`（跳过已完成轮次）。
+- **单任务独立权重**：分任务运行并共用同一 `--benchmark-output` 与 `--model-name` 会自动合并；如需一条命令跨任务切换权重（或按任务定制 `fixed_dimensions` / `fixed_current` / `initial_pose`），使用 `--benchmark-manifest <file>` 传入多任务清单（交互模式 `m` 自动生成同格式 `run_manifest.json`）：
 
 ```json
 {
   "model_name": "MyPolicy",
   "defaults": { "device": "cuda", "n_action_steps": 1 },
   "tasks": {
-    "T1": {
-      "checkpoint": "~/Alohamini_workspace/runs/pickup_policy/checkpoint",
-      "fixed_dimensions": ["lift_axis"],
-      "fixed_current": ["arm_right", "base"]
-    },
-    "T6": {
-      "checkpoint": "~/Alohamini_workspace/runs/mugrack_policy/checkpoint",
-      "fixed_current": ["arm_right", "base"]
-    }
+    "T1": { "checkpoint": "~/Alohamini_workspace/runs/t1/checkpoint", "fixed_dimensions": ["lift_axis"] },
+    "T6": { "checkpoint": "~/Alohamini_workspace/runs/t6/checkpoint" }
   }
 }
-```
-
-```bash
-alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --benchmark2pro --benchmark-manifest ~/Alohamini_workspace/logs/bench_MyPolicy/run_manifest.json \
-  --benchmark-no-semantic --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
 ```
 
 ## 非交互模式与离线计分

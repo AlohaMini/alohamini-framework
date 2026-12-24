@@ -28,11 +28,11 @@ Activate the `alohamini` environment. The benchmark is algorithm-agnostic and ac
 | `T5` | Bimanual Block Sorting | Task understanding | `arm_left`, `arm_right` (14) | 17.8 s | 90 s | 16.2136 | `599.6 mm` | 6 + 2 `S` |
 | `T6` | Mug Rack Hanging | Spatial perception | `arm_left`, `arm_right`, `lift_axis` (8) | 20.5 s | 60 s | 4.9210 | `299.8 mm` | 6 |
 
-You do not need to finish all 36+4 cards in one session: evaluate one task, tier, or subset of cards at a time, press `q` to save and exit anytime, and reuse the same output directory to merge or resume automatically.
+Evaluations can run per task, tier, or card subset; press `q` to save and exit anytime, and reuse the same output directory to merge or resume.
 
 ## Interactive Live Evaluation (Recommended)
 
-Start with a minimal command—no long flags or hand-written `run.json` required:
+Start the interactive wizard:
 
 ```bash
 alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro
@@ -63,12 +63,11 @@ Before loading weights or connecting to the robot, the startup wizard prompts on
 
 `S0` (`0` points) means no meaningful progress.
 
-## Direct CLI and Multi-Checkpoint Switching
+## Direct CLI and Multi-Checkpoint Manifest
 
-Pass flags explicitly for repeatable or scripted runs (any omitted option still falls back to the startup wizard in interactive mode):
+Pass flags explicitly for repeatable or scripted runs (omitted options still prompt interactively):
 
 ```bash
-# Shared multi-task checkpoint (or --policy module:factory for external policies)
 alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
   --policy.path ~/Alohamini_workspace/runs/my_policy/checkpoint \
   --device cuda --fps 30 --benchmark2pro \
@@ -76,31 +75,18 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
   --benchmark-repeats 1 --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
 ```
 
-- **Filtering flags**: `--benchmark-tasks`, `--benchmark-tiers`, `--benchmark-cards`, `--benchmark-desktop-only`, `--benchmark-no-semantic` (skip `S` cards for non-language policies), `--benchmark-order card|round`, and `--benchmark-resume`.
-- **Per-task checkpoints**: choose any of three workflows—(1) use `m` mode in the interactive wizard to assign per-task checkpoints and auto-save `run_manifest.json`; (2) run each task separately with the same `--benchmark-output` and `--model-name` (auto-merged by `(model_name, round_index, card_id)`); or (3) pass `--benchmark-manifest run_manifest.json` directly (edit the JSON when per-task `fixed_dimensions`, `fixed_current`, or `initial_pose` overrides are needed):
+- **Common flags**: `--policy module:factory` (external policy), `--benchmark-tasks`, `--benchmark-tiers`, `--benchmark-cards`, `--benchmark-desktop-only`, `--benchmark-no-semantic` (skip `S` cards for non-language policies), `--benchmark-order card|round`, and `--benchmark-resume`.
+- **Per-task checkpoints**: separate per-task runs sharing `--benchmark-output` and `--model-name` merge automatically. To switch checkpoints across tasks in one run (or set per-task `fixed_dimensions` / `fixed_current` / `initial_pose`), pass `--benchmark-manifest <file>` (interactive `m` mode generates the same `run_manifest.json` schema):
 
 ```json
 {
   "model_name": "MyPolicy",
   "defaults": { "device": "cuda", "n_action_steps": 1 },
   "tasks": {
-    "T1": {
-      "checkpoint": "~/Alohamini_workspace/runs/pickup_policy/checkpoint",
-      "fixed_dimensions": ["lift_axis"],
-      "fixed_current": ["arm_right", "base"]
-    },
-    "T6": {
-      "checkpoint": "~/Alohamini_workspace/runs/mugrack_policy/checkpoint",
-      "fixed_current": ["arm_right", "base"]
-    }
+    "T1": { "checkpoint": "~/Alohamini_workspace/runs/t1/checkpoint", "fixed_dimensions": ["lift_axis"] },
+    "T6": { "checkpoint": "~/Alohamini_workspace/runs/t6/checkpoint" }
   }
 }
-```
-
-```bash
-alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --benchmark2pro --benchmark-manifest ~/Alohamini_workspace/logs/bench_MyPolicy/run_manifest.json \
-  --benchmark-no-semantic --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
 ```
 
 ## Non-Interactive Mode and Offline Scoring
