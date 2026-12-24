@@ -25,7 +25,7 @@ from alohamini.remote.server import (
     serve,
 )
 from alohamini.trajectory import DenseActionPlan
-from alohamini.trajectory_execution import ExecutionConfig, PlanCapabilities
+from alohamini.trajectory.execution import ExecutionConfig, PlanCapabilities
 
 
 def snapshot():
@@ -469,3 +469,44 @@ def test_backend_pi_capture_does_not_compare_pi_timestamps_to_cloud_clock(monkey
         NativePlanPolicy("checkpoint", chunk_size=6)
     with pytest.raises(ValueError, match=r"\[1, 512\]"):
         NativePlanPolicy("checkpoint", chunk_size=513)
+
+
+def test_remote_initialize_accepts_projected_one_tick_homed_lift_fixed_target(monkeypatch):
+    from alohamini.fixed import capture
+
+    live = snapshot()
+    live.payload["lift_axis.height_mm"] = -131.0 / 4096.0
+    policy = SimpleNamespace(
+        config=SimpleNamespace(network={"action_horizon": 5}, chunk_size=5, n_action_steps=4),
+        names=state_names(live.robot_model),
+        manifest={"cameras": ["forward"]},
+        fps=30,
+        fixed_current=["lift_axis.height_mm"],
+        fixed_dimensions=None,
+        fixed_deployment={},
+        reset=Mock(),
+        bind_robot=Mock(),
+        predict_plan=Mock(),
+        plan_capabilities=PlanCapabilities(),
+    )
+    monkeypatch.setattr(
+        "alohamini.learning.checkpoint.read_checkpoint", lambda _: (None, {"kind": "pi05"})
+    )
+    monkeypatch.setattr("alohamini.learning.policy.NativePolicy", Mock(return_value=policy))
+    monkeypatch.setattr("alohamini.fixed.control_feedback_valid", lambda _snap: True)
+    backend = NativePlanPolicy("checkpoint", chunk_size=3, fixed_current="lift_axis")
+    fixed = capture(live, ["lift_axis.height_mm"])
+    assert fixed["targets"]["lift_axis.height_mm"] == 0.0
+    backend.initialize(live, "pi-client", 30, fixed=fixed)
+    assert policy._fixed_current_bound
+    assert policy.fixed_dimensions["targets"]["lift_axis.height_mm"] == 0.0
+
+    # Tampered target value or >1 mm snapshot overrun still fails strictly.
+    tampered = copy.deepcopy(fixed)
+    tampered["targets"]["lift_axis.height_mm"] = 1.0
+    with pytest.raises(ValueError, match="differs from its initialization snapshot"):
+        backend.initialize(live, "pi-client", 30, fixed=tampered)
+    overrun = copy.deepcopy(live)
+    overrun.payload["lift_axis.height_mm"] = -5.0
+    with pytest.raises(ValueError, match="installed lift range"):
+        backend.initialize(overrun, "pi-client", 30, fixed=fixed)

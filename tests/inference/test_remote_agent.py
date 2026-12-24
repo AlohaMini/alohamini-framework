@@ -7,7 +7,7 @@ from alohamini.protocol import HostSnapshot, command_target_keys
 from alohamini.remote.agent import PlanBuffer, run_session
 from alohamini.schema import CommandIdentity
 from alohamini.trajectory import DenseActionPlan
-from alohamini.trajectory_execution import ExecutionConfig
+from alohamini.trajectory.execution import ExecutionConfig
 
 MODEL = "alohamini2pro"
 JPEG = b"\xff\xd8encoded image\xff\xd9"
@@ -451,6 +451,30 @@ class RemoteSessionTests(unittest.TestCase):
         for _, targets, _ in self.client.sent:
             self.assertEqual(targets["arm_left_shoulder_pan.pos"], 10.0)
             self.assertNotEqual(targets["arm_right_shoulder_pan.pos"], 10.0)
+        self.assert_stopped_and_closed()
+
+    def test_remote_session_renders_fixed_panel_on_interactive_tty(self):
+        import contextlib
+        import io
+        import os
+
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        tty_out = FakeTTY()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False),
+            contextlib.redirect_stdout(tty_out),
+        ):
+            self.run_session(duration_s=2.3)
+        text = tty_out.getvalue()
+        self.assertIn("AlohaMini Inference", text)
+        self.assertIn("Rate   sent", text)
+        self.assertIn("Link   buf", text)
+        self.assertIn("Body   lift", text)
+        self.assertNotIn("[REMOTE]", text)
+        self.assertIn("\033[4A\r", text)
         self.assert_stopped_and_closed()
 
 

@@ -14,7 +14,7 @@ from camera_board import load_board
 from alohamini.perception.rgbd import Calibration
 
 from .poses import schedule
-from .solver import ARM, Sample, solve
+from .solver import ARM, Sample, export_coupled_extrinsic, solve
 from .vision import board_center, measure
 
 CAMERA = "forward_d435i"
@@ -25,11 +25,14 @@ MOTORS = tuple(f"arm_{side}_{joint}" for side in ("left", "right") for joint in 
 
 
 class Feedback:
+    """Buffer monotonic Host arm feedback and enforce standstill across camera exposures."""
+
     def __init__(self):
         self.metadata = self.session = self.lift = None
         self.history = deque(maxlen=100)
 
     def add(self, payload, positions):
+        """Validate one Host state snapshot and append its timestamped joint positions."""
         timing, safety = payload["_host_timing"], payload["_safety"]
         session = safety["host_session_id"]
         metadata = payload["_robot_metadata"]
@@ -94,12 +97,15 @@ class Feedback:
 
 
 def model_digest(model):
+    """Return the SHA-256 digest of the robot collision URDF XML."""
     return hashlib.sha256(
         model.robot_model.description_xml("collision", resolve_meshes=False).encode()
     ).hexdigest()
 
 
 class Capture:
+    """Persist a checksummed joint hand-eye capture directory and its manifest."""
+
     def __init__(self, root, board, feedback, calibration, model):
         self.root = root
         write_result(root / "board.yaml", board)
@@ -116,6 +122,7 @@ class Capture:
         save_manifest(root, self.manifest)
 
     def append(self, index, frame, record, rms):
+        """Write one pose JPEG and atomically append its verified metadata to the manifest."""
         filename = f"pose_{index:02}.jpg"
         with (self.root / filename).open("xb") as f:
             f.write(frame.jpeg)
@@ -132,6 +139,7 @@ class Capture:
 
 
 def solve_capture(root, model):
+    """Verify a saved capture directory and run the coupled joint hand-eye solver."""
     manifest = yaml.safe_load((root / "manifest.yaml").read_text())
     if manifest["format"] != FORMAT or manifest["camera_name"] != CAMERA:
         raise ValueError("Expected a fixed D435i joint calibration capture.")
@@ -177,7 +185,7 @@ def solve_capture(root, model):
         image = cv2.imread(str(sample_path(root, row["file"], row["sha256"])))
         view, _ = measure(image, board, calibration.color)
         samples.append(Sample(joints, view, poses[index].validation))
-    return {
+    report = {
         "format": FORMAT,
         "robot_model": metadata["robot_model"],
         "urdf_sha256": digest,
@@ -187,3 +195,8 @@ def solve_capture(root, model):
         "capture_sha256": hashlib.sha256((root / "manifest.yaml").read_bytes()).hexdigest(),
         **solve(model, samples, board_center(board)),
     }
+    if "coupled_candidate" in report:
+        report["extrinsic_candidate"] = export_coupled_extrinsic(
+            report, realsense_serial=calibration.serial
+        )
+    return report

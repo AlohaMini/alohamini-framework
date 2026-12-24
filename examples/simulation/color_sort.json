@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "cameras": "alohamini4",
+  "coordinates": "host",
+  "max_attempts": 4,
+  "jobs": [
+    {
+      "name": "train",
+      "task": "color-sort",
+      "seed": 42,
+      "episodes": 7,
+      "prefill": "mixed"
+    },
+    {
+      "name": "same_side",
+      "task": "color-sort",
+      "split": "validation",
+      "seed": 10,
+      "episodes": 1,
+      "regimes": {"same_side_pair": 1}
+    },
+    {
+      "name": "handover",
+      "task": "color-sort",
+      "split": "validation",
+      "seed": 116,
+      "episodes": 2,
+      "regimes": {"handover_r2l": 1, "handover_l2r": 1},
+      "vary_handover": true
+    },
+    {
+      "name": "crossed_swap",
+      "task": "color-sort",
+      "split": "test",
+      "seed": 150,
+      "episodes": 1,
+      "regimes": {"crossed_swap": 1},
+      "basket_order": "swapped"
+    }
+  ]
+}

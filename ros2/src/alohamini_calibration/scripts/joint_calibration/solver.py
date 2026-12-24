@@ -6,6 +6,8 @@ from itertools import pairwise
 import cv2
 import numpy as np
 
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
+from alohamini.kinematics.arm import matrix_to_quaternion
 from alohamini.runtime.joint_trajectory import RIGHT_ARM_JOINTS as ARM
 from alohamini.simulation.frames import rigid_transform
 
@@ -15,6 +17,49 @@ FREE = ARM[1:-1]
 TIP = "right_Fixed_Jaw"
 MIN_FIT = 24
 MIN_CHECK = 8
+DEFAULT_CAMERA = "forward_d435i"
+DEFAULT_OPTICAL_FRAME = f"{DEFAULT_CAMERA}_camera_optical"
+
+
+def export_coupled_extrinsic(report: dict, *, realsense_serial: str | None = None) -> dict:
+    """Build a canonical camera_extrinsics candidate block from a joint hand-eye report.
+
+    Always preserves ``status: "candidate_joint_hand_eye"`` and
+    ``requires_coupled_joint_offsets: True`` so standalone installation remains gated
+    until the coupled joint offsets and independent check points are verified.
+    """
+    if not isinstance(report, dict) or report.get("status") == "rejected":
+        raise ValueError("Cannot export extrinsic from a rejected joint_hand_eye report")
+    coupled = report.get("coupled_candidate")
+    if not isinstance(coupled, dict) or "base_link_from_optical" not in coupled:
+        raise ValueError("joint_hand_eye report lacks coupled_candidate")
+    camera = rigid_transform(np.asarray(coupled["base_link_from_optical"], dtype=float))
+    transform_block = {
+        "xyz_m": camera[:3, 3].tolist(),
+        "quaternion_xyzw": matrix_to_quaternion(camera[:3, :3]),
+        "matrix": camera.tolist(),
+    }
+    serial = realsense_serial if realsense_serial is not None else report.get("realsense_serial")
+    if serial is not None and (
+        not isinstance(serial, str) or not serial or not serial.isascii() or not serial.isalnum()
+    ):
+        raise ValueError(f"Invalid realsense_serial: {serial!r}")
+    camera_name = str(report.get("camera_name") or DEFAULT_CAMERA)
+    optical_frame = f"{camera_name}_camera_optical"
+    return {
+        "schema_version": 1,
+        "status": "candidate_joint_hand_eye",
+        "calibration_type": "eye_to_hand",
+        "camera_name": camera_name,
+        **({"realsense_serial": serial} if serial is not None else {}),
+        "parent_frame": "base_link",
+        "mount_link": "base_link",
+        "optical_frame": optical_frame,
+        "requires_coupled_joint_offsets": True,
+        "coupled_joint_offsets_rad": dict(coupled["add_to_urdf_rad"]),
+        "T_parent_from_camera_optical": transform_block,
+        "T_mount_link_from_camera_optical": dict(transform_block),
+    }
 
 
 @dataclass(frozen=True)
@@ -137,8 +182,11 @@ def solve(model, samples, center):
         raise ValueError(f"Need {MIN_FIT} calibration and {MIN_CHECK} independent check poses.")
     for sample in samples:
         rigid_transform(sample.camera_board)
-        for name in (*ARM, "vertical_move"):
+        for name in ARM:
             model.joints[name].check_position(sample.joints[name])
+        model.joints["vertical_move"].check_position(
+            sample.joints["vertical_move"], tolerance=LIFT_FEEDBACK_TOLERANCE_M
+        )
     if np.ptp([s.joints["vertical_move"] for s in samples]) > 0.002:
         raise ValueError("Lift moved. Restart with a fixed lift height.")
     q = np.array([[s.joints[n] for n in ARM] for s in train])
@@ -196,4 +244,5 @@ def solve(model, samples, center):
             "base_link_from_optical": camera.tolist(),
             "right_Fixed_Jaw_from_board": mount.tolist(),
         }
+        report["extrinsic_candidate"] = export_coupled_extrinsic(report)
     return report

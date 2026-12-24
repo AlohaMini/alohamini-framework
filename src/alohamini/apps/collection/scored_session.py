@@ -34,12 +34,27 @@ from alohamini.runtime.command_feedback import feedback_after_command
 from alohamini.runtime.handover import RelativeLeader, measured_hold_targets
 from alohamini.schema import CommandIdentity
 
-HANDOVER_HELP = "h 人工接管/交还 | "
-CONTROL_HELP = "空格 暂停/继续 | 右箭头 任务结束"
-SCORE_HELP = "0/1+回车 评分 | q 退出"
+HANDOVER_HELP = "h takeover/handback | "
+CONTROL_HELP = "Space pause/resume | Right end episode"
+SCORE_HELP = "0/1+Enter score | q quit"
 
 
 class ControlSession:
+    """Scored collection state machine with command-disposition fencing.
+
+    Lifecycle: ``idle`` -> active (``policy`` / ``human`` / ``paused``) ->
+    ``awaiting_reward`` -> terminal seal & reward commit back to ``idle``.
+    Reward commit waits only on terminal seal and pending command dispositions;
+    optional ``return_to_start`` runs once sealed and gates starting the next
+    episode in ``_start_collection_if_ready()``.
+
+    Ending an episode emits a final HOLD command (``end_fence``) and seals the
+    terminal record only after Host confirms ``end_fence`` was applied and fresh
+    feedback arrives after every applied command. Unconfirmed stops or missing
+    dispositions invalidate ``training_valid`` while still allowing human score
+    recording.
+    """
+
     receipt_field_key = "receipt_fields"
     run_metadata = RUN_METADATA
 
@@ -66,7 +81,7 @@ class ControlSession:
     @property
     def help(self):
         leader = HANDOVER_HELP if self.leader is not None else ""
-        return f"{leader}{CONTROL_HELP} | t 截断回合 | {SCORE_HELP}"
+        return f"{leader}{CONTROL_HELP} | t truncate | {SCORE_HELP}"
 
     def __init__(self, client, inference, leader, config, ready, initial):
         self.client, self.inference, self.leader = client, inference, leader
@@ -168,7 +183,7 @@ class ControlSession:
         self.return_motion = None
         self.started = now
         self.collect_start_after = None
-        print(f"回合 {self.record.id} 已开始。", flush=True)
+        print(f"Episode {self.record.id} started.", flush=True)
 
     @property
     def awaiting_reset_confirmation(self):
@@ -180,6 +195,7 @@ class ControlSession:
         )
 
     def _start_collection_if_ready(self, snapshot, now):
+        """Transition ``idle -> policy`` only on feedback sampled after confirmation."""
         if (
             self.collect_start_after is None
             or snapshot.request_started_s < self.collect_start_after
@@ -192,7 +208,9 @@ class ControlSession:
         if self.leader is not None and self.leader.read(self.config.leader_max_age_s) is None:
             error = getattr(self.leader, "error", None)
             if error is not None:
-                raise RuntimeError(f"无法开始采集，主臂读取失败。{error}") from error
+                raise RuntimeError(
+                    f"Cannot start collection; leader read failed: {error}"
+                ) from error
             return
         self._start_episode(now)
         self.state.start()
@@ -206,13 +224,17 @@ class ControlSession:
             self.human_since = None
 
     def pause(self, snapshot, now, *, feedback_lost=False):
+        """Enter paused HOLD, drop queued plans, and defer hold-latching on stale feedback."""
         if self.state.active and self.state.mode != "paused":
             self.urgent_hold = True
         self.state.pause()
         self.invalidate_plan(now)
         if self.return_pending:
             if not self.return_paused:
-                print("回位已暂停，反馈恢复后按空格继续。", flush=True)
+                print(
+                    "Return-to-start paused; press Space to resume after feedback recovers.",
+                    flush=True,
+                )
             self.return_paused = True
             self.return_motion = None
         self.actions.clear()
@@ -253,6 +275,7 @@ class ControlSession:
         return details
 
     def _finish_reward(self):
+        """Commit a confirmed reward and return to ``idle`` once terminal/receipts settle."""
         if (
             self.pending_reward is None
             or self.terminal_pending
@@ -268,13 +291,22 @@ class ControlSession:
         self.finished.append(result)
         atomic_json(Path(self.config.output_dir) / "session-metrics.json", self.statistics())
         if self.control_suspended:
-            print("奖励已保存，停止尚未确认。请确认机器人停止并重连控制后再复位。", flush=True)
+            print(
+                "Reward saved, but stop was not confirmed. Verify the robot is stopped "
+                "and reconnect control before resetting.",
+                flush=True,
+            )
         elif self.return_pending:
-            print("已收到评分。回位结束、场景就绪后，按回车开始下一回合。", flush=True)
+            print(
+                "Reward received. Press Enter to start the next episode once return-to-start "
+                "finishes and the scene is ready.",
+                flush=True,
+            )
         else:
-            print("已收到评分，正在保存回合。", flush=True)
+            print("Reward received; saving episode.", flush=True)
 
     def _resolve_command(self, identity, result, now):
+        """Record one command's Host disposition against either return-to-start or episode."""
         status = result["status"]
         targets = result.get("targets", {})
         if status == "applied" and not self.receipt_fields <= targets.keys():
@@ -310,7 +342,10 @@ class ControlSession:
         self.terminal_pending = False
         self.return_pending = False
         self.return_motion = None
-        print(f"回合记录不可用于训练，人工评分仍会保存。{reason}", flush=True)
+        print(
+            f"Episode record is not valid for training; human score will still be saved. {reason}",
+            flush=True,
+        )
         self._finish_reward()
 
     def check_end_timeout(self, now):
@@ -321,6 +356,7 @@ class ControlSession:
             self._invalidate_end("Stop command or post-application feedback was not confirmed", now)
 
     def _seal_terminal(self, snapshot, now, observation_ready):
+        """Seal the episode once ``end_fence`` is applied and post-command feedback arrives."""
         if not self.terminal_pending or self.end_fence is None:
             return
         fence = self.command_outcomes.get(self.end_fence)
@@ -351,7 +387,10 @@ class ControlSession:
         self.needs_human_latch = False
         if sample is None:
             self.state.pause()
-            print("主臂数据不可用，保持当前位置。主臂恢复后按 h。", flush=True)
+            print(
+                "Leader data unavailable; holding current pose. Press h once leader recovers.",
+                flush=True,
+            )
             return
         self.relative.engage(sample[1], snapshot, now)
         self.takeovers += 1
@@ -361,11 +400,12 @@ class ControlSession:
         return control_feedback_valid(snapshot)
 
     def _return_targets(self, snapshot, now, observation_ready):
+        """Drive controlled joints back to ``start_pose`` after terminal seal and fence arrival."""
         if self.return_paused or not observation_ready or not self.record.terminal_saved.is_set():
             return self._hold(snapshot) if self.needs_hold_latch else dict(self.hold)
         if self.start_pose is None:
             self.return_pending = False
-            print("本回合起点尚未采集，保持当前位置。", flush=True)
+            print("Episode start pose was not captured; holding current pose.", flush=True)
             return dict(self.hold)
         if self.return_motion is None:
             origin = {name: float(snapshot.payload[name]) for name in self.start_pose}
@@ -378,20 +418,26 @@ class ControlSession:
             )
             self.return_motion = ReturnToStart(origin, dict(self.start_pose), now, duration)
             self.hold = self._hold(snapshot)
-            print(f"正在回到本回合受控关节起点，预计 {duration:.1f} 秒。", flush=True)
+            print(
+                f"Returning controlled joints to episode start (estimated {duration:.1f}s).",
+                flush=True,
+            )
         motion = self.return_motion
         failure = None
         if now > motion.started_s + motion.duration_s + max(
             5.0, self.config.command_settle_timeout_s
         ):
-            failure = "回位未在预期时间内到达起点"
+            failure = "Return-to-start did not reach the start pose within the expected time"
         elif motion.outcome is not None and motion.outcome["status"] != "applied":
-            failure = "回位终点命令未被 Host 应用"
+            failure = "Return-to-start final command was not applied by Host"
         if failure is not None:
             self.control_suspended = True
             self.return_pending = False
             self.return_motion = None
-            print(f"{failure}。已停止回位，请确认机器人状态并重连控制。", flush=True)
+            print(
+                f"{failure}. Stopped return-to-start; check robot state and reconnect control.",
+                flush=True,
+            )
             return None
         if motion.fence is not None:
             if motion.outcome is None:
@@ -408,17 +454,21 @@ class ControlSession:
                     self.return_pending = False
                     self.return_motion = None
                     prompt = (
-                        "确认场景就绪后按回车开始下一回合。"
+                        "Press Enter once the scene is ready to start the next episode."
                         if self.reward_submitted
-                        else "确认场景就绪后输入 0 或 1，按回车保存评分并开始下一回合。"
+                        else (
+                            "Enter 0 or 1 and press Enter once the scene is ready to save the "
+                            "reward and start the next episode."
+                        )
                     )
-                    print(f"受控关节已回到起点。{prompt}", flush=True)
+                    print(f"Controlled joints returned to start. {prompt}", flush=True)
                     return dict(self.hold)
             else:
                 motion.stable_since_s = None
         return {**self.hold, **motion.targets(now)}
 
     def event(self, kind, value, snapshot, now, *, defer_feedback=False):
+        """Apply operator key/reward events; bump generation so in-flight plans cancel."""
         if kind == "key" and value == "enter":
             if self.awaiting_reset_confirmation:
                 self.collect_start_after = now if defer_feedback else snapshot.request_started_s
@@ -435,7 +485,11 @@ class ControlSession:
                     self.collect_start_after = now if defer_feedback else snapshot.request_started_s
             self._finish_reward()
             if not self.reward_submitted:
-                print("奖励已确认，等待终点反馈和未决 Host 回执，记录保留在 pending。", flush=True)
+                print(
+                    "Reward confirmed; waiting for terminal feedback and pending Host receipts "
+                    "(record remains in pending).",
+                    flush=True,
+                )
             return
         if value == " " and self.return_pending:
             self.return_paused = not self.return_paused
@@ -447,7 +501,10 @@ class ControlSession:
                 self.hold = self._hold(snapshot)
             self.needs_hold_latch = defer_feedback
             self.feedback_after_s = now if defer_feedback else snapshot.request_started_s
-            print("回位已暂停。" if self.return_paused else "继续回位。", flush=True)
+            print(
+                "Return-to-start paused." if self.return_paused else "Resuming return-to-start.",
+                flush=True,
+            )
             return
         before = self.state.mode
         if value == "h" and self.leader is None:
@@ -484,14 +541,19 @@ class ControlSession:
             self.end_fence = None
             self.return_pending = self.config.return_to_start
             self.return_paused = False
-            prompt = "请在场景就绪后输入 0 或 1，按回车保存评分并开始下一回合。"
+            prompt = (
+                "Enter 0 or 1 and press Enter once the scene is ready to save the reward "
+                "and start the next episode."
+            )
             if self.return_pending:
                 prompt = (
-                    "请等受控关节回位并确认场景就绪，再输入 0 或 1，按回车保存评分并开始下一回合。"
+                    "Wait for controlled joints to return and the scene to be ready, then enter "
+                    "0 or 1 and press Enter to save the reward and start the next episode."
                 )
-            print(f"\n回合已结束，正在封存终点。{prompt}", flush=True)
+            print(f"\nEpisode ended; sealing terminal state. {prompt}", flush=True)
 
     def _acknowledge(self, snapshot, now):
+        """Ingest Host command dispositions (schema v1 or legacy receipts) into pending sets."""
         safety = snapshot.payload["_safety"]
         command = safety.get("command", {})
         if command.get("client_id") == self.client.client_id:
@@ -569,6 +631,12 @@ class ControlSession:
         return None
 
     def tick(self, snapshot, events, now):
+        """Advance one control cycle: verify context, reconcile receipts, select and fence targets.
+
+        Enforces immutable Host session/calibration metadata, single-inflight
+        pacing on stock Hosts without receipt queues, and fences both episode
+        end (``end_fence``) and return-to-start completion (``motion.fence``).
+        """
         if self.record is not None:
             self.record.check()
         self.check_end_timeout(now)
@@ -687,7 +755,10 @@ class ControlSession:
             if sample is None:
                 self.pause(snapshot, now)
                 targets = dict(self.hold)
-                print("主臂数据已过期，保持当前位置，按 h 重新接管。", flush=True)
+                print(
+                    "Leader data expired; holding current pose. Press h to take over again.",
+                    flush=True,
+                )
             else:
                 targets = self._hold(snapshot)
                 targets.update(self.relative.action(sample[1], snapshot, now))
@@ -759,13 +830,15 @@ class ControlSession:
 def run(
     config, *, worker, session_type=ControlSession, resume=False, publisher=collection_publisher
 ):
+    """Own the run lock, Host control lease, policy/leader workers, and clean stop on exit."""
     root = Path(config.output_dir)
     with ExitStack() as stack:
         stack.enter_context(RunLock(root / "control.lock"))
         history = recording_history(root, resume=resume)
         pending = sum(path.is_dir() for path in (root / "pending").glob("*"))
         print(
-            f"记录目录 {root.resolve()}，已评分回合 {len(history)}，待处理回合 {pending}。",
+            f"Output directory {root.resolve()}: {len(history)} scored episodes, "
+            f"{pending} pending.",
             flush=True,
         )
         console = stack.enter_context(ConsoleInput(hotkeys=session_type.hotkeys))
@@ -790,7 +863,7 @@ def run(
             config = session_type.resume_config(config, saved)
         inference = worker(config, initial)
         stack.callback(inference.close)
-        print("正在加载策略，按 q 可退出。", flush=True)
+        print("Loading policy; press q to quit.", flush=True)
         ready = None
         while ready is None:
             if any(value == "q" for _, value in console.poll()):
@@ -825,7 +898,7 @@ def run(
             stack.callback(leader.close)
             while leader.read(config.leader_max_age_s) is None:
                 if leader.error is not None:
-                    raise RuntimeError(f"主臂读取失败。{leader.error}") from leader.error
+                    raise RuntimeError(f"Leader read failed: {leader.error}") from leader.error
                 if any(value == "q" for _, value in console.poll()):
                     return
                 time.sleep(0.02)
@@ -891,7 +964,7 @@ def run(
             for row in history
             if not row.get("evaluation")
         ]
-        print(f"就绪后自动开始首回合 | {session.help}", flush=True)
+        print(f"First episode starts automatically when ready | {session.help}", flush=True)
         last_snapshot = initial
         try:
             while not session.state.quit:

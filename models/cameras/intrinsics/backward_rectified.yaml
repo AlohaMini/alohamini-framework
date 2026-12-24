@@ -1,0 +1,87 @@
+image_width: 640
+image_height: 480
+camera_name: backward
+frame_id: backward_camera_optical
+distortion_model: plumb_bob
+camera_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 366.63903422878144
+  - 0.0
+  - 319.5
+  - 0.0
+  - 366.63903422878144
+  - 239.5
+  - 0.0
+  - 0.0
+  - 1.0
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data:
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.0
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+projection_matrix:
+  rows: 3
+  cols: 4
+  data:
+  - 366.63903422878144
+  - 0.0
+  - 319.5
+  - 0.0
+  - 0.0
+  - 366.63903422878144
+  - 239.5
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0
+status: accepted_model_default
+image_geometry: rectified
+calibration_scope: model_default
+rectification:
+  alpha: 0.0
+  K_original:
+  - - 382.4139
+    - 0.0
+    - 319.5
+  - - 0.0
+    - 382.4139
+    - 258.65
+  - - 0.0
+    - 0.0
+    - 1.0
+  distortion_original:
+  - -0.311061
+  - 0.081119
+  - 0.0
+  - 0.0
+  - 0.0
+  K_new:
+  - - 366.63903422878144
+    - 0.0
+    - 319.5
+  - - 0.0
+    - 366.63903422878144
+    - 239.5
+  - - 0.0
+    - 0.0
+    - 1.0

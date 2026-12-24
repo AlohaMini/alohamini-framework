@@ -1,0 +1,76 @@
+schema_version: 1
+status: accepted_model_default
+calibration_scope: model_default
+calibration_type: eye_to_hand
+supported_robot_models:
+- alohamini2pro
+- alohamini2edu
+camera_name: chest
+parent_frame: base_link
+mount_link: chest_camera
+optical_frame: chest_camera_optical
+T_mount_link_from_camera_optical:
+  xyz_m:
+  - 0.0
+  - 0.0
+  - 0.015
+  quaternion_xyzw:
+  - 0.0
+  - 0.0
+  - -0.7071067811865475
+  - 0.7071067811865476
+  matrix:
+  - - 0.0
+    - 1.0
+    - 0.0
+    - 0.0
+  - - -1.0
+    - 0.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 0.0
+    - 1.0
+    - 0.015
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+T_parent_from_camera_optical:
+  xyz_m:
+  - 0.0840163597583236
+  - -0.0002257618757020284
+  - 0.24418143669337597
+  quaternion_xyzw:
+  - -0.49999999999999756
+  - 0.5000000000000026
+  - -0.5000000000000042
+  - 0.4999999999999958
+  matrix:
+  - - -1.354472090042691e-14
+    - -2.1379157229484793e-31
+    - 1.0
+    - 0.0840163597583236
+  - - -1.0
+    - -3.4914813388431334e-15
+    - -1.354472090042691e-14
+    - -0.0002257618757020284
+  - - 3.4914813388431334e-15
+    - -1.0
+    - 4.707734869138427e-29
+    - 0.24418143669337597
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+provenance:
+  source: urdf_mount_verified_by_real_calibrations
+  mount_optical_z_offset_m: 0.015
+  lift_height_m_reference: 0.0
+  verification: Optical axes and mount offsets cross-checked against 5090 ground-plane
+    calibration (2026-11-24; forward/chest within ~4.5 deg single-unit bracket tilt
+    and 4.7 mm chest height) and wrist eye-in-hand calibrations (2026-08-28; left/right
+    within ~3-4 deg and ~10 mm).
+  note: Shared model-default symmetric extrinsics relative to URDF mount links. Place
+    single-unit hand-eye calibration under ~/Alohamini_workspace/calibration/cameras/extrinsics/
+    to override.

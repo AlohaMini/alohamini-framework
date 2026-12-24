@@ -186,6 +186,7 @@ MJPG 预览（`5557`）最高 15 fps。图像请求（`5556`）使用全帧率�
 | 不开启相机 | `--cameras`，后面不填名称 |
 | 旧相机兼容模式 | `--no-camera-mjpeg` |
 | 查看实际 Hz 与耗时 | `--profile_timing` |
+| 每秒打印全机各电机 1 秒峰值电流（mA） | `--print-currents` |
 | 指定串口 | `--left_port /dev/ttyACM0 --right_port /dev/ttyACM1` |
 | 指定整机标定文件 | `--calibration /绝对路径/AlohaMiniRobot.json` |
 | 使用右肩和右肘的实测 PID | `--right-arm-pid tuned` |

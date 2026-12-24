@@ -91,6 +91,35 @@ def encode_camera_stream_message(
     return parts
 
 
+class _WarningBackoff:
+    """Rate-limit repeated per-camera stream errors with exponential backoff."""
+
+    def __init__(self, *, initial_s: float = 1.0, max_s: float = 30.0) -> None:
+        self._initial_s = initial_s
+        self._max_s = max_s
+        # name -> [last_logged_s, interval_s, suppressed_since_log, total_errors]
+        self._state: dict[str, list[float | int]] = {}
+
+    def record(self, name: str, now: float) -> tuple[bool, int]:
+        entry = self._state.get(name)
+        if entry is None:
+            self._state[name] = [now, self._initial_s, 0, 1]
+            return True, 0
+        last_s, interval_s, suppressed, total = entry
+        entry[3] = total + 1
+        if now - last_s >= interval_s:
+            entry[0] = now
+            entry[1] = min(interval_s * 2.0, self._max_s)
+            entry[2] = 0
+            return True, int(suppressed)
+        entry[2] = suppressed + 1
+        return False, 0
+
+    def clear(self, name: str) -> int:
+        entry = self._state.pop(name, None)
+        return 0 if entry is None else int(entry[3])
+
+
 class CameraStreamPublisher:
     """Publish each unique camera capture from a socket-owning background thread."""
 
@@ -192,7 +221,7 @@ class CameraStreamPublisher:
             self._started_event.set()
             sequences = dict.fromkeys(self.cameras, 0)
             last_timestamps: dict[str, float] = {}
-            last_warning: dict[str, float] = {}
+            warning_backoff = _WarningBackoff(initial_s=1.0, max_s=30.0)
             subscriptions: set[bytes] = set()
             topics = {name: f"camera/{name}".encode() for name in self.cameras}
             depth_topics = {
@@ -245,6 +274,7 @@ class CameraStreamPublisher:
                             continue
                         sequences[camera_name] += 1
                         last_timestamps[camera_name] = snapshot.capture_monotonic_s
+                        published_camera = False
                         for rgbd, requested in (
                             (False, preview and snapshot.preview),
                             (True, depth and snapshot.depth is not None),
@@ -262,14 +292,27 @@ class CameraStreamPublisher:
                                 socket.send_multipart(parts, flags=zmq.NOBLOCK)
                                 self._increment_stats(published=1.0)
                                 published_any = True
+                                published_camera = True
+                        if published_camera:
+                            recovered_errors = warning_backoff.clear(camera_name)
+                            if recovered_errors:
+                                logging.info(
+                                    "Camera stream %s recovered after %d error(s)",
+                                    camera_name,
+                                    recovered_errors,
+                                )
                     except zmq.Again:
                         self._increment_stats(dropped=1.0)
                     except Exception as error:
                         self._increment_stats(errors=1.0)
-                        now = time.monotonic()
-                        if now - last_warning.get(camera_name, 0.0) >= 1.0:
-                            logging.warning("Camera stream %s unavailable: %s", camera_name, error)
-                            last_warning[camera_name] = now
+                        should_log, suppressed = warning_backoff.record(
+                            camera_name, time.monotonic()
+                        )
+                        if should_log:
+                            suffix = f" ({suppressed} suppressed)" if suppressed else ""
+                            logging.warning(
+                                "Camera stream %s unavailable%s: %s", camera_name, suffix, error
+                            )
                 if not published_any:
                     self._stop_event.wait(self.poll_interval_s)
         except BaseException as error:

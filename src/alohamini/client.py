@@ -106,6 +106,29 @@ def control_session_compatible(
     )
 
 
+def format_missing_cameras(snapshot: HostSnapshot, missing: Iterable[str]) -> str:
+    """Format missing camera names with structured Host state/details when available."""
+    status = snapshot.payload.get("_camera_status")
+    states = status.get("states") if isinstance(status, Mapping) else None
+    details = status.get("details") if isinstance(status, Mapping) else None
+    if not isinstance(states, Mapping):
+        states = {}
+    if not isinstance(details, Mapping):
+        details = {}
+    parts = []
+    for name in missing:
+        state = states.get(name)
+        detail = details.get(name)
+        if isinstance(state, str) and state and state != "ready":
+            if isinstance(detail, str) and detail:
+                parts.append(f"{name} ({state}: {detail})")
+            else:
+                parts.append(f"{name} ({state})")
+        else:
+            parts.append(name)
+    return ", ".join(parts)
+
+
 class CameraReadiness:
     """Check startup frames one snapshot at a time without blocking a control loop."""
 
@@ -156,23 +179,56 @@ def wait_for_cameras(
     timeout_s: float = 1.0,
     fps: float = 30,
     validate=None,
+    retry_timeouts: bool = False,
     clock=time.monotonic,
     sleep=time.sleep,
 ) -> HostSnapshot:
     """Return one complete realtime snapshot, validating every reply before use.
 
-    Only incomplete camera replies are retried. Transport and validation errors
-    propagate immediately. Use CameraReadiness directly inside active control loops.
+    Incomplete camera replies are retried up to timeout_s. When retry_timeouts
+    is True, transient ResponseTimeoutError polls keep the in-flight image
+    request alive via client.read() until timeout_s expires; other transport
+    and validation errors propagate immediately. Use CameraReadiness directly
+    inside active control loops.
     """
     if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 60:
         raise ValueError("timeout_s must be in (0, 60]")
     readiness = CameraReadiness(cameras, fps=fps)
     waiting = list(readiness.cameras)
     deadline = clock() + timeout_s
+    timed_out = False
+    last_timeout: ResponseTimeoutError | None = None
+    last_snapshot: HostSnapshot | None = None
     while (remaining := deadline - clock()) > 0:
-        snapshot = client.refresh(include_images=True, timeout_s=remaining)
+        attempt_started = clock()
+        try:
+            if timed_out and hasattr(client, "read"):
+                per_poll = getattr(client, "_timeout_s", None)
+                poll_timeout = (
+                    min(remaining, per_poll)
+                    if isinstance(per_poll, (int, float))
+                    and not isinstance(per_poll, bool)
+                    and per_poll > 0
+                    else remaining
+                )
+                snapshot = client.read(include_images=True, timeout_s=poll_timeout)
+            else:
+                snapshot = client.refresh(include_images=True, timeout_s=remaining)
+        except ResponseTimeoutError as exc:
+            if not retry_timeouts:
+                raise
+            timed_out = True
+            last_timeout = exc
+            if clock() <= attempt_started:
+                pause = min(readiness.retry_period_s, max(0.0, deadline - clock()))
+                if pause > 0:
+                    sleep(pause)
+            continue
+        timed_out = False
+        last_timeout = None
         if validate is not None:
             validate(snapshot)
+        last_snapshot = snapshot
         waiting = readiness.pending(snapshot)
         now = clock()
         if not waiting and now < deadline:
@@ -182,7 +238,14 @@ def wait_for_cameras(
             break
         if next_read > now:
             sleep(next_read - now)
-    missing = ", ".join(waiting or readiness.cameras)
+    if last_timeout is not None:
+        raise last_timeout
+    names = waiting or readiness.cameras
+    missing = (
+        format_missing_cameras(last_snapshot, names)
+        if last_snapshot is not None
+        else ", ".join(names)
+    )
     raise RuntimeError(f"Timed out waiting for camera frames: {missing}")
 
 
@@ -406,8 +469,9 @@ class HostClient:
     def set_recording_cameras(self, enabled: bool) -> None:
         """Start a new episode cursor, or return to realtime camera requests.
 
-        As in AlohaMiniClient, reset only request bookkeeping, not the DEALER
-        identity. Each enable call starts a new episode, even if already enabled.
+        Resets only pending request bookkeeping while keeping the DEALER socket
+        identity intact, so the Host cursor stays keyed to this connection. Each
+        enable call starts a new episode, even if already enabled.
         """
         self._check_thread()
         if type(enabled) is not bool:
@@ -527,7 +591,7 @@ class HostClient:
         return self._read(include_images=include_images, timeout_s=timeout_s)
 
     def read_recording(self, *, include_images: bool = False) -> HostSnapshot:
-        """Consume the oldest reply and refill before decoding, as in AlohaMiniClient.
+        """Consume the oldest pending reply in FIFO order and refill before decoding.
 
         include_images selects newly queued requests, not the reply being consumed.
         Mixed state/image requests remain ordered; returned images always belong

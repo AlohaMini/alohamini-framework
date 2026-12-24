@@ -27,6 +27,7 @@ class JawContacts:
         self.pads = dict(zip(_ARMS, zip(ids[::2], ids[1::2], strict=True), strict=True))
         self.ticks = dict.fromkeys(_ARMS, 0)
         self.held_ids = {arm: set() for arm in _ARMS}
+        self._durations = {arm: {} for arm in _ARMS}
 
     def update(self, world):
         self.sensor.update()
@@ -47,4 +48,7 @@ class JawContacts:
                     if (a == moving and dot < -0.5) or (b == moving and dot > 0.5):
                         moving_on.add(b if a == moving else a)
             self.held_ids[arm] = fixed_on & moving_on
-            self.ticks[arm] = self.ticks[arm] + 1 if fixed_on and moving_on else 0
+            # Switching objects must restart the count, even if contacts overlap for a tick.
+            previous = self._durations[arm]
+            self._durations[arm] = {uid: previous.get(uid, 0) + 1 for uid in self.held_ids[arm]}
+            self.ticks[arm] = max(self._durations[arm].values(), default=0)

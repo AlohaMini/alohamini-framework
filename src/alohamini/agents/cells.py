@@ -1,41 +1,38 @@
 """Isolated, persistent code-as-action sessions with bounded tool requests."""
 
+import ast
 import base64
+import io
 import json
+import math
 import re
 import socket
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+import traceback
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
-
-class RobotError(ValueError):
-    """Recoverable tool failure. Host faults must propagate outside the cell."""
-
-
-class NotExecuted(RobotError):
-    """Motion was refused before any command was sent."""
-
-
-class NotFound(RobotError):
-    """The requested object could not be located."""
-
-
-class Blocked(RobotError):
-    """Motion stopped against an obstruction."""
-
-
-class Dropped(RobotError):
-    """The held object slipped out during motion."""
-
+from alohamini.agents._cell_robot import (
+    ERRORS,
+    Blocked,
+    Dropped,
+    NotExecuted,
+    NotFound,
+    Result,
+    Robot,
+    RobotError,
+    cell_help,
+    feedback,
+)
 
 _MESSAGE_LIMIT = 512 * 1024
 _CELL_ERRORS = (NotExecuted, NotFound, Blocked, Dropped, RobotError, ValueError, TypeError)
+_RECOVERABLE_ERRORS = (RobotError, NotFound, TypeError, ValueError, PermissionError)
 
 
 class Cells:
@@ -127,7 +124,7 @@ class Cells:
                 raise RuntimeError("Invalid cell call")
             try:
                 result = self.dispatch(message["call"], message["args"], message["kwargs"])
-            except (TypeError, ValueError, PermissionError) as exc:
+            except _RECOVERABLE_ERRORS as exc:
                 error = type(exc) if type(exc) in _CELL_ERRORS else RobotError
                 self._send({"error": str(exc), "error_type": error.__name__})
                 continue
@@ -143,6 +140,72 @@ class Cells:
                 )
             else:
                 self._send({"value": result})
+
+
+class LocalCells:
+    """In-process cell runner for trusted local --program scripts when Landlock is unavailable."""
+
+    def __init__(self, dispatch):
+        self.dispatch = dispatch
+        self._namespace = None
+        self._source = {}
+
+    def _convert(self, value):
+        if isinstance(value, dict):
+            return Result({k: self._convert(v) for k, v in value.items()})
+        if isinstance(value, list):
+            return [self._convert(v) for v in value]
+        return value
+
+    def _call(self, name, *args, **kwargs):
+        try:
+            result = self.dispatch(name, list(args), kwargs)
+        except _RECOVERABLE_ERRORS as exc:
+            if type(exc) in _CELL_ERRORS:
+                raise
+            raise RobotError(str(exc)) from exc
+        if isinstance(result, np.ndarray):
+            return result.copy()
+        return feedback(name, self._convert(result))
+
+    def __enter__(self):
+        self._source = {}
+        self._namespace = dict(
+            ERRORS,
+            __name__="__cell__",
+            help=cell_help,
+            robot=Robot(self._call),
+            np=np,
+            math=math,
+        )
+        return self
+
+    def __exit__(self, *_):
+        self._namespace = None
+
+    def run(self, code):
+        if not isinstance(code, str) or not code.strip() or len(code) > 65536:
+            raise ValueError("Expected a non-empty cell of at most 65536 characters")
+        filename = f"<cell {len(self._source) + 1}>"
+        self._source[filename] = code.splitlines()
+        output = io.StringIO()
+        error = None
+        with redirect_stdout(output), redirect_stderr(output):
+            try:
+                tree = ast.parse(code, filename)
+                expression = None
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    expression = ast.Expression(tree.body.pop().value)
+                exec(compile(tree, filename, "exec"), self._namespace)
+                if expression:
+                    value = eval(compile(expression, filename, "eval"), self._namespace)
+                    if value is not None:
+                        print(repr(value))
+            except Exception as exc:
+                if type(exc) not in _CELL_ERRORS and not isinstance(exc, SyntaxError):
+                    raise
+                error = "".join(traceback.format_exception_only(type(exc), exc)).rstrip()[:4000]
+        return output.getvalue()[:16000], error
 
 
 class Program:

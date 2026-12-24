@@ -9,40 +9,50 @@ from alohamini.apps.collection.native import CollectionConfig
 
 
 def _add_rlt_arguments(collect):
-    collect.add_argument("--config", help="可选的采集默认配置。命令行显式参数优先")
     collect.add_argument(
-        "--policy.path", "--checkpoint", dest="checkpoint", help="基座 checkpoint 目录"
+        "--config", help="Optional default collection config; CLI flags take precedence"
     )
-    collect.add_argument("--task", help="策略任务提示词")
-    collect.add_argument("--host", help="Host 地址")
-    collect.add_argument("--robot_model", "--robot-model", dest="robot_model", help="机器人型号")
-    collect.add_argument("--device", help="推理设备，例如 cuda")
-    collect.add_argument("--fps", type=float, help="控制频率，须与 checkpoint 一致")
-    collect.add_argument("--chunk-size", dest="chunk_size", type=int, help="每个动作块的步数")
+    collect.add_argument(
+        "--policy.path", "--checkpoint", dest="checkpoint", help="Base checkpoint directory"
+    )
+    collect.add_argument("--task", help="Policy task prompt")
+    collect.add_argument("--host", help="Host address")
+    collect.add_argument("--robot_model", "--robot-model", dest="robot_model", help="Robot model")
+    collect.add_argument("--device", help="Inference device, e.g. cuda")
+    collect.add_argument("--fps", type=float, help="Control frequency; must match checkpoint")
+    collect.add_argument("--chunk-size", dest="chunk_size", type=int, help="Steps per action chunk")
     collect.add_argument(
         "--fixed-dimensions",
         nargs="+",
         metavar="DIM",
-        help="使用 checkpoint 保存的固定目标，例如 arm_right lift_axis",
+        help="Use fixed targets saved in the checkpoint, e.g. arm_right lift_axis",
     )
     collect.add_argument("--policy.n_action_steps", dest="execution_steps", type=int)
     collect.add_argument(
-        "--max-joint-velocity-deg-s", type=float, help="人工接管的关节速度上限，默认 60 度/秒"
+        "--max-joint-velocity-deg-s",
+        type=float,
+        help="Joint velocity limit during manual handover (default 60 deg/s)",
     )
     collect.add_argument(
         "--return-to-start",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="评分前将受控关节送回起点",
+        help="Return controlled joints to the episode start before scoring",
     )
-    collect.add_argument("--left-port", help="左主臂串口")
-    collect.add_argument("--right-port", help="右主臂串口")
-    collect.add_argument("--leader-id", help="主臂标定 ID")
-    collect.add_argument("--calibration-dir", help="主臂标定文件目录")
-    collect.add_argument("--output-dir", help="回合保存位置")
-    collect.add_argument("--token-checkpoint", help="AC 权重配套的冻结 Token 编码器")
-    collect.add_argument("--actor-checkpoint", help="按 c 开启残差控制阶段时使用的离线 Actor 权重")
-    collect.add_argument("--gate-checkpoint", help="阶段分类器 gate，按观测自动进入和退出")
+    collect.add_argument("--left-port", help="Left leader serial port")
+    collect.add_argument("--right-port", help="Right leader serial port")
+    collect.add_argument("--leader-id", help="Leader calibration ID")
+    collect.add_argument("--calibration-dir", help="Leader calibration directory")
+    collect.add_argument("--output-dir", help="Directory for saving episodes")
+    collect.add_argument("--token-checkpoint", help="Frozen token encoder paired with AC weights")
+    collect.add_argument(
+        "--actor-checkpoint",
+        help="Offline actor weights used when toggling residual control with 'c'",
+    )
+    collect.add_argument(
+        "--gate-checkpoint",
+        help="Phase classifier gate for automatic residual-phase entry and exit",
+    )
     collect.add_argument("--gate-enter-threshold", type=float)
     collect.add_argument("--gate-exit-threshold", type=float)
     collect.add_argument("--gate-confirmations", type=int)
@@ -50,16 +60,30 @@ def _add_rlt_arguments(collect):
         "--gripper-exit",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="按夹爪开度退出残差控制阶段，默认关闭",
+        help="Exit residual control phase on gripper opening (off by default)",
     )
-    collect.add_argument("--gripper-exit-field", help="松爪退出使用的夹爪位置字段")
-    collect.add_argument("--gripper-exit-open-pct", type=float, help="松爪退出开度，默认 24%%")
     collect.add_argument(
-        "--gripper-exit-closed-pct", type=float, help="先确认夹持的开度上限，默认 18%%"
+        "--gripper-exit-field", help="Gripper position field used for release exit"
     )
-    collect.add_argument("--gripper-exit-confirmations", type=int, help="连续反馈数，默认 3")
-    collect.add_argument("--resume", action="store_true", help="检查采集配置并继续追加回合")
-    collect.add_argument("--learned-action-names", nargs="+", help="选择动作坐标名称或手臂组")
+    collect.add_argument(
+        "--gripper-exit-open-pct", type=float, help="Gripper open threshold for exit (default 24%%)"
+    )
+    collect.add_argument(
+        "--gripper-exit-closed-pct",
+        type=float,
+        help="Upper bound for confirming grasp before release exit (default 18%%)",
+    )
+    collect.add_argument(
+        "--gripper-exit-confirmations",
+        type=int,
+        help="Consecutive feedback samples required (default 3)",
+    )
+    collect.add_argument(
+        "--resume", action="store_true", help="Verify collection config and append more episodes"
+    )
+    collect.add_argument(
+        "--learned-action-names", nargs="+", help="Action coordinate names or arm groups"
+    )
 
 
 def main(argv):
@@ -68,7 +92,7 @@ def main(argv):
     from alohamini.apps.policy_cli import add_policy_arguments, run_policy
 
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("scored", help="用原生策略采集完整评分回合")
+    run = commands.add_parser("scored", help="Collect full scored episodes with a native policy")
     run.add_argument("--policy.path", dest="checkpoint", required=True)
     from alohamini.rl.qplanning.configuration import add_planner_options
 
@@ -82,28 +106,34 @@ def main(argv):
         choices=("strict", "normalized", "legacy_normalized"),
         default="strict",
     )
-    run.add_argument("--goal-images", type=json.loads, help="目标图像的相机名到本地路径映射")
+    run.add_argument(
+        "--goal-images", type=json.loads, help="JSON mapping from camera name to goal image path"
+    )
     run.add_argument(
         "--intervention",
         nargs="?",
         const="both",
         choices=("left", "right", "both"),
-        help="启用相对接管，可指定左臂或右臂",
+        help="Enable relative handover for left, right, or both arms",
     )
     run.add_argument("--left-port", default=CollectionConfig.left_port)
     run.add_argument("--right-port", default=CollectionConfig.right_port)
     run.add_argument("--leader-id")
     run.add_argument("--calibration-dir")
     run.add_argument("--resume", action="store_true")
-    score = commands.add_parser("score", help="给已封存的回合补交评分")
+    score = commands.add_parser("score", help="Submit a reward for a sealed episode")
     score.add_argument("--episode", required=True)
     score.add_argument("--reward", type=int, choices=(0, 1), required=True)
     for cmd in (run, score):
         cmd.add_argument("--output-dir", required=True)
-    dagger = commands.add_parser("dagger", help="策略执行期间按需接管并保存人工纠错片段")
+    dagger = commands.add_parser(
+        "dagger", help="Intervene during policy execution and save human correction segments"
+    )
     add_policy_arguments(dagger, dataset_required=True)
     add_dagger_arguments(dagger)
-    rlt = commands.add_parser("rlt", help="采集包含基座参考动作和阶段标签的评分回合")
+    rlt = commands.add_parser(
+        "rlt", help="Collect scored episodes with base reference actions and phase labels"
+    )
     _add_rlt_arguments(rlt)
     parsed = parser.parse_args(argv)
     if parsed.command == "rlt":
@@ -112,7 +142,7 @@ def main(argv):
 
         overrides = RLTConfig.overrides(vars(parsed))
         if not parsed.config and not {"checkpoint", "task", "output_dir"} <= overrides.keys():
-            rlt.error("采集需要 --policy.path、--task 和 --output-dir，或 --config")
+            rlt.error("Collection requires --policy.path, --task, and --output-dir, or --config")
         collect_rlt(RLTConfig.read(parsed.config, **overrides), resume=parsed.resume)
         return 0
     args = vars(parsed)
@@ -136,7 +166,7 @@ def main(argv):
         from alohamini.datasets.v3_extensions import collection_layout
 
         if not re.fullmatch("[0-9a-f]{32}", args["episode"]):
-            parser.error("--episode 需要 32 位十六进制回合 ID")
+            parser.error("--episode requires a 32-character hexadecimal episode ID")
         with RunLock(root / "control.lock"):
             layout = collection_layout(root)
             commit_episode(

@@ -14,7 +14,10 @@ def find_available_ports() -> list[str]:
 
 
 def find_port() -> str:
-    print("拔插 USB 前先停止遥操、数采或 Host，并支撑可能下落的部件。")
+    print(
+        "Stop teleoperation, recording, or the Host and support any parts that may fall "
+        "before disconnecting USB cables."
+    )
     print("Finding all available ports for the MotorsBus.")
     ports_before = find_available_ports()
     print("Ports before disconnecting:", ports_before)

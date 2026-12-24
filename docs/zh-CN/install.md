@@ -179,7 +179,7 @@ git -C "$RUA" checkout ff50c03655fc18ed111396f810a199d93b56a0b9
 
 源码目录依次读取 `--source PATH`、`ALOHAMINI_FAST_RUA_SOURCE` 和工作区的 `tools/Fast-RUA/`。已有对应版本的仓库可直接指定其根目录。
 
-仅[本地推理](agents.md#fast-rua-本地推理)需要下载权重。将 `MODEL` 设为所选型号的完整名称。
+仅[本地推理](../../src/alohamini/agents/fast_rua/README.md#local-inference)需要下载权重。将 `MODEL` 设为所选型号的完整名称。
 
 ```bash
 python -m pip install --no-build-isolation -e '.[fast-rua]'

@@ -466,7 +466,7 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == "replay":
             from alohamini.apps.replay import replay
 
-            logging.basicConfig(level=logging.WARNING, format="%(message)s")
+            logging.basicConfig(level=logging.INFO, format="%(message)s")
             options = vars(args).copy()
             options.pop("command")
             replay(**options)
@@ -474,7 +474,7 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command == "record":
             from alohamini.apps.recording import record
 
-            logging.basicConfig(level=logging.WARNING, format="%(message)s")
+            logging.basicConfig(level=logging.INFO, format="%(message)s")
             options = vars(args).copy()
             options.pop("command")
             record(**options)

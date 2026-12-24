@@ -1,4 +1,15 @@
-"""Pi-side action scheduling; models and image decoding live on the server."""
+"""Pi-side action scheduling; models and image decoding live on the server.
+
+Wire lifecycle over ``LatestLink``:
+1. ``hello`` -> ``ready``: bind one immutable ``(session, context, fps, names,
+   plan_kinds, execution)`` contract before any motion is enabled.
+2. ``observation`` -> ``plan``: stream JPEG frames and Host snapshots tagged
+   with monotonically increasing request IDs; responses must match a retained
+   observation and fall within ``max_prediction_age_s``.
+3. ``stop`` -> ``ack``: best-effort server notice sent only after the local
+   Host lease is stopped by ``stop_owned_robot``. Server ``error`` frames or
+   Host context/acknowledgement faults abort the session immediately.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +20,16 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from alohamini._validation import finite_number
+from alohamini.apps._terminal_panel import (
+    ANSI_BOLD,
+    ANSI_CYAN,
+    ANSI_DIM,
+    ANSI_GREEN,
+    ANSI_YELLOW,
+    LivePanel,
+    style_text,
+)
+from alohamini.apps.teleop_monitor import lift_height_text, peak_current_text
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
 from alohamini.client import HostClient, control_feedback_valid, wait_for_cameras
 from alohamini.errors import ProtocolError
@@ -25,7 +46,13 @@ class ObservationRequest:
 
 
 class PlanBuffer:
-    """Pi-clock execution; sync starts at delivery while source age remains bounded."""
+    """Pi-clock execution; sync starts at delivery while source age remains bounded.
+
+    Tracks outstanding ``ObservationRequest`` IDs, enforces wire contract
+    invariance on incoming ``plan`` payloads, supports asynchronous dense chunk
+    blending (within one ``blend_generation``) or synchronous TCP completion
+    waiting, and drops/expires plans once ``max_age_s`` or horizon elapses.
+    """
 
     def __init__(
         self,
@@ -61,7 +88,7 @@ class PlanBuffer:
         self.tcp_tracker = None
         self.tcp_settings = tcp_settings
         if "tcp" in self.plan_kinds:
-            from alohamini.tcp_execution import TCPTracker
+            from alohamini.trajectory.tcp_execution import TCPTracker
 
             self.tcp_tracker = TCPTracker(fps=self.fps, settings=tcp_settings)
 
@@ -71,6 +98,13 @@ class PlanBuffer:
             self.requests.popitem(last=False)
 
     def accept(self, body, *, now, tick):
+        """Validate a ``plan`` message against retained requests and stage or activate it.
+
+        Rejects non-monotonic IDs, mismatched session/context/fps/names, or
+        unnegotiated trajectory kinds with ``ProtocolError``. Expired plans
+        increment ``expired`` (triggering TCP replanning) without activating;
+        future-start async plans are staged until ``sampled_s + plan.start_s``.
+        """
         from alohamini.trajectory import plan_from_dict
 
         fields = {"id", "session", "context", "tick", "fps", "names", "plan", "inference_s"}
@@ -153,6 +187,7 @@ class PlanBuffer:
         return math.ceil((plan.end_s - start) * self.fps)
 
     def ready_for_prediction(self, now):
+        """Gate synchronous TCP replanning until the active plan completes/expires and stops."""
         if self.plan is None:
             return True
         tracker = self.tcp_tracker
@@ -168,6 +203,7 @@ class PlanBuffer:
         ) and tracker.stationary
 
     def remaining_s(self, now):
+        """Return remaining executable horizon bounded by both plan end and ``max_age_s``."""
         if self.plan is None:
             return 0.0
         if self.tcp_tracker is not None:
@@ -188,6 +224,7 @@ class PlanBuffer:
         return max(0, min(self.plan.end_s, self.max_age_s) - (now - self.sampled_s))
 
     def pop(self, tick, now, snapshot=None):
+        """Promote staged plans at ``start_s`` and sample one command for monotonic ``tick``."""
         if self.staged is not None:
             plan, sampled_s, request_id = self.staged
             if now >= sampled_s + plan.start_s:
@@ -209,7 +246,7 @@ class PlanBuffer:
             return None
         self.last_pop_tick = tick
         if tcp:
-            from alohamini.tcp_execution import TCPTracker
+            from alohamini.trajectory.tcp_execution import TCPTracker
 
             if snapshot is None:
                 raise ValueError("TCP execution requires fresh measured joint feedback")
@@ -245,6 +282,7 @@ def _healthy(client, snapshot, robot_model, expected_context=None):
 
 
 def _check_ready(body, session, request_id, context, fps, robot_model, host_cameras, fixed_names):
+    """Verify the server ``ready`` handshake matches Host capabilities and fixed channels."""
     names, cameras, plan_kinds = body.get("names"), body.get("cameras"), body.get("plan_kinds")
     expected_names = command_target_keys(robot_model) - {"lift_axis.stop"}
     if (
@@ -284,6 +322,46 @@ def _response(link):
         if kind == "error":
             raise RuntimeError(f"Remote inference failed: {body.get('message', 'unknown error')}")
     return result
+
+
+def format_remote_panel(
+    *,
+    sent_hz: float,
+    target_hz: float,
+    remaining_s: float,
+    rtt_s: float | None,
+    skipped: int,
+    expired: int,
+    payload: dict | None = None,
+    color: bool = False,
+) -> list[str]:
+    """Build a compact fixed status panel for cloud remote inference on interactive TTYs."""
+    sep = style_text("  |  ", ANSI_DIM, enabled=color)
+    title = style_text("AlohaMini Inference", ANSI_BOLD, enabled=color)
+    if remaining_s < 0.2:
+        badge = style_text("[LOW BUFFER]", ANSI_YELLOW, enabled=color)
+    else:
+        badge = style_text("[RUNNING]", ANSI_GREEN, enabled=color)
+    rate_label = style_text(f"{'Rate':<6}", ANSI_CYAN, enabled=color)
+    rate_line = f"  {rate_label} sent {sent_hz:5.1f}/{target_hz:g} Hz"
+
+    rtt_text = (
+        f"{round(rtt_s * 1000):>3d} ms"
+        if rtt_s is not None and math.isfinite(rtt_s)
+        else "  n/a"
+    )
+    link_label = style_text(f"{'Link':<6}", ANSI_CYAN, enabled=color)
+    link_line = (
+        f"  {link_label} {f'buf {remaining_s:4.2f} s':<16}{sep}"
+        f"rtt {rtt_text}{sep}skip {skipped}  expired {expired}"
+    )
+
+    fresh = payload is not None and payload.get("_safety", {}).get("feedback_valid") is True
+    lift = lift_height_text(payload, spaced=True) if fresh else f"{'n/a':>8}"
+    peak = peak_current_text(payload, compact=True) if fresh else "n/a"
+    body_label = style_text(f"{'Body':<6}", ANSI_CYAN, enabled=color)
+    body_line = f"  {body_label} {f'lift {lift}':<16}{sep}peak {peak}"
+    return [f"{title}  {badge}", rate_line, link_line, body_line]
 
 
 def run_session(
@@ -359,7 +437,7 @@ def run_session(
         names, cameras, plan_kinds = _check_ready(
             ready, session, request_id, context, fps, robot_model, host_cameras, fixed_names
         )
-        from alohamini.trajectory_execution import ExecutionConfig, prediction_timing
+        from alohamini.trajectory.execution import ExecutionConfig, prediction_timing
 
         try:
             execution = ExecutionConfig(**ready["execution"])
@@ -398,6 +476,7 @@ def run_session(
         last_ack_s = None
         acknowledged = 0
         report_at, report_sent = origin + 1.0, 0
+        panel = LivePanel()
         while clock() - origin < duration_s:
             delay = next_tick_time - clock()
             if delay > 0:
@@ -491,16 +570,33 @@ def run_session(
             last_tick = tick
             if now >= report_at:
                 elapsed = now - (report_at - 1.0)
-                print(
-                    f"[REMOTE] sent_hz={(stats['sent'] - report_sent) / elapsed:.1f} "
-                    f"remaining_s={buffer.remaining_s(now):.3f} "
-                    f"observation_to_result_s={buffer.last_round_trip_s:.3f} "
-                    f"skipped={buffer.skipped} expired_chunks={buffer.expired}",
-                    flush=True,
-                )
+                sent_hz = (stats["sent"] - report_sent) / elapsed
+                if panel.is_interactive():
+                    panel.render(
+                        format_remote_panel(
+                            sent_hz=sent_hz,
+                            target_hz=fps,
+                            remaining_s=buffer.remaining_s(now),
+                            rtt_s=buffer.last_round_trip_s,
+                            skipped=buffer.skipped,
+                            expired=buffer.expired,
+                            payload=snapshot.payload,
+                            color=panel.supports_color(),
+                        )
+                    )
+                else:
+                    print(
+                        f"[REMOTE] sent_hz={sent_hz:.1f} "
+                        f"remaining_s={buffer.remaining_s(now):.3f} "
+                        f"observation_to_result_s={buffer.last_round_trip_s:.3f} "
+                        f"skipped={buffer.skipped} expired_chunks={buffer.expired}",
+                        flush=True,
+                    )
                 report_at, report_sent = now + 1.0, stats["sent"]
         return stats
     finally:
+        if "panel" in locals():
+            panel.finish()
         stop_owned_robot(client, robot_model, identity)
         # Best effort only: hardware stop never waits for the cloud.
         try:

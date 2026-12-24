@@ -2,8 +2,8 @@
   "schema_version": 1,
   "authority": "alohamini-platform/models/alohamini2edu",
   "base_model": "alohamini2pro",
-  "base_revision": 6,
-  "base_commit": "3308604fbe40ffd42d8cca19223162c9c1c69f7a",
+  "base_revision": 8,
+  "base_commit": "2b0d01fb5b4129f69822ae10c250ed0f4f483b91",
   "hardware_basis": "EDU is the 2 Pro platform with added LiDAR/IMU; installed hardware and sensor extrinsics require verification",
   "upstream_provenance": "source_provenance.json",
   "sensor_source": {
@@ -19,7 +19,7 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "6b615596af3873878b12383d71e93666e35752066688f9343dca39d853954b56"
+      "sha256": "523dcbe4ebdbf2bda9e0e7aa7c241afadb510af40ce372b2a597173d075463dc"
     },
     {
       "path": "config/gripper_collision.json",
@@ -79,11 +79,15 @@
     },
     {
       "path": "config/navigation/nav2.yaml",
-      "sha256": "6082140816d1102247c0bc13d3aa8d15b44b5158804207680b25536e371fc5e5"
+      "sha256": "28b0e3235406ab3eb5a39882bf88c51aa2cfb343922848e6bb42caca00c82db3"
+    },
+    {
+      "path": "config/navigation/rgb-chassis.json",
+      "sha256": "cbe59728fcee5f8049106e5dc69d24eeae21ffee6fb5898598b41b124e08a44d"
     },
     {
       "path": "config/navigation/slam.yaml",
-      "sha256": "c96b8d1e2465a74334974ffe3992aa9c57b231109326f476ec85252aada0a9bf"
+      "sha256": "277f18c9f265f9b6b70dee3c8de7a8f96631c494e5d2109964f2a3569a31cd1c"
     },
     {
       "path": "config/physical_model.json",
@@ -100,10 +104,6 @@
     {
       "path": "config/structural_collision.json",
       "sha256": "f7703df1895edfeb3762cda006d7aa8c9e44d936ebc021aa7f3a5cfeec323add"
-    },
-    {
-      "path": "meshes/collision/arm_base_vhacd.stl",
-      "sha256": "773088ef3625b4c4022e54f88bd566a69e6371cc87ef9354cdc8bfa1315d8d63"
     },
     {
       "path": "meshes/collision/fixed_jaw_vhacd.stl",
@@ -142,10 +142,6 @@
       "sha256": "1e8a16cd66585d9431bc7d8ed484d67131386d7a30425259087cc98a5618314f"
     },
     {
-      "path": "meshes/collision/lower_arm_vhacd.stl",
-      "sha256": "b0dfc9aabf57877d0b956bc0c312c7c94f458107a9683d5c1dc2d7b22e21713d"
-    },
-    {
       "path": "meshes/collision/moving_jaw_vhacd_00.stl",
       "sha256": "0da7c8d1b18b6454e4a34b56a055503a47c943fe3faef567bd72362c2c1822f8"
     },
@@ -176,10 +172,6 @@
     {
       "path": "meshes/collision/reference/moving_jaw.npz",
       "sha256": "99005ec68e304c001bab143e0f97c6ca8507ea0c9c65f4ff0425aa3f2fd1faa1"
-    },
-    {
-      "path": "meshes/collision/rotation_pitch_vhacd.stl",
-      "sha256": "e9d0bd018a6e9b15c429410dab05b4a4453cdd8161e6ce4004ebdd4dbf1c56c0"
     },
     {
       "path": "meshes/collision/structural/091a6af8d138d4d3835f6720b00083b74f1c64e739215719aea3ce6461735004.obj",
@@ -470,22 +462,6 @@
       "sha256": "ffc95e709d887db4aa2063dc12f7d88731bf675dcbdf335311e892ba6ef46235"
     },
     {
-      "path": "meshes/collision/upper_arm_vhacd.stl",
-      "sha256": "3f44cf0df5a62e786067b585dcc9c52c6a0220069d5607fa664b1d010a5e5e40"
-    },
-    {
-      "path": "meshes/collision/wrist_camera_vhacd.stl",
-      "sha256": "eaa6f9c251e6768f9ed17d6f9132f6da4ba72ee0f8ada79494ef4637ac25891a"
-    },
-    {
-      "path": "meshes/collision/wrist_pitch_roll_vhacd.stl",
-      "sha256": "8a623fda5365e8a8b639b77818dbe4947824501b6c3a4af85c2d8de7bfaeb39f"
-    },
-    {
-      "path": "meshes/collision/wrist_yaw_vhacd.stl",
-      "sha256": "66afca76602ba797a75a6faaf5f2c94b59e88209cc05a467202b2095c290bebf"
-    },
-    {
       "path": "meshes/visual/Link2_dp.STL",
       "sha256": "1f89a81a2056a5e5b08e281d4aa0467b8652cbc646a1c7be8febb9d60fbcea03"
     },
@@ -611,7 +587,7 @@
     },
     {
       "path": "model.json",
-      "sha256": "e678fded41c232c95e3786e938bb41b1aa9b1c0aec4b2653094d33586cd1c972"
+      "sha256": "77f4d88dddd9bc2e9298f1152d719a3b69cea5906e1fadf8c8f26f9f810a979c"
     },
     {
       "path": "srdf/alohamini2edu.srdf",

@@ -76,6 +76,52 @@ def test_demo_recording_views_preserve_the_manifest_and_workspace_optics():
         assert head.focal_px / head.size[1] == pytest.approx(source.focal_px / source.size[1])
 
 
+def test_studio_cameras_frame_tangram_and_color_sort_workspaces():
+    from alohamini_embodichain import black_studio
+    from alohamini_embodichain.color_sort.layout import OUTER_HALF_XY, RIM
+    from alohamini_embodichain.runtime import BASE_XYZ
+    from alohamini_embodichain.scene import TABLE_Z
+    from alohamini_embodichain.tangram import BOARD_XY
+    from alohamini_embodichain.video import demo_camera
+
+    studio = SimpleNamespace(studio=black_studio)
+    basket_x = BASE_XYZ[0] + 0.535
+    baskets = np.array(
+        [
+            [basket_x + dx, by + dy, TABLE_Z + dz]
+            for by in (0.168, -0.168)
+            for dx in (-OUTER_HALF_XY[0], OUTER_HALF_XY[0])
+            for dy in (-OUTER_HALF_XY[1], OUTER_HALF_XY[1])
+            for dz in (0.0, RIM)
+        ]
+    )
+    tangram_board = np.array(
+        [
+            [BOARD_XY[0] + dx, BOARD_XY[1] + dy, TABLE_Z + dz]
+            for dx in (-0.045, 0.045)
+            for dy in (-0.1175, 0.1175)
+            for dz in (0.0, 0.057)
+        ]
+    )
+    points = np.vstack([baskets, tangram_board])
+    up = np.array([0.0, 0.0, 1.0])
+    for name in ("front_oblique_3p", "behind_3p", "head"):
+        cam = demo_camera(studio, name)
+        eye, target = np.asarray(cam.eye_m), np.asarray(cam.look_at_m)
+        fwd = target - eye
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, up)
+        right /= np.linalg.norm(right)
+        down = np.cross(fwd, right)
+        rel = points - eye
+        depth = rel @ fwd
+        assert (depth > 0).all()
+        u = cam.focal_px * (rel @ right) / depth + (cam.size[0] - 1) / 2
+        v = cam.focal_px * (rel @ down) / depth + (cam.size[1] - 1) / 2
+        assert (u >= 0).all() and (u <= cam.size[0] - 1).all(), f"{name} clips horizontally"
+        assert (v >= 0).all() and (v <= cam.size[1] - 1).all(), f"{name} clips vertically"
+
+
 @pytest.mark.parametrize("task", ["reach", "color-sort"])
 def test_headless_demo_records_pre_action_rgb_at_the_control_rate(
     task, tmp_path, monkeypatch, capsys, sim
@@ -223,7 +269,13 @@ def test_interactive_agent_checks_window_before_reporting_success(sim, monkeypat
     monkeypatch.setattr(agent, "_JawContacts", Mock())
     with agent.Backend("reach", viewer=True) as backend:
         opened.assert_called_once_with(
-            scene, camera=True, depth=True, robot_mask=True, viewer=True, show_goal=False
+            scene,
+            camera=True,
+            depth=True,
+            robot_mask=True,
+            viewer=True,
+            limit_gripper_effort=True,
+            show_goal=False,
         )
         assert backend.verdict()["success"]
         steps = sim.update.call_count
@@ -258,6 +310,8 @@ def test_final_inspection_keeps_the_user_view_without_advancing_the_scene(sim, c
 
 def test_scene_preview_uses_the_same_viewer_lifetime(sim, tmp_path, monkeypatch):
     from alohamini_embodichain import scene_view
+    from alohamini_embodichain.runtime import World
+    from PIL import Image
 
     sim.sync_render_state = Mock()
     sim.sleep.side_effect = lambda _: setattr(sim, "is_viewer_open", False)
@@ -266,6 +320,15 @@ def test_scene_preview_uses_the_same_viewer_lifetime(sim, tmp_path, monkeypatch)
     asset = tmp_path / "scene.usd"
     asset.touch()
     scene_view.preview_scene(asset, (0, 0, 0), 0, None)
+    sim.sleep.assert_called_once()
+    rgb = torch.tensor([[[[16, 32, 64, 255]]]], dtype=torch.uint8)
+    world.camera = SimpleNamespace(update=Mock(), get_data=lambda: {"color": rgb})
+    world.rgb_cameras = {}
+    world.rgb = lambda: World.rgb(world)
+    path = tmp_path / "view.png"
+    scene_view.preview_scene(asset, (0, 0, 0), 0, path)
+    with Image.open(path) as image:
+        assert image.getpixel((0, 0)) == (16, 32, 64)
     sim.sleep.assert_called_once()
 
 

@@ -761,7 +761,9 @@ def test_fixed_evaluation_waits_in_idle_until_a_fresh_first_action(hardware, mon
         assert len(selected) == 1
         assert client.sent[-1][1] == idle
     elif mode in ("unconfirmed", "takeover", "moved"):
-        with pytest.raises((RuntimeError, TimeoutError), match="idle|控制权|Fixed target"):
+        with pytest.raises(
+            (RuntimeError, TimeoutError), match="idle|control ownership|Fixed target"
+        ):
             run_evaluation(client, policy, MODEL, duration_s=0.25)
         assert len(selected) == (0 if mode == "unconfirmed" else 1)
         assert client.sent[-1][1] == idle
@@ -817,3 +819,20 @@ def test_cli_fixed_options_reach_checkpoint(tmp_path, monkeypatch):
     )
     assert constructor.call_args.kwargs["fixed_dimensions"] == ["arm_left", "lift_axis"]
     assert constructor.call_args.kwargs["fixed_dataset"] == str(tmp_path / "dataset")
+
+
+def test_fixed_capture_and_restore_handle_one_tick_homed_lift_bounce(hardware):
+    _, client, _ = hardware
+    client.state.payload["lift_axis.height_mm"] = -131.0 / 4096.0
+    captured = capture(client.state, ["lift_axis.height_mm"])
+    assert captured["targets"]["lift_axis.height_mm"] == 0.0
+
+    # Restoring an unrelated arm joint still works while live lift rests at -1 tick.
+    arm_only = config(**{JOINT: client.state.payload[JOINT]})
+    restore(client, MODEL, arm_only, timeout_s=5.0)
+    assert client.sent[-1][1]["lift_axis.height_mm"] == 0.0
+
+    # Genuine overrun beyond tolerance is still rejected.
+    client.state.payload["lift_axis.height_mm"] = -5.0
+    with pytest.raises(ValueError, match="lift"):
+        capture(client.state, ["lift_axis.height_mm"])

@@ -27,7 +27,7 @@ class RGBNavigationTest(unittest.TestCase):
             self.assertTrue((d[good]==np.float32(.021)).all())
 
     def test_rectification_provenance(self):
-        i=dict(status="accepted_ground_plane_20261124",image_geometry="rectified",camera_name="chest",
+        i=dict(status="accepted_ground_plane_fixture",image_geometry="rectified",camera_name="chest",
                image_height=160,image_width=140,camera_matrix={"data":self.K.ravel().tolist()},
                rectification={"K_new":self.K.tolist()},distortion_coefficients={"data":[0]*5})
         e=dict(status=i["status"],camera_name="chest",parent_frame="base_link",

@@ -22,7 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS leader calibration & USB setup coverage runs serially in macos.yml
+        # to avoid competing for GitHub's constrained macOS arm64 runner pool.
+        os: [ubuntu-latest, windows-latest]
     env:
       PYTHONUTF8: "1"
       PYTHONPATH: src

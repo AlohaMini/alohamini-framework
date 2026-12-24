@@ -2,6 +2,7 @@
 # Adapted from AlohaMini Host watchdog and shutdown ordering.
 """Host-thread lifecycle and command gate, independent of transports and target units."""
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -11,13 +12,16 @@ from types import TracebackType
 from typing import Protocol
 from uuid import uuid4
 
-from alohamini._validation import identifier
+from alohamini._validation import finite_number, identifier
 from alohamini.errors import CommandRejectedError
 from alohamini.hardware.feedback import FeedbackBatch
+from alohamini.hardware.feetech import format_servo_error
 from alohamini.model import ActuatorSpec
 from alohamini.runtime.command_owner import CommandOwner
 from alohamini.runtime.current_protection import CurrentProtection, CurrentTrip
 from alohamini.schema import CommandIdentity
+
+logger = logging.getLogger(__name__)
 
 
 class HostDevice(Protocol):
@@ -121,6 +125,7 @@ class CycleResult:
     command_applied: bool
     status: HostStatus
     command_error: str | None = None
+    feedback_valid: bool = True
 
 
 class HostSupervisor:
@@ -145,7 +150,14 @@ class HostSupervisor:
         actuators: Sequence[ActuatorSpec],
         *,
         control: CycleControl | None = None,
+        max_transient_feedback_misses: int = 0,
+        max_transient_feedback_gap_s: float = 0.10,
     ) -> None:
+        if type(max_transient_feedback_misses) is not int or max_transient_feedback_misses < 0:
+            raise ValueError("max_transient_feedback_misses must be a nonnegative integer")
+        finite_number(max_transient_feedback_gap_s, "max_transient_feedback_gap_s")
+        if max_transient_feedback_gap_s <= 0:
+            raise ValueError("max_transient_feedback_gap_s must be positive")
         self._devices = dict(devices)
         self._control = control
         self._control_bound = False
@@ -172,6 +184,10 @@ class HostSupervisor:
         self._fault_reason: str | None = None
         self._trip: CurrentTrip | None = None
         self._cleanup_failures: list[CleanupFailure] = []
+        self._max_transient_feedback_misses = max_transient_feedback_misses
+        self._max_transient_feedback_gap_s = float(max_transient_feedback_gap_s)
+        self._transient_feedback_misses = 0
+        self._last_good_feedback_s: float | None = None
         self._thread_id = threading.get_ident()
         self._busy = False
         self.timing_ms: dict[str, float] = {}
@@ -352,7 +368,16 @@ class HostSupervisor:
         self._phase = HostPhase.READY
         return True
 
-    def _validate_feedback(self, source: str, batch: FeedbackBatch, started: float) -> None:
+    def _validate_feedback(
+        self, source: str, batch: FeedbackBatch, started: float
+    ) -> ValueError | None:
+        """Validate one feedback batch.
+
+        Structural corruption, unexpected motors, and servo hardware alarms
+        raise immediately. Pure missing/incomplete read failures return a
+        ValueError so cycle() can decide whether bounded transient tolerance
+        applies.
+        """
         if not isinstance(batch, FeedbackBatch):
             raise TypeError("Expected FeedbackBatch")
         if batch.source_id != source or batch.clock_id != self._owner.host_session_id:
@@ -362,28 +387,21 @@ class HostSupervisor:
         if batch.sequence <= self._sequences.get(source, -1):
             raise ValueError("Repeated or out-of-order feedback sequence")
         self._sequences[source] = batch.sequence
-        if batch.failures or batch.samples.keys() != self._expected[source]:
-            details = []
-            missing = self._expected[source] - batch.samples.keys()
-            unexpected = batch.samples.keys() - self._expected[source]
-            if missing:
-                details.append(f"missing={sorted(missing)}")
-            if unexpected:
-                details.append(f"unexpected={sorted(unexpected)}")
-            if batch.failures:
-                details.append(f"failed={dict(sorted(batch.failures.items()))}")
-            raise ValueError(
-                f"Feedback validation failed for source={source!r}: {'; '.join(details)}"
-            )
+        missing = self._expected[source] - batch.samples.keys()
+        unexpected = (batch.samples.keys() | batch.failures.keys()) - self._expected[source]
+        # Any servo hardware alarm is immediately fatal and never masked by a
+        # transient read miss on another motor.
         for name, sample in batch.samples.items():
-            if sample.packet_error or sample.current_a is None:
-                reasons = []
-                if sample.packet_error:
-                    reasons.append("servo fault")
+            if sample.packet_error:
+                reasons = ["servo fault"]
                 if sample.current_a is None:
                     reasons.append("current unavailable")
+                decoded = format_servo_error(
+                    sample.packet_error, voltage_raw=sample.registers.get("voltage_raw")
+                )
                 details = (
-                    f"{' and '.join(reasons)}; packet_error=0x{sample.packet_error:02x}; "
+                    f"{' and '.join(reasons)}; "
+                    f"packet_error=0x{sample.packet_error:02x} ({decoded}); "
                     f"current_a={sample.current_a!r}"
                 )
                 if sample.field_errors:
@@ -391,6 +409,45 @@ class HostSupervisor:
                 raise ValueError(
                     f"Invalid feedback for source={source!r}, motor={name!r}: {details}"
                 )
+        if batch.failures or missing or unexpected:
+            details = []
+            if missing:
+                details.append(f"missing={sorted(missing)}")
+            if unexpected:
+                details.append(f"unexpected={sorted(unexpected)}")
+            if batch.failures:
+                grouped: dict[str, list[str]] = {}
+                for motor_name, reason in sorted(batch.failures.items()):
+                    grouped.setdefault(reason, []).append(motor_name)
+                formatted = "; ".join(
+                    f"{', '.join(names)}: {reason}" for reason, names in grouped.items()
+                )
+                details.append(f"failed={formatted}")
+            exc = ValueError(
+                f"Feedback validation failed for source={source!r}: {'; '.join(details)}"
+            )
+            # Default-deny: only explicitly driver-classified pure read timeouts
+            # with zero unexpected motors are eligible for bounded transient retry.
+            if (
+                not unexpected
+                and batch.failures
+                and missing <= batch.failures.keys()
+                and batch.failures.keys() <= batch.transient_failures
+            ):
+                return exc
+            raise exc
+        for name, sample in batch.samples.items():
+            if sample.current_a is None:
+                details = (
+                    f"current unavailable; packet_error=0x{sample.packet_error:02x}; "
+                    f"current_a={sample.current_a!r}"
+                )
+                if sample.field_errors:
+                    details += f"; field_errors={dict(sorted(sample.field_errors.items()))}"
+                raise ValueError(
+                    f"Invalid feedback for source={source!r}, motor={name!r}: {details}"
+                )
+        return None
 
     def cycle(
         self,
@@ -415,12 +472,29 @@ class HostSupervisor:
                 if self._phase is not HostPhase.FAULT:
                     observation_started = time.perf_counter()
                     currents = {}
+                    transient_errors: list[Exception] = []
                     reading_feedback = True
+                    allow_transient = (
+                        self._phase in (HostPhase.READY, HostPhase.ACTIVE)
+                        and self._max_transient_feedback_misses > 0
+                    )
                     for source, device in self._devices.items():
                         started = time.monotonic()
                         read_started = time.perf_counter()
                         try:
                             batch = device.read_feedback()
+                        except TimeoutError as exc:
+                            self.timing_ms[f"{source}_bus"] = (
+                                time.perf_counter() - read_started
+                            ) * 1e3
+                            wrapped = RuntimeError(
+                                f"Feedback read failed for source={source!r}: "
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                            if not allow_transient:
+                                raise wrapped from exc
+                            transient_errors.append(wrapped)
+                            continue
                         except Exception as exc:
                             raise RuntimeError(
                                 f"Feedback read failed for source={source!r}: "
@@ -429,10 +503,59 @@ class HostSupervisor:
                         self.timing_ms[f"{source}_bus"] = (time.perf_counter() - read_started) * 1e3
                         if isinstance(batch, FeedbackBatch):
                             batches.append(batch)
-                        self._validate_feedback(source, batch, started)
-                        currents.update({name: s.current_a for name, s in batch.samples.items()})
+                        miss = self._validate_feedback(source, batch, started)
+                        if miss is not None:
+                            if not allow_transient:
+                                raise miss
+                            transient_errors.append(miss)
+                        else:
+                            currents.update(
+                                {name: s.current_a for name, s in batch.samples.items()}
+                            )
+                    if transient_errors:
+                        now = time.monotonic()
+                        watchdog_expired = (
+                            self._last_command_s is not None
+                            and now - self._last_command_s > self.COMMAND_WATCHDOG_TIMEOUT_S
+                        )
+                        can_tolerate = (
+                            self._phase in (HostPhase.READY, HostPhase.ACTIVE)
+                            and self._max_transient_feedback_misses > 0
+                            and self._last_good_feedback_s is not None
+                            and not watchdog_expired
+                            and self._transient_feedback_misses + 1
+                            <= self._max_transient_feedback_misses
+                            and (now - self._last_good_feedback_s)
+                            <= self._max_transient_feedback_gap_s
+                        )
+                        if not can_tolerate:
+                            raise transient_errors[0]
+                        self._transient_feedback_misses += 1
+                        observation_done = time.perf_counter()
+                        self.timing_ms["robot_observation"] = (
+                            observation_done - observation_started
+                        ) * 1e3
+                        self.timing_ms["robot_action"] = 0.0
+                        logger.warning(
+                            "Transient Host feedback miss (%d/%d): %s; "
+                            "skipping command application for this cycle.",
+                            self._transient_feedback_misses,
+                            self._max_transient_feedback_misses,
+                            transient_errors[0],
+                        )
+                        return CycleResult(
+                            tuple(batches), False, self.status, None, feedback_valid=False
+                        )
                     reading_feedback = False
-                    self._trip = self._protection.update(currents, now=time.monotonic())
+                    if self._transient_feedback_misses > 0:
+                        logger.info(
+                            "Host feedback recovered after %d transient missed cycle(s).",
+                            self._transient_feedback_misses,
+                        )
+                        self._transient_feedback_misses = 0
+                    good_now = time.monotonic()
+                    self._last_good_feedback_s = good_now
+                    self._trip = self._protection.update(currents, now=good_now)
                     if self._trip is not None:
                         self._fault(f"{self._trip.cause}: {self._trip.motor}")
                     else:
@@ -475,7 +598,13 @@ class HostSupervisor:
                     )
                 if not isinstance(exc, Exception):
                     raise
-            return CycleResult(tuple(batches), applied, self.status, command_error)
+            return CycleResult(
+                tuple(batches),
+                applied,
+                self.status,
+                command_error,
+                feedback_valid=self._phase is not HostPhase.FAULT,
+            )
         finally:
             self._busy = False
 

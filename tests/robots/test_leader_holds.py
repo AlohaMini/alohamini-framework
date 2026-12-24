@@ -70,8 +70,8 @@ def test_lost_enable_ack_still_unloads_attempted_joint(rig, monkeypatch):
 def test_handover_rejects_voltage_alarm_and_out_of_range_position(rig):
     leader, serials = rig
     units = ready_units(replay_snapshot(), "alohamini2pro", "client")
-    serials["left"].errors[(1, 0x82, 56)] = 1
-    with pytest.raises(ConnectionError, match="alarm|voltage"):
+    serials["left"].errors[(1, 0x82, 56)] = 0x21
+    with pytest.raises(ConnectionError, match="Input voltage error.*Overload error"):
         leader.read_handover(units)
     serials["left"].errors.clear()
     serials["left"].set(1, 56, 2, 900)
@@ -84,7 +84,7 @@ def test_configured_voltage_limit_blocks_hold_without_rewriting_protection(rig):
     serial = serials["left"]
     serial.set(1, 15, 1, 60)
     serial.requests.clear()
-    with pytest.raises(RuntimeError, match="voltage"):
+    with pytest.raises(RuntimeError, match=r"voltage .*V .*\[6\.0V"):
         leader.hold_joint("arm_left_shoulder_pan.pos", output_limit=0.2)
     assert not [p for p in serial.requests if p[4] == 3]
     assert serial.get(1, 15, 1) == 60

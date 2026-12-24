@@ -46,7 +46,7 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
         default=argparse.SUPPRESS,
         help='目标图像映射，例如 {"forward":"/path/goal.png"}；仅用于支持视觉目标的策略',
     )
-    from alohamini.trajectory_execution import add_inference_arguments
+    from alohamini.trajectory.execution import add_inference_arguments
 
     add_inference_arguments(parser)
     parser.add_argument(
@@ -248,7 +248,7 @@ def run_policy(options, *, dagger=None):
         options["dagger"] = dagger
     checkpoint = options.pop("checkpoint")
     device = options.pop("device")
-    from alohamini.trajectory_execution import pop_inference_options
+    from alohamini.trajectory.execution import pop_inference_options
 
     execution = pop_inference_options(options)
     from alohamini.rl.qplanning.configuration import pop_planner_options

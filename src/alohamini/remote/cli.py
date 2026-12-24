@@ -32,7 +32,7 @@ def main(argv=None):
     )
     cloud.add_argument("--fixed-current", nargs="+")
     cloud.add_argument("--request-timeout-s", type=float, default=15.0, help="Idle session lease")
-    from alohamini.trajectory_execution import add_inference_arguments, pop_inference_options
+    from alohamini.trajectory.execution import add_inference_arguments, pop_inference_options
 
     add_inference_arguments(cloud, default="async")
     pi = commands.add_parser("run", help="Execute cloud trajectory plans beside the Pi Host")

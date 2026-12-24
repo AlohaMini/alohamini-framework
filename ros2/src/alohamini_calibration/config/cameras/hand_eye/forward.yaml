@@ -8,4 +8,7 @@ gripper_frame: right_Fixed_Jaw
 mount_link: front_camera
 optical_frame: forward_camera_optical
 board: ../boards/charuco_9x7_26mm_18p7_ids300_330.yaml
+minimum_samples: 20
+minimum_translation_delta_m: 0.03
+minimum_rotation_delta_deg: 12.0
 note: Attach the ChArUco board rigidly to the selected gripper for capture.

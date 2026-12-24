@@ -19,7 +19,12 @@ from alohamini.calibration.camera_info import (
 )
 from alohamini.datasets.images import decode_host_image
 from alohamini.kinematics.arm import quaternion_to_matrix
-from alohamini.perception.geometry import align_depth, camera_transform, default_camera_transform
+from alohamini.perception.geometry import (
+    align_depth,
+    camera_transform,
+    default_camera_transform,
+    realsense_rectification_maps,
+)
 from alohamini.perception.rectification import rectification_maps
 from alohamini.perception.rgbd_stream import (
     RGBDStream,
@@ -31,9 +36,14 @@ from alohamini.perception.rgbd_stream import (
 RGBD = "forward_d435i"
 
 
-def _rectified(rgb, matrix, distortion, pose, depth=None):
-    if np.any(distortion):
-        maps = rectification_maps(matrix, distortion, rgb.shape[1::-1])
+def _rectified(rgb, matrix, distortion, pose, depth=None, *, distortion_model="plumb_bob"):
+    if distortion_model == "equidistant" or np.any(distortion):
+        maps = rectification_maps(
+            matrix,
+            distortion,
+            rgb.shape[1::-1],
+            distortion_model=distortion_model,
+        )
         rgb = cv2.remap(rgb, *maps, cv2.INTER_LINEAR)
         if depth is not None:
             depth = cv2.remap(depth, *maps, cv2.INTER_NEAREST)
@@ -51,13 +61,16 @@ class Camera:
         info = self.info = load_camera_info_document(paths["intrinsics"])
         path = paths["extrinsics"]
         doc = load_extrinsic_document(path)
-        if not camera_info_is_accepted(info) or info["distortion_model"] != "plumb_bob":
-            raise ValueError(f"{name}: expected accepted plumb_bob intrinsics")
+        model = info["distortion_model"]
+        if not camera_info_is_accepted(info) or model not in ("plumb_bob", "equidistant"):
+            raise ValueError(f"{name}: expected accepted plumb_bob or equidistant intrinsics")
         if info["camera_name"] != name or doc.get("camera_name") != name:
             raise ValueError(f"{name}: camera calibration name mismatch")
+        self.distortion_model = model
         self.K = np.asarray(info["camera_matrix"]["data"], float).reshape(3, 3)
         self.distortion = np.asarray(info["distortion_coefficients"]["data"], float)
-        if self.distortion.shape not in ((4,), (5,), (8,), (12,), (14,)):
+        valid_shapes = ((4,),) if model == "equidistant" else ((4,), (5,), (8,), (12,), (14,))
+        if self.distortion.shape not in valid_shapes:
             raise ValueError(f"{name}: invalid distortion coefficients")
         if "T_mount_link_from_camera_optical" in doc:
             self.parent, child, xyz, quaternion = load_extrinsic(path)
@@ -81,7 +94,13 @@ class Camera:
         stamp = times["camera_capture_monotonic_s"][self.name]
         if abs(stamp - times["state_sample_finished_monotonic_s"]) > 0.1:
             raise RuntimeError(f"{self.name}: stale capture relative to joint feedback")
-        return _rectified(rgb, self.K, self.distortion, poses[self.parent] @ self.transform)
+        return _rectified(
+            rgb,
+            self.K,
+            self.distortion,
+            poses[self.parent] @ self.transform,
+            distortion_model=self.distortion_model,
+        )
 
 
 class RealSense:
@@ -124,11 +143,11 @@ class RealSense:
                 self.pose = default_camera_transform(RGBD, self.stream.serial, required=False)
             lens = depth.calibration.color
             matrix = np.array([[lens.fx, 0, lens.ppx], [0, lens.fy, lens.ppy], [0, 0, 1.0]])
-            return _rectified(
-                cv2.cvtColor(decode_rgbd_bgr(frame), cv2.COLOR_BGR2RGB),
-                matrix,
-                np.asarray(lens.coeffs, float),
-                self.pose,
-                align_depth(depth),
-            )
+            rgb = cv2.cvtColor(decode_rgbd_bgr(frame), cv2.COLOR_BGR2RGB)
+            aligned = align_depth(depth)
+            maps = realsense_rectification_maps(lens)
+            if maps is not None:
+                rgb = cv2.remap(rgb, *maps, cv2.INTER_LINEAR)
+                aligned = cv2.remap(aligned, *maps, cv2.INTER_NEAREST)
+            return CameraView(rgb, matrix, self.pose, aligned)
         raise TimeoutError("No fresh RGB-D frame. Check Host --realsense-depth")

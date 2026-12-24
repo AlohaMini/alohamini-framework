@@ -8,11 +8,19 @@ import time
 from dataclasses import asdict, replace
 
 from alohamini._validation import finite_float as finite_number
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M, project_lift_feedback
 from alohamini.client import control_feedback_valid, control_session_compatible
 from alohamini.errors import AlohaMiniError
 from alohamini.protocol import IDLE_LEASE, decode_command_context
 from alohamini.schema import BodyVelocity
 
+from .control_defaults import (
+    ARM_GOAL_TOLERANCE_RAD,
+    ARM_TRACKING_ERROR_RAD,
+    COMMAND_CONFIRM_TIMEOUT_S,
+    GOAL_TIME_TOLERANCE_S,
+    LIFT_GOAL_TOLERANCE_M,
+)
 from .joint_trajectory import (
     LEFT_ARM_JOINTS,
     RIGHT_ARM_JOINTS,
@@ -38,12 +46,12 @@ class RobotCommands:
         mapper=None,
         retain_idle_lease=False,
         observation_timeout=0.5,
-        arm_tracking_error=0.35,
+        arm_tracking_error=ARM_TRACKING_ERROR_RAD,
         lift_tracking_error=0.03,
         hold_duration=0.25,
-        arm_goal_tolerance=0.03,
-        lift_goal_tolerance=0.003,
-        goal_time_tolerance=1.0,
+        arm_goal_tolerance=ARM_GOAL_TOLERANCE_RAD,
+        lift_goal_tolerance=LIFT_GOAL_TOLERANCE_M,
+        goal_time_tolerance=GOAL_TIME_TOLERANCE_S,
         gripper_tracking_error=0.5,
         gripper_goal_tolerance=0.05,
         lift_jog_lookahead=0.05,
@@ -379,7 +387,9 @@ class RobotCommands:
                     self._stop_needed = self._stopping = False
                     self._touched.clear()
                     self._reason += "; stop targets accepted by Host"
-            elif now - self._sent_at >= min(0.5, status["command_watchdog_timeout_s"] / 2):
+            elif now - self._sent_at >= min(
+                COMMAND_CONFIRM_TIMEOUT_S, status["command_watchdog_timeout_s"] / 2
+            ):
                 was_stop = self._stopping
                 self.disable(
                     "Host did not acknowledge command; Host watchdog remains active", fault=True
@@ -419,7 +429,8 @@ class RobotCommands:
                     targets["lift_axis.stop"] = 1.0
                     continue
                 for joint in self.resources[name].joints:
-                    targets.update(self._convert(joint, self.positions[joint], snapshot))
+                    hold = self._hold_position(joint, self.positions[joint], snapshot)
+                    targets.update(self._convert(joint, hold, snapshot))
             return targets, True, {}, snapshot
         if not self._enabled or self._pending is not None:
             return None
@@ -434,7 +445,9 @@ class RobotCommands:
             else:
                 # Preserve CommandComposer.compose(): direction selects a fixed
                 # lead from fresh measured position, not a velocity integrator.
-                measured = self.positions["vertical_move"]
+                measured = self._hold_position(
+                    "vertical_move", self.positions["vertical_move"], snapshot
+                )
                 target = measured + math.copysign(self.lift_jog_lookahead, velocity)
                 limits = snapshot.payload["_robot_metadata"]["lift_axis"]
                 lower = max(
@@ -461,7 +474,8 @@ class RobotCommands:
                 continue
             if name in self._cancel_stops:
                 resource.hold_positions = {
-                    joint: self.positions[joint] for joint in resource.joints
+                    joint: self._hold_position(joint, self.positions[joint], snapshot)
+                    for joint in resource.joints
                 }
                 resource.hold_until = now + resource.hold_duration
             contact = name.endswith("gripper") and (
@@ -487,6 +501,13 @@ class RobotCommands:
                 resource.hold_positions = None
                 positions = None
             if positions is not None:
+                if resource.active_goal_id is None and resource.stream_positions is None:
+                    positions = {
+                        joint: self._hold_position(joint, position, snapshot)
+                        for joint, position in positions.items()
+                    }
+                    if resource.hold_positions is not None:
+                        resource.hold_positions = dict(positions)
                 self._touched.add(name)
                 for joint, position in positions.items():
                     targets.update(self._convert(joint, position, snapshot))
@@ -519,6 +540,51 @@ class RobotCommands:
             "theta.vel": math.degrees(velocity.yaw_rad_s),
         }
 
+    def _hold_position(self, joint, position, snapshot):
+        """Project boundary-tolerance feedback into legal target bounds for hold/start."""
+        metadata = snapshot.payload["_robot_metadata"]
+        if joint == "vertical_move":
+            limits = metadata["lift_axis"]
+            lower = max(
+                self.mapper.lift.position_min_m,
+                self.mapper.lift_height_to_urdf(limits["soft_min_mm"]),
+            )
+            upper = min(
+                self.mapper.lift.position_max_m,
+                self.mapper.lift_height_to_urdf(limits["soft_max_mm"]),
+            )
+            return project_lift_feedback(
+                position, lower, upper, tolerance=LIFT_FEEDBACK_TOLERANCE_M
+            )
+        reference = metadata.get("reference_calibration")
+        policy = reference.get("boundary_policy") if isinstance(reference, dict) else None
+        raw_tolerance = (
+            policy.get("feedback_tolerance_deg", 0.0) if isinstance(policy, dict) else 0.0
+        )
+        tolerance_deg = (
+            0.0
+            if raw_tolerance is None
+            else finite_number(raw_tolerance, "feedback_tolerance_deg")
+        )
+        if not 0.0 <= tolerance_deg <= 2.0:
+            raise ValueError("Boundary feedback tolerance must lie in [0, 2] deg")
+        tolerance_rad = math.radians(tolerance_deg)
+        if tolerance_rad <= 0.0:
+            return position
+        bounds = None
+        if hasattr(self.mapper, "encoders") and joint in self.mapper.encoders:
+            if hasattr(self.mapper, "position_bounds"):
+                bounds = self.mapper.position_bounds(joint)
+            else:
+                encoder = self.mapper.encoders[joint]
+                if encoder.position_min_rad is not None and encoder.position_max_rad is not None:
+                    bounds = (encoder.position_min_rad, encoder.position_max_rad)
+        if bounds is not None:
+            lower, upper = bounds
+            if lower - tolerance_rad - 1e-12 <= position <= upper + tolerance_rad + 1e-12:
+                return min(upper, max(lower, position))
+        return position
+
     def _convert(self, joint, position, snapshot):
         metadata = snapshot.payload["_robot_metadata"]
         if joint == "vertical_move":
@@ -543,7 +609,8 @@ class RobotCommands:
                 for joint, position in point.positions.items():
                     self._convert(joint, position, self._snapshot)
             for joint in resource.joints:
-                self._convert(joint, self.positions[joint], self._snapshot)
+                hold = self._hold_position(joint, self.positions[joint], self._snapshot)
+                self._convert(joint, hold, self._snapshot)
             return self._input_epoch
 
     def start_goal(self, name, names, samples, epoch, *, path=None, goal=None, grace=None):
@@ -555,7 +622,11 @@ class RobotCommands:
             if name == "lift":
                 self._lift_jog = None
                 self._lift_stop_requested = self._lift_holding = False
-            goal_id = resource.activate(names, samples, self.positions, time.monotonic())
+            start_positions = {
+                joint: self._hold_position(joint, self.positions[joint], self._snapshot)
+                for joint in resource.joints
+            }
+            goal_id = resource.activate(names, samples, start_positions, time.monotonic())
             resource.path_limits = path or dict.fromkeys(resource.joints, resource.tracking_error)
             resource.goal_limits = goal or dict.fromkeys(resource.joints, resource.goal_tolerance)
             resource.goal_time_tolerance = self.goal_time_tolerance if grace is None else grace
@@ -601,8 +672,11 @@ class RobotCommands:
             resource = self.resources[name]
             if tuple(names) != resource.joints or len(displacements) != len(names):
                 raise ValueError("JointJog requires the resource's canonical joint order")
+            if not self._enabled or self._snapshot is None or self._feedback_paused:
+                raise ValueError("ROS commands are disabled or feedback is unavailable")
             targets = {
-                joint: self.positions[joint] + finite_number(value, "JointJog displacement")
+                joint: self._hold_position(joint, self.positions[joint], self._snapshot)
+                + finite_number(value, "JointJog displacement")
                 for joint, value in zip(names, displacements, strict=True)
             }
             samples = (TrajectorySample(0.0, targets),)
@@ -614,7 +688,11 @@ class RobotCommands:
     def jog_lift(self, velocity, epoch):
         with self._lock:
             velocity = finite_number(velocity, "lift jog velocity")
-            measured = self.positions["vertical_move"]
+            if self._snapshot is None:
+                raise ValueError("ROS commands are disabled or feedback is unavailable")
+            measured = self._hold_position(
+                "vertical_move", self.positions["vertical_move"], self._snapshot
+            )
             if epoch != self.validate_goal(
                 "lift", ["vertical_move"], (TrajectorySample(0, {"vertical_move": measured}),)
             ):

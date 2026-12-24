@@ -696,3 +696,156 @@ def test_invalid_goals_never_enter_execution(robot, change):
     change(goal)
     assert node.actions.accept(goal, "left_arm") is GoalResponse.REJECT
     assert not state["commands"]
+
+
+def test_lift_one_tick_negative_home_jitter_allows_goals_and_jog_while_targets_stay_strict(
+    command_channel,
+):
+    _, client = command_channel
+    commands = RobotCommands(0.25, mapper=JointMapper(), retain_idle_lease=True)
+    snap = observation()
+    snap.payload["lift_axis.height_mm"] = -131.0 / 4096.0
+    commands.step(client, snap)
+    assert commands.enable()[0]
+    assert commands.positions["vertical_move"] == pytest.approx(-0.131 / 4096.0)
+
+    # Lift jog and valid trajectory goals work from -1 tick measured home.
+    commands.jog_lift(0.05, commands.input_epoch)
+    commands.step(client, command_reply(commands, sample=10.02))
+    assert client.send_command.call_args.args[0]["lift_axis.height_mm"] > 0.0
+
+    goal_samples = (TrajectorySample(0.2, {"vertical_move": 0.1}),)
+    epoch = commands.validate_goal("lift", ["vertical_move"], goal_samples)
+    commands.start_goal("lift", ["vertical_move"], goal_samples, epoch)
+    commands.step(client, command_reply(commands, sample=10.04))
+    assert client.send_command.call_args.args[0]["lift_axis.height_mm"] >= 0.0
+
+    # Negative commanded target remains rejected.
+    with pytest.raises(ValueError):
+        commands.validate_goal(
+            "lift", ["vertical_move"], (TrajectorySample(0.2, {"vertical_move": -0.0001}),)
+        )
+
+    # Genuine measured overrun beyond 1 mm tolerance remains rejected.
+    bad = command_reply(commands, sample=10.06)
+    bad.payload["lift_axis.height_mm"] = -5.0
+    commands.step(client, bad)
+    with pytest.raises(ValueError):
+        commands.validate_goal("lift", ["vertical_move"], goal_samples)
+
+
+def test_abort_hold_and_arm_jog_project_within_tolerance_without_faulting(command_channel):
+    _, client = command_channel
+    commands = RobotCommands(0.25, mapper=JointMapper(), retain_idle_lease=True)
+    snap = observation()
+    snap.payload["lift_axis.height_mm"] = -131.0 / 4096.0
+    commands.step(client, snap)
+    assert commands.enable()[0]
+
+    # Force a trajectory path tracking abort while lift is at -1 tick: hold projects to 0.0 mm.
+    goal_samples = (TrajectorySample(0.05, {"vertical_move": 0.05}),)
+    epoch = commands.validate_goal("lift", ["vertical_move"], goal_samples)
+    goal_id = commands.start_goal(
+        "lift",
+        ["vertical_move"],
+        goal_samples,
+        epoch,
+        path={"vertical_move": 0.0001},
+    )
+    # Wait past sample time so interpolated desired differs from -1 tick and triggers abort.
+    commands.resources["lift"].start_time -= 0.05
+    abort_reply = command_reply(commands, sample=10.02)
+    abort_reply.payload["lift_axis.height_mm"] = -131.0 / 4096.0
+    commands.step(client, abort_reply)
+    event, _, _ = commands.goal_status("lift", goal_id)
+    assert event is not None and event.state is TerminalState.ABORTED
+    assert not commands.diagnostics()["command_fault"]
+    assert client.send_command.call_args.args[0]["lift_axis.height_mm"] == 0.0
+
+    # Arm joint +0.5 deg past upper limit (within 2 deg policy): jogging another joint or
+    # moving inward works, while jogging outward stays rejected, and jog timeout holds cleanly.
+    # Supply raw _motor_feedback ticks so HostPositionUnits.from_tick() does not clamp the overrun.
+    arm_snap = command_reply(commands, sample=10.04)
+    encoder = commands.mapper.encoders["left_shoulder_pan"]
+    over_pos = encoder.position_max_rad + math.radians(0.5)
+    over_tick = round(
+        encoder.reference_tick
+        + encoder.direction * (over_pos - encoder.reference_position_rad) * 4096 / math.tau
+    ) % 4096
+    raw_ticks = {
+        motor: {
+            "position_raw": commands.mapper.host_to_tick(
+                arm_snap.payload[f"{motor}.pos"],
+                arm_snap.payload["_robot_metadata"]["motors"][motor],
+            )
+        }
+        for motor in arm_snap.payload["_robot_metadata"]["motors"]
+        if motor.startswith("arm_")
+    }
+    raw_ticks["arm_left_shoulder_pan"]["position_raw"] = over_tick
+    arm_snap.payload["_motor_feedback"] = {"version": 1, "motors": raw_ticks}
+    commands.step(client, arm_snap)
+    assert commands.positions["left_shoulder_pan"] > encoder.position_max_rad
+    joints = list(commands.resources["left_arm"].joints)
+    # Jog a different joint (delta 0 on left_shoulder_pan; shoulder_lift moves within [-3.47, 0]).
+    commands.jog("left_arm", joints, [0.0, -0.01, 0.0, 0.0, 0.0, 0.0], commands.input_epoch)
+    # Jog left_shoulder_pan inward (negative delta from upper limit).
+    commands.jog("left_arm", joints, [-0.01, 0.0, 0.0, 0.0, 0.0, 0.0], commands.input_epoch)
+    # Jog left_shoulder_pan outward remains rejected.
+    with pytest.raises(ValueError):
+        commands.jog("left_arm", joints, [0.01, 0.0, 0.0, 0.0, 0.0, 0.0], commands.input_epoch)
+    # Let the stream time out while left_shoulder_pan is +0.5 deg past upper: hold must not fault.
+    commands.resources["left_arm"].stream_until = time.monotonic() - 1.0
+    timeout_reply = command_reply(commands, sample=10.06)
+    timeout_reply.payload["_motor_feedback"] = {"version": 1, "motors": raw_ticks}
+    commands.step(client, timeout_reply)
+    assert commands.positions["left_shoulder_pan"] > encoder.position_max_rad
+    assert not commands.diagnostics()["command_fault"]
+
+
+def test_hold_position_handles_missing_policy_and_rejects_invalid_tolerance(command_channel):
+    _, client = command_channel
+    commands = RobotCommands(0.25, mapper=JointMapper(), retain_idle_lease=True)
+    snap = observation()
+    commands.step(client, snap)
+    # Missing or None reference_calibration / boundary_policy / feedback_tolerance_deg
+    # safely falls back to zero tolerance without crashing.
+    for patch_meta in (
+        {"reference_calibration": None},
+        {"reference_calibration": {"boundary_policy": None}},
+        {"reference_calibration": {"boundary_policy": {"feedback_tolerance_deg": None}}},
+    ):
+        altered = observation()
+        altered.payload["_robot_metadata"].update(patch_meta)
+        assert commands._hold_position("left_shoulder_pan", 0.25, altered) == 0.25
+    # Non-finite, boolean, or excessive tolerance is rejected.
+    for bad in (float("inf"), True, -1.0, 5.0):
+        altered = observation()
+        altered.payload["_robot_metadata"]["reference_calibration"]["boundary_policy"][
+            "feedback_tolerance_deg"
+        ] = bad
+        with pytest.raises(ValueError):
+            commands._hold_position("left_shoulder_pan", 0.25, altered)
+    # Manual YAML fallback where encoder.position_min_rad is None still resolves position_bounds
+    # for both _hold_position projection and urdf_to_host conversion.
+    from copy import deepcopy
+
+    manual_arms = deepcopy(snap.payload["_robot_metadata"]["reference_calibration"]["arms"])
+    manual_arms["right"]["joints"]["gripper"].pop("safe_q_min_rad", None)
+    manual_arms["right"]["joints"]["gripper"].pop("safe_q_max_rad", None)
+    manual_arms["right"]["joints"]["gripper"].update(urdf_open_rad=-1.803, urdf_closed_rad=0.32)
+    manual_mapper = JointMapper(
+        manual_arms,
+        {
+            "mechanism": {"physical_min_mm": 0.0, "physical_max_mm": 600.0},
+            "urdf": {"q_at_physical_min_m": 0.0, "q_at_physical_max_m": 0.6},
+        },
+    )
+    assert manual_mapper.encoders["right_gripper"].position_min_rad is None
+    manual_commands = RobotCommands(0.25, mapper=manual_mapper, retain_idle_lease=True)
+    projected = manual_commands._hold_position(
+        "right_gripper", 0.32 + math.radians(0.5), snap
+    )
+    assert projected == pytest.approx(0.32)
+    key, _ = manual_mapper.urdf_to_host("right_gripper", projected, snap.payload["_robot_metadata"])
+    assert key == "arm_right_gripper.pos"

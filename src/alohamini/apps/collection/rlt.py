@@ -12,6 +12,8 @@ from alohamini.rl.rlt.episodes import RUN_METADATA, EpisodeRecorder
 
 
 class ControlState(CollectionState):
+    """Collection state extended with the ``critical`` residual-control phase flag."""
+
     critical = False
 
     def start(self):
@@ -27,7 +29,14 @@ class ControlState(CollectionState):
 
 
 class GripperRelease:
-    """Detect a measured closed-to-open transition within one active phase."""
+    """Detect a measured closed-to-open transition within one active phase.
+
+    Arms only after observing ``opening <= closed`` while ``critical`` is True,
+    then requires ``confirmations`` consecutive advancing samples ``>= opened``
+    within ``max_gap``. Triggering sets ``block_reentry`` until the gripper
+    closes again (``<= closed``) so the classifier cannot bounce straight back
+    into the residual phase while the object is already released.
+    """
 
     @staticmethod
     def selected_field(config, learned, motors):
@@ -73,6 +82,7 @@ class GripperRelease:
         self.votes = 0
 
     def observe(self, opening, sample, now, max_gap, *, critical):
+        """Advance release detection on strictly newer Host samples; return True on exit."""
         if sample is None or not math.isfinite(opening) or not 0 <= opening <= 100:
             self.votes = 0
             return False
@@ -93,6 +103,21 @@ class GripperRelease:
 
 
 class ControlSession(scored_session.ControlSession):
+    """Scored collection with residual-phase gating and gripper-release exits.
+
+    Three mutually constrained mechanisms govern ``state.critical``:
+    - Manual mode (no ``gate_checkpoint``): operator hotkey ``c`` toggles
+      ``critical`` and records explicit ``critical_label`` supervision.
+    - Classifier mode (``gate_checkpoint`` set): ``GateLatch`` updates from
+      strictly advancing prediction probabilities in ``plan_rows``; hotkey ``c``
+      is ignored and plan invalidation/pause resets the latch to base policy.
+    - Gripper-release auto-exit: ``observe()`` monitors calibrated gripper %
+      and immediately exits ``critical`` on confirmed post-grasp opening,
+      resetting the gate and setting ``block_reentry``. Re-closing clears the
+      block and sets ``release_gate_after_s`` so older in-flight predictions
+      cannot re-trigger residual control.
+    """
+
     hotkeys = ("h", " ", "c")
     state_type = ControlState
     receipt_field_key = "learned_names"
@@ -120,9 +145,15 @@ class ControlSession(scored_session.ControlSession):
 
     @property
     def help(self):
-        phase = "分类器自动进入/退出残差控制阶段" if self.gate else "c 残差控制阶段开/关"
+        phase = (
+            "classifier auto-enters/exits residual phase"
+            if self.gate
+            else "c toggle residual phase"
+        )
         if self.release:
-            phase += f" | 夹持后实测张开至 {self.release.opened:g}% 自动退出"
+            phase += (
+                f" | auto-exit when measured opening reaches {self.release.opened:g}% after grasp"
+            )
         return (
             f"{phase} | {scored_session.HANDOVER_HELP}{scored_session.CONTROL_HELP}"
             f" | {scored_session.SCORE_HELP}"
@@ -218,11 +249,14 @@ class ControlSession(scored_session.ControlSession):
         elif self.critical_since is not None:
             self.critical_seconds += now - self.critical_since
             self.critical_since = None
-        phase = "开启" if self.state.critical else "关闭"
-        policy = "RLT" if self.state.critical and self.ready.get("actor_identity") else "基座策略"
-        print(f"残差控制阶段已{phase}，自动控制时使用 {policy}。", flush=True)
+        phase = "enabled" if self.state.critical else "disabled"
+        policy = (
+            "RLT" if self.state.critical and self.ready.get("actor_identity") else "base policy"
+        )
+        print(f"Residual control phase {phase}; autonomous control uses {policy}.", flush=True)
 
     def invalidate_plan(self, now):
+        """Reset classifier gate on pause/handover so stale probabilities cannot persist."""
         if self.gate is None:
             return
         self.gate.reset()
@@ -232,6 +266,7 @@ class ControlSession(scored_session.ControlSession):
             self._phase_changed(now, "classifier")
 
     def observe(self, snapshot, now):
+        """Check measured gripper opening for post-grasp auto-exit and re-entry fencing."""
         if self.release is None or self.state.mode not in ("policy", "human"):
             return
         opening = snapshot.payload.get(self.release.field)
@@ -263,12 +298,16 @@ class ControlSession(scored_session.ControlSession):
             )
         )
         self.record.put("summary", dict(gripper_exits=list(self.gripper_exits)))
-        print(f"{self.release.field} 实测开度 {opening:.1f}%，已退出 RLT。", flush=True)
+        print(
+            f"{self.release.field} measured opening {opening:.1f}%; exited RLT phase.",
+            flush=True,
+        )
 
     def inference_options(self):
         return {"critical": self.state.critical}
 
     def plan_rows(self, result, sampled, now):
+        """Validate monotonic gate outputs, enforce re-entry block, and pair actions with refs."""
         if self.gate is not None:
             sequence = result.get("observation_sequence")
             if sampled <= self.gate_sampled_s or (
@@ -298,9 +337,10 @@ class ControlSession(scored_session.ControlSession):
     def handle_plan_issue(self, issue, snapshot, now):
         if issue == "invalid_gate":
             self.pause(snapshot, now)
-            print("阶段分类器缺少有效概率，已暂停。", flush=True)
+            print("Phase classifier missing valid probability; paused.", flush=True)
 
     def policy_command(self, action, ref):
+        """Dispatch residual RLT actor only when critical and backed by a loaded actor version."""
         use_actor = (
             self.state.critical
             and self.ready.get("actor_identity") is not None

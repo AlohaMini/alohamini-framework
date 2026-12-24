@@ -1,3 +1,11 @@
+"""ROS 2 bridge from the AlohaMini Host ZMQ camera stream to sensor_msgs topics.
+
+Subscribes to the Host's ZMQ PUB camera stream (``camera/<name>``), validates
+JPEG dimensions and monotonic per-session sequence numbers, and republishes
+``CompressedImage``, on-demand decoded ``Image`` (``rgb8`` only when subscribed),
+``/alohamini/camera_clock``, ``/diagnostics``, and accepted ``CameraInfo``.
+"""
+
 from __future__ import annotations
 
 import io
@@ -11,6 +19,7 @@ import rclpy
 import zmq
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from PIL import Image as PilImage
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
@@ -22,6 +31,8 @@ from alohamini.paths import WorkspacePaths
 from .camera_info import (
     camera_info_is_accepted,
     load_camera_info_document,
+    resolve_camera_info_path,
+    resolve_use_model_defaults,
     validate_frame_against_camera_info,
 )
 from .protocol import CameraFrame, parse_camera_message
@@ -34,18 +45,37 @@ CAMERA_DEFAULTS = {
 
 
 def ros_stamp_from_unix_ns(unix_ns: int):
+    """Convert Host UNIX wall-clock nanoseconds to a ROS ``Time`` header stamp."""
     from builtin_interfaces.msg import Time
 
     return Time(sec=unix_ns // 1_000_000_000, nanosec=unix_ns % 1_000_000_000)
 
 
 class AlohaMiniCameraNode(Node):
+    """Bridge Host ZMQ camera streams into ROS 2 with session and intrinsics gating.
+
+    Timestamp modes (``timestamp_mode`` parameter):
+    - ``"receipt"`` (default): stamps ROS headers with the local ROS clock at
+      receipt, safe when Host and ROS wall clocks are not synchronized.
+    - ``"host_wall"``: stamps headers from the Host's ``capture_unix_ns`` wall
+      clock and warns in ``/diagnostics`` when offset/latency exceeds
+      ``max_transport_latency_ms``.
+
+    Uncalibrated cameras still publish ``CompressedImage`` and ``Image`` so
+    calibration tools can consume live frames, while ``CameraInfo`` is
+    intentionally omitted rather than fabricated with placeholder intrinsics.
+    """
+
     def __init__(self, **kwargs) -> None:
         super().__init__("alohamini_camera", **kwargs)
         self.declare_parameter("host", "127.0.0.1")
         self.declare_parameter("port", 5557)
         self.declare_parameter("camera_names", ["auto"])
         self.declare_parameter("calibration_dir", str(WorkspacePaths().calibration / "cameras"))
+        self.declare_parameter("robot_model", "alohamini2pro")
+        self.declare_parameter(
+            "use_model_defaults", "auto", ParameterDescriptor(dynamic_typing=True)
+        )
         self.declare_parameter("publish_raw", True)
         self.declare_parameter("timestamp_mode", "receipt")
         self.declare_parameter("max_transport_latency_ms", 250.0)
@@ -53,6 +83,11 @@ class AlohaMiniCameraNode(Node):
         calibration_dir = Path(str(self.get_parameter("calibration_dir").value)).expanduser()
         if not calibration_dir.is_absolute():
             raise ValueError("calibration_dir must be an absolute directory")
+        robot_model, fallback_to_default = resolve_use_model_defaults(
+            self.get_parameter("use_model_defaults").value,
+            calibration_dir,
+            str(self.get_parameter("robot_model").value),
+        )
         requested = self.get_parameter("camera_names").value or []
         if not isinstance(requested, (list, tuple)) or any(
             not isinstance(name, str) for name in requested
@@ -100,9 +135,17 @@ class AlohaMiniCameraNode(Node):
             configured_path = str(
                 self.get_parameter(f"{camera_name}.camera_info_url").value
             ).strip()
-            default_path = calibration_dir / "intrinsics" / default_file
-            info_path = Path(configured_path).expanduser() if configured_path else default_path
-            if configured_path or info_path.is_file():
+            info_path = (
+                Path(configured_path).expanduser()
+                if configured_path
+                else resolve_camera_info_path(
+                    calibration_dir,
+                    camera_name,
+                    robot_model=robot_model,
+                    fallback_to_default=fallback_to_default,
+                )
+            )
+            if configured_path or info_path is not None:
                 document = load_camera_info_document(info_path)
                 if document["frame_id"] != frame_id or document["camera_name"] != camera_name:
                     raise ValueError(
@@ -174,6 +217,7 @@ class AlohaMiniCameraNode(Node):
         return super().destroy_node()
 
     def poll_messages(self) -> None:
+        """Drain up to 32 queued ZMQ frames per timer tick without blocking the executor."""
         for _ in range(32):
             try:
                 parts = self.socket.recv_multipart(flags=zmq.NOBLOCK)
@@ -190,11 +234,18 @@ class AlohaMiniCameraNode(Node):
                     self._last_invalid_warning = now
 
     def frame_stamp(self, frame: CameraFrame):
+        """Select ROS header timestamp according to ``timestamp_mode``."""
         if self.timestamp_mode == "receipt":
             return self.get_clock().now().to_msg()
         return ros_stamp_from_unix_ns(frame.capture_unix_ns)
 
     def publish_frame(self, frame: CameraFrame) -> None:
+        """Validate session/sequence/JPEG invariants and publish image, clock, and info topics.
+
+        Retires superseded Host sessions so delayed packets from an earlier run
+        cannot reset sequence tracking, and decodes RGB pixels only when a
+        ``image_raw`` subscriber is attached.
+        """
         if frame.camera_name not in self.camera_names:
             return
         if frame.host_session_id in self.retired_sessions or (
@@ -246,6 +297,7 @@ class AlohaMiniCameraNode(Node):
                             "camera_name": frame.camera_name,
                             "capture_monotonic_s": frame.capture_monotonic_s,
                             "capture_unix_ns": frame.capture_unix_ns,
+                            "timestamp_mode": self.timestamp_mode,
                         }
                     )
                 )
@@ -283,6 +335,7 @@ class AlohaMiniCameraNode(Node):
         self.last_frame_monotonic[frame.camera_name] = time.monotonic()
 
     def publish_diagnostics(self) -> None:
+        """Publish 1 Hz stream staleness, latency, drop, and calibration-mode diagnostics."""
         now = self.get_clock().now().to_msg()
         array = DiagnosticArray()
         array.header.stamp = now

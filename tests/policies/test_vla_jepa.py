@@ -150,7 +150,7 @@ def test_native_world_action_backward_and_checkpoint(
     loaded = NativePolicy(path, device=device)
     assert loaded.predict(data[0]).shape == (2, 18)
     from alohamini.learning.trajectory_execution import prepare_execution
-    from alohamini.trajectory_execution import ExecutionConfig
+    from alohamini.trajectory.execution import ExecutionConfig
     from tests.policies.test_diffusion_fastwam import check_named_action
 
     prepare_execution(loaded, ExecutionConfig(continuity="blend"), blend_steps=1)

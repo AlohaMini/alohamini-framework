@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +14,116 @@ import numpy as np
 import yaml
 from calibration_io import camera_name, result_path, sample_path, write_result
 from camera_board import board_report, detect_board, load_board
+
+EQUIDISTANT_MIN_CHARUCO_CORNERS = 12
+
+
+def effective_board_config(board: dict, model: str) -> tuple[dict, int | None]:
+    """Validate ChArUco corner thresholds and enforce >= 12 corners for equidistant."""
+    if board.get("target_type") != "charuco":
+        return board, None
+    total_corners = (int(board["squares_x"]) - 1) * (int(board["squares_y"]) - 1)
+    configured = int(board.get("minimum_charuco_corners", 8))
+    if configured < 4 or configured > total_corners:
+        raise ValueError(
+            f"minimum_charuco_corners ({configured}) must be between 4 and {total_corners}"
+        )
+    if model == "equidistant":
+        if total_corners < EQUIDISTANT_MIN_CHARUCO_CORNERS:
+            raise ValueError(
+                f"equidistant fisheye calibration requires a ChArUco board with at least "
+                f"{EQUIDISTANT_MIN_CHARUCO_CORNERS} inner corners (got {total_corners})"
+            )
+        if configured < EQUIDISTANT_MIN_CHARUCO_CORNERS:
+            print(
+                f"Notice: raising minimum_charuco_corners from {configured} to "
+                f"{EQUIDISTANT_MIN_CHARUCO_CORNERS} for equidistant fisheye conditioning.",
+                file=sys.stderr,
+            )
+            return {**board, "minimum_charuco_corners": EQUIDISTANT_MIN_CHARUCO_CORNERS}, (
+                EQUIDISTANT_MIN_CHARUCO_CORNERS
+            )
+    return board, configured
+
+
+def _fit_intrinsics(
+    detections, image_size: tuple[int, int], model: str, *, fix_k3: bool = False
+):
+    object_points = [detection.object_points.astype(np.float64) for _, detection in detections]
+    image_points = [detection.image_points.astype(np.float64) for _, detection in detections]
+    if model == "equidistant":
+        matrix = np.zeros((3, 3), dtype=np.float64)
+        distortion = np.zeros((4, 1), dtype=np.float64)
+        rms, matrix, distortion, rvecs, tvecs = cv2.fisheye.calibrate(
+            object_points,
+            image_points,
+            image_size,
+            matrix,
+            distortion,
+            flags=(
+                cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC
+                | cv2.fisheye.CALIB_CHECK_COND
+                | cv2.fisheye.CALIB_FIX_SKEW
+            ),
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-7),
+        )
+    else:
+        pinhole_objects = [value.reshape(-1, 3).astype(np.float32) for value in object_points]
+        pinhole_images = [value.reshape(-1, 1, 2).astype(np.float32) for value in image_points]
+        flags = cv2.CALIB_FIX_K3 if fix_k3 else 0
+        rms, matrix, distortion, rvecs, tvecs = cv2.calibrateCamera(
+            pinhole_objects, pinhole_images, image_size, None, None, flags=flags
+        )
+    errors = projection_errors(
+        object_points, image_points, rvecs, tvecs, matrix, distortion, model
+    )
+    if not math.isfinite(rms) or not np.isfinite(errors).all():
+        raise ValueError("calibration produced invalid intrinsics; collect more diverse views")
+    return float(rms), matrix, distortion, errors
+
+
+def calibrate_with_pruning(
+    detections,
+    image_size: tuple[int, int],
+    model: str,
+    *,
+    min_valid_images: int,
+    max_view_error_px: float,
+    fix_k3: bool = False,
+):
+    """Fit intrinsics and iteratively drop the worst outlier view above max_view_error_px."""
+    active = list(detections)
+    pruned = []
+    while True:
+        if len(active) < min_valid_images:
+            if pruned:
+                raise ValueError(
+                    f"only {len(active)} valid calibration targets remain after pruning "
+                    f"{len(pruned)} outlier view(s) (> {max_view_error_px:.2f}px); "
+                    f"need {min_valid_images}"
+                )
+            raise ValueError(
+                f"only {len(active)} valid calibration targets; need {min_valid_images}"
+            )
+        rms, matrix, distortion, errors = _fit_intrinsics(
+            active, image_size, model, fix_k3=fix_k3
+        )
+        if max_view_error_px <= 0.0:
+            break
+        worst_idx = int(np.argmax(errors))
+        worst_err = float(errors[worst_idx])
+        if worst_err <= max_view_error_px:
+            break
+        dropped_path, dropped_detection = active.pop(worst_idx)
+        pruned.append(
+            {
+                "file": dropped_path.name,
+                "points": dropped_detection.point_count,
+                "rms_px": worst_err,
+                "reason": "outlier_view_reprojection_rms",
+            }
+        )
+    return active, rms, matrix, distortion, errors, pruned
 
 
 def detect_points(paths: list[Path], board: dict):
@@ -52,6 +163,140 @@ def projection_errors(object_points, image_points, rvecs, tvecs, matrix, distort
     return errors
 
 
+def _equidistant_theta_d(theta: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
+    t2 = theta * theta
+    return theta * (
+        1.0 + coeffs[0] * t2 + coeffs[1] * (t2**2) + coeffs[2] * (t2**3) + coeffs[3] * (t2**4)
+    )
+
+
+def validate_intrinsics(
+    matrix: np.ndarray,
+    distortion: np.ndarray,
+    image_size: tuple[int, int],
+    model: str,
+    *,
+    max_roundtrip_error_px: float = 2.0,
+) -> None:
+    """Reject physically impossible intrinsics or non-invertible folded distortion."""
+    width, height = image_size
+    if not np.isfinite(matrix).all() or not np.isfinite(distortion).all():
+        raise ValueError("calibration produced non-finite intrinsics; collect more diverse views")
+    fx, fy = float(matrix[0, 0]), float(matrix[1, 1])
+    cx, cy = float(matrix[0, 2]), float(matrix[1, 2])
+    if fx <= 0.0 or fy <= 0.0:
+        raise ValueError("calibration produced non-positive focal lengths")
+    if not (0.0 < cx < width and 0.0 < cy < height):
+        raise ValueError(
+            f"calibration produced principal point ({cx:.1f}, {cy:.1f}) outside "
+            f"image bounds ({width}x{height})"
+        )
+    aspect = fx / fy
+    if not 0.5 <= aspect <= 2.0:
+        raise ValueError(
+            f"calibration produced unphysical focal aspect ratio fx/fy={aspect:.3f}"
+        )
+    corners = np.array(
+        [[0.0, 0.0], [width - 1.0, 0.0], [0.0, height - 1.0], [width - 1.0, height - 1.0]],
+        dtype=np.float64,
+    )
+    corner_norm = np.column_stack(((corners[:, 0] - cx) / fx, (corners[:, 1] - cy) / fy))
+    corner_radii = np.hypot(corner_norm[:, 0], corner_norm[:, 1])
+    max_r = float(np.max(corner_radii))
+
+    xs = np.linspace(0.1 * width, 0.9 * width, 5, dtype=np.float64)
+    ys = np.linspace(0.1 * height, 0.9 * height, 5, dtype=np.float64)
+    grid = np.stack(np.meshgrid(xs, ys), axis=-1).reshape(-1, 1, 2)
+    zeros = np.zeros((3, 1), dtype=np.float64)
+
+    if model == "equidistant":
+        coeffs = np.zeros(4, dtype=np.float64)
+        flat = distortion.reshape(-1)
+        coeffs[: min(4, len(flat))] = flat[:4]
+        thetas = np.linspace(0.0, math.pi / 2.0, 257, dtype=np.float64)
+        theta_d = _equidistant_theta_d(thetas, coeffs)
+        if not np.isfinite(theta_d).all():
+            raise ValueError("calibration distortion model produced non-finite projection")
+        # Walk incidence angle upward; theta_d must increase strictly until either
+        # reaching the sensor corner radius or the hemisphere limit (pi/2).
+        hemi_limit = 0.0
+        for idx in range(1, len(thetas)):
+            if theta_d[idx] <= theta_d[idx - 1]:
+                raise ValueError(
+                    "calibration equidistant distortion folds within the image field of view"
+                )
+            if thetas[idx] <= math.pi / 2.0 - 0.05:
+                hemi_limit = float(theta_d[idx])
+            if theta_d[idx] >= max_r:
+                break
+        # Restrict round-trip check to pixels strictly inside the verified monotonic
+        # interior hemisphere AND below OpenCV's pi/2 theta_d clip.
+        hemi_limit = min(hemi_limit, math.pi / 2.0 - 1e-3)
+        grid_r = np.hypot((grid[:, 0, 0] - cx) / fx, (grid[:, 0, 1] - cy) / fy)
+        valid_grid = grid[grid_r < hemi_limit]
+        if len(valid_grid) == 0:
+            raise ValueError("calibration distortion model has no valid interior hemisphere pixels")
+        undistorted = cv2.fisheye.undistortPoints(valid_grid, matrix, distortion)
+        rays = np.concatenate(
+            (undistorted.reshape(-1, 2), np.ones((len(valid_grid), 1), dtype=np.float64)),
+            axis=1,
+        ).reshape(-1, 1, 3)
+        reprojected, _ = cv2.fisheye.projectPoints(rays, zeros, zeros, matrix, distortion)
+        reference_grid = valid_grid
+    else:
+        criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-10)
+        undistorted = cv2.undistortPointsIter(grid, matrix, distortion, None, None, criteria)
+        rays = np.concatenate(
+            (undistorted.reshape(-1, 2), np.ones((len(grid), 1), dtype=np.float64)), axis=1
+        )
+        reprojected, _ = cv2.projectPoints(rays, zeros, zeros, matrix, distortion)
+        reference_grid = grid
+        # Walk undistorted radius r_u upward along each corner direction until the
+        # projected distorted radius reaches that corner, checking strict monotonicity.
+        max_ru = max(5.0, max_r * 4.0)
+        ru_steps = np.linspace(0.0, max_ru, 251, dtype=np.float64)
+        for vec, r_corner in zip(corner_norm, corner_radii, strict=True):
+            direction = vec / r_corner
+            ray_pts = np.column_stack(
+                (ru_steps * direction[0], ru_steps * direction[1], np.ones_like(ru_steps))
+            )
+            projected_r, _ = cv2.projectPoints(ray_pts, zeros, zeros, matrix, distortion)
+            if not np.isfinite(projected_r).all():
+                raise ValueError("calibration distortion model produced non-finite projection")
+            proj_norm = np.column_stack(
+                ((projected_r[:, 0, 0] - cx) / fx, (projected_r[:, 0, 1] - cy) / fy)
+            )
+            rd = proj_norm @ direction
+            reached = False
+            for idx in range(1, len(rd)):
+                if rd[idx] <= rd[idx - 1]:
+                    raise ValueError(
+                        "calibration distortion model folds within the image field of view"
+                    )
+                if rd[idx] >= r_corner:
+                    reached = True
+                    break
+            if not reached:
+                raise ValueError(
+                    "calibration distortion model cannot reach image corners without folding"
+                )
+
+    if not np.isfinite(undistorted).all() or not np.isfinite(reprojected).all():
+        raise ValueError("calibration distortion model failed invertibility check")
+    roundtrip_err = float(
+        np.max(
+            np.linalg.norm(
+                reprojected.reshape(-1, 2) - reference_grid.reshape(-1, 2), axis=1
+            )
+        )
+    )
+    if not math.isfinite(roundtrip_err) or roundtrip_err > max_roundtrip_error_px:
+        raise ValueError(
+            f"calibration distortion model is not invertible across the image "
+            f"(max round-trip error {roundtrip_err:.2f}px > {max_roundtrip_error_px:.1f}px)"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture-dir", type=Path, required=True)
@@ -59,15 +304,37 @@ def main() -> int:
     parser.add_argument("--camera", type=camera_name, required=True)
     parser.add_argument("--frame-id", required=True)
     parser.add_argument("--model", choices=("equidistant", "plumb_bob"), default="plumb_bob")
+    parser.add_argument(
+        "--fix-k3",
+        action="store_true",
+        help="fix radial distortion k3=0 for plumb_bob wide-angle lenses to prevent corner folding",
+    )
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--min-valid-images", type=int, default=20)
+    parser.add_argument(
+        "--min-valid-images",
+        "--min-frames",
+        dest="min_valid_images",
+        type=int,
+        default=20,
+    )
+    parser.add_argument(
+        "--max-view-error-px",
+        type=float,
+        default=3.0,
+        help="iteratively prune views whose per-view RMS exceeds this threshold (0 to disable)",
+    )
     args = parser.parse_args()
     if args.min_valid_images < 3:
         raise ValueError("at least three valid images are required")
+    if not math.isfinite(args.max_view_error_px) or args.max_view_error_px < 0.0:
+        raise ValueError("max-view-error-px must be finite and non-negative")
+    if args.fix_k3 and args.model != "plumb_bob":
+        raise ValueError("--fix-k3 only applies to --model plumb_bob")
     args.output = result_path(args.camera, "intrinsics", args.output)
     args.capture_dir = args.capture_dir.expanduser()
 
     board = load_board(args.board)
+    effective_board, min_charuco = effective_board_config(board, args.model)
     paths = sorted(
         path
         for path in args.capture_dir.iterdir()
@@ -82,47 +349,42 @@ def main() -> int:
             sample_path(args.capture_dir, sample["file"], sample.get("sha256"))
             for sample in manifest["samples"]
         ]
-    image_size, detections, rejected = detect_points(paths, board)
-    if len(detections) < args.min_valid_images:
-        raise ValueError(
-            f"only {len(detections)} valid calibration targets; need {args.min_valid_images}"
-        )
-    object_points = [detection.object_points.astype(np.float64) for _, detection in detections]
-    image_points = [detection.image_points.astype(np.float64) for _, detection in detections]
-    if args.model == "equidistant":
-        matrix = np.zeros((3, 3), dtype=np.float64)
-        distortion = np.zeros((4, 1), dtype=np.float64)
-        rms, matrix, distortion, rvecs, tvecs = cv2.fisheye.calibrate(
-            object_points,
-            image_points,
-            image_size,
-            matrix,
-            distortion,
-            flags=(
-                cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC
-                | cv2.fisheye.CALIB_CHECK_COND
-                | cv2.fisheye.CALIB_FIX_SKEW
-            ),
-            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-7),
-        )
-    else:
-        pinhole_objects = [value.reshape(-1, 3).astype(np.float32) for value in object_points]
-        pinhole_images = [value.reshape(-1, 1, 2).astype(np.float32) for value in image_points]
-        rms, matrix, distortion, rvecs, tvecs = cv2.calibrateCamera(
-            pinhole_objects, pinhole_images, image_size, None, None
-        )
-    errors = projection_errors(
-        object_points, image_points, rvecs, tvecs, matrix, distortion, args.model
+    image_size, detections, rejected = detect_points(paths, effective_board)
+    if min_charuco is not None:
+        filtered = []
+        for path, detection in detections:
+            if detection.point_count < min_charuco:
+                rejected.append(
+                    {
+                        "file": path.name,
+                        "points": detection.point_count,
+                        "reason": (
+                            "insufficient_corners_for_equidistant"
+                            if args.model == "equidistant"
+                            else "insufficient_charuco_corners"
+                        ),
+                    }
+                )
+                continue
+            filtered.append((path, detection))
+        detections = filtered
+    detections, rms, matrix, distortion, errors, pruned = calibrate_with_pruning(
+        detections,
+        image_size,
+        args.model,
+        min_valid_images=args.min_valid_images,
+        max_view_error_px=args.max_view_error_px,
+        fix_k3=args.fix_k3,
     )
-    if (
-        not math.isfinite(rms)
-        or not np.isfinite(matrix).all()
-        or not np.isfinite(distortion).all()
-        or not np.isfinite(errors).all()
-        or matrix[0, 0] <= 0
-        or matrix[1, 1] <= 0
-    ):
-        raise ValueError("calibration produced invalid intrinsics; collect more diverse views")
+    try:
+        validate_intrinsics(matrix, distortion, image_size, args.model)
+    except ValueError as exc:
+        if args.model == "plumb_bob" and not args.fix_k3 and "fold" in str(exc):
+            raise ValueError(
+                f"{exc}; retry with --fix-k3 (recommended for wide-angle plumb_bob lenses) "
+                "or --model equidistant"
+            ) from exc
+        raise
     document = {
         "image_width": image_size[0],
         "image_height": image_size[1],
@@ -150,10 +412,21 @@ def main() -> int:
             "calibrated_at": datetime.now(timezone.utc).isoformat(),
             "opencv_version": cv2.__version__,
             **board_report(board),
+            **(
+                {"effective_minimum_charuco_corners": min_charuco}
+                if min_charuco is not None
+                else {}
+            ),
             "valid_images": len(detections),
+            **(
+                {"fix_k3": True}
+                if args.fix_k3
+                else {}
+            ),
             "rms_px": float(rms),
             "mean_per_image_rms_px": float(np.mean(errors)),
             "max_per_image_rms_px": float(np.max(errors)),
+            "max_view_error_px": float(args.max_view_error_px),
             "per_image_rms_px": [
                 {
                     "file": path.name,
@@ -162,13 +435,14 @@ def main() -> int:
                 }
                 for (path, detection), error in zip(detections, errors, strict=True)
             ],
+            "pruned_outliers": pruned,
             "rejected": rejected,
         },
     }
     write_result(args.output, document)
     print(
         f"Wrote {args.output}: {len(detections)} images, RMS={rms:.4f}px, "
-        f"max image RMS={max(errors):.4f}px"
+        f"max image RMS={max(errors):.4f}px, pruned={len(pruned)}"
     )
     return 0
 

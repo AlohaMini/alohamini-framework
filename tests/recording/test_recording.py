@@ -676,11 +676,252 @@ class RecordingEntryTests(unittest.TestCase):
         keyboard.update("w", True)
         with contextlib.redirect_stdout(io.StringIO()):
             keyboard.update("r", True)
+            self.assertEqual(keyboard.output_epoch, 1)
             self.assertTrue(keyboard.events["exit_early"] and keyboard.events["rerecord_episode"])
             self.assertIn("w", keyboard._pressed)
             keyboard.update("esc", True)
+            self.assertEqual(keyboard.output_epoch, 2)
         self.assertTrue(keyboard.events["stop_recording"])
         self.assertFalse(keyboard._pressed)
+
+    def test_recording_panel_formats_fixed_status_and_suppresses_while_lift_entry_active(self):
+        from alohamini.apps.recording import format_recording_panel
+        from alohamini.apps.teleoperation import LiftHeightEntry
+
+        snap = snapshot()
+        snap.payload["lift_axis.height_mm"] = 123.4
+        snap.payload["_host_timing"] = {
+            "state_sample_monotonic_s": 100.0,
+            "camera_capture_monotonic_s": {},
+        }
+        snap.payload["_safety"]["currents_ma"] = {"arm_left_shoulder_lift": -520.0}
+        snap.payload["_safety"]["joint_holds"] = {"arm_left_elbow_flex": 0.1}
+        snap.payload["_safety"]["gripper_holds"] = {}
+        lines = format_recording_panel(
+            "RECORD",
+            2,
+            45,
+            fps=30,
+            is_recording=True,
+            total_episodes=5,
+            actual_control_hz=49.8,
+            actual_fps=29.8,
+            frames=120,
+            payload=snap.payload,
+            fresh=True,
+            robot_state="ok",
+            timing_line="obs 1.2 | teleop 0.4 | send 0.2 | write 0.5 | loop 20.0 ms",
+            include_keys_hint=True,
+        )
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(
+            lines[0], "AlohaMini Record  [RECORD]  Ep 2/5  |  00:45 left  |  120 frames"
+        )
+        # Control rate and capture rate stay on their own dedicated single line.
+        self.assertIn("Rate   loop  49.8/50 Hz  |  save  29.8/30 FPS", lines[1])
+        self.assertNotIn("lift", lines[1])
+        self.assertIn("Body   lift 123.4 mm", lines[2])
+        self.assertIn("hold 1 arm", lines[2])
+        self.assertIn("peak L.lift -520mA", lines[2])
+        self.assertIn("Time   obs 1.2", lines[3])
+        self.assertIn("-> end ep", lines[4])
+
+        # Reset phase keeps single-line control rate without capture FPS or frame count.
+        reset_lines = format_recording_panel(
+            "RESET",
+            2,
+            8,
+            fps=30,
+            is_recording=False,
+            total_episodes=5,
+            actual_control_hz=50.0,
+            payload=snap.payload,
+            fresh=True,
+            include_keys_hint=True,
+        )
+        self.assertEqual(len(reset_lines), 4)
+        self.assertEqual(reset_lines[0], "AlohaMini Record  [RESET]  Ep 2/5  |  00:08 left")
+        self.assertEqual(reset_lines[1].strip(), "Rate   loop  50.0/50 Hz")
+
+        # Pressing "h" during record_loop activates LiftHeightEntry and suppresses
+        # both countdown and non-TTY [PC TIMING] output while the prompt is active.
+        entry = LiftHeightEntry()
+        client = Mock(client_id="client")
+        client.send_command.return_value = CommandIdentity("client", 1, "session", 0)
+        leader = Mock()
+        leader.read.return_value = {}
+        keyboard = RecordingKeyboard(entry)
+        keyboard._listener = Mock(is_alive=Mock(return_value=True))
+        clock = [0.0]
+        reads = [0]
+
+        def advance():
+            clock[0] += 0.05
+            return clock[0]
+
+        def read_with_prompt(include_images=False):
+            reads[0] += 1
+            if reads[0] == 2:
+                entry.press("h")
+            return snap
+
+        client.read_recording.side_effect = read_with_prompt
+        with (
+            patch("alohamini.apps.recording.time.perf_counter", side_effect=advance),
+            patch("alohamini.apps.recording.time.sleep"),
+            patch("alohamini.apps.recording.stop_owned_robot"),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            record_loop(
+                client,
+                "alohamini2pro",
+                leader,
+                keyboard,
+                fps=30,
+                duration_s=3.0,
+                metadata=snap.payload["_robot_metadata"],
+                profile_timing=True,
+                lift_entry=entry,
+            )
+        self.assertGreaterEqual(reads[0], 4)
+        text = out.getvalue()
+        prompt_index = text.index("Lift height (0–600 mm)")
+        self.assertNotIn("[RESET", text[prompt_index:])
+        self.assertNotIn("[PC TIMING", text[prompt_index:])
+
+    def test_record_loop_interactive_tty_updates_in_place_and_suspends_on_warning(self):
+        import os
+
+        class FakeTTY(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.writes: list[str] = []
+
+            def isatty(self):
+                return True
+
+            def write(self, s):
+                self.writes.append(s)
+                return super().write(s)
+
+        snap = snapshot()
+        snap.payload["lift_axis.height_mm"] = 150.0
+        snap.payload["_host_timing"] = {
+            "state_sample_monotonic_s": 100.0,
+            "camera_capture_monotonic_s": {},
+        }
+        snap.payload["_safety"]["currents_ma"] = {"arm_right_elbow_flex": 310.0}
+        entry = LiftHeightEntry()
+        client = Mock(client_id="client")
+        client.send_command.return_value = CommandIdentity("client", 1, "session", 0)
+        leader = Mock()
+        leader.read.return_value = {}
+        keyboard = RecordingKeyboard(entry)
+        keyboard._listener = Mock(is_alive=Mock(return_value=True))
+        clock = [0.0]
+        reads = [0]
+
+        def advance():
+            clock[0] += 0.02
+            return clock[0]
+
+        def read_with_events(include_images=False):
+            reads[0] += 1
+            if reads[0] == 5:
+                raise ResponseTimeoutError("late")
+            if reads[0] == 14:
+                # Completed lift entry increments output_epoch and must suspend the panel.
+                entry.press("h")
+                entry.press("2")
+                entry.press("0")
+                entry.press("enter")
+            return snap
+
+        client.read_recording.side_effect = read_with_events
+        tty_out = FakeTTY()
+        with (
+            patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False),
+            patch("alohamini.apps.recording.time.perf_counter", side_effect=advance),
+            patch("alohamini.apps.recording.time.sleep"),
+            patch("alohamini.apps.recording.stop_owned_robot"),
+            patch("alohamini.apps.recording.suppress_terminal_echo") as echo_mock,
+            contextlib.redirect_stdout(tty_out),
+            self.assertLogs(level="WARNING"),
+        ):
+            record_loop(
+                client,
+                "alohamini2pro",
+                leader,
+                keyboard,
+                fps=30,
+                duration_s=4.5,
+                metadata=snap.payload["_robot_metadata"],
+                episode_number=1,
+                total_episodes=3,
+                profile_timing=True,
+                lift_entry=entry,
+            )
+        echo_mock.assert_called_once()
+        self.assertGreaterEqual(reads[0], 15)
+        rendered = tty_out.getvalue()
+        self.assertIn("AlohaMini Record  [RESET]  Ep 1/3", rendered)
+        self.assertIn("Rate   loop", rendered)
+        self.assertIn("Time   obs", rendered)
+        self.assertNotIn("[PC TIMING", rendered)
+        panel_writes = [chunk for chunk in tty_out.writes if "AlohaMini Record" in chunk]
+        self.assertGreaterEqual(len(panel_writes), 4)
+        # In-place cursor-up overwrites occur on steady ticks.
+        self.assertTrue(
+            any(chunk.startswith(("\033[4A\r", "\033[5A\r")) for chunk in panel_writes)
+        )
+        # Initial render + warning suspend + LiftHeightEntry output_epoch suspend => >= 3 fresh.
+        fresh_renders = [
+            chunk for chunk in panel_writes if not chunk.startswith(("\033[4A\r", "\033[5A\r"))
+        ]
+        self.assertGreaterEqual(len(fresh_renders), 3)
+
+        # Resume computes global total_episodes = existing + remaining (never Ep 11/5).
+        resume_client = Mock(client_id="client")
+        resume_client.__enter__ = Mock(return_value=resume_client)
+        resume_client.__exit__ = Mock(return_value=False)
+        resume_client.connect_control.return_value = snap
+        resume_kbd = Mock(events=dict(exit_early=False, rerecord_episode=False, stop_recording=False))
+        resume_ds = Mock(num_episodes=10, submitted=10, saved=10)
+
+        def save_ep():
+            resume_ds.num_episodes += 1
+
+        resume_ds.save_episode.side_effect = save_ep
+        seen_totals: list[tuple[int, int]] = []
+
+        def fake_loop(*_args, **kwargs):
+            seen_totals.append((kwargs["episode_number"], kwargs["total_episodes"]))
+
+        with tempfile.TemporaryDirectory() as directory:
+            target_root = Path(directory) / "resume_ds"
+            target_root.mkdir()
+            with (
+                patch("alohamini.fixed.recording_config", return_value=(None, ())),
+                patch("alohamini.apps.recording.BimanualLeader"),
+                patch("alohamini.apps.recording.RecordingKeyboard") as kbd_cls,
+                patch("alohamini.apps.recording.HostClient", return_value=resume_client),
+                patch("alohamini.datasets.record.LocalDataset", return_value=resume_ds),
+                patch("alohamini.datasets.record.preserve_dataset"),
+                patch("alohamini.apps.recording.record_loop", side_effect=fake_loop),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                kbd_cls.return_value.__enter__.return_value = resume_kbd
+                record(
+                    "127.0.0.1",
+                    "alohamini2pro",
+                    dataset_name="resume_ds",
+                    task="pick",
+                    root=target_root,
+                    num_episodes=2,
+                    reset_time_s=0,
+                    resume=True,
+                )
+        self.assertEqual(seen_totals, [(11, 12), (12, 12)])
 
     def test_invalid_settings_fail_before_opening_leaders(self):
         with tempfile.TemporaryDirectory() as directory:

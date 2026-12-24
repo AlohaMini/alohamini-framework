@@ -8,21 +8,36 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from alohamini.calibration.camera_extrinsics import load_extrinsic_document, parent_camera_matrix
+from alohamini.calibration.camera_extrinsics import (
+    load_extrinsic_document,
+    parent_camera_matrix,
+    resolve_extrinsic_path,
+)
 from alohamini.model.cameras import CAMERA_NAMES
 from alohamini.paths import WorkspacePaths
 
+from .rectification import rectification_maps
 from .rgbd import Calibration, DepthFrame, Intrinsics
+
+_UNDISTORT_CRITERIA = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-12)
 
 
 def default_camera_transform(camera: str, serial: str, *, required: bool):
     """Look up only the active device's reviewed, fixed-mount calibration."""
-    if camera not in CAMERA_NAMES or not serial.isascii() or not serial.isalnum():
+    if (
+        not isinstance(camera, str)
+        or camera not in CAMERA_NAMES
+        or not isinstance(serial, str)
+        or not serial.isascii()
+        or not serial.isalnum()
+    ):
         raise ValueError("Invalid camera name or serial")
-    path = WorkspacePaths().calibration / "cameras" / "extrinsics" / camera / f"{serial}.yaml"
-    if not path.exists():
+    cameras_dir = WorkspacePaths().calibration / "cameras"
+    path = resolve_extrinsic_path(cameras_dir, camera, serial=serial)
+    if path is None:
         if required:
-            raise ValueError(f"Missing accepted base_link calibration: {path}")
+            expected = cameras_dir / "extrinsics" / camera / f"{serial}.yaml"
+            raise ValueError(f"Missing accepted base_link calibration: {expected}")
         return None
     matrix, bound = camera_transform(path, camera=camera, target="base_link")
     if bound != serial:
@@ -57,7 +72,7 @@ def _camera_matrix(lens: Intrinsics):
     return np.array([[lens.fx, 0, lens.ppx], [0, lens.fy, lens.ppy], [0, 0, 1.0]])
 
 
-def _distortion(lens: Intrinsics):
+def _lens_distortion(lens: Intrinsics):
     if lens.model not in (
         "none",
         "brown_conrady",
@@ -66,29 +81,90 @@ def _distortion(lens: Intrinsics):
     ):
         raise ValueError(f"Unsupported RealSense lens model: {lens.model}")
     if not any(lens.coeffs):
+        return "none", None
+    if lens.model in ("brown_conrady", "inverse_brown_conrady"):
+        return lens.model, np.asarray(lens.coeffs, dtype=np.float64)
+    raise ValueError(f"Unsupported nonzero RealSense distortion: {lens.model}")
+
+
+def _distortion(lens: Intrinsics):
+    """Return OpenCV forward Brown-Conrady distortion coefficients or None."""
+    model, coeffs = _lens_distortion(lens)
+    if coeffs is None:
         return None
-    if lens.model != "brown_conrady":
+    if model != "brown_conrady":
         raise ValueError(f"Unsupported nonzero RealSense distortion: {lens.model}")
-    return np.asarray(lens.coeffs, dtype=float)
+    return coeffs
+
+
+def _apply_brown_conrady(x: np.ndarray, y: np.ndarray, coeffs: np.ndarray):
+    k1, k2, p1, p2, k3 = coeffs.tolist()
+    r2 = x * x + y * y
+    radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+    return (
+        x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+        y * radial + 2.0 * p2 * x * y + p1 * (r2 + 2.0 * y * y),
+    )
+
+
+def _invert_brown_conrady(x: np.ndarray, y: np.ndarray, coeffs: np.ndarray):
+    if x.size == 0:
+        return x.copy(), y.copy()
+    points = np.stack((x, y), axis=-1).astype(np.float64).reshape(-1, 1, 2)
+    inverted = cv2.undistortPointsIter(
+        points,
+        np.eye(3, dtype=np.float64),
+        np.asarray(coeffs, dtype=np.float64),
+        None,
+        None,
+        _UNDISTORT_CRITERIA,
+    ).reshape(-1, 2)
+    return inverted[:, 0], inverted[:, 1]
 
 
 def _rays(lens: Intrinsics, u, v):
-    coeffs = _distortion(lens)
+    model, coeffs = _lens_distortion(lens)
+    x = (np.asarray(u, dtype=np.float64) - lens.ppx) / lens.fx
+    y = (np.asarray(v, dtype=np.float64) - lens.ppy) / lens.fy
     if coeffs is None:
-        return (u - lens.ppx) / lens.fx, (v - lens.ppy) / lens.fy
-    pixels = np.stack((u, v), axis=-1).astype(np.float32).reshape(-1, 1, 2)
-    return cv2.undistortPoints(pixels, _camera_matrix(lens), coeffs).reshape(-1, 2).T
+        return x, y
+    if model == "inverse_brown_conrady":
+        # Intel librealsense rs2_deproject_pixel_to_point evaluates the polynomial
+        # directly from distorted normalized pixel coordinates to undistorted rays.
+        return _apply_brown_conrady(x, y, coeffs)
+    return _invert_brown_conrady(x, y, coeffs)
+
+
+@lru_cache(maxsize=4)
+def realsense_rectification_maps(lens: Intrinsics):
+    """Return read-only OpenCV remap tables for a RealSense stream, or None if undistorted."""
+    model, coeffs = _lens_distortion(lens)
+    if coeffs is None:
+        return None
+    if model == "brown_conrady":
+        return rectification_maps(_camera_matrix(lens), coeffs, (lens.width, lens.height))
+    # For inverse_brown_conrady, deprojection applies F(x_d, y_d) = (x_u, y_u), so
+    # cv2.remap maps each rectified pixel (x_u, y_u) to source distorted pixel F^-1(x_u, y_u).
+    v, u = np.indices((lens.height, lens.width), dtype=np.float64)
+    xu = (u - lens.ppx) / lens.fx
+    yu = (v - lens.ppy) / lens.fy
+    xd, yd = _invert_brown_conrady(xu.ravel(), yu.ravel(), coeffs)
+    map_x = (lens.fx * xd.reshape(lens.height, lens.width) + lens.ppx).astype(np.float32)
+    map_y = (lens.fy * yd.reshape(lens.height, lens.width) + lens.ppy).astype(np.float32)
+    map_x.flags.writeable = False
+    map_y.flags.writeable = False
+    return map_x, map_y
 
 
 @lru_cache(maxsize=2)
 def _rotated_rays(calibration: Calibration, offset: float):
-    rotation = np.asarray(calibration.rotation, dtype=np.float32).reshape(3, 3)
+    rotation = np.asarray(calibration.rotation, dtype=np.float64).reshape(3, 3)
     if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5) or not np.isclose(
         np.linalg.det(rotation), 1.0, atol=1e-5
     ):
         raise ValueError("Expected a rigid depth-to-color rotation")
     lens = calibration.depth
-    v, u = np.indices((lens.height, lens.width), dtype=np.float32).reshape(2, -1)
+    v, u = np.indices((lens.height, lens.width), dtype=np.float64).reshape(2, -1)
     x, y = _rays(lens, u + offset, v + offset)
     return tuple(a * x + b * y + c for a, b, c in rotation)
 
@@ -100,15 +176,12 @@ def _project(cal, raw_z, offset):
     valid = (raw_z > 0) & (z > 0)
     np.divide(x, z, out=x, where=valid)
     np.divide(y, z, out=y, where=valid)
-    coeffs = _distortion(color)
-    if coeffs is not None:
-        k1, k2, p1, p2, k3 = coeffs.tolist()
-        r2 = x * x + y * y
-        radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
-        x, y = (
-            x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x),
-            y * radial + 2 * p2 * x * y + p1 * (r2 + 2 * y * y),
-        )
+    model, coeffs = _lens_distortion(color)
+    if coeffs is not None and valid.any():
+        if model == "inverse_brown_conrady":
+            x[valid], y[valid] = _invert_brown_conrady(x[valid], y[valid], coeffs)
+        else:
+            x[valid], y[valid] = _apply_brown_conrady(x[valid], y[valid], coeffs)
     u = color.fx * x + color.ppx
     v = color.fy * y + color.ppy
     return u, v, z
@@ -145,7 +218,7 @@ def align_depth(frame: DepthFrame) -> np.ndarray:
     du, dv = u1[valid].astype(np.intp) - u, v1[valid].astype(np.intp) - v
     if du.max() > 8 or dv.max() > 8:
         raise ValueError("Unsupported RGB-D pixel footprint")
-    z = (z0[valid] + z1[valid]) * 0.5
+    z = ((z0[valid] + z1[valid]) * 0.5).astype(np.float32)
     for dy in range(dv.max() + 1):
         for dx in range(du.max() + 1):
             mask = (du >= dx) & (dv >= dy)

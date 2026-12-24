@@ -113,7 +113,359 @@ class GripperMonitorTests(unittest.TestCase):
         ):
             monitor.update(payload, sent=True, fresh=True, permitted=True)
         self.assertIn("joint_holds=0 gripper_holds=1", output.getvalue())
+        self.assertIn("peak_current=arm_right_gripper:+0mA", output.getvalue())
         self.assertIn("current=+0.0mA grip_phase=holding output_limit=5.0%", output.getvalue())
+
+    def test_monitor_prints_peak_current_across_all_motors_without_arm_targets_or_lift_home(self):
+        from alohamini.apps.teleop_monitor import peak_current_text
+
+        payload = snapshot().payload
+        payload["_safety"]["currents_ma"] = {
+            "arm_left_shoulder_lift": 320.0,
+            "lift_axis": -1480.4,
+            "base_left_wheel": 120.0,
+            "bad_nan": float("nan"),
+            "bad_bool": True,
+        }
+        # No accepted arm targets (e.g. --no_leader) and lift unhomed (fresh=False,
+        # currents_fresh=True) still displays peak current across all motors.
+        self.assertEqual(peak_current_text(payload), "lift_axis:-1480mA")
+        with patch("time.perf_counter", return_value=0.0):
+            monitor = TeleopMonitor()
+        with (
+            patch("time.perf_counter", return_value=1.2),
+            contextlib.redirect_stdout(io.StringIO()) as live,
+        ):
+            monitor.update(
+                payload, sent=False, fresh=False, permitted=False, currents_fresh=True
+            )
+        self.assertIn("peak_current=lift_axis:-1480mA", live.getvalue())
+        self.assertNotIn("[TELEOP TRACKING]", live.getvalue())
+
+        # Stale cached payload during ZMQ timeout must report peak_current=n/a.
+        with (
+            patch("time.perf_counter", return_value=2.4),
+            contextlib.redirect_stdout(io.StringIO()) as stale,
+        ):
+            monitor.update(
+                payload, sent=False, fresh=False, permitted=False, currents_fresh=False
+            )
+        self.assertIn("peak_current=n/a", stale.getvalue())
+
+    def test_live_panel_overwrites_in_place_on_tty_and_stays_plain_on_non_tty(self):
+        import logging
+        import termios
+
+        from alohamini.apps._terminal_panel import (
+            LivePanel,
+            strip_ansi,
+            style_text,
+            suppress_terminal_echo,
+        )
+
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        # Non-TTY stream strips SGR codes and emits plain text with zero ANSI escapes.
+        plain_buf = io.StringIO()
+        plain = LivePanel(stream=plain_buf, interactive=False)
+        plain.render([style_text("line1", "1;32", enabled=True), "line2"])
+        self.assertEqual(plain_buf.getvalue(), "line1\nline2\n")
+        self.assertNotIn("\033[", plain_buf.getvalue())
+
+        # Auto-detection respects isatty(), TERM=dumb, and NO_COLOR.
+        fake_tty = FakeTTY()
+        with patch.dict(os.environ, {"TERM": "dumb"}, clear=False):
+            self.assertFalse(LivePanel(stream=fake_tty).is_interactive())
+        with patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1"}, clear=False):
+            auto = LivePanel(stream=fake_tty)
+            self.assertTrue(auto.is_interactive())
+            self.assertFalse(auto.supports_color())
+        with patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": ""}, clear=False):
+            self.assertTrue(LivePanel(stream=fake_tty).supports_color())
+
+        # Interactive TTY overwrites in place via CUU+CR, clamps visible width, and suspends.
+        tty_buf = io.StringIO()
+        tty = LivePanel(stream=tty_buf, interactive=True)
+        try:
+            with patch("shutil.get_terminal_size", return_value=os.terminal_size((20, 24))):
+                styled_long = style_text("a" * 40, "32", enabled=True)
+                tty.render([styled_long, "row2", "row3"])
+                first = tty_buf.getvalue()
+                self.assertNotIn("\033[3A\r", first)
+                self.assertIn("\r\033[2K\033[32m" + ("a" * 19) + "\033[0m\n", first)
+
+                tty_buf.truncate(0)
+                tty_buf.seek(0)
+                tty.render(["new1", "new2"])
+                second = tty_buf.getvalue()
+                self.assertTrue(second.startswith("\033[3A\r"))
+                self.assertTrue(second.endswith("\033[J"))
+
+                tty.suspend()
+                tty_buf.truncate(0)
+                tty_buf.seek(0)
+                tty.render(["fresh"])
+                self.assertFalse(tty_buf.getvalue().startswith("\033[2A\r"))
+
+            # Zero-column fallback uses 120 - 1 = 119 columns safely.
+            with patch("shutil.get_terminal_size", return_value=os.terminal_size((0, 0))):
+                tty_buf.truncate(0)
+                tty_buf.seek(0)
+                tty.render(["x" * 150])
+                last_row = strip_ansi(tty_buf.getvalue().rstrip("\n").split("\n")[-1])
+                self.assertEqual(last_row, "\033[1A\r\r\033[2K" + ("x" * 119))
+
+            # Live kernel TTY width (os.get_terminal_size) overrides stale $COLUMNS.
+            class FakeFdTTY(FakeTTY):
+                def fileno(self):
+                    return 99
+
+            fd_buf = FakeFdTTY()
+            fd_panel = LivePanel(stream=fd_buf, interactive=True)
+            try:
+                with (
+                    patch.dict(os.environ, {"COLUMNS": "120"}, clear=False),
+                    patch("os.get_terminal_size", return_value=os.terminal_size((30, 24))),
+                ):
+                    fd_panel.render(["z" * 50])
+                self.assertEqual(
+                    strip_ansi(fd_buf.getvalue().rstrip("\n")),
+                    "\r\033[2K" + ("z" * 29),
+                )
+            finally:
+                fd_panel.finish()
+
+            # Console logging auto-suspends active panels AND delivers messages to stderr.
+            root = logging.getLogger()
+            old_handlers = root.handlers[:]
+            old_level = root.level
+            err_buf = io.StringIO()
+            stream_handler = logging.StreamHandler(err_buf)
+            stream_handler.setLevel(logging.INFO)
+            try:
+                root.setLevel(logging.DEBUG)
+                root.handlers = [stream_handler]
+                with patch("sys.stderr", err_buf):
+                    tty.render(["row1", "row2"])
+                    # Filtered DEBUG message must not falsely suspend the panel.
+                    logging.getLogger("test.panel").debug("ignored debug")
+                    self.assertEqual(tty._rendered_lines, 2)
+                    # Visible WARNING message auto-suspends AND reaches the console stream.
+                    logging.getLogger("test.panel").warning("visible warning")
+                    self.assertEqual(tty._rendered_lines, 0)
+                    self.assertIn("visible warning", err_buf.getvalue())
+
+                # Empty root.handlers preserves logging.lastResort delivery while suspending.
+                last_resort_buf = io.StringIO()
+                root.handlers = []
+                with patch("sys.stderr", last_resort_buf):
+                    tty.render(["row1", "row2"])
+                    logging.getLogger("test.panel").warning("lastResort warning")
+                    self.assertEqual(tty._rendered_lines, 0)
+                    self.assertIn("lastResort warning", last_resort_buf.getvalue())
+
+                # Non-console FileHandler must NOT suspend the interactive panel.
+                with tempfile.TemporaryDirectory() as log_dir:
+                    log_path = Path(log_dir) / "file.log"
+                    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+                    try:
+                        root.handlers = [file_handler]
+                        tty.render(["row1", "row2"])
+                        logging.getLogger("test.panel").warning("file only warning")
+                        self.assertEqual(tty._rendered_lines, 2)
+                    finally:
+                        file_handler.close()
+                    self.assertIn("file only warning", log_path.read_text(encoding="utf-8"))
+            finally:
+                tty.finish()
+                root.handlers = old_handlers
+                root.setLevel(old_level)
+        finally:
+            tty.finish()
+
+        # suppress_terminal_echo clears ECHO|ECHONL, preserves ISIG, restores with TCSAFLUSH.
+        fake_stdin = Mock(isatty=Mock(return_value=True), fileno=Mock(return_value=7))
+        echo_mask = termios.ECHO | getattr(termios, "ECHONL", 0)
+        original_attrs = [0, 0, 0, echo_mask | termios.ISIG | termios.ICANON, 0, 0, []]
+        with (
+            patch("termios.tcgetattr", return_value=list(original_attrs)),
+            patch("termios.tcsetattr") as tcsetattr,
+        ):
+            with self.assertRaises(RuntimeError):
+                with suppress_terminal_echo(fake_stdin):
+                    enter_lflag = tcsetattr.call_args.args[2][3]
+                    self.assertFalse(enter_lflag & echo_mask)
+                    self.assertTrue(enter_lflag & termios.ISIG)
+                    raise RuntimeError("boom")
+            self.assertEqual(tcsetattr.call_count, 2)
+            self.assertEqual(tcsetattr.call_args.args[1], termios.TCSAFLUSH)
+            self.assertEqual(tcsetattr.call_args.args[2], original_attrs)
+
+        # termios.error on tcgetattr degrades safely without raising.
+        with patch("termios.tcgetattr", side_effect=termios.error(25, "not a tty")):
+            with suppress_terminal_echo(fake_stdin):
+                pass
+
+        # run_loop enters suppress_terminal_echo only when interactive with a keyboard.
+        client, keyboard = Mock(client_id="client"), Mock()
+        keyboard.read.return_value = None
+        client.read.return_value = snapshot()
+        with (
+            patch("alohamini.apps.teleoperation.suppress_terminal_echo") as echo_mock,
+            patch("alohamini.apps.teleoperation.TeleopMonitor") as mon_cls,
+            patch("alohamini.apps.teleoperation.stop_owned_robot"),
+        ):
+            mon_cls.return_value.is_interactive.return_value = True
+            run_loop(client, "alohamini2pro", None, keyboard)
+            echo_mock.assert_called_once()
+            echo_mock.reset_mock()
+            mon_cls.return_value.is_interactive.return_value = False
+            run_loop(client, "alohamini2pro", None, keyboard)
+            echo_mock.assert_not_called()
+
+    def test_teleop_monitor_renders_fixed_panel_in_place_and_suspends_on_lift_entry(self):
+        from alohamini.apps._terminal_panel import strip_ansi
+
+        payload = snapshot().payload
+        payload["_safety"].update(
+            {
+                "currents_ma": {"arm_left_shoulder_lift": 410.0},
+                "gripper_holds": {"arm_left_gripper": 0.4},
+            }
+        )
+        with (
+            patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+            patch("time.perf_counter", return_value=0.0),
+        ):
+            monitor = TeleopMonitor(interactive=True, target_hz=50)
+        try:
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=1.1),
+                contextlib.redirect_stdout(io.StringIO()) as first_out,
+            ):
+                monitor.update(payload, sent=True, fresh=True, permitted=True)
+            first = first_out.getvalue()
+            self.assertNotIn("\033[4A\r", first)
+            plain_lines = [
+                line.removeprefix("\r\033[2K")
+                for line in strip_ansi(first).rstrip("\n").split("\n")
+            ]
+            # Constant 4-line layout: Header, dedicated Rate, Body, Keys.
+            self.assertEqual(len(plain_lines), 4)
+            self.assertEqual(plain_lines[0], "AlohaMini Teleop  [ACTIVE]")
+            self.assertIn("Rate   loop", plain_lines[1])
+            self.assertIn("/50 Hz", plain_lines[1])
+            self.assertIn("sent", plain_lines[1])
+            self.assertNotIn("lift", plain_lines[1])
+            self.assertIn("Body   lift 100.0 mm", plain_lines[2])
+            self.assertIn("hold 1 grip", plain_lines[2])
+            self.assertIn("peak L.lift +410mA", plain_lines[2])
+            self.assertIn("T/G speed", plain_lines[3])
+
+            # Second render overwrites the 4-line block in place via CUU+CR.
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=2.2),
+                contextlib.redirect_stdout(io.StringIO()) as second_out,
+            ):
+                monitor.update(payload, sent=False, fresh=False, permitted=False)
+            self.assertTrue(second_out.getvalue().startswith("\033[4A\r"))
+            self.assertIn("[WAIT FEEDBACK]", second_out.getvalue())
+
+            # Suppressing while LiftHeightEntry is active detaches cursor tracking.
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=3.3),
+                contextlib.redirect_stdout(io.StringIO()) as suppressed,
+            ):
+                monitor.update(payload, sent=True, fresh=True, permitted=True, suppress_output=True)
+            self.assertEqual(suppressed.getvalue(), "")
+            with (
+                patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False),
+                patch("time.perf_counter", return_value=3.4),
+                contextlib.redirect_stdout(io.StringIO()) as resumed,
+            ):
+                monitor.update(
+                    payload, sent=True, fresh=True, permitted=True, suppress_output=False
+                )
+            self.assertFalse(resumed.getvalue().startswith("\033[4A\r"))
+            self.assertIn("AlohaMini Teleop", resumed.getvalue())
+        finally:
+            monitor.finish()
+
+        # LiftHeightEntry increments output_epoch whenever it writes a message.
+        entry = LiftHeightEntry()
+        entry.target(0.0, 600.0, manual=False)
+        initial_epoch = entry.output_epoch
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("h")
+            self.assertGreater(entry.output_epoch, initial_epoch)
+            mid_epoch = entry.output_epoch
+            entry.press(" ")
+            self.assertGreater(entry.output_epoch, mid_epoch)
+
+    def test_monitor_suppresses_output_while_lift_entry_is_active_and_resumes_after(self):
+        payload = snapshot().payload
+        entry = LiftHeightEntry()
+        entry.target(0.0, 600.0, manual=False)
+        with patch("time.perf_counter", return_value=0.0):
+            monitor = TeleopMonitor()
+
+        # Activate interactive lift entry with "h" and partial digits.
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("h")
+            entry.press("3")
+            entry.press("0")
+        self.assertTrue(entry.active)
+        with (
+            patch("time.perf_counter", return_value=1.2),
+            contextlib.redirect_stdout(io.StringIO()) as suppressed,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertEqual(suppressed.getvalue(), "")
+
+        # Completing entry via Enter resumes TeleopMonitor output on the next cycle.
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("enter")
+        self.assertFalse(entry.active)
+        with (
+            patch("time.perf_counter", return_value=1.3),
+            contextlib.redirect_stdout(io.StringIO()) as resumed,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertIn("[TELEOP]", resumed.getvalue())
+
+        # Canceling entry via Space also resumes TeleopMonitor output.
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("h")
+            entry.press("4")
+        self.assertTrue(entry.active)
+        with (
+            patch("time.perf_counter", return_value=2.5),
+            contextlib.redirect_stdout(io.StringIO()) as suppressed_again,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertEqual(suppressed_again.getvalue(), "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            entry.press("space")
+        self.assertFalse(entry.active)
+        with (
+            patch("time.perf_counter", return_value=2.6),
+            contextlib.redirect_stdout(io.StringIO()) as resumed_again,
+        ):
+            monitor.update(
+                payload, sent=True, fresh=True, permitted=True, suppress_output=entry.active
+            )
+        self.assertIn("[TELEOP]", resumed_again.getvalue())
 
 
 @unittest.skipUnless(importlib.util.find_spec("scservo_sdk"), "optional STS SDK not installed")
@@ -249,15 +601,28 @@ class LeaderTests(unittest.TestCase):
 
     def test_passive_acceleration_write_alarms_still_abort_and_close_both_ports(self):
         for address in (85, 41):
-            with self.subTest(address=address):
+            with self.subTest(address=address, error=0x01):
                 self.prepare_model("alohamini2pro")
                 self.factory.side_effect = iter(self.serials.values())
                 self.serials["right"].errors[(7, 3, address)] = 0x01
+                with self.assertLogs("alohamini.hardware.feetech_device", level="INFO") as logs:
+                    with self.leader() as leader:
+                        self.assertEqual(
+                            len(leader.read(ready_units(snapshot(), "alohamini2pro", "client"))),
+                            14,
+                        )
+                self.assertEqual(
+                    sum("servo_error=0x01" in r.getMessage() for r in logs.records), 1
+                )
+            with self.subTest(address=address, error=0x21):
+                self.prepare_model("alohamini2pro")
+                self.factory.side_effect = iter(self.serials.values())
+                self.serials["right"].errors[(7, 3, address)] = 0x21
                 with self.assertRaisesRegex(
-                    ConnectionError, f"gripper.*Write {address}=254.*servo_error=0x01"
+                    ConnectionError, f"gripper.*Write {address}=254.*servo_error=0x21"
                 ):
                     with self.leader():
-                        self.fail("Faulted write must not establish a leader connection")
+                        self.fail("Combined faulted write must not establish a leader connection")
                 self.assertFalse(any(s.is_open for s in self.serials.values()))
                 for serial in self.serials.values():
                     for motor_id in serial.registers:
@@ -273,15 +638,29 @@ class LeaderTests(unittest.TestCase):
 
     def test_startup_voltage_alarm_on_firmware_and_phase_remains_explicit(self):
         for address in (1, 18):
-            with self.subTest(address=address):
+            with self.subTest(address=address, error=0x01):
                 self.prepare_model("alohamini2pro")
                 self.factory.side_effect = iter(self.serials.values())
                 self.serials["right"].errors[(7, 2, address)] = 0x01
+                with self.assertLogs("alohamini.hardware.feetech_device", level="INFO") as logs:
+                    with self.leader() as leader:
+                        self.assertEqual(
+                            len(leader.read(ready_units(snapshot(), "alohamini2pro", "client"))),
+                            14,
+                        )
+                self.assertEqual(
+                    sum("servo_error=0x01" in r.getMessage() for r in logs.records), 1
+                )
+                self.assertFalse(any(s.is_open for s in self.serials.values()))
+            with self.subTest(address=address, error=0x21):
+                self.prepare_model("alohamini2pro")
+                self.factory.side_effect = iter(self.serials.values())
+                self.serials["right"].errors[(7, 2, address)] = 0x21
                 with self.assertRaisesRegex(
-                    ConnectionError, f"gripper.*Read {address}.*Input voltage error"
+                    ConnectionError, f"gripper.*Read {address}.*Input voltage error.*Overload"
                 ):
                     with self.leader():
-                        self.fail("A startup register alarm must not be hidden")
+                        self.fail("A combined startup register alarm must not be hidden")
                 self.assertFalse(any(s.is_open for s in self.serials.values()))
 
     def test_voltage_only_torque_off_readback_allows_passive_leader_connection(self):
@@ -1084,7 +1463,7 @@ class TeleoperationTests(unittest.TestCase):
         client.send_command.return_value = CommandIdentity("client", 1, "session", 0)
         with (
             patch("alohamini.apps.teleoperation.stop_owned_robot"),
-            self.assertRaisesRegex(RuntimeError, "控制状态"),
+            self.assertRaisesRegex(RuntimeError, "control state changed"),
         ):
             run_loop(client, "alohamini2pro", leader, None)
         self.assertEqual(client.send_command.call_count, 2)
@@ -1112,6 +1491,133 @@ class TeleoperationTests(unittest.TestCase):
         self.assertEqual(targets["x.vel"], 0)
         self.assertEqual(targets["lift_axis.height_mm"], 100)
 
+    def test_stop_hands_off_idle_lease_when_supported(self):
+        # Owned active lease on a supporting Host uses a single atomic IDLE_LEASE.
+        client = Mock(client_id="client")
+        active, confirmed_idle = snapshot(), snapshot()
+        active.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "active",
+            }
+        )
+        confirmed_idle.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "ready",
+                "target_source": "idle",
+                "command": {"client_id": "client", "sequence": 8},
+            }
+        )
+        client.read.side_effect = [active, confirmed_idle]
+        client.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        client.send_command.assert_called_once_with({"control.idle": 1}, based_on=active)
+
+        # Prefetched snapshot before first command ACK sends measured hold first, then IDLE_LEASE.
+        client2 = Mock(client_id="client")
+        prefetched, confirmed_stop, confirmed_idle2 = snapshot(), snapshot(), snapshot()
+        prefetched.payload["_safety"].update({"supports_idle_lease": True, "control_owner": None})
+        confirmed_stop.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "active",
+                "command": {"client_id": "client", "sequence": 2},
+            }
+        )
+        confirmed_idle2.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "ready",
+                "target_source": "idle",
+                "command": {"client_id": "client", "sequence": 3},
+            }
+        )
+        client2.read.side_effect = [prefetched, confirmed_stop, confirmed_idle2]
+        client2.send_command.side_effect = [
+            CommandIdentity("client", 2, "session", 0),
+            CommandIdentity("client", 3, "session", 0),
+        ]
+        stop_owned_robot(client2, "alohamini2pro", CommandIdentity("client", 1, "session", 0))
+        self.assertEqual(client2.send_command.call_count, 2)
+        self.assertEqual(len(client2.send_command.call_args_list[0].args[0]), 18)
+        self.assertEqual(client2.send_command.call_args_list[1].args[0], {"control.idle": 1})
+        self.assertIs(client2.send_command.call_args_list[1].kwargs["based_on"], confirmed_stop)
+
+    def test_stop_warns_cleanly_when_idle_handoff_is_not_sent(self):
+        client = Mock(client_id="client")
+        first, confirmed_stop = snapshot(), snapshot()
+        first.payload["_safety"].update({"supports_idle_lease": True, "control_owner": None})
+        confirmed_stop.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "phase": "active",
+                "command": {"client_id": "client", "sequence": 8},
+            }
+        )
+        client.read.side_effect = [first, confirmed_stop]
+        client.send_command.side_effect = [CommandIdentity("client", 8, "session", 0), None]
+        with self.assertLogs("alohamini.apps.teleoperation", level="WARNING") as logs:
+            stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        self.assertEqual(client.send_command.call_count, 2)
+        self.assertIn("Idle handoff was not sent after stop", logs.output[0])
+
+    def test_stop_skips_idle_handoff_when_lease_changed_after_stop(self):
+        client = Mock(client_id="client")
+        first, confirmed_stop = snapshot(), snapshot()
+        first.payload["_safety"].update({"supports_idle_lease": True, "control_owner": None})
+        confirmed_stop.payload["_safety"].update(
+            {
+                "supports_idle_lease": True,
+                "control_owner": "client",
+                "control_epoch": 1,
+                "phase": "active",
+                "command": {"client_id": "client", "sequence": 8},
+            }
+        )
+        client.read.side_effect = [first, confirmed_stop]
+        client.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        client.send_command.assert_called_once()
+
+    def test_stop_projects_one_tick_lift_bounce_and_falls_back_to_lift_stop_on_overrun(self):
+        from alohamini.runtime.handover import measured_hold_targets
+
+        # One-tick negative bounce at home projects cleanly to 0.0 mm.
+        client = Mock(client_id="client")
+        first, confirmed = snapshot(), snapshot()
+        first.payload["lift_axis.height_mm"] = -131.0 / 4096.0
+        first.payload["_safety"]["control_owner"] = "client"
+        confirmed.payload["_safety"]["command"] = {"client_id": "client", "sequence": 8}
+        client.read.side_effect = [first, confirmed]
+        client.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        targets = client.send_command.call_args.args[0]
+        self.assertEqual(targets["lift_axis.height_mm"], 0.0)
+        self.assertEqual(targets["x.vel"], 0.0)
+
+        # Genuine overrun beyond 1 mm is rejected by measured_hold_targets, while
+        # stop_owned_robot still halts the arms/base and issues lift_axis.stop=1.0.
+        overrun = snapshot()
+        overrun.payload["lift_axis.height_mm"] = -5.0
+        overrun.payload["_safety"]["control_owner"] = "client"
+        with self.assertRaises(ValueError):
+            measured_hold_targets(overrun, ["arm_left_gripper.pos", "lift_axis.height_mm"])
+        client2 = Mock(client_id="client")
+        client2.read.side_effect = [overrun, confirmed]
+        client2.send_command.return_value = CommandIdentity("client", 8, "session", 0)
+        stop_owned_robot(client2, "alohamini2pro", CommandIdentity("client", 7, "session", 0))
+        fallback = client2.send_command.call_args.args[0]
+        self.assertNotIn("lift_axis.height_mm", fallback)
+        self.assertEqual(fallback["lift_axis.stop"], 1.0)
+        self.assertEqual(fallback["arm_left_gripper.pos"], 50.0)
+        self.assertEqual(fallback["x.vel"], 0.0)
+
     def test_stop_supersedes_inflight_first_command_on_same_lease(self):
         client = Mock(client_id="client")
         idle, confirmed = snapshot(), snapshot()
@@ -1136,7 +1642,7 @@ class TeleoperationTests(unittest.TestCase):
         with self.assertLogs("alohamini.apps.teleoperation", level="WARNING") as logs:
             stop_owned_robot(client, "alohamini2pro", CommandIdentity("client", 1, "session", 0))
         client.read.assert_called_once()
-        self.assertIn("停止目标未发送", logs.output[0])
+        self.assertIn("Stop target was not sent", logs.output[0])
 
     def test_stop_does_not_claim_other_or_restarted_host(self):
         for owner, session, epoch in (
@@ -1361,3 +1867,42 @@ class TeleoperationTests(unittest.TestCase):
                 main(["teleoperate", "--host", "127.0.0.1", "--robot_model", "alohamini2pro"]), 1
             )
         self.assertIn("calibration", errors.getvalue())
+
+    def test_run_loop_suppresses_monitor_while_lift_entry_is_active(self):
+        from types import SimpleNamespace
+
+        clock = SimulatedClock()
+        entry = LiftHeightEntry()
+        client, keyboard = Mock(client_id="client"), Mock()
+        client.read.side_effect = lambda: snapshot()
+        keyboard.read.return_value = set()
+        step = 0
+        output = io.StringIO()
+
+        def send(_action, *, based_on):
+            nonlocal step
+            step += 1
+            if step == 1:
+                entry.press("h")
+                entry.press("2")
+            elif step == 3:
+                entry.press("enter")
+            return CommandIdentity("client", step, "session", 0)
+
+        def wait(_duration):
+            clock.now += 1.2
+
+        stop = SimpleNamespace(is_set=lambda: step >= 4, wait=wait)
+        client.send_command.side_effect = send
+        with (
+            patch("time.perf_counter", side_effect=clock),
+            patch("alohamini.apps.teleoperation.stop_owned_robot"),
+            contextlib.redirect_stdout(output),
+        ):
+            run_loop(client, "alohamini2pro", None, keyboard, stop_event=stop, lift_entry=entry)
+        text = output.getvalue()
+        # No [TELEOP] output should appear between the active prompt and completion.
+        prompt_index = text.index("Lift height (mm): 2")
+        done_index = text.index("Lift target: 2 mm")
+        self.assertNotIn("[TELEOP]", text[prompt_index:done_index])
+        self.assertIn("[TELEOP]", text[done_index:])

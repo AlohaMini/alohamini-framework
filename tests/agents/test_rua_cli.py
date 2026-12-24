@@ -318,7 +318,7 @@ def test_upstream_grpo_yaml_and_dry_run_guard(tmp_path, launch, monkeypatch):
 
 @pytest.mark.parametrize(
     "tasks",
-    [None, ["reach", "color-sort", "tangram", "color-sort-handover"]],
+    [None, ["reach", "push", "color-sort", "tangram"]],
     ids=["default", "selected"],
 )
 def test_embodichain_grpo_uses_live_task_products(tmp_path, launch, monkeypatch, tasks):

@@ -10,9 +10,12 @@ def top_face(mask):
     row, col = np.mgrid[top : bottom + 1, left : right + 1].reshape(2, -1)
     rays = np.column_stack((col, row, np.ones(len(col)))) @ np.linalg.inv(camera.K).T
     points = rays * depth[row, col, None] @ pose[:3, :3].T + pose[:3, 3]
-    face = points[np.abs(points[:, 2] - np.percentile(points[:, 2], 80)) < 0.002]
+    # Exclude the rounded rim. A pixel on a flat horizontal face covers an
+    # area proportional to optical depth cubed under perspective projection.
+    on_top = np.abs(points[:, 2] - np.percentile(points[:, 2], 80)) < 0.0005
+    face = points[on_top]
     low, high = np.percentile(face[:, :2], [2, 98], axis=0)
-    return max(high - low), (low + high) / 2
+    return max(high - low), np.average(face[:, :2], axis=0, weights=depth[row, col][on_top] ** 3)
 
 
 pickup, drop = {}, {}
@@ -51,6 +54,5 @@ robot.wait(5)
 robot.set_grippers(opened, 0.45)
 robot.wait(9)
 move(drop, 0.901, 0.55)
-move(pickup, 0.901, 0.95)
 robot.home()
 robot.wait(23)

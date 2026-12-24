@@ -8,7 +8,7 @@ import sys
 import time
 from collections import namedtuple
 
-from alohamini.hardware.feetech import _PacketPort
+from alohamini.hardware.feetech import _PacketPort, format_servo_error
 from alohamini.hardware.feetech_device import _MODEL_NUMBERS
 
 DEFAULT_PORT = "/dev/ttyACM0"
@@ -94,7 +94,9 @@ class MotorMaintenance(MotorStateReader):
     def checked_read(self, motor_id, register):
         value, error = self.read(motor_id, register)
         if error:
-            raise OSError(f"ID={motor_id} {register}: servo_error=0x{error:02x}")
+            raise OSError(
+                f"ID={motor_id} {register}: servo_error=0x{error:02x} ({format_servo_error(error)})"
+            )
         return value
 
     def identify(self, motor_id):
@@ -125,7 +127,8 @@ class MotorMaintenance(MotorStateReader):
                 port.is_using = False
             if error:
                 raise OSError(
-                    f"ID={motor_id} {register}: transport={result}, servo_error=0x{error:02x}"
+                    f"ID={motor_id} {register}: servo_error=0x{error:02x} "
+                    f"({format_servo_error(error)})"
                 )
             return
 
@@ -234,7 +237,10 @@ def reset_motors_torque(port, motor_id=None):
                     raise OSError(f"ID={current_id}: torque-off unconfirmed: {write_error}")
                 print(f"------- motor_{current_id} reset torque complete!------")
                 if flags:
-                    print(f"ID={current_id}: servo_error=0x{flags:02x} remains set")
+                    print(
+                        f"ID={current_id}: servo_error=0x{flags:02x} ({format_servo_error(flags)}) "
+                        "remains set"
+                    )
             except (OSError, ValueError) as exc:
                 errors.append(str(exc))
         if errors:
@@ -254,7 +260,7 @@ def probe_scan_ids(bus):
             print(f"ID={motor_id}: unsupported model {number}; skipping STS register reads")
             continue
         if error:
-            print(f"ID={motor_id}: servo_error=0x{error:02x}")
+            print(f"ID={motor_id}: servo_error=0x{error:02x} ({format_servo_error(error)})")
         found[f"motor_{motor_id}"] = Motor(motor_id, models[number])
     return found
 
@@ -290,9 +296,15 @@ def collect_states(bus, motors):
             None if position is None else round(_motor_angle_from_position(position), 1)
         )
         if flags:
-            errors.append(f"{name}: servo_error=0x{flags:02x}")
+            detail = format_servo_error(flags, voltage_raw=state.get("Voltage"))
+            errors.append(f"{name}: servo_error=0x{flags:02x} ({detail})")
         rows.append((name, state))
     return rows, errors
+
+
+def _voltage_warning_motor(message: str) -> str | None:
+    prefix, sep, _ = message.partition(": servo_error=0x01 (")
+    return prefix if sep else None
 
 
 def get_motors_states(port):
@@ -360,8 +372,36 @@ def get_motors_states(port):
             print(f"Online IDs: [{ids_str}] on {port}")
             printed_lines = 0
             interval_s = 0.1
+            last_voltage_motors: tuple[str, ...] = ()
             while True:
                 rows, errors = collect_states(bus, motors)
+                voltage_warnings = []
+                voltage_motors = []
+                other_errors = []
+                for err in errors:
+                    motor_name = _voltage_warning_motor(err)
+                    if motor_name is not None:
+                        voltage_warnings.append(err)
+                        voltage_motors.append(motor_name)
+                    else:
+                        other_errors.append(err)
+                voltage_key = tuple(sorted(voltage_motors))
+                if voltage_key != last_voltage_motors:
+                    if printed_lines > 0:
+                        _move_up(printed_lines)
+                        for _ in range(printed_lines):
+                            _clear_line()
+                            sys.stdout.write("\n")
+                        _move_up(printed_lines)
+                        printed_lines = 0
+                    if voltage_warnings:
+                        for warning in voltage_warnings:
+                            _clear_line()
+                            sys.stdout.write(warning + "\n")
+                    else:
+                        _clear_line()
+                        sys.stdout.write("Input voltage warning cleared.\n")
+                    last_voltage_motors = voltage_key
                 maxw = _term_width()
                 sep = "-" * min(maxw, 140)
                 header = (
@@ -370,10 +410,11 @@ def get_motors_states(port):
                     f"{'ACC':>6} | {'VOLT':>4} | {'CURR(MA)':>8} | {'TEMP':>4} | {'PHASE':>5}"
                 )
                 header = header[:maxw] if len(header) > maxw else header
+                status_line = f"Updated: {time.strftime('%H:%M:%S')}   (Ctrl+C to exit)"
                 frame_lines = (
                     [sep, header]
                     + [_format_row(n, s, maxw) for (n, s) in rows]
-                    + [sep, f"Updated: {time.strftime('%H:%M:%S')}   (Ctrl+C 退出)", *errors]
+                    + [sep, status_line, *other_errors]
                 )
 
                 _move_up(printed_lines)

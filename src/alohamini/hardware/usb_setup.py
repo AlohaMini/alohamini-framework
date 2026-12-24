@@ -143,7 +143,7 @@ def _leader_rules(known):
 
 
 def legacy_leader_bindings(workspace, leader_id):
-    """只有登记历史能证明旧文件归属时才返回设备对。"""
+    """Return the legacy USB pair only when registration history proves file ownership."""
     directory = workspace.calibration / "devices"
     active = directory / "leader.json"
     if not active.exists() or not all(
@@ -187,7 +187,7 @@ def preserve_legacy_leader_calibration(workspace, leader_id):
 
 
 def registered_leader_directory(workspace, ports, active_sides, available):
-    """按同一次 USB 快照找到标定目录，不迁移文件或打开电机。"""
+    """Find the calibration directory from one USB snapshot; never migrate or open motors."""
     devices = workspace.calibration / "devices"
     base = workspace.calibration / "teleoperators" / "usb"
     if ports is None:

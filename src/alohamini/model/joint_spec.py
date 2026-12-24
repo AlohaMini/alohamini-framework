@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from alohamini._validation import finite_number
+from alohamini.calibration.lift import LIFT_FEEDBACK_TOLERANCE_M
 from alohamini.model import RobotModel, get_robot_model
 from alohamini.model.loader import _read_json
 from alohamini.model.reference_signature import arm_signature, canonical_arm_signature
@@ -26,6 +27,13 @@ _ARM_SUFFIXES = (
 
 @dataclass(frozen=True)
 class JointSpecification:
+    """Single-joint model coordinate bounds and boundary-policy margins.
+
+    ``[lower, upper]`` defines the nominal URDF-contained interval.
+    ``command_inset`` shrinks commanded targets inward without rescaling model
+    coordinates; ``feedback_tolerance`` allows small outward measurement
+    overshoot (``"boundary_tolerance"``) without clipping raw readings.
+    """
     name: str
     host_field: str
     unit: str
@@ -66,12 +74,22 @@ class JointSpecification:
         excess = max(self.lower - position, position - self.upper)
         return "boundary_tolerance" if excess <= self.feedback_tolerance + 1e-12 else "outside"
 
+    def project_feedback(self, position):
+        """Project boundary-tolerance feedback into [lower, upper]; reject outside."""
+        if self.feedback_status(position) == "outside":
+            raise ValueError(f"{self.name}: feedback outside model limits ({position})")
+        return min(self.upper, max(self.lower, position))
+
 
 class ModelJointSpecification:
     """One fixed contract shared by both arms and every device of this model.
 
-    Nominal coordinates, an inward command buffer and feedback tolerance have
-    distinct meanings. None expands a servo limit or estimates a new zero.
+    Boundary budgets are strictly separated and never expand limits or move zeros:
+    - ``command_inset_deg``: inward margin removed from nominal limits for commands.
+    - ``max_projection_deg``: maximum allowed inward adjustment when projecting
+      model targets onto a narrower device range (must be >= ``command_inset_deg``).
+    - ``feedback_tolerance_deg``: outward margin where raw feedback is tolerated
+      as ``"boundary_tolerance"`` before faulting as ``"outside"``.
     """
 
     def __init__(self, model: RobotModel, descriptor: dict):
@@ -159,8 +177,14 @@ class ModelJointSpecification:
                 max(closed, opened),
                 closed,
                 grip["direction"],
+                0.0,
+                math.radians(policy["feedback_tolerance_deg"]),
             )
         lower, upper = data["lift"]["limits_m"]
+        lift_tolerance = data["lift"].get("feedback_tolerance_m", LIFT_FEEDBACK_TOLERANCE_M)
+        finite_number(lift_tolerance, "lift feedback_tolerance_m")
+        if not 0 <= lift_tolerance <= 0.002:
+            raise ValueError("Lift feedback tolerance must lie in [0, 0.002] m")
         joints["vertical_move"] = JointSpecification(
             "vertical_move",
             "lift_axis.height_mm",
@@ -169,6 +193,8 @@ class ModelJointSpecification:
             upper,
             lower,
             None,
+            0.0,
+            lift_tolerance,
         )
         expected = {motor.name for motor in model.actuators if motor.name.startswith("arm_")}
         if {
@@ -185,6 +211,10 @@ class ModelJointSpecification:
             or pose.get("angle_basis") != "nominal_model_endpoints_pending_hardware_qualification"
         ):
             raise ValueError("Provide the explicit, unqualified folded calibration pose")
+        # Calibration pose "folded_endpoints" records nominal light-contact angles
+        # pending hardware qualification. In v2 specs, explicit angle_deg entries
+        # also declare encoder_rounding ("nearest"/"floor"/"ceil") so reference
+        # tick quantization is deterministic at half-tick boundaries.
         capture_positions = {}
         for name, row in joints.items():
             if row.unit != "rad":
@@ -265,14 +295,17 @@ class ModelJointSpecification:
 
     @property
     def signature(self):
+        """SHA-256 of the complete canonicalized descriptor (model, lift, and arms)."""
         value = json.dumps(self._descriptor, sort_keys=True, allow_nan=False).encode()
         return hashlib.sha256(value).hexdigest()
 
     @property
     def arm_signature(self):
+        """Canonical SHA-256 over arm-only coordinate semantics shared across models."""
         return arm_signature(self._descriptor)
 
     def matches_arm_signature(self, signature):
+        """Accept either a canonical arm signature or this descriptor's full signature."""
         return (
             canonical_arm_signature(signature) == self.arm_signature
             or signature == self.signature

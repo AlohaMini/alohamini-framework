@@ -46,7 +46,7 @@ class RobotTools:
         }
         if vision.estimator is not None:
             self.handlers["estimate_3d"] = vision.estimate_3d
-        for name in ("move_arms", "set_grippers"):
+        for name in ("move_arms", "set_grippers", "set_lift", "move_base"):
             if hasattr(backend, name):
                 self.handlers[name] = getattr(backend, name)
         if skills is not None:
@@ -365,12 +365,16 @@ class RobotTools:
                 "move_arms",
                 "gripper",
                 "set_grippers",
+                "set_lift",
+                "move_base",
                 "wait",
                 "run_policy",
             ):
-                if name != "goto" or not kwargs.get("dry_run"):
+                if name not in ("goto", "move_arms", "set_lift", "move_base") or not kwargs.get(
+                    "dry_run"
+                ):
                     for _, _, info in self.pictures:
                         info["before_action"] = True
                     self.views = {}
-                    if name in ("run_policy", "move_arms"):
+                    if name in ("run_policy", "move_arms", "set_lift", "move_base"):
                         self.angles.clear()

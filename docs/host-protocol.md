@@ -4,7 +4,28 @@
 
 `alohamini.client.HostClient` reads state and images and sends named motion targets. Use `alohamini inspect` for read-only CLI queries.
 
-This reference is for custom clients and policy development. For daily teleoperation, collection, and evaluation, see the [user guide](alohamini.md) and [training and deployment](training.md).
+This reference is the single source of truth for the Host wire protocol, coordinate frame, shared runtime motion limits/tolerances, and error semantics across custom Python clients, ROS 2, policy evaluation, and [Robot agents](agents.md). For daily teleoperation, collection, and evaluation, see the [user guide](alohamini.md) and [training and deployment](training.md).
+
+## Coordinate frame, runtime primitives, and default limits
+
+All native platform interfaces (`HostClient`, `alohamini.runtime`, ROS 2, and native agent backends) use the REP-103 **`base_link`** frame: **+X forward, +Y left, +Z up**, in metres and degrees (Fast-RUA translates internally to its pretrained frame).
+
+Physical AlohaMini hardware is a lightweight, low-power tabletop/mobile platform operated under on-site supervision. Read-only inspection is the default; enabling motion grants one-time session authorization while the Raspberry Pi Host continuously enforces joint soft limits, current/torque protection, and a 2 s communication watchdog. Between commands or at the end of a motion segment, `HostControlSession` hands control back to supervised idle via `IDLE_LEASE` (`{"control.idle": 1}`) or stops owned motion on failure.
+
+Higher-level Python controllers share one motion implementation in `alohamini.runtime.host_motion` (`HostControlSession`, `execute_joint_trajectory`, `execute_lift_move`, `execute_base_motion`) and one set of numeric defaults in `alohamini.runtime.control_defaults` (also imported by `RobotCommands` and `TCPTrackingConfig`):
+
+| Parameter | Default | Scope / Notes |
+| --- | --- | --- |
+| Control rate (`CONTROL_FPS`) | `30 Hz` (`1/30 s`) | Ramp streaming cadence and wait ticks |
+| Arm joint / TCP linear speed | `1.5 rad/s` / `0.2 m/s` | `MAX_JOINT_VELOCITY_RAD_S`, `MAX_TCP_LINEAR_VELOCITY_M_S` |
+| Per-command joint / TCP step clamp | `0.20 rad` / `0.05 m` | `MAX_JOINT_STEP_RAD`, `MAX_TCP_STEP_M` in `HostControlSession` |
+| Arm tracking error / goal tolerance | `0.35 rad` / `0.03 rad` | `ARM_TRACKING_ERROR_RAD`, `ARM_GOAL_TOLERANCE_RAD` |
+| Arm / gripper boundary margins | `2.0°` arm inset (`0°` gripper) / `±2.0°` feedback tolerance | `command_inset_deg` (arms only) and `feedback_tolerance_deg` (arms and grippers) in `joint_spec.json`; outward boundary noise is projected without modifying raw readings |
+| Lift ramp speed / goal tolerance | `0.04 m/s` / `0.003 m` (`3 mm`) | `LIFT_SPEED_M_S`, `LIFT_GOAL_TOLERANCE_M`; homed boundary jitter within `±1 mm` is projected via `project_lift_feedback` |
+| Interactive base velocity limit | `±0.25 m/s` (x/y), `±75 deg/s` (theta) | `MAX_BASE_XY_M_S`, `MAX_BASE_THETA_DEG_S` (`BASE_SPEED_LEVELS[-1]`); `execute_base_motion` always confirms a zero-velocity stop frame before `IDLE_LEASE` |
+| Policy base velocity ceiling | `±0.5 m/s` (x/y), `±120 deg/s` (theta) | `POLICY_MAX_BASE_XY_M_S`, `POLICY_MAX_BASE_THETA_DEG_S` in `HostControlSession` |
+| Confirm / idle ACK / goal grace timeout | `0.5 s` / `1.0 s` / `1.0 s` | `COMMAND_CONFIRM_TIMEOUT_S`, `IDLE_ACK_TIMEOUT_S`, `GOAL_TIME_TOLERANCE_S` |
+| Host watchdog timeout | `2.0 s` | Enforced on Raspberry Pi Host; valid hardware writes renew it |
 
 ## Robot descriptions
 
@@ -92,6 +113,16 @@ The Host watchdog timeout is 2 seconds. Only valid commands that complete hardwa
 
 Check version, read times, and valid values before using `_motor_feedback`; do not replace missing fields with zeros.
 
+Key diagnostic fields inside `_safety` include `phase`, `fault`, `current_trip`, `feedback_valid`, `control_owner`, `control_epoch`, `watchdog_active`, `joint_holds`, `gripper_holds`, `currents_ma`, and `lift_reference_valid`. When `_motor_feedback` reports a non-zero Feetech STS `packet_error` bitmask, active flags follow:
+
+| Bit | Meaning |
+| --- | --- |
+| `0x01` | Input voltage error (supply voltage outside configured servo limits) |
+| `0x02` | Angle limit error |
+| `0x04` | Overheat error |
+| `0x08` | OverEle (overcurrent) error |
+| `0x20` | Overload error |
+
 `client.software_version` returns a copy with `pc`, `host`, and `status`. Only the Python source hashes determine `matching` or `different`. Missing hashes give `unconfirmed`. Before the first reply, after a read timeout or connection failure, and after `close()`, the status is `unconfirmed` and `host` is `None`. A successful read refreshes the report. Restart each updated process to refresh its local identity.
 
 Control requires `_safety.version=1`. A missing or unsupported version allows state reads but disables commands. When both peers report `_software.control_sha256`, the client warns on differences in hardware, runtime, calibration, model loading and protocol code. Training or policy edits alone only change `status`. The digest excludes model assets and device calibration data and grants no control rights. Older peers without a control digest use the full source check.
@@ -102,7 +133,24 @@ Lift parameters are in `_robot_metadata.lift_axis`: `ticks_per_revolution`, `lea
 
 ## Errors and resource boundaries
 
+### Client and wire errors
+
 `ProtocolError` indicates a protocol error; `ModelMismatchError`, a model mismatch; `ResponseTimeoutError`, a timeout; `alohamini.errors.ConnectionError`, a transport error; and `CommandRejectedError`, current client conditions preventing submission. Read errors never return the previous frame.
+
+### `HostControlSession` runtime errors
+
+`alohamini.runtime.host_motion` distinguishes pre-motion refusals from in-flight faults:
+
+| Exception | Meaning | Handling |
+| --- | --- | --- |
+| `ValueError`, `TypeError` | Invalid argument or out-of-range target detected **before** any command is queued | No motion occurred; adjust parameters and retry |
+| `PermissionError` | Motion requested when the caller's write gate (`ensure_writable`) rejects writes | No motion occurred; enable motion when authorized |
+| `TimeoutError` | Host did not confirm a queued command or idle handoff within timeout | `HostControlSession` stops owned motion; inspect state/link before continuing |
+| `RuntimeError` | Stale feedback, Host session/calibration/lift-reference change, tracking failure, or validation error **after** a command was already queued (`Host motion interrupted`) | `HostControlSession` stops owned motion; never treated as a no-motion refusal |
+
+For higher-level Agent, sandbox cell, and MCP tool error semantics, see [Robot agents](agents.md#tool-and-mcp-error-semantics).
+
+### Resource boundaries
 
 Duplicate JSON keys, nonfinite numbers, unsupported robot metadata versions, and inconsistent image envelopes are rejected. Limits are 1 MiB JSON, 8 MiB per frame, 32 MiB per response, and 16 cameras. JPEGs are returned as bytes; the client does not decode or validate pixels.
 

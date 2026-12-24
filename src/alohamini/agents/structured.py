@@ -5,6 +5,7 @@ import json
 import numpy as np
 
 from alohamini.agents.gateway import GatewayAgent
+from alohamini.agents.host_prompt import HOST_READ_ONLY_NOTE, HOST_SAFETY_RULES
 from alohamini.agents.runtime import Decision
 from alohamini.agents.types import euler as euler
 
@@ -86,8 +87,16 @@ class StructuredAgent(GatewayAgent):
             if "move_arms" in tools.handlers
             else "Use one arm per call."
         )
+        if hasattr(tools.backend, "_motion"):
+            host_rules = (
+                f"\n{HOST_SAFETY_RULES}"
+                if tools.backend._motion
+                else f"\n{HOST_READ_ONLY_NOTE}"
+            )
+        else:
+            host_rules = ""
         return (
-            f"{tools.backend.describe()}\n{mode} Cameras: {', '.join(tools.views)}. "
+            f"{tools.backend.describe()}{host_rules}\n{mode} Cameras: {', '.join(tools.views)}. "
             "Use one tool call per turn. Images follow each tool response. "
             "Positions are URDF TCP coordinates in metres in the shared scene frame. "
             "rotation is the measured TCP-to-scene rotation matrix. "

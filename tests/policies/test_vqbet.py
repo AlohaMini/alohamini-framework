@@ -127,7 +127,7 @@ def test_stage_counter_changes_only_after_success_and_survives_reload(recording,
     assert report["valid_action_steps"] == len(data) * clone.config.action_chunk_size
 
     from alohamini.learning.trajectory_execution import prepare_execution
-    from alohamini.trajectory_execution import ExecutionConfig
+    from alohamini.trajectory.execution import ExecutionConfig
     from tests.policies.test_diffusion_fastwam import check_named_action
 
     prepare_execution(restored, ExecutionConfig(continuity="blend"), blend_steps=1)

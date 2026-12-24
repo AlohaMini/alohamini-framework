@@ -1,11 +1,11 @@
-"""三端共用的 USB 串口枚举，保留驱动可直接打开的设备名。"""
+"""Cross-platform USB serial enumeration preserving driver-openable device names."""
 
 import sys
 from pathlib import Path
 
 
 def serial_port_key(device):
-    # COM 端口是设备名，转换成文件绝对路径后无法交给串口驱动。
+    # Windows COM ports are device names; resolving them as paths breaks serial drivers.
     return device.upper() if sys.platform == "win32" else str(Path(device).resolve())
 
 

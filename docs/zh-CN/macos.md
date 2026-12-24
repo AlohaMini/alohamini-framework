@@ -1,5 +1,7 @@
 # macOS 使用手册
 
+[English](../macos.md) | **简体中文**
+
 Mac 使用 `alohamini` 环境进行遥操、数采、训练和评估，机器人 Host 使用 Ubuntu。以下以 `alohamini2pro` 为例；`alohamini2` 使用相同流程，将命令中的型号替换即可。
 
 | 芯片 | 系统与 Python | 使用范围 |

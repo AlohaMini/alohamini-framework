@@ -132,7 +132,10 @@ class LeaderReader:
                     self.stop.wait(max(0, 0.01 - (time.monotonic() - started)))
         except Exception as exc:
             self.error = exc
-            print(f"主臂读取服务不可用，请检查串口和已有标定。{exc}", flush=True)
+            print(
+                f"Leader reader unavailable; check serial ports and calibration: {exc}",
+                flush=True,
+            )
 
     def read(self, max_age_s):
         if self.error is not None:

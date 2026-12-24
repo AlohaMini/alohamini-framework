@@ -238,7 +238,7 @@ def _checkpoint_pointer(path):
 
 
 def _link(target, destination):
-    """只替换断点入口，保留真正的训练目录。"""
+    """Atomically replace a checkpoint pointer while preserving the target training directory."""
     previous_pointer = _checkpoint_pointer(destination)
     if destination.exists() and not previous_pointer:
         raise FileExistsError(destination)
@@ -248,7 +248,7 @@ def _link(target, destination):
         pending.replace(destination)
         return
 
-    # 使用普通 Windows 账户也能创建目录联接。编号断点保存后才更新入口。
+    # Directory junctions work without admin privileges on Windows; updated after checkpoint save.
     subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
          "New-Item -ItemType Junction -Path . -Name $env:ALOHAMINI_CHECKPOINT_ENTRY "

@@ -23,6 +23,7 @@ class BaseKinematics:
     def __init__(self, description):
         poses = description.forward()
         rows, self.geometry = [], []
+        bottoms = []
         for name in self.names:
             joint = description.joints[name]
             if joint.kind != "continuous":
@@ -32,13 +33,18 @@ class BaseKinematics:
             if cylinder is None:
                 raise ValueError(f"Wheel needs an explicit collision cylinder: {name}")
             pose = poses[joint.child]
-            center = (pose @ origin(collision))[:3, 3]
+            frame = pose @ origin(collision)
+            center = frame[:3, 3]
             axle = pose[:3, :3] @ joint.axis
             tangent = np.cross(axle, [0, 0, 1])[:2]
             if np.linalg.norm(tangent) < 0.99:
                 raise ValueError("Planar wheel axle must be horizontal")
             tangent /= np.linalg.norm(tangent)
             radius = float(cylinder.get("radius"))
+            # The lowest point of a tilted cylinder lies on one end of its rim.
+            extent = radius * np.linalg.norm(frame[2, :2])
+            extent += 0.5 * float(cylinder.get("length")) * abs(frame[2, 2])
+            bottoms.append(center[2] - extent)
             lever = tangent @ [-center[1], center[0]]
             rows.append([*tangent / radius, lever / radius])
             self.geometry.append(
@@ -50,6 +56,7 @@ class BaseKinematics:
                     "yaw_lever_arm_m": float(lever),
                 }
             )
+        self.support_height_m = float(-min(bottoms))
         self.matrix = np.asarray(rows)
         if not np.isfinite(self.matrix).all() or np.linalg.cond(self.matrix) > 100:
             raise ValueError("Invalid or singular wheel geometry")

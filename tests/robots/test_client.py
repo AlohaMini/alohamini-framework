@@ -93,6 +93,135 @@ class ClientConfigurationTests(unittest.TestCase):
                 self.assertIn(b"ordered", client._pending)
                 self.assertEqual(read.call_count, 2)
 
+    def test_camera_wait_retry_timeouts_keeps_inflight_image_request_alive(self):
+        from alohamini.protocol import HostSnapshot
+
+        payload = {"_robot_metadata": {"cameras": ["front"]}}
+        ready = HostSnapshot(payload, {"front": b"jpeg"}, 0.0, 0.4)
+        now = [0.0]
+
+        def slow_read(*, include_images=False, timeout_s=None):
+            now[0] += timeout_s
+            if now[0] < 0.35:
+                raise ResponseTimeoutError("slow wifi jpeg")
+            return ready
+
+        with HostClient("127.0.0.1", timeout_s=0.25) as client:
+            # Default retry_timeouts=False still propagates transport timeouts immediately.
+            with patch.object(client, "read", side_effect=slow_read):
+                with self.assertRaises(ResponseTimeoutError):
+                    wait_for_cameras(
+                        client, ["front"], timeout_s=1.0, clock=lambda: now[0], sleep=lambda _: None
+                    )
+
+            # With retry_timeouts=True, refresh runs once then read() retries without clearing pending.
+            now[0] = 0.0
+            with (
+                patch.object(client, "refresh", wraps=client.refresh) as refresh,
+                patch.object(client, "read", side_effect=slow_read) as read,
+            ):
+                frame = wait_for_cameras(
+                    client,
+                    ["front"],
+                    timeout_s=1.0,
+                    retry_timeouts=True,
+                    clock=lambda: now[0],
+                    sleep=lambda _: None,
+                )
+            self.assertIs(frame, ready)
+            self.assertEqual(refresh.call_count, 1)
+            self.assertEqual(read.call_count, 2)
+            self.assertAlmostEqual(read.call_args_list[0].kwargs["timeout_s"], 0.25)
+            self.assertAlmostEqual(read.call_args_list[1].kwargs["timeout_s"], 0.25)
+
+            # Persistent timeout across the full budget raises ResponseTimeoutError cleanly.
+            now[0] = 0.0
+
+            def always_timeout(*, include_images=False, timeout_s=None):
+                now[0] += timeout_s
+                raise ResponseTimeoutError("host offline")
+
+            with patch.object(client, "read", side_effect=always_timeout):
+                with self.assertRaisesRegex(ResponseTimeoutError, "host offline"):
+                    wait_for_cameras(
+                        client,
+                        ["front"],
+                        timeout_s=0.6,
+                        retry_timeouts=True,
+                        clock=lambda: now[0],
+                        sleep=lambda _: None,
+                    )
+
+        # End-to-end with real HostClient(request_window=1, timeout_s=0.25) over a 400ms
+        # delayed socket: refresh sends one image token, read() keeps it alive and receives it.
+        if zmq is not None:
+            clock = SimpleNamespace(now=0.0)
+            socket = DelayedResponseSocket(clock, 0.4)
+            real_state_payload = state_payload
+
+            def payload_with_camera():
+                p = real_state_payload()
+                p["_robot_metadata"]["cameras"] = ["forward"]
+                return p
+
+            with HostClient(
+                "test-only", expected_model="alohamini2pro", timeout_s=0.25, request_window=1
+            ) as real_client:
+                real_client._socket = socket
+                with (
+                    patch.object(real_client, "_connect"),
+                    patch("tests.robots.test_client.state_payload", side_effect=payload_with_camera),
+                    patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+                ):
+                    frame = wait_for_cameras(
+                        real_client,
+                        ["forward"],
+                        timeout_s=2.0,
+                        retry_timeouts=True,
+                        clock=lambda: clock.now,
+                        sleep=lambda d: setattr(clock, "now", clock.now + d),
+                    )
+            self.assertIn("forward", frame.images)
+            self.assertEqual(len(socket.sent), 1)
+            self.assertAlmostEqual(frame.received_s - frame.request_started_s, 0.4)
+
+    def test_format_missing_cameras_and_wait_timeout_include_host_state_details(self):
+        from alohamini.client import format_missing_cameras
+        from alohamini.protocol import HostSnapshot
+
+        payload = {
+            "_robot_metadata": {"cameras": ["forward", "wrist_left"]},
+            "_camera_status": {
+                "unavailable": ["wrist_left"],
+                "errors": {},
+                "states": {"forward": "ready", "wrist_left": "reconnecting"},
+                "details": {"wrist_left": "Reconnecting /dev/am_camera_wrist_left"},
+            },
+        }
+        snap = HostSnapshot(payload, {}, 0.0, 0.0)
+        self.assertEqual(
+            format_missing_cameras(snap, ["wrist_left"]),
+            "wrist_left (reconnecting: Reconnecting /dev/am_camera_wrist_left)",
+        )
+        plain = HostSnapshot({"_robot_metadata": {"cameras": ["forward", "wrist_left"]}}, {}, 0.0, 0.0)
+        self.assertEqual(format_missing_cameras(plain, ["wrist_left"]), "wrist_left")
+
+        now = [0.0]
+        client = Mock()
+        client.refresh.side_effect = lambda **_: HostSnapshot(payload, {}, now[0], now[0])
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Timed out waiting for camera frames: wrist_left "
+            r"\(reconnecting: Reconnecting /dev/am_camera_wrist_left\)",
+        ):
+            wait_for_cameras(
+                client,
+                ["wrist_left"],
+                timeout_s=0.1,
+                clock=lambda: now[0],
+                sleep=lambda d: now.__setitem__(0, now[0] + d),
+            )
+
     def test_refresh_timeout_allows_bounded_send_without_renewing_feedback(self):
         from alohamini.protocol import HostSnapshot
 

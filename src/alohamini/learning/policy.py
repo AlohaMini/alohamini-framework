@@ -663,7 +663,7 @@ class NativePolicy:
 
     @property
     def plan_capabilities(self):
-        from alohamini.trajectory_execution import PlanCapabilities
+        from alohamini.trajectory.execution import PlanCapabilities
 
         if self.tcp_reference_actions:
             return PlanCapabilities(kinds=("tcp",), default_replan_interval_s=0.25)
@@ -709,7 +709,7 @@ class NativePolicy:
 
     def predict_plan(self, snapshot, *, prefix=None, continuity="none"):
         """Return a named physical-time plan; model adapters own prefix guidance."""
-        from alohamini.trajectory_execution import ExecutionConfig
+        from alohamini.trajectory.execution import ExecutionConfig
 
         settings = ExecutionConfig(continuity=continuity)
         self.plan_capabilities.validate(settings)
@@ -733,7 +733,7 @@ class NativePolicy:
         special = getattr(self.algorithm, "predict_plan", None)
         with self.inference_context():
             if tcp_reference and self.tcp_reference_actions:
-                from alohamini.tcp_trajectory import TCPActionPlan
+                from alohamini.trajectory.tcp_plan import TCPActionPlan
 
                 self._require_fixed_current()
                 if continuity != "none" or prefix is not None:
