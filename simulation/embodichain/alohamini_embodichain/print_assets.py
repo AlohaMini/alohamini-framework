@@ -3,6 +3,7 @@
 import errno
 import json
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -29,6 +30,10 @@ _PARTS = {
             "short_block": ("11", (0.045, 0.045, 0.045)),
             "long_block": ("3", (0.090, 0.045, 0.045)),
             "wedge": ("7", (0.0855, 0.0585, 0.045)),
+            "cube": ("9", (0.045, 0.045, 0.045)),
+            "small_wedge": ("23", (0.056745, 0.050214, 0.030)),
+            "tile": ("19", (0.045, 0.045, 0.0225)),
+            "disc": ("21", (0.045, 0.045, 0.0225)),
         },
     },
 }
@@ -40,6 +45,11 @@ def asset_root(asset_dir):
     return WorkspacePaths().root / "simulation" / "embodichain" / "printed-assets"
 
 
+@cache
+def _load_cached_mesh(path: str, mtime_ns: int, size: int):
+    return trimesh.load_mesh(path, process=False)
+
+
 @dataclass(frozen=True)
 class PrintKit:
     directory: Path
@@ -49,13 +59,12 @@ class PrintKit:
         return self.directory / f"{name}.obj"
 
     def mesh(self, name):
-        return trimesh.load_mesh(self.path(name), process=False)
+        path = self.path(name)
+        stat = path.stat()
+        return _load_cached_mesh(str(path), stat.st_mtime_ns, stat.st_size).copy()
 
 
-def load_kit(asset_dir, task):
-    handover = task == "color-sort-handover"
-    if handover:
-        task = "color-sort"
+def load_kit(asset_dir, task, *, required=()):
     directory = asset_root(asset_dir) / task
     manifest = directory / "kit.json"
     if not manifest.is_file():
@@ -68,15 +77,15 @@ def load_kit(asset_dir, task):
     if data.get("format") != "alohamini-print-kit-v1" or data.get("task") != task:
         raise ValueError(f"Unexpected print kit in {manifest}")
     kit = PrintKit(directory, data["source_sha256"])
-    for parts in _PARTS[task].values():
-        for name in parts:
-            if name == "wedge" and not handover:
-                continue
-            if not kit.path(name).is_file():
-                raise FileNotFoundError(
-                    f"Incomplete {task} kit: {kit.path(name)}. "
-                    "Run alohamini sim prepare-assets with the original prints."
-                )
+    names = {name for parts in _PARTS[task].values() for name in parts}
+    if task == "color-sort":
+        names = {"basket", "short_block", "long_block", *required}
+    for name in sorted(names):
+        if not kit.path(name).is_file():
+            raise FileNotFoundError(
+                f"Incomplete {task} kit: {kit.path(name)}. "
+                "Run alohamini sim prepare-assets with the original prints."
+            )
     return kit
 
 
@@ -85,6 +94,9 @@ def _export_parts(path, parts, directory):
     scale = trimesh.units.unit_conversion(scene.units, "meters")
     for name, (node, expected) in parts.items():
         if node not in scene.graph.nodes_geometry:
+            # Earlier subsets of this kit contain just the bars, cylinders and wedges.
+            if name in ("cube", "small_wedge", "tile", "disc"):
+                continue
             raise ValueError(f"{path.name} is missing the {name} print instance {node}")
         transform, geometry = scene.graph[node]
         mesh = scene.geometry[geometry].copy()
@@ -94,7 +106,7 @@ def _export_parts(path, parts, directory):
             raise ValueError(
                 f"{path.name}: unexpected printed dimensions for {name}: {mesh.extents}"
             )
-        if name == "wedge":
+        if name in ("wedge", "small_wedge"):
             # The print lies on one triangular end. Stand it on its long rectangular base.
             mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
         mesh.apply_translation(np.r_[-mesh.bounds.mean(axis=0)[:2], -mesh.bounds[0, 2]])
@@ -121,14 +133,19 @@ def _prepare_kit(root, task, sources):
     kit = load_kit(root, task)
     if kit.source_hashes != hashes:
         raise FileExistsError(f"A different {task} kit exists at {target}. Use a new --asset-dir.")
-    if task == "color-sort" and not kit.path("wedge").exists():
-        # Extend matching kits without replacing any existing meshes or recordings.
-        with TemporaryDirectory(prefix=".prepare-", dir=root) as temp:
-            _export_parts(sources["blocks"], {"wedge": _PARTS[task]["blocks"]["wedge"]}, Path(temp))
-            try:
-                kit.path("wedge").hardlink_to(Path(temp) / "wedge.obj")
-            except FileExistsError:
-                pass
+    if task == "color-sort":
+        missing = {
+            k: spec for k, spec in _PARTS[task]["blocks"].items() if not kit.path(k).exists()
+        }
+        if missing:
+            # Only extend matching kits, preserving all existing meshes and recordings.
+            with TemporaryDirectory(prefix=".prepare-", dir=root) as temp:
+                _export_parts(sources["blocks"], missing, Path(temp))
+                for mesh in Path(temp).glob("*.obj"):
+                    try:
+                        kit.path(mesh.stem).hardlink_to(mesh)
+                    except FileExistsError:
+                        pass
     return str(target)
 
 

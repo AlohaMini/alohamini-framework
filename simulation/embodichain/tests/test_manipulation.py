@@ -4,11 +4,13 @@ import numpy as np
 import pytest
 import torch
 from alohamini_embodichain.manipulation import Manipulation
-from alohamini_embodichain.runtime import SETTLING_FRAMES
+from alohamini_embodichain.runtime import FPS, SETTLING_FRAMES
 
 
 def test_bimanual_targets_share_each_tick_and_reject_a_wrist_wrap(monkeypatch):
-    world = SimpleNamespace(drive=torch.zeros(1, 2), indices=[0, 1])
+    world = SimpleNamespace(
+        drive=torch.zeros(1, 2), indices=[0, 1], velocity_limits=np.array([4.2, 1.0])
+    )
     motion = Manipulation(world)
     samples = []
     goals = {"left": ([0], np.array([0.3])), "right": ([1], np.array([-0.6]))}
@@ -16,13 +18,20 @@ def test_bimanual_targets_share_each_tick_and_reject_a_wrist_wrap(monkeypatch):
     monkeypatch.setattr(motion, "_tick", lambda: samples.append(motion.target.copy()))
     poses = {side: (None, None) for side in goals}
     motion.move_arms(poses, 0.5)
-    samples = np.array(samples)
-    np.testing.assert_allclose(samples[:, 1], -2 * samples[:, 0])
-    np.testing.assert_allclose(samples[-1], [0.3, -0.6])
+    path = np.array(samples)
+    np.testing.assert_allclose(path[:, 1], -2 * path[:, 0])
+    np.testing.assert_allclose(path[-1], [0.3, -0.6])
+    assert np.max(np.abs(np.diff(path[:, 1]))) * FPS <= 1
     goals["right"] = ([1], np.array([np.pi]))
     with pytest.raises(ValueError, match="change IK branch"):
         motion.move_arms(poses, 0.5)
     np.testing.assert_allclose(motion.target, samples[-1])
+    endpoint = np.float32(np.deg2rad(2))
+    world.acceleration_limits = np.array([1.0, 2.0])
+    samples.clear()
+    motion._ramp([0], np.array([endpoint]), 0.5)
+    assert motion.target[0] == endpoint
+    assert np.max(abs(np.diff(np.array(samples)[:, 0], n=2))) * FPS**2 <= 1.0
 
 
 def test_line_clock_does_not_round_each_waypoint_independently(monkeypatch):
@@ -76,22 +85,31 @@ def test_dropped_object_is_not_chased_down_after_an_observed_lift(monkeypatch):
     pose = torch.eye(4)[None]
     pose[0, :3, 3] = torch.tensor([0.16, 0.10, 0.75])
     body = SimpleNamespace(get_local_pose=lambda **kwargs: pose)
-    world = SimpleNamespace(objects={"piece": body}, drive=torch.zeros(1, 1), indices=[0])
-    motion = Manipulation(world)
+    commands = []
+    world = SimpleNamespace(
+        objects={"piece": body},
+        drive=torch.zeros(1, 2),
+        indices=[0, 1],
+        names=["left_shoulder_pan", "left_gripper"],
+        joints=lambda: commands[-1] if commands else np.zeros(2),
+        rgb=lambda: len(commands),
+        command=lambda targets: commands.append(targets.copy()),
+        sim=SimpleNamespace(update=lambda **kw: None),
+    )
     positions = []
-    gripper = []
+    samples = []
 
-    def move(side, tip, rotation, seconds):
+    def solve(side, tip, rotation):
         positions.append(tip.copy())
         # The object was raised successfully, then slipped during horizontal transport.
         if len(positions) == 3:
             pose[0, 2, 3] += 0.065
         elif len(positions) == 4:
             pose[0, 2, 3] -= 0.065
+        return [0], tip[:1]
 
-    monkeypatch.setattr(motion, "_move", move)
-    monkeypatch.setattr(motion, "_gripper", lambda side, angle, seconds: gripper.append(angle))
-    monkeypatch.setattr(motion, "hold", lambda seconds: None)
+    motion = Manipulation(world, capture=lambda q, a, frame: samples.append((q, a, frame)))
+    monkeypatch.setattr(motion, "_solve", solve)
     result = motion.pick_place(
         "left",
         "piece",
@@ -104,4 +122,8 @@ def test_dropped_object_is_not_chased_down_after_an_observed_lift(monkeypatch):
     assert result["lifted_m"] > 0.06
     assert not result["carried"]
     assert result["release_error_xy_m"] is None
-    assert len(positions) == 4 and gripper[-1] == gripper[0]
+    assert len(positions) == 4 and commands[-1][1] == -0.75
+    assert len(samples) == motion.frames
+    np.testing.assert_array_equal([s[2] for s in samples], np.arange(motion.frames))
+    np.testing.assert_allclose([s[0] for s in samples[1:]], commands[:-1])
+    np.testing.assert_allclose([s[1] for s in samples], commands)

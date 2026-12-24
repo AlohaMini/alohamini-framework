@@ -6,8 +6,10 @@ from collections import deque
 import numpy as np
 import torch
 
+from alohamini.simulation.frames import rotation_rpy
+
 from . import PRINTED_TASKS, TASKS, printed_task
-from .runtime import FPS, SETTLING_FRAMES, SUBSTEPS
+from .runtime import FPS, SETTLING_FRAMES, SUBSTEPS, control_step, tabletop_initial_positions
 from .scene import BLOCK_HALF, GOAL_HALF, TABLE_Z
 from .viewer import task_viewer_open
 
@@ -75,10 +77,20 @@ def _trajectory(world, scene, task):
     goal = tabletop_goal(scene, task)
     posture = world.drive[0, world.indices].cpu().numpy().copy()
     keys, times = [posture.copy()], [0.0]
+    pitch = 0.0
     if task == "reach":
         waypoints = [(1.5, goal)]
     else:
         # The fixed jaw contacts the near side of the block during the lateral sweep.
+        lift = posture[world.names.index("vertical_move")]
+        dz = lift - np.float32(tabletop_initial_positions()["vertical_move"])
+        if dz:
+            # Keep the pitch axis at its original height relative to the
+            # shoulder while the TCP follows the same sweep above the table.
+            wrist = world.link_pose("right_Wrist_Pitch_Roll")
+            offset = np.linalg.solve(world.link_pose("right_tcp"), wrist)[:3, 3]
+            length, rise = -offset[0], -offset[2]
+            pitch = np.arcsin((rise + dz) / np.hypot(length, rise)) - np.arctan2(rise, length)
         posture[world.names.index("right_gripper")] = -0.15
         start_y, end_y = y + 0.08, scene.goal_xy[1] + 0.070
         tip_x, push_z = x - 0.014, TABLE_Z + 0.029
@@ -90,8 +102,10 @@ def _trajectory(world, scene, task):
         ]
     seed = world.robot.get_qpos(name="right_arm")
     indices = [world.names.index(n) for n in world.robot.cfg.control_parts["right_arm"]]
+    rotation = rotation_rpy([0, pitch, 0]) @ np.diag([1.0, -1.0, -1.0])
     for t, xyz in waypoints:
-        pose = torch.diag(torch.tensor([1.0, -1.0, -1.0, 1.0]))
+        pose = torch.eye(4)
+        pose[:3, :3] = torch.as_tensor(rotation)
         pose[:3, 3] = torch.tensor(xyz)
         ok, seed = world.robot.compute_ik(pose[None], joint_seed=seed, name="right_arm")
         if not ok.item():
@@ -99,8 +113,8 @@ def _trajectory(world, scene, task):
         current = posture.copy()
         current[indices] = seed[0].detach().cpu().numpy()
         for joint, value in zip(world.space.joints.values(), current, strict=True):
-            lo, hi = joint.position_limits
-            if not lo <= value <= hi:
+            lo, hi = world.command_limits[joint.name]
+            if not np.float32(lo) <= value <= np.float32(hi):
                 raise ValueError(f"{joint.name} target {value} is outside [{lo}, {hi}]")
         keys.append(current)
         times.append(t)
@@ -108,7 +122,7 @@ def _trajectory(world, scene, task):
 
 
 def rollout(world, scene, task, *, capture=None, viewer=False):
-    """Frame k observes state and RGB before the command held on [k/fps, (k+1)/fps)."""
+    """Frame k observes state and RGB before the command for [k/fps, (k+1)/fps)."""
     if task in PRINTED_TASKS:
         result = printed_task(task).rollout(world, scene, capture=capture, viewer=viewer)
         return {"mode": "physics", **result}
@@ -122,10 +136,7 @@ def rollout(world, scene, task, *, capture=None, viewer=False):
     for k in range(frames):
         t = k / FPS
         target = np.array([np.interp(t, times, column) for column in keys.T], dtype=np.float32)
-        if capture is not None:
-            capture(world.joints(), target.copy(), world.rgb())
-        world.command(target)
-        world.sim.update(step=SUBSTEPS, render_final_step=viewer)
+        control_step(world, target, capture=capture, viewer=viewer)
         score.observe()
         if viewer:
             if not task_viewer_open(world.sim):

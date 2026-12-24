@@ -1,31 +1,38 @@
-"""Single-task LeRobot v3 datasets with embedded lossless RGB frames."""
+"""Single-task LeRobot v3 datasets with embedded images or streamed MP4 views."""
 
 import io
+from contextlib import ExitStack
 
+import av
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
-from .image_statistics import sample_indices
+from .image_statistics import ImageStatistics, sample_indices, sample_video_images
 from .lerobot_tools import aggregate_stats, get_feature_stats
 from .lerobotv3 import (
     DATA_FILE_BYTES,
     DATA_PATH,
     DEFAULT_FEATURES,
     EPISODE_PATH,
+    VIDEO_PATH,
     _arrow_schema,
     _write_index,
     episode_metadata,
 )
 from .record import _write_json
+from .recording_video import encoder_settings
 from .statistics import RunningQuantileStats
+from .video import inspect_video, video_frame_writer
 
 
 def _episode_stats(rows, features):
     stats = {}
     for key, feature in features.items():
+        if feature["dtype"] == "video":
+            continue
         image = feature["dtype"] == "image"
         if image:
             stride = max(1, max(feature["shape"][:2]) // 150)
@@ -80,10 +87,39 @@ class ImageDatasetWriter:
         self.offset = 0
         self.writer = None
         self.file_number = self.file_bytes = 0
+        self._videos = {}
+        self._streams = ExitStack()
 
     def __enter__(self):
         self.root.mkdir()
         return self
+
+    def _video(self, key):
+        if key not in self._videos:
+            chunk, file = divmod(len(self.episodes), 1000)
+            path = self.root / VIDEO_PATH.format(video_key=key, chunk_index=chunk, file_index=file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            codec, options = encoder_settings("cpu")
+            write = self._streams.enter_context(
+                video_frame_writer(
+                    path,
+                    self.fps,
+                    self.features[key]["shape"],
+                    codec=codec,
+                    options=options,
+                    strict_shape=True,
+                )
+            )
+            self._videos[key] = (path, write)
+        return self._videos[key][1]
+
+    def discard_episode(self):
+        """Remove only the current unpublished attempt, retaining its episode number."""
+        self._streams.close()
+        for path, _ in self._videos.values():
+            path.unlink(missing_ok=True)
+        self._videos.clear()
+        self.rows.clear()
 
     def add_frame(self, frame):
         if frame.keys() != self.features.keys():
@@ -98,13 +134,15 @@ class ImageDatasetWriter:
         )
         for key, feature in self.features.items():
             value = np.asarray(frame[key])
-            image = feature["dtype"] == "image"
+            image = feature["dtype"] in ("image", "video")
             dtype = np.dtype("uint8" if image else feature["dtype"])
             if value.shape != tuple(feature["shape"]) or value.dtype != dtype:
                 raise ValueError(
                     f"Expected {key} to have shape {feature['shape']} and dtype {dtype}"
                 )
-            if image:
+            if feature["dtype"] == "video":
+                self._video(key)(av.VideoFrame.from_ndarray(value, format="rgb24"))
+            elif image:
                 buffer = io.BytesIO()
                 Image.fromarray(value).save(buffer, format="PNG")
                 row[key] = {"bytes": buffer.getvalue(), "path": f"frame-{i:06d}.png"}
@@ -118,8 +156,31 @@ class ImageDatasetWriter:
         length = len(self.rows)
         if not length or length != expected_frames:
             raise ValueError(f"Expected {expected_frames} frames, captured {length}")
+        self._streams.close()
         features = self.features | DEFAULT_FEATURES
         stats = _episode_stats(self.rows, features)
+        media = {}
+        samples = ImageStatistics()
+        video_chunk, video_file = divmod(len(self.episodes), 1000)
+        for key, (path, _) in self._videos.items():
+            if inspect_video(path) != dict(
+                frames=length, fps=self.fps, shape=features[key]["shape"]
+            ):
+                raise ValueError(f"Video does not match the recorded episode: {key}")
+            with av.open(str(path)) as stream:
+                for rgb in sample_video_images(stream, sample_indices(length)):
+                    samples.update(key, rgb, source="decoded_video")
+            media.update(
+                {
+                    f"videos/{key}/chunk_index": video_chunk,
+                    f"videos/{key}/file_index": video_file,
+                    f"videos/{key}/from_timestamp": 0.0,
+                    f"videos/{key}/to_timestamp": length / self.fps,
+                }
+            )
+        self._videos.clear()
+        for key, values in samples.result().items():
+            stats[key] = {**values, "count": np.array([length])}
         table = pa.Table.from_pylist(self.rows, schema=self.schema)
         if self.file_bytes >= DATA_FILE_BYTES:
             self.writer.close()
@@ -141,6 +202,7 @@ class ImageDatasetWriter:
             data_location=(chunk, file),
             meta_location=(0, 0),
         )
+        episode.update(media)
         episode.update(
             {
                 f"stats/{key}/{name}": value.tolist()
@@ -154,8 +216,11 @@ class ImageDatasetWriter:
         self.rows.clear()
 
     def __exit__(self, exc_type, exc_value, traceback):
-        if self.writer is not None:
-            self.writer.close()
+        try:
+            self._streams.__exit__(exc_type, exc_value, traceback)
+        finally:
+            if self.writer is not None:
+                self.writer.close()
         if exc_type is not None:
             return
         if self.rows or not self.episodes:
@@ -170,7 +235,7 @@ class ImageDatasetWriter:
             episodes=len(self.episodes),
             frames=self.offset,
             fps=self.fps,
-            videos=False,
+            videos=any(f["dtype"] == "video" for f in self.features.values()),
             features=self.features | DEFAULT_FEATURES,
         )
         _write_json(self.root / "meta/stats.json", _aggregate(self.stats))

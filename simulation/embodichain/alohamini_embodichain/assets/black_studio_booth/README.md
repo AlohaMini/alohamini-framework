@@ -2,7 +2,7 @@
 
 Photorealistic dark-curtain tabletop studio booth environment assets for **EmbodiChain / DexSim** (work desk, spherical softbox paper lantern & stand, black velvet curtains, speckled studio carpet, aluminum booth frame, and studio weights).
 
-The EmbodiChain package includes this studio. After preparing the corresponding print kit, run `alohamini sim demo` with `tangram`, `color-sort` or `color-sort-handover`.
+The EmbodiChain package includes this studio. After preparing the corresponding print kit, run `alohamini sim demo` with `tangram` or `color-sort`.
 
 Studio meshes, textures and light presets were contributed by [aaaaa272 in PR #18](https://github.com/AlohaMini/alohamini-framework/pull/18).
 
