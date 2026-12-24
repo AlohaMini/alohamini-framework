@@ -325,6 +325,8 @@ def run_evaluation(
     dataset=None,
     intervention=None,
     stop_event=None,
+    on_episode_start=None,
+    on_episode_end=None,
     episode_number=None,
     total_episodes=None,
 ):
@@ -441,6 +443,7 @@ def run_evaluation(
                 client,
                 robot_model,
                 fixed_config,
+                cancelled=(stop_event.is_set if stop_event is not None else None),
                 expected_metadata=live_metadata,
                 expected_snapshot=initial,
             )
@@ -451,6 +454,8 @@ def run_evaluation(
                 identity = None
         policy.reset()
         started = time.monotonic()
+        if on_episode_start is not None:
+            on_episode_start(started)
         deadline = started + duration_s
         first_action_deadline = started + budgets.startup_timeout_s
 
@@ -765,6 +770,8 @@ def run_evaluation(
             if intervention is not None:
                 intervention.finish_save(dataset)
             time.sleep(max(0, min(loop_started + 1 / fps, deadline) - time.monotonic()))
+        if on_episode_end is not None:
+            on_episode_end(time.monotonic())
         if use_panel:
             _render_eval_panel(min(time.monotonic(), deadline))
         return commands

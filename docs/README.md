@@ -5,6 +5,7 @@
 - [Installation](install.md): PC, Raspberry Pi, optional extensions, and simulation environments.
 - [AlohaMini User Guide](alohamini.md): Models, wiring, calibration, Host, teleoperation, and data collection.
 - [Training and Deployment](training.md): Data preparation, policies, training, evaluation, and local/cloud inference.
+- [AlohaMini-Bench (`benchmark2pro`)](benchmark.md): Standardized 36+4 card evaluation, live scoring, whiteboard CV verification, offline dataset scoring, and Excel reporting.
 - [Robot agents](agents.md): model-agnostic MCP server, direct Python API, and reference agents (`ora`, `neso`, `fast_rua`) across physical Host and EmbodiChain simulation.
 - [Client API Reference](host-protocol.md): Python API, transport, timing, and control ownership.
 - [ROS2](ros2.md): Environments, state, cameras, motion control, MoveIt, and Gazebo.

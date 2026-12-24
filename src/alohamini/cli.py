@@ -57,6 +57,10 @@ def _main(argv: list[str] | None = None) -> int:
         from alohamini.simulation.cli import main as simulate
 
         return simulate(argv[1:])
+    if argv[:1] == ["benchmark"]:
+        from alohamini.benchmark.cli import main as benchmark_main
+
+        return benchmark_main(argv[1:])
     if argv[:1] == ["collect"]:
         from alohamini.apps.collection.cli import main as collect_main
 
@@ -130,6 +134,10 @@ def _main(argv: list[str] | None = None) -> int:
     commands.add_parser("agent", help="机器人智能体、工具调用和回合采集")
     commands.add_parser("perception", help="视觉感知与单目深度服务")
     commands.add_parser("sim", help="EmbodiChain 仿真任务、示范数据生成与真机轨迹对照")
+    commands.add_parser(
+        "benchmark",
+        help="AlohaMini-Bench (benchmark2pro) 题卡、示范标定、白板视觉验收与离线评分",
+    )
     commands.add_parser("collect", help="策略交互采集、人工纠错和回合评分")
     commands.add_parser("env", help="检查或同步当前代码要求的环境依赖")
     commands.add_parser(
@@ -220,7 +228,7 @@ def _main(argv: list[str] | None = None) -> int:
     )
     from alohamini.apps.policy_cli import add_policy_arguments
 
-    add_policy_arguments(evaluator)
+    add_policy_arguments(evaluator, benchmark_options=True)
     recorder = commands.add_parser("record", help="双主臂多频率数采，本地保存，不上传")
     recorder.add_argument(
         "--dataset",

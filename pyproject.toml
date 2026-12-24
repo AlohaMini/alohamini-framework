@@ -117,6 +117,7 @@ alohamini = "alohamini.cli:main"
 
 [tool.setuptools.package-data]
 "alohamini.agents" = ["README.md", "SOURCE.json"]
+"alohamini.benchmark" = ["assets/*.json"]
 "alohamini.agents.fast_rua" = ["README.md", "prompts/*.md", "LICENSE.fast_rua"]
 "alohamini.monitor" = ["static/*.html", "static/*.css", "static/*.js"]
 "alohamini.policies.gaussian_actor" = ["README.md", "SOURCE.json"]
