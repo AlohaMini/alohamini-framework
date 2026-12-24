@@ -29,7 +29,12 @@ from alohamini.apps._terminal_panel import (
 from alohamini.apps.replay import TargetRanges, check_calibration
 from alohamini.apps.teleop_monitor import hold_status_text, lift_height_text, peak_current_text
 from alohamini.apps.teleoperation import ready_units, stop_owned_robot
-from alohamini.client import CameraReadiness, HostClient, control_feedback_valid
+from alohamini.client import (
+    CameraReadiness,
+    HostClient,
+    control_feedback_valid,
+    format_missing_cameras,
+)
 from alohamini.datasets.record import (
     HOST_REQUEST_SEMANTICS,
     LocalDataset,
@@ -481,7 +486,9 @@ def run_evaluation(
                 if not missing:
                     return True
                 if time.monotonic() + waiting.retry_period_s >= until:
-                    raise ValueError("Missing policy camera: " + ", ".join(missing))
+                    raise ValueError(
+                        "Missing policy camera: " + format_missing_cameras(current, missing)
+                    )
                 time.sleep(waiting.retry_period_s)
             return False
 
@@ -609,7 +616,9 @@ def run_evaluation(
                 else:
                     missing = [name for name in policy_cameras if name not in observation.images]
                 if missing:
-                    raise ValueError("Missing policy camera: " + ", ".join(missing))
+                    raise ValueError(
+                        "Missing policy camera: " + format_missing_cameras(observation, missing)
+                    )
                 timing = observation.payload.get("_host_timing", {})
                 stamps = timing.get("camera_capture_monotonic_s", {})
                 # Camera/state skew is a diagnostic, not a policy queue reset.

@@ -1387,9 +1387,46 @@ class HostIntegrationTests(unittest.TestCase):
             state = self.client.read(include_images=True)
             self.assertEqual(state.images, {})
             self.assertEqual(state.payload["_camera_status"]["unavailable"], ["forward"])
+            self.assertEqual(state.payload["_camera_status"]["states"], {"forward": "error"})
+            self.assertEqual(
+                state.payload["_camera_status"]["details"], {"forward": "camera unplugged"}
+            )
             self.assertEqual(state.payload["_safety"]["phase"], "ready")
             self.client.send_command({"x.vel": 0}, based_on=state)
             self.wait_for(lambda p: bool(p["_safety"]["command"]))
+
+    def test_camera_status_reports_structured_states_and_startup_summary(self):
+        self.camera.status = Mock(
+            return_value=("reconnecting", "Reconnecting /dev/am_camera_forward")
+        )
+        with patch.object(self.camera, "read_frame_history", return_value=()):
+            state = self.client.read(include_images=True)
+            self.assertEqual(state.payload["_camera_status"]["states"], {"forward": "reconnecting"})
+            self.assertEqual(
+                state.payload["_camera_status"]["details"],
+                {"forward": "Reconnecting /dev/am_camera_forward"},
+            )
+        with self.assertLogs("alohamini.runtime.host", level="WARNING") as logs:
+            self.host._log_camera_startup_summary()
+        self.assertTrue(any("forward=reconnecting" in msg for msg in logs.output))
+
+        # Starting cameras log INFO (not WARNING) on normal non-homing boot.
+        self.camera.status = Mock(return_value=("starting", None))
+        with self.assertLogs("alohamini.runtime.host", level="INFO") as logs:
+            self.host._log_camera_startup_summary()
+        self.assertTrue(any("INFO" in msg and "forward=starting" in msg for msg in logs.output))
+
+        # A broken status() method must never crash Host control or startup summary.
+        self.camera.status = Mock(side_effect=RuntimeError("bad status hook"))
+        state = self.client.read(include_images=True)
+        self.assertEqual(state.payload["_safety"]["phase"], "ready")
+        with self.assertLogs("alohamini.runtime.host", level="INFO"):
+            self.host._log_camera_startup_summary()
+
+        self.camera.status = Mock(return_value=("ready", None))
+        with self.assertLogs("alohamini.runtime.host", level="INFO") as logs:
+            self.host._log_camera_startup_summary()
+        self.assertTrue(any("Cameras ready: forward" in msg for msg in logs.output))
 
     def test_oversized_image_response_does_not_stop_control(self):
         # Lower the message cap rather than allocating oversized real image frames.

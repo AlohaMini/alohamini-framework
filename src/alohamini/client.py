@@ -106,6 +106,29 @@ def control_session_compatible(
     )
 
 
+def format_missing_cameras(snapshot: HostSnapshot, missing: Iterable[str]) -> str:
+    """Format missing camera names with structured Host state/details when available."""
+    status = snapshot.payload.get("_camera_status")
+    states = status.get("states") if isinstance(status, Mapping) else None
+    details = status.get("details") if isinstance(status, Mapping) else None
+    if not isinstance(states, Mapping):
+        states = {}
+    if not isinstance(details, Mapping):
+        details = {}
+    parts = []
+    for name in missing:
+        state = states.get(name)
+        detail = details.get(name)
+        if isinstance(state, str) and state and state != "ready":
+            if isinstance(detail, str) and detail:
+                parts.append(f"{name} ({state}: {detail})")
+            else:
+                parts.append(f"{name} ({state})")
+        else:
+            parts.append(name)
+    return ", ".join(parts)
+
+
 class CameraReadiness:
     """Check startup frames one snapshot at a time without blocking a control loop."""
 
@@ -175,6 +198,7 @@ def wait_for_cameras(
     deadline = clock() + timeout_s
     timed_out = False
     last_timeout: ResponseTimeoutError | None = None
+    last_snapshot: HostSnapshot | None = None
     while (remaining := deadline - clock()) > 0:
         attempt_started = clock()
         try:
@@ -204,6 +228,7 @@ def wait_for_cameras(
         last_timeout = None
         if validate is not None:
             validate(snapshot)
+        last_snapshot = snapshot
         waiting = readiness.pending(snapshot)
         now = clock()
         if not waiting and now < deadline:
@@ -215,7 +240,12 @@ def wait_for_cameras(
             sleep(next_read - now)
     if last_timeout is not None:
         raise last_timeout
-    missing = ", ".join(waiting or readiness.cameras)
+    names = waiting or readiness.cameras
+    missing = (
+        format_missing_cameras(last_snapshot, names)
+        if last_snapshot is not None
+        else ", ".join(names)
+    )
     raise RuntimeError(f"Timed out waiting for camera frames: {missing}")
 
 

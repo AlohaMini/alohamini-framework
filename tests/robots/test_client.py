@@ -185,6 +185,43 @@ class ClientConfigurationTests(unittest.TestCase):
             self.assertEqual(len(socket.sent), 1)
             self.assertAlmostEqual(frame.received_s - frame.request_started_s, 0.4)
 
+    def test_format_missing_cameras_and_wait_timeout_include_host_state_details(self):
+        from alohamini.client import format_missing_cameras
+        from alohamini.protocol import HostSnapshot
+
+        payload = {
+            "_robot_metadata": {"cameras": ["forward", "wrist_left"]},
+            "_camera_status": {
+                "unavailable": ["wrist_left"],
+                "errors": {},
+                "states": {"forward": "ready", "wrist_left": "reconnecting"},
+                "details": {"wrist_left": "Reconnecting /dev/am_camera_wrist_left"},
+            },
+        }
+        snap = HostSnapshot(payload, {}, 0.0, 0.0)
+        self.assertEqual(
+            format_missing_cameras(snap, ["wrist_left"]),
+            "wrist_left (reconnecting: Reconnecting /dev/am_camera_wrist_left)",
+        )
+        plain = HostSnapshot({"_robot_metadata": {"cameras": ["forward", "wrist_left"]}}, {}, 0.0, 0.0)
+        self.assertEqual(format_missing_cameras(plain, ["wrist_left"]), "wrist_left")
+
+        now = [0.0]
+        client = Mock()
+        client.refresh.side_effect = lambda **_: HostSnapshot(payload, {}, now[0], now[0])
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Timed out waiting for camera frames: wrist_left "
+            r"\(reconnecting: Reconnecting /dev/am_camera_wrist_left\)",
+        ):
+            wait_for_cameras(
+                client,
+                ["wrist_left"],
+                timeout_s=0.1,
+                clock=lambda: now[0],
+                sleep=lambda d: now.__setitem__(0, now[0] + d),
+            )
+
     def test_refresh_timeout_allows_bounded_send_without_renewing_feedback(self):
         from alohamini.protocol import HostSnapshot
 

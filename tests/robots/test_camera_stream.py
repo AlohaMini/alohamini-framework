@@ -1,8 +1,11 @@
 import json
+import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from queue import Full, Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -13,12 +16,42 @@ import zmq
 
 from alohamini.hardware.camera import (
     _LEGACY_IMAGE_IDLE_S,
+    _STATE_READY,
+    _STATE_RECONNECTING,
+    _STATE_STALLED,
     CameraConfig,
     JpegSnapshot,
     OpenCVCamera,
     _capture,
 )
 from alohamini.runtime.camera_stream import CameraStreamPublisher, encode_camera_stream_message
+
+
+def stall_once_then_recover_capture(
+    _config, output, stop, _stream_enabled, _legacy_until=None, *, capture_state=None, heartbeat=None
+):
+    """First spawned worker simulates an unresponsive V4L2 hang; second worker recovers."""
+    output.cancel_join_thread()
+    marker = Path(os.environ["ALOHAMINI_TEST_STALL_MARKER"])
+    if not marker.exists():
+        marker.write_text("stalled", encoding="utf-8")
+        # Simulate a hung kernel ioctl(VIDIOC_DQBUF) that ignores stop until terminated.
+        if heartbeat is not None:
+            heartbeat.value = time.monotonic() - 10.0
+        while True:
+            time.sleep(0.05)
+    stamp = time.monotonic()
+    if heartbeat is not None:
+        heartbeat.value = stamp
+    if capture_state is not None:
+        capture_state.value = _STATE_READY
+    output.put_nowait(
+        (stamp, b"recovered", {"frames": 1, "capture_ms": 1.0, "encode_ms": 0.5}, None)
+    )
+    while not stop.is_set():
+        if heartbeat is not None:
+            heartbeat.value = time.monotonic()
+        stop.wait(0.02)
 
 
 def synthetic_stream_capture(_config, output, stop, stream_enabled):
@@ -210,11 +243,222 @@ class CameraReconnectTests(unittest.TestCase):
         with patch.object(self.stop, "wait", side_effect=shutdown):
             self.run_capture([self.device(opened=False)])
 
-    def test_missing_device_reports_terminal_error_after_bounded_retries(self):
-        with patch.object(self.stop, "wait", return_value=False) as wait:
-            self.run_capture([self.device(opened=False) for _ in range(6)])
-        self.assertEqual(wait.call_count, 5)
-        self.assertIn(self.config.device, self.output.get_nowait()[2])
+    def test_missing_device_reports_recoverable_error_then_recovers_on_replug(self):
+        # 6 failed opens (5 fast backoff + 1 steady background retry), then USB replugged on 7th.
+        replugged = self.device()
+        replugged.read.side_effect = self.final_frame
+        devices = [self.device(opened=False) for _ in range(6)] + [replugged]
+        capture_state = SimpleNamespace(value=0)
+        heartbeat = SimpleNamespace(value=0.0)
+        with (
+            patch.object(self.stop, "wait", return_value=False) as wait,
+            patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
+            patch("cv2.VideoCapture", side_effect=devices),
+        ):
+            _capture(
+                self.config,
+                self.output,
+                self.stop,
+                SimpleNamespace(value=True),
+                capture_state=capture_state,
+                heartbeat=heartbeat,
+            )
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [0.1, 0.2, 0.4, 0.8, 1.6, 2.0])
+        self.assertEqual(capture_state.value, _STATE_READY)
+        self.assertGreater(heartbeat.value, 0.0)
+        recoverable, fresh = self.output.get_nowait(), self.output.get_nowait()
+        self.assertIn("recoverable_error", recoverable[2])
+        self.assertIn(self.config.device, recoverable[2]["recoverable_error"])
+
+        camera = OpenCVCamera(self.config)
+        self.addCleanup(camera.close)
+        camera._capture_state = SimpleNamespace(value=_STATE_RECONNECTING)
+        packets = [recoverable]
+
+        def receive(**_kwargs):
+            packet = packets.pop(0)
+            if not packets:
+                camera._receiver_stop.set()
+            return packet
+
+        camera._queue = Mock()
+        camera._queue.get.side_effect = receive
+        camera._receive()
+        self.assertEqual(camera.status()[0], "reconnecting")
+        with self.assertRaisesRegex(OSError, "retrying in background"):
+            camera.read_frame_history()
+
+        # Replugged frame clears the recoverable error without restarting Host.
+        camera._capture_state.value = _STATE_READY
+        camera._receiver_stop.clear()
+        packets = [fresh]
+        camera._receive()
+        self.assertEqual(camera.status(now=fresh[0]), ("ready", None))
+        self.assertEqual(camera.read_frame_history(), ((fresh[0], fresh[1]),))
+
+    def test_stalled_capture_worker_is_killed_and_respawned_and_recovers(self):
+        camera = OpenCVCamera(self.config)
+        self.addCleanup(camera.close)
+        camera._stall_timeout_s = 0.2
+        camera._history.append((1.0, b"stale"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = Path(tmpdir) / "stalled.flag"
+            with (
+                patch.dict(os.environ, {"ALOHAMINI_TEST_STALL_MARKER": str(marker)}),
+                patch("alohamini.hardware.camera._RESPAWN_COOLDOWN_S", 0.15),
+                patch("alohamini.hardware.camera._capture", stall_once_then_recover_capture),
+            ):
+                camera.start()
+                deadline = time.monotonic() + 8.0
+                saw_stalled = False
+                recovered = ()
+                while time.monotonic() < deadline:
+                    state, _ = camera.status()
+                    if state == "stalled":
+                        saw_stalled = True
+                        with camera._lock:
+                            self.assertFalse(camera._history)
+                    try:
+                        recovered = camera.read_frame_history()
+                    except OSError:
+                        recovered = ()
+                    if recovered and recovered[0][1] == b"recovered":
+                        break
+                    threading.Event().wait(0.02)
+                self.assertTrue(marker.exists())
+                self.assertTrue(saw_stalled)
+                self.assertEqual(len(recovered), 1)
+                self.assertEqual(recovered[0][1], b"recovered")
+                self.assertEqual(camera.status()[0], "ready")
+
+    def test_idle_mjpeg_live_disconnect_clears_recoverable_error_immediately_on_replug(self):
+        mjpeg_config = CameraConfig(self.config.device, width=16, height=8, mjpeg=True)
+        props = {
+            cv2.CAP_PROP_FOURCC: cv2.VideoWriter_fourcc(*"MJPG"),
+            cv2.CAP_PROP_FRAME_WIDTH: 16,
+            cv2.CAP_PROP_FRAME_HEIGHT: 8,
+            cv2.CAP_PROP_FPS: 30,
+            cv2.CAP_PROP_CONVERT_RGB: 0,
+        }
+        ok, encoded = cv2.imencode(".jpg", self.image)
+        self.assertTrue(ok)
+        raw_valid = encoded.reshape(1, -1)
+        raw_corrupt = np.frombuffer(b"not-a-jpeg", dtype=np.uint8).reshape(1, -1)
+
+        first = self.device()
+        first.get.side_effect = props.__getitem__
+        first.read.side_effect = [(True, raw_valid), OSError("USB disconnected")]
+
+        def final_mjpeg():
+            self.stop.set()
+            return True, raw_valid
+
+        replugged = self.device()
+        replugged.get.side_effect = props.__getitem__
+        # First frame after replug is corrupt (SOI/EOI rejected); second frame must still emit!
+        replugged_reads = iter([lambda: (True, raw_corrupt), final_mjpeg])
+        replugged.read.side_effect = lambda: next(replugged_reads)()
+
+        devices = [first] + [self.device(opened=False) for _ in range(6)] + [replugged]
+        legacy_until = SimpleNamespace(value=0.0)  # Idle: no 5556 consumer.
+        capture_state = SimpleNamespace(value=0)
+        with (
+            patch.object(self.stop, "wait", return_value=False),
+            patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
+            patch("cv2.VideoCapture", side_effect=devices),
+        ):
+            _capture(
+                mjpeg_config,
+                self.output,
+                self.stop,
+                SimpleNamespace(value=0),  # Preview also disabled.
+                legacy_until,
+                capture_state=capture_state,
+            )
+        packets = []
+        while not self.output.empty():
+            packets.append(self.output.get_nowait())
+        # Emitted: initial frame #1, disconnect marker, recoverable_error, and replug frame #2.
+        self.assertEqual(len(packets), 4)
+        self.assertIn("recoverable_error", packets[2][2])
+        self.assertIsNotNone(packets[3][0])
+        self.assertIsNone(packets[3][1])  # Idle MJPEG: no 5556 JPEG encoded.
+        self.assertEqual(packets[3][2]["frames"], 2)
+
+        camera = OpenCVCamera(mjpeg_config)
+        self.addCleanup(camera.close)
+        camera._capture_state = capture_state
+        camera._legacy_until = legacy_until
+        queue_items = list(packets)
+
+        def receive(**_kwargs):
+            item = queue_items.pop(0)
+            if not queue_items:
+                camera._receiver_stop.set()
+            return item
+
+        camera._queue = Mock()
+        camera._queue.get.side_effect = receive
+        camera._receive()
+        self.assertEqual(camera.read_frame_history(), ())
+        self.assertEqual(camera.status()[0], "waking")
+
+    def test_zero_device_index_and_unkillable_worker_cleanup(self):
+        camera = OpenCVCamera(CameraConfig(0))
+        self.addCleanup(camera.close)
+        camera._capture_state = SimpleNamespace(value=_STATE_RECONNECTING)
+        self.assertEqual(camera.status(now=10.0), ("reconnecting", "Reconnecting 0"))
+
+        camera._capture_state = SimpleNamespace(value=_STATE_READY)
+        camera._context = Mock()
+        stuck_process = Mock(pid=12345)
+        stuck_process.is_alive.return_value = True
+        stuck_queue = Mock()
+        camera._process = stuck_process
+        camera._queue = stuck_queue
+        camera._stop = Mock()
+        with self.assertRaisesRegex(RuntimeError, "Camera process did not exit"):
+            camera._stop_worker_locked(clear_refs=True)
+        stuck_queue.cancel_join_thread.assert_called_once()
+        stuck_queue.close.assert_called_once()
+        self.assertIsNone(camera._queue)
+        self.assertIs(camera._process, stuck_process)
+        # Allow cleanup to finish cleanly.
+        stuck_process.is_alive.return_value = False
+        camera._process = None
+
+        camera._closed = False
+        camera._context = None
+        camera._respawn_stalled_worker(4.2)
+        self.assertIn("Camera 0 stalled", camera._recoverable_error)
+
+    def test_camera_status_reports_starting_ready_waking_reconnecting_and_error(self):
+        camera = OpenCVCamera(CameraConfig("/dev/am_camera_wrist_left", mjpeg=True))
+        self.addCleanup(camera.close)
+        self.assertEqual(camera.status(now=10.0), ("starting", None))
+
+        camera._capture_state = SimpleNamespace(value=_STATE_READY)
+        camera._legacy_until = SimpleNamespace(value=0.0)
+        self.assertEqual(camera.status(now=10.0), ("ready", None))
+
+        camera._legacy_until.value = 20.0
+        self.assertEqual(camera.status(now=10.0), ("waking", None))
+
+        camera._history.append((9.9, b"jpeg"))
+        self.assertEqual(camera.status(now=10.0), ("ready", None))
+
+        camera._capture_state.value = _STATE_RECONNECTING
+        state, detail = camera.status(now=10.0)
+        self.assertEqual(state, "reconnecting")
+        self.assertIn("/dev/am_camera_wrist_left", detail)
+
+        camera._capture_state.value = _STATE_STALLED
+        state, detail = camera.status(now=10.0)
+        self.assertEqual(state, "stalled")
+        self.assertIn("stalled", detail)
+
+        camera._error = "MJPG rejected"
+        self.assertEqual(camera.status(now=10.0), ("error", "MJPG rejected"))
 
     def test_worker_exit_without_a_final_packet_clears_both_caches(self):
         camera = OpenCVCamera(self.config)

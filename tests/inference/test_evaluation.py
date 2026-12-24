@@ -657,6 +657,26 @@ def test_camera_loss_after_first_policy_action_raises_without_retrying(setup):
     assert len(client.sent) == 1
 
 
+def test_missing_policy_camera_error_includes_structured_host_state(setup):
+    _, client, policy, _ = setup
+    client.state.payload["_robot_metadata"]["cameras"] = ["wrist_left"]
+    client.state.payload["_host_timing"] = {"camera_capture_monotonic_s": {}}
+    client.state.payload["_camera_status"] = {
+        "unavailable": ["wrist_left"],
+        "errors": {},
+        "states": {"wrist_left": "reconnecting"},
+        "details": {"wrist_left": "Reconnecting /dev/am_camera_wrist_left"},
+    }
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Missing policy camera: wrist_left "
+            r"\(reconnecting: Reconnecting /dev/am_camera_wrist_left\)"
+        ),
+    ):
+        run_evaluation(client, policy, "alohamini2pro", fps=30, duration_s=0.1)
+
+
 def test_camera_state_skew_warns_but_keeps_advancing_actions(setup, caplog):
     _, client, policy, _ = setup
     client.state.payload["_robot_metadata"]["cameras"] = ["forward"]
