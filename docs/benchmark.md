@@ -2,11 +2,11 @@
 
 **English** | [简体中文](zh-CN/benchmark.md)
 
-Activate the `alohamini` environment. Live evaluation requires a calibrated robot Host (`<PI_IP>`) and a native checkpoint (or `--policy module:factory`). Offline scoring, whiteboard verification, and report generation run without robot hardware.
+Activate the `alohamini` environment. The benchmark is algorithm-agnostic and accepts any native AlohaMini checkpoint (`--policy.path`) or external Python policy (`--policy module:factory`). Live evaluation requires a calibrated robot Host (`<PI_IP>`); offline scoring, whiteboard verification, and report merging run without robot hardware.
 
 | Objective | Command | Output |
 |---|---|---|
-| Run live benchmark evaluation | `alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro ...` | LeRobot v3 dataset + `results.jsonl` / `summary.{csv,md,xlsx}` |
+| Interactive guided run (recommended) | `alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro` | Step-by-step setup + dataset + summaries |
 | Inspect task cards | `alohamini benchmark list` | Card IDs, tiers, perturbation axes, time limits, setup |
 | Inspect built-in references | `alohamini benchmark refs` | Built-in `T_demo`, `L_demo`, and 18-DoF initial poses |
 | Export cards to YAML / JSON | `alohamini benchmark export-suite --output cards.yaml` | Standalone suite file |
@@ -28,19 +28,27 @@ Activate the `alohamini` environment. Live evaluation requires a calibrated robo
 | `T5` | Bimanual Block Sorting | Task understanding | `arm_left`, `arm_right` (14) | 17.8 s | 90 s | 16.2136 | `599.6 mm` | 6 + 2 `S` |
 | `T6` | Mug Rack Hanging | Spatial perception | `arm_left`, `arm_right`, `lift_axis` (8) | 20.5 s | 60 s | 4.9210 | `299.8 mm` | 6 |
 
-Use `--benchmark-desktop-only` for `T1`/`T3`/`T5` and `--benchmark-no-semantic` to skip `S` cards for non-language policies such as ACT.
+You do not need to finish all 36+4 cards in one session: evaluate one task, tier, or subset of cards at a time, press `q` to save and exit anytime, and reuse the same output directory to merge or resume automatically.
 
-## Live Evaluation
+## Interactive Live Evaluation (Recommended)
+
+Start with a minimal command—no long flags or hand-written `run.json` required:
 
 ```bash
-alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --policy.path ~/Alohamini_workspace/runs/smolvla_01/checkpoint \
-  --device cuda --fps 30 --benchmark2pro \
-  --model-name SmolVLA --benchmark-tasks T1 T2 T3 \
-  --benchmark-repeats 3 --benchmark-output ~/Alohamini_workspace/logs/bench_SmolVLA
+alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro
 ```
 
-- **Selection & repeats**: filter with `--benchmark-tasks`, `--benchmark-tiers`, or `--benchmark-cards`. Omitting task filters or `--benchmark-repeats` in interactive mode prompts for them at startup. `--benchmark-order card` (default) finishes all `K` rounds on one card before moving on; `round` interleaves full sweeps. Add `--benchmark-resume` to skip cards already recorded in `results.jsonl` or `pending_annotations.jsonl`.
+Before loading weights or connecting to the robot, the startup wizard prompts only for options not passed on the CLI:
+
+1. **Task scope**: pick one or more of `T1`–`T6`, `d` (desktop 3 tasks), or `a` (all 6 tasks).
+2. **Policy / checkpoint**: scans `~/Alohamini_workspace/runs/` for native checkpoints and `~/Alohamini_workspace/logs/` for saved manifests; pick by index, paste a path or `module:factory`, or enter `m` when multiple tasks are selected to assign one checkpoint per task (auto-saves `<output_dir>/run_manifest.json` for reuse).
+3. **Policy name**: report grouping label and default output folder name (inferred from checkpoint path; press Enter to accept).
+4. **Difficulty tiers**: choose `all`, `std` (universal `L0`/`L1`/`L2` only, skipping `S` for non-language policies), or any subset (`L0`, `L0 L1`, etc.).
+5. **Repeats `K`**: Enter defaults to `1` for screening; enter `2` or `3` for formal `Mean ± SD` runs.
+6. **Output directory & resume**: defaults to `~/Alohamini_workspace/logs/bench_<model_name>`. If overlapping records for the same model already exist, the wizard offers to skip completed cards before showing the execution plan for confirmation.
+
+**Execution and field judgment:**
+
 - **18-DoF reset & timing**: `--auto-reset` (default on; disable with `--no-auto-reset`) smoothly resets all 18 DoFs (`arm_left`, `arm_right`, `lift_axis`, and `x.vel/y.vel/theta.vel = 0.0`) to the task's built-in initial pose (or `--benchmark-init-pose`) **before** every episode starts inference. Static `--fixed-dimensions` override matching reset axes; `--fixed-current` binds after reset completes. Episode timing `T_actual` measures only the policy control loop.
 - **Hotkeys & judgment**: press `Enter` / `Space` (or `Ctrl+C`) upon completion for exact timing, or `x` / `Esc` for safety e-stop. After each episode, the step-by-step prompt displays the task's `0`–`4` milestones and asks one field per Enter: stage (`0`–`4`, `x` safety stop, or `redo` to re-run), completed items (multi-object `T3`/`T4`/`T5` at `S2`/`S3`), task violations (`Enter` = `0`), and in-episode grasp retries (`Enter` = auto-detected count).
 
@@ -55,23 +63,34 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
 
 `S0` (`0` points) means no meaningful progress.
 
-## Multi-Task and Single-Task Checkpoints
+## Direct CLI and Multi-Checkpoint Switching
 
-- **Multi-task checkpoint**: pass `--policy.path` once. Each card updates `policy.task`, switches to the active task's initial pose, and pauses between physical tasks.
-- **Per-task checkpoints (e.g., ACT)**: either run each task separately with the same `--benchmark-output` and `--model-name` (records merge by `(model_name, round_index, card_id)`), or pass `--benchmark-manifest run.json` to hot-swap checkpoints automatically across tasks:
+Pass flags explicitly for repeatable or scripted runs (any omitted option still falls back to the startup wizard in interactive mode):
+
+```bash
+# Shared multi-task checkpoint (or --policy module:factory for external policies)
+alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
+  --policy.path ~/Alohamini_workspace/runs/my_policy/checkpoint \
+  --device cuda --fps 30 --benchmark2pro \
+  --model-name MyPolicy --benchmark-tasks T1 T2 T3 --benchmark-tiers L0 L1 L2 \
+  --benchmark-repeats 1 --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
+```
+
+- **Filtering flags**: `--benchmark-tasks`, `--benchmark-tiers`, `--benchmark-cards`, `--benchmark-desktop-only`, `--benchmark-no-semantic` (skip `S` cards for non-language policies), `--benchmark-order card|round`, and `--benchmark-resume`.
+- **Per-task checkpoints**: choose any of three workflows—(1) use `m` mode in the interactive wizard to assign per-task checkpoints and auto-save `run_manifest.json`; (2) run each task separately with the same `--benchmark-output` and `--model-name` (auto-merged by `(model_name, round_index, card_id)`); or (3) pass `--benchmark-manifest run_manifest.json` directly (edit the JSON when per-task `fixed_dimensions`, `fixed_current`, or `initial_pose` overrides are needed):
 
 ```json
 {
-  "model_name": "ACT",
-  "defaults": { "device": "cuda", "n_action_steps": 1, "temporal_ensemble_coeff": 0.01 },
+  "model_name": "MyPolicy",
+  "defaults": { "device": "cuda", "n_action_steps": 1 },
   "tasks": {
     "T1": {
-      "checkpoint": "~/Alohamini_workspace/runs/act_pickup/checkpoint",
+      "checkpoint": "~/Alohamini_workspace/runs/pickup_policy/checkpoint",
       "fixed_dimensions": ["lift_axis"],
       "fixed_current": ["arm_right", "base"]
     },
     "T6": {
-      "checkpoint": "~/Alohamini_workspace/runs/act_mugrack/checkpoint",
+      "checkpoint": "~/Alohamini_workspace/runs/mugrack_policy/checkpoint",
       "fixed_current": ["arm_right", "base"]
     }
   }
@@ -80,13 +99,13 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
 
 ```bash
 alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --benchmark2pro --benchmark-manifest run.json --benchmark-no-semantic \
-  --benchmark-output ~/Alohamini_workspace/logs/bench_ACT
+  --benchmark2pro --benchmark-manifest ~/Alohamini_workspace/logs/bench_MyPolicy/run_manifest.json \
+  --benchmark-no-semantic --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
 ```
 
 ## Non-Interactive Mode and Offline Scoring
 
-With `--benchmark-non-interactive`, safety stops score `0`, `T2` episodes with live post-retract CV clearance `>= 85%` and non-zero motion score `S4`, and all other unverified trials are written to `<output_dir>/pending_annotations.jsonl` (`"stage": null`) with real trajectory and timing metrics.
+`--benchmark-non-interactive` requires an explicit `--policy`, `--policy.path`, or `--benchmark-manifest`. Safety stops score `0`, `T2` episodes with live post-retract CV clearance `>= 85%` and non-zero motion score `S4`, and all other unverified trials are written to `<output_dir>/pending_annotations.jsonl` (`"stage": null`) with real trajectory and timing metrics.
 
 After filling `"stage": "S0"`–`"S4"` (or scoring any saved real/EmbodiChain dataset), run:
 
@@ -114,10 +133,10 @@ Live `T2` episodes capture unobstructed frames before motion and after arm retra
 alohamini benchmark clearance --before start.png --after end.png --debug diff.png
 
 alohamini benchmark add-result ~/Alohamini_workspace/logs/bench_out \
-  --model-name ACT --card T1-L0-01 --round 1 --stage S4 --time 12.4
+  --model-name MyPolicy --card T1-L0-01 --round 1 --stage S4 --time 12.4
 
 alohamini benchmark report run_a/results.jsonl run_b/results.jsonl \
   --output leaderboard.md --xlsx-output leaderboard.xlsx --json-output leaderboard.json
 ```
 
-Outputs under `--benchmark-output`: `results.jsonl`, `pending_annotations.jsonl` (if any), `summary.csv`, `summary.md`, `summary.xlsx` (sheets: `题卡`, `实验记录`, `结果汇总`), and `whiteboard_debug/`. Recorded episodes are saved under `~/Alohamini_workspace/datasets/<dataset_name>/` in LeRobot v3 format with card mapping in `meta/benchmark2pro.json`.
+Outputs under `--benchmark-output`: `results.jsonl`, `pending_annotations.jsonl` (if any), `run_manifest.json` (auto-saved by interactive per-task mode), `summary.csv`, `summary.md`, `summary.xlsx` (sheets: `题卡`, `实验记录`, `结果汇总`), and `whiteboard_debug/`. Recorded episodes are saved under `~/Alohamini_workspace/datasets/<dataset_name>/` in LeRobot v3 format with card mapping in `meta/benchmark2pro.json`.

@@ -106,7 +106,9 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     add_r.add_argument("output_dir", help="结果目录（已有 results.jsonl 将自动合并保留旧任务）")
-    add_r.add_argument("--model-name", required=True, help="策略名称（如 SmolVLA / ACT）")
+    add_r.add_argument(
+        "--model-name", required=True, help="策略名称（任意自定义标识，如 MyPolicy）"
+    )
     add_r.add_argument("--card", required=True, help="题卡编号（如 T1-L0-01）")
     add_r.add_argument("--stage", required=True, choices=("S0", "S1", "S2", "S3", "S4"))
     add_r.add_argument("--round", dest="round_index", type=int, default=1)

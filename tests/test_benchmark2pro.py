@@ -2048,3 +2048,368 @@ def test_auditor_p0_p1_regressions(tmp_path, monkeypatch):
         _parse_init_pose_override({"lift_axis_height_mm": 400.0})
     with pytest.raises(ValueError, match="must be 0.0"):
         _parse_init_pose_override({"x.vel": 0.5})
+
+
+def test_startup_wizard_helpers_and_checkpoint_discovery(tmp_path):
+    """Verify smart model-name inference, slug safety, checkpoint & manifest discovery."""
+    from alohamini.benchmark.runner import (
+        _discover_local_checkpoints,
+        _discover_saved_manifests,
+        _resolve_checkpoint_dir,
+        _sanitize_slug,
+        infer_default_model_name,
+    )
+
+    runs = tmp_path / "runs"
+    c1 = runs / "pickup_run_01" / "checkpoint"
+    c1.mkdir(parents=True)
+    (c1 / "policy.json").write_text(json.dumps({"kind": "custom_a"}), encoding="utf-8")
+
+    c2 = runs / "multitask_run_02" / "checkpoints" / "050000" / "pretrained_model"
+    c2.mkdir(parents=True)
+    (c2 / "policy.json").write_text(json.dumps({"kind": "custom_b"}), encoding="utf-8")
+
+    assert infer_default_model_name(c1) == "pickup_run_01"
+    assert infer_default_model_name(c2) == "multitask_run_02"
+    assert infer_default_model_name("pkg.policies:make_policy") == "make_policy"
+    assert _sanitize_slug("../bad / model") == "bad_model"
+    assert _resolve_checkpoint_dir(runs / "pickup_run_01") == c1.resolve()
+
+    found = _discover_local_checkpoints(runs)
+    assert len(found) == 2
+    assert {item["kind"] for item in found} == {"custom_a", "custom_b"}
+
+    logs = tmp_path / "logs"
+    m_dir = logs / "bench_demo"
+    m_dir.mkdir(parents=True)
+    (m_dir / "run_manifest.json").write_text(
+        json.dumps({"model_name": "DemoPol", "tasks": {"T1": {"checkpoint": str(c1)}}}),
+        encoding="utf-8",
+    )
+    manifests = _discover_saved_manifests(logs)
+    assert len(manifests) == 1
+    assert manifests[0]["model_name"] == "DemoPol"
+    assert manifests[0]["tasks"] == ["T1"]
+
+
+def test_startup_wizard_per_task_manifest_autosave_resume_and_abort(tmp_path, monkeypatch):
+    """Test zero-flag interactive startup wizard: per-task m mode, manifest autosave, f1 reuse,
+    auto-resume prompt, and q-abort leaving zero side effects.
+    """
+    from alohamini.benchmark.runner import run_benchmark2pro
+
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    runs = ws / "runs"
+    ckpt_t1 = runs / "t1_pickup_pol" / "checkpoint"
+    ckpt_t1.mkdir(parents=True)
+    (ckpt_t1 / "policy.json").write_text(json.dumps({"kind": "pol_a"}), encoding="utf-8")
+    ckpt_t6 = runs / "t6_mugrack_pol" / "checkpoint"
+    ckpt_t6.mkdir(parents=True)
+    (ckpt_t6 / "policy.json").write_text(json.dumps({"kind": "pol_b"}), encoding="utf-8")
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+    loaded_ckpts: list[str] = []
+
+    def fake_ckpt_builder(ckpt_path, *, ckpt_device=None, ckpt_overrides=None):
+        def _load():
+            loaded_ckpts.append(str(Path(ckpt_path).resolve()))
+            p = Mock()
+            p.task = "init"
+            p.checkpoint = str(ckpt_path)
+            p.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+            p.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+            return p
+
+        return _load
+
+    # 1) Abort at final confirm ('q') -> MUST NOT touch HostClient or create output_dir/manifest!
+    abort_inputs = iter(
+        [
+            "1",  # Step 1: task T1
+            str(runs / "t1_pickup_pol"),  # Step 2: run root auto-resolves to .../checkpoint
+            "",  # Step 3: accept inferred model name "t1_pickup_pol"
+            "std",  # Step 4: skip semantic S cards
+            "1",  # Step 5: 1 repeat
+            "",  # Step 6: accept default logs/bench_t1_pickup_pol
+            "q",  # Confirm: cancel!
+        ]
+    )
+    host_mock = Mock(return_value=client)
+    with (
+        patch("alohamini.client.HostClient", host_mock),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        aborted = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=fake_ckpt_builder,
+            interactive_setup=True,
+            prompt_model_name=True,
+            prompt_tiers=True,
+            prompt_output_dir=True,
+            repeats=None,
+            auto_reset=False,
+            input_fn=lambda _: next(abort_inputs),
+        )
+    assert aborted["aborted"] is True and aborted["trial_count"] == 0
+    assert host_mock.call_count == 0
+    assert not (ws / "logs" / "bench_t1_pickup_pol").exists()
+
+    # 2) Multi-task 'm' mode: pick T1 & T6, assign ckpt per task, auto-save run_manifest.json!
+    run1_inputs = iter(
+        [
+            "1 6",  # Step 1: tasks T1, T6
+            "m",  # Step 2: per-task mode
+            str(ckpt_t1),  # T1 checkpoint
+            str(runs / "t6_mugrack_pol"),  # T6 run dir (auto-resolves /checkpoint!)
+            "DualPol",  # Step 3: model name
+            "L2",  # Step 4: only L2 tier (T1-L2-01 + T6-L2-01)
+            "1",  # Step 5: 1 repeat
+            "",  # Step 6: accept default logs/bench_DualPol
+            "",  # Confirm: start!
+            # Episode 1 (T1-L2-01): ready="", stage="4", viol="", retries=""
+            "",
+            "4",
+            "",
+            "",
+            # Task switch T1 -> T6: Enter
+            "",
+            # Episode 2 (T6-L2-01): ready="", stage="3", viol="", retries=""
+            "",
+            "3",
+            "",
+            "",
+        ]
+    )
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=5),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        r1 = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=fake_ckpt_builder,
+            manifest_defaults={"device": "cuda", "n_action_steps": 1},
+            interactive_setup=True,
+            prompt_model_name=True,
+            prompt_tiers=True,
+            prompt_output_dir=True,
+            repeats=None,
+            auto_reset=False,
+            dataset_name="wiz_dual_run1",
+            input_fn=lambda _: next(run1_inputs),
+        )
+    out_dir = ws / "logs" / "bench_DualPol"
+    assert Path(r1["output_dir"]) == out_dir.resolve()
+    assert r1["trial_count"] == 2
+    assert loaded_ckpts == [str(ckpt_t1.resolve()), str(ckpt_t6.resolve())]
+    saved_manifest = out_dir / "run_manifest.json"
+    assert saved_manifest.is_file()
+    m_data = json.loads(saved_manifest.read_text(encoding="utf-8"))
+    assert m_data["model_name"] == "DualPol"
+    assert m_data["defaults"] == {"device": "cuda", "n_action_steps": 1}
+    assert set(m_data["tasks"]) == {"T1", "T6"}
+
+    # 3) Second run picks saved manifest via 'f1', detects 2/2 overlap, confirms auto-resume ->
+    # finishes immediately without connecting to HostClient!
+    run2_inputs = iter(
+        [
+            "a",  # Step 1: all 6 tasks -> narrowed to manifest's T1, T6 automatically!
+            "f1",  # Step 2: reuse saved bench_DualPol/run_manifest.json
+            "",  # Step 3: accept manifest's model_name "DualPol"
+            "L2",  # Step 4: L2 tier
+            "1",  # Step 5: 1 repeat
+            "",  # Step 6: accept default logs/bench_DualPol
+            "",  # Overlap detected (2/2) -> Enter = Yes (resume & skip completed)
+        ]
+    )
+    host_mock2 = Mock(return_value=client)
+    stdout_buf2 = io.StringIO()
+    with (
+        patch("alohamini.client.HostClient", host_mock2),
+        contextlib.redirect_stdout(stdout_buf2),
+    ):
+        r2 = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=fake_ckpt_builder,
+            interactive_setup=True,
+            prompt_model_name=True,
+            prompt_tiers=True,
+            prompt_output_dir=True,
+            repeats=None,
+            auto_reset=False,
+            input_fn=lambda _: next(run2_inputs),
+        )
+    assert host_mock2.call_count == 0
+    assert r2["trial_count"] == 2
+    assert "均已完成" in stdout_buf2.getvalue()
+
+
+def test_zero_flag_cli_launch_interactive_vs_non_interactive(tmp_path, monkeypatch, capsys):
+    """CLI allows zero-flag interactive --benchmark2pro launch while rejecting non-interactive."""
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    ckpt = ws / "runs" / "my_eval_pol" / "checkpoint"
+    ckpt.mkdir(parents=True)
+    (ckpt / "policy.json").write_text(json.dumps({"kind": "demo"}), encoding="utf-8")
+
+    # Non-interactive without policy/manifest MUST still fail loudly with non-zero exit code.
+    bad_rc = main(
+        [
+            "evaluate",
+            "--host",
+            "127.0.0.1",
+            "--robot_model",
+            "alohamini2pro",
+            "--benchmark2pro",
+            "--benchmark-non-interactive",
+        ]
+    )
+    assert bad_rc != 0
+    assert "non-interactive" in capsys.readouterr().err
+
+    # Zero-flag interactive CLI launches startup wizard cleanly and exits 0 on 'q'.
+    cli_inputs = iter(["1", "1", "", "L0", "1", "", "q"])
+    monkeypatch.setattr("builtins.input", lambda _: next(cli_inputs))
+    out_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf):
+        rc = main(
+            [
+                "evaluate",
+                "--host",
+                "127.0.0.1",
+                "--robot_model",
+                "alohamini2pro",
+                "--benchmark2pro",
+            ]
+        )
+    assert rc == 0
+    txt = out_buf.getvalue()
+    assert "AlohaMini-Bench 启动配置" in txt
+    assert "my_eval_pol" in txt
+    assert "已取消本次评测" in txt
+
+
+def test_startup_wizard_auditor_edge_cases(tmp_path, monkeypatch):
+    """Regression coverage for all P1/P2 edge cases found during UX/security audit."""
+    from alohamini.benchmark.runner import (
+        _infer_task_hint,
+        _prompt_model_name,
+        _prompt_output_dir,
+        _prompt_tier_scope,
+        _resolve_checkpoint_dir,
+        _save_generated_manifest,
+        _StartupAborted,
+        run_benchmark2pro,
+    )
+
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    runs = ws / "runs"
+    step_ckpt = runs / "step_only_run" / "checkpoints" / "020000" / "pretrained_model"
+    step_ckpt.mkdir(parents=True)
+    (step_ckpt / "policy.json").write_text(json.dumps({"kind": "demo"}), encoding="utf-8")
+
+    # P2-8: Both policy.json path and step-only run dir resolve cleanly.
+    assert _resolve_checkpoint_dir(step_ckpt / "policy.json") == step_ckpt.resolve()
+    assert _resolve_checkpoint_dir(runs / "step_only_run") == step_ckpt.resolve()
+
+    # P2-9: Ancestor dirs like /track/ or /template/ never false-match rack/plate.
+    assert _infer_task_hint(None, "demo", extra_hint="/home/ann/track/template/my_pol") is None
+    assert _infer_task_hint(None, "pickup_v2") == "T1"
+
+    # P1-1: Invalid tier input prints visible error instead of silent re-prompt.
+    tier_inputs = iter(["L3", "S", "L0"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        chosen_tiers, inc_sem = _prompt_tier_scope(
+            lambda _: next(tier_inputs), has_semantic=False
+        )
+    assert chosen_tiers == ["L0"] and inc_sem is False
+    assert "输入无效" in buf.getvalue()
+    assert "不含 S 语义题卡" in buf.getvalue()
+
+    # P1-2: Exact 'q' aborts Steps 3 & 6; names with 'q' still work; non-dir file rejected.
+    with pytest.raises(_StartupAborted):
+        _prompt_model_name(lambda _: "q", default_name="MyPol")
+    assert _prompt_model_name(lambda _: "QwenVLA", default_name="MyPol") == "QwenVLA"
+    not_a_dir = tmp_path / "existing.txt"
+    not_a_dir.write_text("hi", encoding="utf-8")
+    out_inputs = iter([str(not_a_dir), "q"])
+    out_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf), pytest.raises(_StartupAborted):
+        _prompt_output_dir(lambda _: next(out_inputs), default_dir=tmp_path / "def")
+    assert "不是目录" in out_buf.getvalue()
+
+    # P1-5: Nested Path objects in manifest_defaults serialize cleanly.
+    saved = _save_generated_manifest(
+        tmp_path / "m_out",
+        model_name="NestedPol",
+        defaults={
+            "fixed_dataset": tmp_path / "ds",
+            "goal_images": {"forward": tmp_path / "goal.png"},
+        },
+        task_entries={"T1": {"checkpoint": str(step_ckpt)}},
+    )
+    loaded_json = json.loads(saved.read_text(encoding="utf-8"))
+    assert loaded_json["defaults"]["goal_images"]["forward"] == str(tmp_path / "goal.png")
+
+    # P1-3 & P1-4: Disjoint manifest, checkpoint-only CLI + module:factory, unknown cards,
+    # and Final Confirm typo/no rejection all behave safely without connecting to HostClient.
+    with pytest.raises(ValueError, match="No benchmark2pro cards matched"):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            card_ids=["NONEXISTENT-99"],
+            interactive_setup=True,
+            input_fn=lambda _: "1",
+        )
+
+    disjoint_manifest = tmp_path / "only_t6.json"
+    disjoint_manifest.write_text(
+        json.dumps({"tasks": {"T6": {"checkpoint": str(step_ckpt)}}}), encoding="utf-8"
+    )
+    host_mock = Mock()
+    edge_inputs = iter(
+        [
+            "math:fabs",  # Rejected by has_checkpoint_cli_options=True!
+            str(disjoint_manifest),  # Rejected because disjoint from T1!
+            str(step_ckpt / "policy.json"),  # Accepted as checkpoint!
+            "",  # Model name default
+            "L0",  # Tiers
+            "1",  # Repeats
+            "",  # Output dir default
+            "maybe",  # Final confirm invalid -> must re-prompt, NOT connect!
+            "n",  # Final confirm 'n' -> abort safely!
+        ]
+    )
+    edge_buf = io.StringIO()
+    with (
+        patch("alohamini.client.HostClient", host_mock),
+        contextlib.redirect_stdout(edge_buf),
+    ):
+        res = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            tasks=["T1"],
+            checkpoint_factory_builder=lambda p, **_kw: (lambda: None),
+            has_checkpoint_cli_options=True,
+            interactive_setup=True,
+            prompt_model_name=True,
+            prompt_tiers=True,
+            prompt_output_dir=True,
+            repeats=None,
+            input_fn=lambda _: next(edge_inputs),
+        )
+    assert res["aborted"] is True
+    assert host_mock.call_count == 0
+    edge_txt = edge_buf.getvalue()
+    assert "原生权重专属参数" in edge_txt
+    assert "无交集" in edge_txt
+    assert "输入无效，请按回车或 y 开始" in edge_txt

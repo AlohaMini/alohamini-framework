@@ -118,7 +118,7 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
             "--model-name",
             dest="benchmark_model_name",
             default=None,
-            help="报告中展示的策略名称（默认取 checkpoint 目录名或 policy）",
+            help="报告中展示的策略名称（默认自动从权重目录推断，交互模式可现场确认）",
         )
         bench.add_argument("--benchmark-suite", help="可选自定义题卡 YAML/JSON 路径")
         bench.add_argument(
@@ -142,7 +142,7 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
             "--benchmark-no-semantic",
             action="store_true",
             default=False,
-            help="跳过仅限语言策略的语义 S 题卡（例如评测无语言 ACT）",
+            help="跳过仅限语言指令的语义 S 题卡（适用于无语言输入策略）",
         )
         bench.add_argument(
             "--benchmark-desktop-only",
@@ -182,8 +182,8 @@ def add_policy_arguments(parser, *, dataset_required=False, benchmark_options=Fa
         bench.add_argument(
             "--benchmark-manifest",
             help=(
-                "可选多任务多 checkpoint 清单 JSON（例如 ACT 按 T1..T6 分别指定 checkpoint、"
-                "fixed_dimensions、fixed_current 与初始姿态），单条命令自动切换模型与任务"
+                "可选多任务多权重清单 JSON（按 T1..T6 分别指定 checkpoint/policy、"
+                "fixed_dimensions、fixed_current 与初始姿态；交互模式也可自动生成）"
             ),
         )
         bench.add_argument(
@@ -335,44 +335,95 @@ def run_policy(options, *, dagger=None):
     elif options.get("policy_factory"):
         if qplanner_path or device is not None or overrides or execution != type(execution)():
             raise ValueError("Checkpoint options require --policy.path, not --policy")
-    elif manifest_path and benchmark2pro:
+    elif benchmark2pro and (manifest_path or not benchmark_kwargs["non_interactive"]):
         options["policy_factory"] = None
-    else:
+    elif benchmark2pro:
         raise ValueError(
-            "Specify --policy, --policy.path, or --benchmark-manifest with --benchmark2pro"
+            "Specify --policy, --policy.path, or --benchmark-manifest in non-interactive "
+            "--benchmark2pro mode"
         )
+    else:
+        raise ValueError("Specify --policy or --policy.path")
     if benchmark2pro:
         from pathlib import Path
 
-        from alohamini.benchmark.runner import load_benchmark_manifest, run_benchmark2pro
+        from alohamini.benchmark.runner import (
+            infer_default_model_name,
+            load_benchmark_manifest,
+            run_benchmark2pro,
+        )
 
         task_policy_factories = None
         manifest_init_poses = None
         manifest_model_name = None
+        cli_manifest_defaults: dict[str, object] = {}
+        for k, v in overrides.items():
+            if k == "fixed_dataset" and v is not None:
+                cli_manifest_defaults[k] = str(Path(str(v)).expanduser().resolve())
+            elif k == "goal_images" and isinstance(v, dict):
+                cli_manifest_defaults[k] = {
+                    str(cam): str(Path(str(img_p)).expanduser().resolve())
+                    for cam, img_p in v.items()
+                }
+            else:
+                cli_manifest_defaults[k] = v
+        if device is not None:
+            cli_manifest_defaults["device"] = device
+
+        has_checkpoint_cli_options = bool(
+            qplanner_path or device is not None or overrides or execution != type(execution)()
+        )
         if manifest_path is not None:
             manifest_data = load_benchmark_manifest(
                 manifest_path,
                 checkpoint_factory_builder=_make_checkpoint_factory,
                 robot_model=options["robot_model"],
+                has_checkpoint_cli_options=has_checkpoint_cli_options,
             )
             task_policy_factories = manifest_data["task_policy_factories"]
             manifest_init_poses = manifest_data["task_initial_poses"]
             manifest_model_name = manifest_data["model_name"]
 
-        inferred_model = benchmark_kwargs.pop("model_name")
-        if inferred_model is None:
-            if manifest_model_name:
-                inferred_model = manifest_model_name
-            elif checkpoint is not None:
-                inferred_model = Path(checkpoint).expanduser().resolve().name
-            else:
-                inferred_model = "policy"
+        explicit_model_name = benchmark_kwargs.pop("model_name")
+        if explicit_model_name is not None:
+            inferred_model = explicit_model_name
+        elif manifest_model_name:
+            inferred_model = manifest_model_name
+        elif checkpoint is not None:
+            inferred_model = infer_default_model_name(checkpoint)
+        elif isinstance(options.get("policy_factory"), str):
+            inferred_model = infer_default_model_name(options["policy_factory"])
+        else:
+            inferred_model = "policy"
+
+        policy_hint = None
+        if checkpoint is not None:
+            policy_hint = str(Path(checkpoint).expanduser().resolve())
+        elif isinstance(options.get("policy_factory"), str):
+            policy_hint = options["policy_factory"]
+        elif manifest_path is not None:
+            policy_hint = str(Path(manifest_path).expanduser().resolve())
+
+        is_interactive = not benchmark_kwargs["non_interactive"]
         run_benchmark2pro(
             options["host"],
             options["robot_model"],
             policy_factory=options["policy_factory"],
             task_policy_factories=task_policy_factories,
             manifest_initial_poses=manifest_init_poses,
+            checkpoint_factory_builder=_make_checkpoint_factory,
+            manifest_defaults=cli_manifest_defaults or None,
+            has_checkpoint_cli_options=has_checkpoint_cli_options,
+            policy_hint=policy_hint,
+            interactive_setup=is_interactive,
+            prompt_model_name=(explicit_model_name is None and manifest_model_name is None),
+            prompt_tiers=(
+                benchmark_kwargs["tiers"] is None
+                and benchmark_kwargs["card_ids"] is None
+                and benchmark_kwargs["suite_path"] is None
+            ),
+            prompt_output_dir=(benchmark_kwargs["output_dir"] is None),
+            resume_explicit=bool(benchmark_kwargs["resume"]),
             fps=options["fps"],
             reset_time_s=options["reset_time_s"],
             dataset_name=options.get("dataset_name"),

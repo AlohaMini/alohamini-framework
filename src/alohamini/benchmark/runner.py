@@ -101,40 +101,259 @@ def _merge_demo_refs(refs_path: str | Path | None) -> dict[str, DemoReference]:
     return refs
 
 
-def _infer_task_hint(policy, model_name: str) -> str | None:
-    """Best-effort hint for interactive task picker from checkpoint name or policy.task."""
+class _StartupAborted(Exception):
+    """Internal control-flow signal when operator cancels during the startup wizard."""
+
+
+_STEP_LABELS = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧")
+
+
+def _step_badge(index: int) -> str:
+    return _STEP_LABELS[index] if 0 <= index < len(_STEP_LABELS) else f"({index + 1})"
+
+
+def _sanitize_slug(name: str) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-z._-]+", "_", name.strip()).strip("._")
+    return cleaned or "policy"
+
+
+def infer_default_model_name(source: str | Path | None) -> str:
+    """Infer a readable default policy name from a checkpoint path or module:factory."""
+    if source is None:
+        return "policy"
+    text = str(source).strip()
+    if not text:
+        return "policy"
+    if ":" in text and not Path(text).expanduser().exists():
+        mod, _, attr = text.partition(":")
+        candidate = attr.strip() or mod.rsplit(".", 1)[-1].strip()
+        return candidate or "policy"
+    path = Path(text).expanduser().resolve()
+    generic = {"checkpoint", "checkpoints", "pretrained_model", "last", "latest", "best"}
+    cur = path
+    for _ in range(4):
+        low = cur.name.lower()
+        is_step = bool(re.fullmatch(r"(?:step[_-]?)?\d+", low))
+        if low in generic or is_step:
+            if cur.parent != cur and cur.parent.name.lower() not in ("runs", ""):
+                cur = cur.parent
+                continue
+        break
+    return cur.name or "policy"
+
+
+def _resolve_checkpoint_dir(raw_path: str | Path) -> Path | None:
+    """Resolve a user-supplied checkpoint, policy.json, or run dir to a checkpoint dir."""
+    text = str(raw_path).strip().strip("'\"").strip()
+    if not text:
+        return None
+    try:
+        base = Path(text).expanduser()
+        if base.name == "policy.json" and base.is_file():
+            return base.parent.resolve()
+    except (OSError, ValueError):
+        return None
+    candidates = [
+        base,
+        base / "checkpoint",
+        base / "checkpoints" / "last" / "pretrained_model",
+        base / "checkpoints" / "last",
+    ]
+    for cand in candidates:
+        try:
+            if (cand / "policy.json").is_file():
+                return cand.resolve()
+        except (OSError, ValueError):
+            continue
+    ckpts_dir = base / "checkpoints"
+    try:
+        if ckpts_dir.is_dir():
+            best_path: Path | None = None
+            best_mtime = -1.0
+            for step_dir in ckpts_dir.iterdir():
+                if not step_dir.is_dir():
+                    continue
+                for cand in (step_dir / "pretrained_model", step_dir):
+                    manifest = cand / "policy.json"
+                    if manifest.is_file():
+                        mtime = manifest.stat().st_mtime
+                        if mtime > best_mtime:
+                            best_mtime = mtime
+                            best_path = cand.resolve()
+            if best_path is not None:
+                return best_path
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _read_checkpoint_kind(ckpt_dir: Path) -> str | None:
+    try:
+        data = json.loads((ckpt_dir / "policy.json").read_text(encoding="utf-8"))
+        kind = data.get("kind")
+        return str(kind) if isinstance(kind, str) and kind.strip() else None
+    except Exception:
+        return None
+
+
+def _discover_local_checkpoints(runs_root: Path, *, max_items: int = 12) -> list[dict]:
+    """Discover recent native checkpoints under workspace runs/ (newest per run dir)."""
+    if not runs_root.is_dir():
+        return []
+    discovered: list[dict] = []
+    seen_resolved: set[Path] = set()
+    try:
+        entries = list(runs_root.iterdir())
+    except OSError:
+        return []
+    for run_dir in entries:
+        if not run_dir.is_dir():
+            continue
+        candidates: list[Path] = [
+            run_dir / "checkpoint",
+            run_dir,
+            run_dir / "checkpoints" / "last" / "pretrained_model",
+            run_dir / "checkpoints" / "last",
+        ]
+        ckpts_dir = run_dir / "checkpoints"
+        if ckpts_dir.is_dir():
+            try:
+                for step_dir in ckpts_dir.iterdir():
+                    if step_dir.is_dir():
+                        candidates.append(step_dir / "pretrained_model")
+                        candidates.append(step_dir)
+            except OSError:
+                pass
+        best_path: Path | None = None
+        best_mtime = -1.0
+        for cand in candidates:
+            manifest = cand / "policy.json"
+            try:
+                if manifest.is_file():
+                    mtime = manifest.stat().st_mtime
+                    if mtime > best_mtime:
+                        best_mtime = mtime
+                        best_path = cand.resolve()
+            except OSError:
+                continue
+        if best_path is None or best_path in seen_resolved:
+            continue
+        seen_resolved.add(best_path)
+        try:
+            rel_label = str(best_path.relative_to(runs_root.resolve()))
+        except ValueError:
+            rel_label = str(best_path)
+        discovered.append(
+            {
+                "path": best_path,
+                "label": rel_label,
+                "kind": _read_checkpoint_kind(best_path),
+                "mtime": best_mtime,
+            }
+        )
+    discovered.sort(key=lambda item: item["mtime"], reverse=True)
+    return discovered[:max_items]
+
+
+def _discover_saved_manifests(logs_root: Path, *, max_items: int = 4) -> list[dict]:
+    """Discover previously saved run_manifest.json files under workspace logs/."""
+    if not logs_root.is_dir():
+        return []
+    patterns = ("*/run_manifest.json", "benchmark2pro/*/run_manifest.json")
+    found: list[dict] = []
+    seen: set[Path] = set()
+    for pat in patterns:
+        try:
+            matches = list(logs_root.glob(pat))
+        except OSError:
+            continue
+        for p in matches:
+            try:
+                resolved = p.resolve()
+                if resolved in seen or not resolved.is_file():
+                    continue
+                data = json.loads(resolved.read_text(encoding="utf-8"))
+                tasks_map = data.get("tasks")
+                if not isinstance(tasks_map, Mapping) or not tasks_map:
+                    continue
+                task_ids = sorted(str(k).upper() for k in tasks_map if str(k).upper() in TASKS)
+                if not task_ids:
+                    continue
+                seen.add(resolved)
+                try:
+                    label = str(resolved.relative_to(logs_root.resolve()))
+                except ValueError:
+                    label = str(resolved)
+                found.append(
+                    {
+                        "path": resolved,
+                        "label": label,
+                        "model_name": data.get("model_name"),
+                        "tasks": task_ids,
+                        "mtime": resolved.stat().st_mtime,
+                    }
+                )
+            except Exception:
+                continue
+    found.sort(key=lambda item: item["mtime"], reverse=True)
+    return found[:max_items]
+
+
+def _infer_task_hint(policy, model_name: str, *, extra_hint: str | None = None) -> str | None:
+    """Best-effort hint for interactive task picker from model/run name or policy.task."""
     hints = [model_name.lower()]
+    if extra_hint:
+        hints.append(infer_default_model_name(extra_hint).lower())
     inst_dict = getattr(policy, "__dict__", None)
     if isinstance(inst_dict, dict) and isinstance(inst_dict.get("task"), str):
         hints.append(inst_dict["task"].lower())
     joined = " ".join(hints)
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", joined) if tok}
     keyword_map = (
         ("T1", ("pickup", "bowl", "plate")),
         ("T2", ("whiteboard", "wipe", "erase")),
         ("T3", ("tangram", "module_to_shape", "pentagon")),
-        ("T4", ("floor_toy", "floor", "retrieve", "mobile")),
+        ("T4", ("floor_toy", "floor", "retrieve")),
         ("T5", ("color_sort", "block", "basket")),
-        ("T6", ("lift_axis", "mug", "rack", "cup")),
+        ("T6", ("lift_axis", "mug", "rack", "cup", "mugrack")),
     )
-    matches = [tid for tid, words in keyword_map if any(w in joined for w in words)]
+    matches: list[str] = []
+    for tid, words in keyword_map:
+        if any(
+            (w in joined if "_" in w else w in tokens)
+            for w in words
+        ):
+            matches.append(tid)
     return matches[0] if len(matches) == 1 else None
 
 
 def _prompt_task_scope(
-    input_fn: Callable[[str], str], *, suggested_task: str | None = None
+    input_fn: Callable[[str], str],
+    *,
+    suggested_task: str | None = None,
+    step_prefix: str = "",
+    allow_quit: bool = False,
 ) -> tuple[list[str] | None, bool]:
     """Interactive task picker when operator did not specify --benchmark-tasks."""
-    print(
-        "\n未指定 --benchmark-tasks，请选择本次要测的任务范围：\n"
-        "  1) T1 pickup (6+2卡)    2) T2 白板擦除 (6卡)    3) T3 七巧板 (6卡)\n"
+    header = (
+        "\n  1) T1 pickup (6+2卡)    2) T2 白板擦除 (6卡)    3) T3 七巧板 (6卡)\n"
         "  4) T4 移动抓取 (6卡)    5) T5 双臂积木 (6+2卡)  6) T6 杯架挂杯 (6卡)\n"
-        "  d) 桌面 3 任务 (T1/T3/T5, 18+4卡)    a) 全部 6 任务连续执行 (36+4卡)\n"
-        "  也可直接输入多个任务编号（如 T1 T3）",
-        flush=True,
+        "  d) 桌面 3 任务 (T1/T3/T5, 18+4卡)    a) 全部 6 任务 (36+4卡)\n"
+        "  支持多选（空格或逗号分隔，如 1 6 或 T1 T3）"
     )
+    if not step_prefix:
+        header = "\n未指定 --benchmark-tasks，请选择本次要测的任务范围：" + header
+    print(header, flush=True)
     default_label = suggested_task if suggested_task else "a"
+    prompt_text = (
+        f"{step_prefix}选择本次评测任务 [默认 {default_label}]: "
+        if step_prefix
+        else f"请选择 [默认 {default_label}]: "
+    )
     while True:
-        raw = input_fn(f"请选择 [默认 {default_label}]: ").strip()
+        raw = input_fn(prompt_text).strip()
+        if allow_quit and raw.lower() == "q":
+            raise _StartupAborted()
         choice = raw or default_label
         low = choice.lower()
         if low in ("a", "all"):
@@ -158,12 +377,325 @@ def _prompt_task_scope(
         print(f"输入无效 {choice!r}，请输入 1-6、d、a 或 T1..T6。", flush=True)
 
 
-def _prompt_repeats(input_fn: Callable[[str], str]) -> int:
+def _infer_manifest_model_name(manifest_file: Path, explicit_name: object) -> str:
+    if isinstance(explicit_name, str) and explicit_name.strip():
+        return explicit_name.strip()
+    stem = manifest_file.stem
+    if stem.lower() in ("run_manifest", "manifest", "run"):
+        parent = manifest_file.parent.name
+        if parent.startswith("bench_") and len(parent) > 6:
+            return parent[6:]
+        if parent and parent.lower() not in ("logs", "benchmark2pro"):
+            return parent
+        return "policy"
+    return stem or "policy"
+
+
+def _prompt_policy_selection(
+    input_fn: Callable[[str], str],
+    *,
+    selected_tasks: list[str],
+    checkpoint_factory_builder: Callable[..., Callable] | None,
+    robot_model: str,
+    runs_root: Path,
+    logs_root: Path,
+    has_checkpoint_cli_options: bool = False,
+    require_all_tasks: bool = False,
+    step_prefix: str = "",
+) -> dict:
+    """Interactive policy/checkpoint picker for single, per-task, and manifest modes."""
+    ckpts = _discover_local_checkpoints(runs_root)
+    manifests = _discover_saved_manifests(logs_root)
+
+    lines: list[str] = []
+    if ckpts:
+        lines.append(f"\n  已发现本地权重 ({runs_root}):")
+        for idx, item in enumerate(ckpts, start=1):
+            kind_tag = f"  [{item['kind']}]" if item.get("kind") else ""
+            lines.append(f"    {idx}) {item['label']}{kind_tag}")
+    else:
+        lines.append(f"\n  ({runs_root} 中未发现本地 checkpoint，可直接粘贴路径或 module:factory)")
+    if manifests:
+        lines.append(f"  已保存的多权重清单 ({logs_root}):")
+        for idx, item in enumerate(manifests, start=1):
+            m_name = item.get("model_name") or "未命名"
+            t_str = ",".join(item["tasks"])
+            lines.append(f"    f{idx}) {item['label']}  ({m_name}: {t_str})")
+    multi_task = len(selected_tasks) > 1
+    if multi_task:
+        lines.append(
+            "  输入编号 / 权重路径 / module:factory / 清单 .json（所有选定任务共用同一策略）\n"
+            "  输入 m 为所选任务分别指定权重（单任务策略模式，将自动保存清单以便复用）"
+        )
+    else:
+        lines.append("  可输入上方编号、本地 checkpoint 路径、module:factory 或清单 .json")
+    print("\n".join(lines), flush=True)
+
+    def _parse_single_source(raw_text: str) -> tuple[Callable, dict[str, str], str]:
+        cleaned = raw_text.strip().strip("'\"").strip()
+        if not cleaned:
+            raise ValueError("请输入权重编号、路径或 module:factory")
+        if re.fullmatch(r"\d+", cleaned):
+            if not ckpts:
+                raise ValueError("当前未发现本地权重编号，请直接输入本地路径或 module:factory")
+            idx = int(cleaned)
+            if not (1 <= idx <= len(ckpts)):
+                raise ValueError(f"编号超出范围（有效 1-{len(ckpts)}）")
+            if checkpoint_factory_builder is None:
+                raise ValueError("当前环境不支持加载原生 checkpoint，请使用 module:factory")
+            ckpt_path = ckpts[idx - 1]["path"]
+            return (
+                checkpoint_factory_builder(str(ckpt_path)),
+                {"checkpoint": str(ckpt_path)},
+                infer_default_model_name(ckpt_path),
+            )
+        resolved_ckpt = _resolve_checkpoint_dir(cleaned)
+        if resolved_ckpt is not None:
+            if checkpoint_factory_builder is None:
+                raise ValueError("当前环境不支持加载原生 checkpoint，请使用 module:factory")
+            return (
+                checkpoint_factory_builder(str(resolved_ckpt)),
+                {"checkpoint": str(resolved_ckpt)},
+                infer_default_model_name(resolved_ckpt),
+            )
+        path_exists = False
+        try:
+            path_exists = Path(cleaned).expanduser().exists()
+        except (OSError, ValueError):
+            path_exists = False
+        if ":" in cleaned and not path_exists:
+            if has_checkpoint_cli_options:
+                raise ValueError(
+                    "已传入原生权重专属参数（如 --device/--fixed-*/--policy.*），"
+                    "不能加载外部 module:factory，请选择原生 checkpoint"
+                )
+            factory = _resolve_policy_factory(cleaned)
+            return factory, {"policy": cleaned}, infer_default_model_name(cleaned)
+        raise ValueError(
+            f"未找到有效 checkpoint（目录需含 policy.json）且不是有效的 module:factory: {cleaned}"
+        )
+
+    def _load_manifest_choice(manifest_file: Path) -> dict:
+        loaded = load_benchmark_manifest(
+            manifest_file,
+            checkpoint_factory_builder=checkpoint_factory_builder,
+            robot_model=robot_model,
+            has_checkpoint_cli_options=has_checkpoint_cli_options,
+        )
+        m_tasks = sorted(loaded["task_policy_factories"])
+        overlap = [t for t in selected_tasks if t in m_tasks]
+        if not overlap:
+            raise ValueError(
+                f"清单仅包含 {', '.join(m_tasks)}，与当前所选任务 {', '.join(selected_tasks)} "
+                "无交集，请重新选择"
+            )
+        if require_all_tasks and len(overlap) < len(selected_tasks):
+            missing = [t for t in selected_tasks if t not in m_tasks]
+            raise ValueError(
+                f"清单缺少指定题卡所需的任务 {', '.join(missing)}，请更换清单或权重"
+            )
+        return {
+            "default_factory": None,
+            "per_task_factories": loaded["task_policy_factories"],
+            "manifest_initial_poses": loaded["task_initial_poses"],
+            "inferred_model_name": _infer_manifest_model_name(
+                manifest_file, loaded.get("model_name")
+            ),
+            "manifest_tasks": overlap,
+            "generated_manifest_entries": None,
+            "source_label": f"清单 {manifest_file.name} ({', '.join(overlap)})",
+        }
+
+    if multi_task:
+        prompt_text = f"{step_prefix}选择策略 / 权重 [编号 / 路径 / m 按任务分配 / q 退出]: "
+    else:
+        tid = selected_tasks[0]
+        prompt_text = (
+            f"{step_prefix}选择 {tid} ({TASKS[tid].name_zh}) 策略 / 权重 "
+            "[编号 / 路径 / module:factory / q 退出]: "
+        )
+
+    while True:
+        raw = input_fn(prompt_text).strip()
+        if raw.lower() == "q":
+            raise _StartupAborted()
+        cleaned = raw.strip("'\"").strip()
+        low = cleaned.lower()
+
+        if multi_task and low == "m":
+            per_task_factories: dict[str, Callable] = {}
+            generated_entries: dict[str, dict[str, str]] = {}
+            assigned_names: list[str] = []
+            skip_hint = "" if require_all_tasks else " / s 跳过"
+            print(
+                "  逐任务指定权重（输入上方编号、本地路径、module:factory"
+                f"{'，输入 s 跳过该任务' if not require_all_tasks else ''}）：",
+                flush=True,
+            )
+            for tid in selected_tasks:
+                while True:
+                    t_raw = input_fn(
+                        f"    - {tid} ({TASKS[tid].name_zh}) 权重 [编号 / 路径{skip_hint}]: "
+                    ).strip()
+                    if t_raw.lower() == "q":
+                        raise _StartupAborted()
+                    if t_raw.lower() == "s":
+                        if require_all_tasks:
+                            print(
+                                "      已通过 --benchmark-cards 指定该任务，不能跳过。",
+                                flush=True,
+                            )
+                            continue
+                        break
+                    try:
+                        factory, entry_spec, inferred = _parse_single_source(t_raw)
+                        per_task_factories[tid] = factory
+                        generated_entries[tid] = entry_spec
+                        assigned_names.append(inferred)
+                        break
+                    except Exception as exc:
+                        print(f"      输入无效: {exc}", flush=True)
+            if not per_task_factories:
+                print("  未分配任何任务权重，请重新选择或输入 q 退出。", flush=True)
+                continue
+            default_name = assigned_names[0] if len(set(assigned_names)) == 1 else "MyPolicy"
+            return {
+                "default_factory": None,
+                "per_task_factories": per_task_factories,
+                "manifest_initial_poses": {},
+                "inferred_model_name": default_name,
+                "manifest_tasks": list(per_task_factories),
+                "generated_manifest_entries": generated_entries,
+                "source_label": f"按任务 {len(per_task_factories)} 个独立权重",
+            }
+
+        m_match = re.fullmatch(r"f(\d+)", low)
+        if m_match:
+            if not manifests:
+                print("当前未发现已保存清单，可直接粘贴 .json 路径。", flush=True)
+                continue
+            idx = int(m_match.group(1))
+            if 1 <= idx <= len(manifests):
+                try:
+                    return _load_manifest_choice(manifests[idx - 1]["path"])
+                except Exception as exc:
+                    print(f"清单加载失败: {exc}", flush=True)
+                    continue
+            print(f"清单编号超出范围（有效 f1-f{len(manifests)}）。", flush=True)
+            continue
+
+        # Check checkpoint / policy.json BEFORE treating .json as a multi-task manifest.
+        if _resolve_checkpoint_dir(cleaned) is None and low.endswith(".json"):
+            try:
+                m_path = Path(cleaned).expanduser()
+                is_file = m_path.is_file()
+            except (OSError, ValueError) as exc:
+                print(f"路径无效: {exc}", flush=True)
+                continue
+            if is_file:
+                try:
+                    return _load_manifest_choice(m_path)
+                except Exception as exc:
+                    print(f"清单加载失败: {exc}", flush=True)
+                    continue
+            print(f"未找到清单文件: {m_path}", flush=True)
+            continue
+
+        try:
+            factory, entry_spec, inferred = _parse_single_source(cleaned)
+            src_desc = entry_spec.get("checkpoint") or entry_spec.get("policy") or inferred
+            return {
+                "default_factory": factory,
+                "per_task_factories": {},
+                "manifest_initial_poses": {},
+                "inferred_model_name": inferred,
+                "manifest_tasks": None,
+                "generated_manifest_entries": None,
+                "source_label": str(src_desc),
+            }
+        except Exception as exc:
+            print(f"输入无效: {exc}", flush=True)
+
+
+def _prompt_model_name(
+    input_fn: Callable[[str], str],
+    *,
+    default_name: str,
+    step_prefix: str = "",
+) -> str:
+    """Confirm or customize policy display name used for tables and default output folder."""
+    raw = input_fn(
+        f"{step_prefix}策略名称（汇总表分组与目录标识）[直接回车={default_name}]: "
+    ).strip()
+    if raw.lower() == "q":
+        raise _StartupAborted()
+    return raw or default_name
+
+
+def _prompt_tier_scope(
+    input_fn: Callable[[str], str],
+    *,
+    has_semantic: bool,
+    step_prefix: str = "",
+) -> tuple[list[str] | None, bool]:
+    """Interactive difficulty tier + semantic card selector."""
+    if has_semantic:
+        print(
+            "  可选档位: L0 (分布内) / L1 (轻度OOD) / L2 (强OOD) / S (语言语义，仅语言策略)\n"
+            "  快捷输入: all (全部含S) | std (仅通用 L0+L1+L2，跳过S) | L0 | L0 L1 | L2 | S",
+            flush=True,
+        )
+    else:
+        print(
+            "  可选档位: L0 (分布内) / L1 (轻度OOD) / L2 (强OOD)\n"
+            "  快捷输入: all (L0+L1+L2) | L0 | L0 L1 | L2",
+            flush=True,
+        )
+    tier_map = {"0": "L0", "1": "L1", "2": "L2", "l0": "L0", "l1": "L1", "l2": "L2", "s": "S"}
+    while True:
+        raw = input_fn(f"{step_prefix}选择难度档位 [直接回车=all]: ").strip()
+        low = raw.lower()
+        if low == "q":
+            raise _StartupAborted()
+        if not raw or low == "all":
+            return None, has_semantic
+        if low in ("std", "nos", "no-s", "non-semantic", "通用"):
+            return None, False
+        tokens = [t.strip().lower() for t in raw.replace(",", " ").split() if t.strip()]
+        resolved: list[str] = []
+        valid = True
+        printed_error = False
+        for tok in tokens:
+            mapped = tier_map.get(tok)
+            if mapped is None:
+                valid = False
+                break
+            if mapped == "S" and not has_semantic:
+                print("  当前所选任务不含 S 语义题卡（或已禁用 S 卡），请选 L0/L1/L2。", flush=True)
+                valid = False
+                printed_error = True
+                break
+            resolved.append(mapped)
+        if valid and resolved:
+            unique_tiers = list(dict.fromkeys(resolved))
+            return unique_tiers, ("S" in unique_tiers)
+        if not printed_error:
+            print("  输入无效，请输入 all、std、L0、L1、L2（或多选空格分隔）。", flush=True)
+
+
+def _prompt_repeats(
+    input_fn: Callable[[str], str],
+    *,
+    step_prefix: str = "",
+    allow_quit: bool = False,
+) -> int:
     """Ask for per-card repeat count K interactively when --benchmark-repeats was omitted."""
     while True:
         raw = input_fn(
-            "每张题卡重复测几轮（筛选填 1，正式评测 Mean±SD 建议 2 或 3）[直接回车=1]: "
+            f"{step_prefix}每张题卡重复测几轮（筛选填 1，正式 Mean±SD 建议 2 或 3）[直接回车=1]: "
         ).strip()
+        if allow_quit and raw.lower() == "q":
+            raise _StartupAborted()
         if not raw:
             return 1
         try:
@@ -173,6 +705,110 @@ def _prompt_repeats(input_fn: Callable[[str], str]) -> int:
         except ValueError:
             pass
         print(f"输入无效 {raw!r}，请输入 >= 1 的整数（或直接回车默认 1）。", flush=True)
+
+
+def _prompt_output_dir(
+    input_fn: Callable[[str], str],
+    *,
+    default_dir: Path,
+    step_prefix: str = "",
+) -> Path:
+    """Confirm or customize the benchmark output directory."""
+    while True:
+        raw = input_fn(f"{step_prefix}结果输出目录 [直接回车={default_dir}]: ").strip()
+        if raw.lower() == "q":
+            raise _StartupAborted()
+        cleaned = raw.strip("'\"").strip()
+        if not cleaned:
+            return default_dir
+        try:
+            cand = Path(cleaned).expanduser().resolve()
+            if cand.exists() and not cand.is_dir():
+                print(f"  路径已存在且不是目录: {cand}，请重新输入。", flush=True)
+                continue
+            return cand
+        except (OSError, ValueError) as exc:
+            print(f"  路径无效: {exc}，请重新输入。", flush=True)
+
+
+def _prompt_resume_if_needed(
+    input_fn: Callable[[str], str],
+    *,
+    overlap_count: int,
+    total_planned: int,
+    out_root: Path,
+) -> bool:
+    """Ask whether to skip overlapping completed trials found in output_dir."""
+    while True:
+        raw = (
+            input_fn(
+                f"检测到 {out_root} 中已有 {overlap_count}/{total_planned} 轮同模型记录，"
+                "是否跳过已完成题卡续测？[Y/n]: "
+            )
+            .strip()
+            .lower()
+        )
+        if raw == "q":
+            raise _StartupAborted()
+        if raw in ("", "y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        print("请输入 y（续测跳过已完成）或 n（重新测试并更新记录）。", flush=True)
+
+
+def _json_safe(value: object) -> object:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _save_generated_manifest(
+    out_root: Path,
+    *,
+    model_name: str,
+    defaults: Mapping[str, object] | None,
+    task_entries: Mapping[str, Mapping[str, str]],
+) -> Path:
+    """Save or merge an interactively built per-task manifest to <out_root>/run_manifest.json."""
+    out_root.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_root / "run_manifest.json"
+    existing_defaults: dict[str, object] = {}
+    existing_tasks: dict[str, dict[str, object]] = {}
+    if manifest_path.is_file():
+        try:
+            prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(prev.get("defaults"), Mapping):
+                existing_defaults = dict(prev["defaults"])
+            if isinstance(prev.get("tasks"), Mapping):
+                for k, v in prev["tasks"].items():
+                    if isinstance(v, Mapping):
+                        existing_tasks[str(k).upper()] = dict(v)
+        except Exception:
+            pass
+    if defaults:
+        for k, v in defaults.items():
+            existing_defaults[k] = _json_safe(v)
+    for tid, spec in task_entries.items():
+        merged_entry = dict(existing_tasks.get(tid.upper(), {}))
+        merged_entry.pop("checkpoint", None)
+        merged_entry.pop("policy_path", None)
+        merged_entry.pop("policy", None)
+        merged_entry.pop("policy_factory", None)
+        merged_entry.update(spec)
+        existing_tasks[tid.upper()] = merged_entry
+    payload: dict[str, object] = {"model_name": model_name}
+    if existing_defaults:
+        payload["defaults"] = existing_defaults
+    payload["tasks"] = existing_tasks
+    manifest_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest_path
 
 
 def _prompt_episode_judgment(
@@ -741,6 +1377,7 @@ def load_benchmark_manifest(
     *,
     checkpoint_factory_builder: Callable[..., Callable] | None = None,
     robot_model: str = "alohamini2pro",
+    has_checkpoint_cli_options: bool = False,
 ) -> dict:
     """Load per-task checkpoint/policy manifest JSON for single-task model switching."""
     from alohamini.fixed import dimensions
@@ -822,6 +1459,11 @@ def load_benchmark_manifest(
                 ckpt_overrides=ckpt_overrides,
             )
         elif pol_spec:
+            if has_checkpoint_cli_options:
+                raise ValueError(
+                    f"Manifest task {tid} uses external policy {pol_spec!r}, which cannot be "
+                    "combined with checkpoint-only CLI options (--device/--fixed-*/--policy.*)"
+                )
             task_factories[tid] = _resolve_policy_factory(pol_spec)
         else:
             raise ValueError(f"Manifest task {tid} must specify 'checkpoint' or 'policy'")
@@ -913,6 +1555,15 @@ def run_benchmark2pro(
     policy_factory=None,
     task_policy_factories: Mapping[str, Callable] | None = None,
     manifest_initial_poses: Mapping[str, Mapping[str, float]] | None = None,
+    checkpoint_factory_builder: Callable[..., Callable] | None = None,
+    manifest_defaults: Mapping[str, object] | None = None,
+    has_checkpoint_cli_options: bool = False,
+    policy_hint: str | None = None,
+    interactive_setup: bool = False,
+    prompt_model_name: bool = False,
+    prompt_tiers: bool = False,
+    prompt_output_dir: bool = False,
+    resume_explicit: bool = False,
     fps: int = 30,
     reset_time_s: float = 0.0,
     dataset_name: str | None = None,
@@ -932,7 +1583,7 @@ def run_benchmark2pro(
     whiteboard_camera: str | None = None,
     whiteboard_roi: str | None = None,
     non_interactive: bool = False,
-    input_fn: Callable[[str], str] = input,
+    input_fn: Callable[[str], str] | None = None,
     judge_fn: Callable[[BenchmarkCard, object, float | None], dict] | None = None,
     resume: bool = False,
 ) -> dict:
@@ -943,10 +1594,11 @@ def run_benchmark2pro(
       auto-loaded; every episode (starting from Episode 1) resets smoothly BEFORE inference starts.
     - Exact episode wall clock starts inside `run_evaluation()` right after preparation & reset,
       so pre-episode fixed.restore() never inflates real_time, E_time, or EPH.
-    - Interactive runs support step-by-step fill-in-the-blank judgment with per-task S0-S4 rubrics
-      and optional startup repeat confirmation when `--benchmark-repeats` was omitted.
-    - Supports both multi-task checkpoints (`--policy.path`) and single-task multi-checkpoint
-      manifests (`--benchmark-manifest`) with automatic GPU memory cleanup on task switches.
+    - Interactive runs support a unified step-by-step startup wizard (task scope, checkpoint/policy
+      selection with auto-discovery & per-task manifest generation, model name, tiers/semantic,
+      repeats, output directory & auto-resume detection) and fill-in-the-blank episode judgment.
+    - Supports both multi-task checkpoints (`--policy.path`), external `--policy module:factory`,
+      and single-task multi-checkpoint manifests (`--benchmark-manifest`) with GPU cleanup.
     """
     from alohamini.analysis.provenance import capture_policy, write_evaluation
     from alohamini.apps.evaluation import (
@@ -965,13 +1617,17 @@ def run_benchmark2pro(
         raise ValueError("--benchmark-repeats must be >= 1")
     if order not in ("card", "round"):
         raise ValueError(f"--benchmark-order must be 'card' or 'round', got {order!r}")
-    if policy_factory is None and not task_policy_factories:
+    if input_fn is None:
+        input_fn = input
+    can_prompt_policy = interactive_setup and not non_interactive
+    if policy_factory is None and not task_policy_factories and not can_prompt_policy:
         raise ValueError("Provide policy_factory or task_policy_factories")
 
     cards = load_suite(suite_path) if suite_path is not None else default_cards()
     refs = _merge_demo_refs(refs_path)
     roi_tuple = _parse_roi(whiteboard_roi)
     init_pose_override = _parse_init_pose_override(init_pose_path, robot_model=robot_model)
+    ws_paths = WorkspacePaths()
 
     default_factory = (
         _resolve_policy_factory(policy_factory) if policy_factory is not None else None
@@ -980,9 +1636,22 @@ def run_benchmark2pro(
         str(k).upper(): _resolve_policy_factory(v)
         for k, v in (task_policy_factories or {}).items()
     }
+    active_manifest_poses: dict[str, dict[str, float]] = {
+        str(k).upper(): dict(v) for k, v in (manifest_initial_poses or {}).items()
+    }
 
     chosen_tasks = list(tasks) if tasks is not None else None
-    chosen_desktop = desktop_only
+    chosen_tiers = list(tiers) if tiers is not None else None
+    chosen_include_semantic = bool(include_semantic)
+    chosen_desktop = bool(desktop_only)
+    chosen_model_name = model_name
+    chosen_output_dir = output_dir
+    chosen_resume = bool(resume)
+    generated_manifest_entries: dict[str, dict[str, str]] | None = None
+    policy_source_label = policy_hint or (
+        f"按任务 {len(per_task_factories)} 个权重" if per_task_factories else "自定义策略"
+    )
+
     if (
         chosen_tasks is None
         and card_ids is None
@@ -994,86 +1663,325 @@ def run_benchmark2pro(
         # Manifest-only run defaults to the tasks declared in the manifest.
         chosen_tasks = sorted(per_task_factories)
 
+    # Validate explicit card/suite/task/tier CLI filters early before asking wizard prompts.
+    if card_ids is not None or suite_path is not None:
+        pre_matched = filter_cards(
+            cards,
+            tasks=chosen_tasks,
+            tiers=chosen_tiers,
+            card_ids=card_ids,
+            include_semantic=chosen_include_semantic,
+            desktop_only=chosen_desktop,
+        )
+        if not pre_matched:
+            raise ValueError("No benchmark2pro cards matched the requested filters")
+
     with ExitStack() as cleanup:
         policy_holder: list = [None]
         cleanup.callback(lambda: _release_policy_holder(policy_holder))
         active_policy_task: str | None = None
         active_policy_factory: Callable | None = None
 
-        # Pre-load single shared policy before prompts/Host so bad paths fail safely.
-        if default_factory is not None and not per_task_factories:
+        # For non-wizard runs with one shared policy, keep pre-loading before prompts so
+        # direct programmatic callers retain policy.task hint and immediate validation.
+        if not interactive_setup and default_factory is not None and not per_task_factories:
             policy_holder[0] = _load_and_validate_policy(default_factory, fps=fps)
             active_policy_factory = default_factory
 
-        if (
-            not non_interactive
-            and chosen_tasks is None
-            and card_ids is None
-            and not chosen_desktop
-            and suite_path is None
-        ):
-            hint = (
-                _infer_task_hint(policy_holder[0], model_name)
-                if policy_holder[0] is not None
-                else None
-            )
-            chosen_tasks, chosen_desktop = _prompt_task_scope(input_fn, suggested_task=hint)
+        wizard_step = 0
+        wizard_header_printed = False
 
-        selected_cards = filter_cards(
-            cards,
-            tasks=chosen_tasks,
-            tiers=tiers,
-            card_ids=card_ids,
-            include_semantic=include_semantic,
-            desktop_only=chosen_desktop,
-        )
-        if not selected_cards:
-            raise ValueError("No benchmark2pro cards matched the requested filters")
+        def _next_wizard_prefix() -> str:
+            nonlocal wizard_step, wizard_header_printed
+            if not interactive_setup:
+                return ""
+            if not wizard_header_printed:
+                print(
+                    "\n============================================================\n"
+                    "【AlohaMini-Bench 启动配置】按步选择，直接回车采用默认项，输入 q 退出\n"
+                    "============================================================",
+                    flush=True,
+                )
+                wizard_header_printed = True
+            badge = _step_badge(wizard_step)
+            wizard_step += 1
+            return f"{badge} "
 
-        if repeats is None:
-            repeats = 1 if non_interactive else _prompt_repeats(input_fn)
-
-        # Verify every selected task has a policy factory before connecting to hardware.
-        for card in selected_cards:
-            if card.task_id not in per_task_factories and default_factory is None:
-                raise ValueError(
-                    f"No checkpoint/policy configured for task {card.task_id} in manifest"
+        try:
+            # Step 1: Task scope
+            if (
+                not non_interactive
+                and chosen_tasks is None
+                and card_ids is None
+                and not chosen_desktop
+                and suite_path is None
+            ):
+                hint = _infer_task_hint(
+                    policy_holder[0],
+                    chosen_model_name,
+                    extra_hint=policy_hint,
+                )
+                chosen_tasks, chosen_desktop = _prompt_task_scope(
+                    input_fn,
+                    suggested_task=hint,
+                    step_prefix=_next_wizard_prefix(),
+                    allow_quit=interactive_setup,
                 )
 
-        schedule = _build_schedule(selected_cards, repeats=repeats, order=order)
+            # Determine active task IDs for policy & tier prompts
+            if card_ids is not None or suite_path is not None:
+                scoped_cards = filter_cards(
+                    cards,
+                    tasks=chosen_tasks,
+                    tiers=chosen_tiers,
+                    card_ids=card_ids,
+                    include_semantic=chosen_include_semantic,
+                    desktop_only=chosen_desktop,
+                )
+                effective_tasks = list(dict.fromkeys(c.task_id for c in scoped_cards))
+            elif chosen_tasks is not None:
+                effective_tasks = list(chosen_tasks)
+            elif chosen_desktop:
+                effective_tasks = [tid for tid, spec in TASKS.items() if spec.desktop]
+            else:
+                effective_tasks = sorted(TASKS)
 
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        out_root = (
-            Path(output_dir).expanduser().resolve()
-            if output_dir is not None
-            else (WorkspacePaths().logs / "benchmark2pro" / f"{model_name}_{stamp}")
-        )
+            # Step 2: Policy / checkpoint selection (when omitted on CLI)
+            if can_prompt_policy and default_factory is None and not per_task_factories:
+                picked = _prompt_policy_selection(
+                    input_fn,
+                    selected_tasks=effective_tasks,
+                    checkpoint_factory_builder=checkpoint_factory_builder,
+                    robot_model=robot_model,
+                    runs_root=ws_paths.runs,
+                    logs_root=ws_paths.logs,
+                    has_checkpoint_cli_options=has_checkpoint_cli_options,
+                    require_all_tasks=(card_ids is not None),
+                    step_prefix=_next_wizard_prefix(),
+                )
+                default_factory = picked["default_factory"]
+                per_task_factories = dict(picked["per_task_factories"])
+                active_manifest_poses.update(picked["manifest_initial_poses"])
+                policy_source_label = picked["source_label"]
+                generated_manifest_entries = picked["generated_manifest_entries"]
+                if prompt_model_name and picked.get("inferred_model_name"):
+                    chosen_model_name = str(picked["inferred_model_name"])
+                if picked.get("manifest_tasks") is not None:
+                    m_tasks = list(picked["manifest_tasks"])
+                    if card_ids is None:
+                        chosen_tasks = [t for t in effective_tasks if t in m_tasks]
+                        chosen_desktop = False
+                        if chosen_tasks != effective_tasks:
+                            print(
+                                f"  [BENCH] 已按权重覆盖范围调整本次任务为: "
+                                f"{', '.join(chosen_tasks)}",
+                                flush=True,
+                            )
+                        effective_tasks = list(chosen_tasks)
+
+            # Step 3: Policy display name (interactive CLI when --model-name omitted)
+            if interactive_setup and not non_interactive and prompt_model_name:
+                chosen_model_name = _prompt_model_name(
+                    input_fn,
+                    default_name=chosen_model_name,
+                    step_prefix=_next_wizard_prefix(),
+                )
+
+            # Step 4: Difficulty tier / semantic card selection
+            if (
+                interactive_setup
+                and not non_interactive
+                and prompt_tiers
+                and chosen_tiers is None
+                and card_ids is None
+                and suite_path is None
+            ):
+                task_cards = filter_cards(
+                    cards,
+                    tasks=chosen_tasks,
+                    include_semantic=chosen_include_semantic,
+                    desktop_only=chosen_desktop,
+                )
+                has_semantic = chosen_include_semantic and any(c.language_only for c in task_cards)
+                chosen_tiers, chosen_include_semantic = _prompt_tier_scope(
+                    input_fn,
+                    has_semantic=has_semantic,
+                    step_prefix=_next_wizard_prefix(),
+                )
+
+            selected_cards = filter_cards(
+                cards,
+                tasks=chosen_tasks,
+                tiers=chosen_tiers,
+                card_ids=card_ids,
+                include_semantic=chosen_include_semantic,
+                desktop_only=chosen_desktop,
+            )
+            if not selected_cards:
+                raise ValueError("No benchmark2pro cards matched the requested filters")
+
+            # Step 5: Repeat count K
+            if repeats is None:
+                repeats = (
+                    1
+                    if non_interactive
+                    else _prompt_repeats(
+                        input_fn,
+                        step_prefix=_next_wizard_prefix(),
+                        allow_quit=interactive_setup,
+                    )
+                )
+
+            # Verify every selected task has a policy factory before connecting to hardware.
+            for card in selected_cards:
+                if card.task_id not in per_task_factories and default_factory is None:
+                    raise ValueError(
+                        f"No checkpoint/policy configured for task {card.task_id} in manifest"
+                    )
+
+            schedule = _build_schedule(selected_cards, repeats=repeats, order=order)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+
+            # Step 6: Output directory
+            if (
+                interactive_setup
+                and not non_interactive
+                and prompt_output_dir
+                and chosen_output_dir is None
+            ):
+                default_out = ws_paths.logs / f"bench_{_sanitize_slug(chosen_model_name)}"
+                chosen_output_dir = _prompt_output_dir(
+                    input_fn,
+                    default_dir=default_out,
+                    step_prefix=_next_wizard_prefix(),
+                )
+
+            out_root = (
+                Path(chosen_output_dir).expanduser().resolve()
+                if chosen_output_dir is not None
+                else (
+                    ws_paths.logs
+                    / "benchmark2pro"
+                    / f"{_sanitize_slug(chosen_model_name)}_{stamp}"
+                )
+            )
+
+            # Inspect existing records before creating any files so aborting leaves disk clean.
+            results_path = out_root / "results.jsonl"
+            existing_records: list[EpisodeScore] = (
+                load_results_jsonl(results_path) if results_path.is_file() else []
+            )
+            pending_entries: list[dict] = []
+            pending_path = out_root / "pending_annotations.jsonl"
+            if pending_path.is_file():
+                for raw_ln in pending_path.read_text(encoding="utf-8").splitlines():
+                    raw_ln = raw_ln.strip()
+                    if raw_ln:
+                        pending_entries = _upsert_pending(pending_entries, json.loads(raw_ln))
+
+            existing_keys: set[tuple[str, int, str]] = {
+                (r.model_name, r.round_index, r.card_id) for r in existing_records
+            } | {_pending_key(entry) for entry in pending_entries}
+            overlap_count = sum(
+                1
+                for card, r_idx in schedule
+                if (chosen_model_name, r_idx, card.card_id) in existing_keys
+            )
+            if (
+                interactive_setup
+                and not non_interactive
+                and not resume_explicit
+                and not chosen_resume
+                and overlap_count > 0
+            ):
+                chosen_resume = _prompt_resume_if_needed(
+                    input_fn,
+                    overlap_count=overlap_count,
+                    total_planned=len(schedule),
+                    out_root=out_root,
+                )
+
+            completed_keys: set[tuple[str, int, str]] = existing_keys if chosen_resume else set()
+            remaining_schedule = [
+                (card, r_idx)
+                for card, r_idx in schedule
+                if (chosen_model_name, r_idx, card.card_id) not in completed_keys
+            ]
+
+            # Print compact plan summary in interactive CLI mode; confirm when wizard prompted.
+            if interactive_setup and not non_interactive:
+                plan_tasks = ", ".join(dict.fromkeys(c.task_id for c in selected_cards))
+                plan_tiers = ", ".join(dict.fromkeys(c.tier for c in selected_cards))
+                resume_note = (
+                    f"（续测跳过已完成 {len(schedule) - len(remaining_schedule)} 轮，"
+                    f"待测 {len(remaining_schedule)} 轮）"
+                    if chosen_resume and len(remaining_schedule) < len(schedule)
+                    else ""
+                )
+                reset_summary = "开启（每回合推理前归位 18 维初始姿态）" if auto_reset else "关闭"
+                print(
+                    "\n------------------------------------------------------------\n"
+                    "【本次评测计划】\n"
+                    f"  策略名称: {chosen_model_name}  ({policy_source_label})\n"
+                    f"  任务范围: {plan_tasks} | 档位: {plan_tiers}\n"
+                    f"  评测规模: {len(selected_cards)} 张题卡 × {repeats} 轮 = "
+                    f"{len(schedule)} 回合{resume_note}\n"
+                    f"  自动复位: {reset_summary}\n"
+                    f"  输出目录: {out_root}\n"
+                    "------------------------------------------------------------",
+                    flush=True,
+                )
+                if wizard_step > 0 and remaining_schedule:
+                    while True:
+                        confirm = (
+                            input_fn("确认开始并连接机器人？[直接回车/y 开始，n/q 取消]: ")
+                            .strip()
+                            .lower()
+                        )
+                        if confirm in ("", "y", "yes"):
+                            break
+                        if confirm in ("q", "n", "no"):
+                            raise _StartupAborted()
+                        print("输入无效，请按回车或 y 开始，输入 n 或 q 取消。", flush=True)
+        except _StartupAborted:
+            print("[BENCH] 已取消本次评测，未连接机器人。", flush=True)
+            return {
+                "aborted": True,
+                "output_dir": None,
+                "dataset_root": None,
+                "results_jsonl": None,
+                "pending_annotations_jsonl": None,
+                "summary_csv": None,
+                "summary_md": None,
+                "summary_xlsx": None,
+                "trial_count": 0,
+                "pending_count": 0,
+                "summary": None,
+            }
+
+        model_name = chosen_model_name
+        manifest_initial_poses = active_manifest_poses
         out_root.mkdir(parents=True, exist_ok=True)
-        results_path = out_root / "results.jsonl"
-        # Preserve existing results and pending items so per-task & resumed runs share one dir.
-        existing_records: list[EpisodeScore] = (
-            load_results_jsonl(results_path) if results_path.is_file() else []
-        )
-        pending_entries: list[dict] = []
-        pending_path = out_root / "pending_annotations.jsonl"
-        if pending_path.is_file():
-            for raw_ln in pending_path.read_text(encoding="utf-8").splitlines():
-                raw_ln = raw_ln.strip()
-                if raw_ln:
-                    pending_entries = _upsert_pending(pending_entries, json.loads(raw_ln))
+        if generated_manifest_entries:
+            saved_manifest = _save_generated_manifest(
+                out_root,
+                model_name=model_name,
+                defaults=manifest_defaults,
+                task_entries=generated_manifest_entries,
+            )
+            print(
+                f"[BENCH] 已自动保存多权重清单: {saved_manifest} "
+                "（下次可直接用 --benchmark-manifest 复用）",
+                flush=True,
+            )
 
-        completed_keys: set[tuple[str, int, str]] = set()
-        if resume:
-            completed_keys |= {(r.model_name, r.round_index, r.card_id) for r in existing_records}
-            completed_keys |= {_pending_key(entry) for entry in pending_entries}
-
-        remaining_schedule = [
-            (card, r_idx)
-            for card, r_idx in schedule
-            if (model_name, r_idx, card.card_id) not in completed_keys
-        ]
         records: list[EpisodeScore] = list(existing_records)
         if not remaining_schedule:
+            if interactive_setup and not non_interactive:
+                print(
+                    f"[BENCH] 所选 {len(schedule)} 轮题卡均已完成，直接刷新汇总报表。",
+                    flush=True,
+                )
             summary = aggregate_results(records, cards=cards)
             md = render_summary_markdown(summary)
             (out_root / "summary.md").write_text(md, encoding="utf-8")

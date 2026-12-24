@@ -2,11 +2,11 @@
 
 [English](../benchmark.md) | **简体中文**
 
-激活 `alohamini` 环境。真机评测需要已标定并启动的机器人 Host（`<PI_IP>`）和原生策略 checkpoint（或 `--policy module:factory`）。离线评分、白板视觉验收和汇总报表可在无机器人硬件时运行。
+激活 `alohamini` 环境。本基准与具体算法无关，支持任意 AlohaMini 原生 checkpoint（`--policy.path`）或外部自定义 Python 策略（`--policy module:factory`）。真机评测需要已标定并启动的机器人 Host（`<PI_IP>`）；离线评分、白板视觉验收与报表合并可在无硬件时运行。
 
 | 目标 | 命令 | 产出 |
 |---|---|---|
-| 真机逐卡运行评测 | `alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro ...` | LeRobot v3 数据集 + `results.jsonl` / `summary.{csv,md,xlsx}` |
+| 交互式向导启动（推荐） | `alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro` | 按步选任务/权重/档位/轮数 + 数据集与汇总表 |
 | 查看题卡清单 | `alohamini benchmark list` | 题卡编号、档位、变化轴、时限与布置 |
 | 查看内置示范基线 | `alohamini benchmark refs` | 内置 `T_demo`、`L_demo` 与 18 维初始姿态 |
 | 导出题卡配置 | `alohamini benchmark export-suite --output cards.yaml` | 独立 YAML / JSON 题卡文件 |
@@ -28,19 +28,27 @@
 | `T5` | 双臂积木 | 任务理解 | `arm_left`, `arm_right`（14） | 17.8 s | 90 s | 16.2136 | `599.6 mm` | 6 + 2 `S` |
 | `T6` | 杯架挂杯 | 空间感知 | `arm_left`, `arm_right`, `lift_axis`（8） | 20.5 s | 60 s | 4.9210 | `299.8 mm` | 6 |
 
-加 `--benchmark-desktop-only` 仅测桌面 3 任务（`T1`/`T3`/`T5`）；评测无语言模型（如 ACT）加 `--benchmark-no-semantic` 跳过 `S` 卡。
+无需一次性测完全部题卡：可每次只测单个任务、单个档位或几张题卡，随时按 `q` 保存退出，后续指向同一输出目录会自动合并或续测。
 
-## 真机在线评测
+## 真机交互式评测（推荐）
+
+直接启动最小命令，无需记忆长参数或手写 `run.json`：
 
 ```bash
-alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --policy.path ~/Alohamini_workspace/runs/smolvla_01/checkpoint \
-  --device cuda --fps 30 --benchmark2pro \
-  --model-name SmolVLA --benchmark-tasks T1 T2 T3 \
-  --benchmark-repeats 3 --benchmark-output ~/Alohamini_workspace/logs/bench_SmolVLA
+alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro
 ```
 
-- **选卡与重复轮数**：可用 `--benchmark-tasks`、`--benchmark-tiers`、`--benchmark-cards` 筛选；交互模式省略任务范围或 `--benchmark-repeats` 时会在启动时询问。`--benchmark-order card`（默认）同卡连测 `K` 轮，`round` 整轮交错。加 `--benchmark-resume` 跳过 `results.jsonl` 与 `pending_annotations.jsonl` 中已完成轮次。
+启动向导在连接机器人和加载模型前按步引导（命令行已传入的参数会自动跳过）：
+
+1. **任务范围**：单选或多选 `T1`–`T6`、`d`（桌面 3 任务）或 `a`（全部 6 任务）。
+2. **策略 / 权重**：自动扫描 `~/Alohamini_workspace/runs/` 下的本地权重与 `~/Alohamini_workspace/logs/` 下的已保存清单，支持直接输编号、粘贴路径、`module:factory`，或在多任务时输 `m` 按任务逐一选权重（自动保存 `<输出目录>/run_manifest.json` 供下次复用）。
+3. **策略名称**：用于汇总表分组与默认输出目录命名（自动从权重目录推断，回车确认）。
+4. **难度档位**：可选 `all`、`std`（仅通用 `L0`/`L1`/`L2`，供无语言输入策略跳过 `S` 卡）或任意组合（如 `L0`、`L0 L1`）。
+5. **重复轮数 `K`**：筛选回车默认 `1`，正式评测 `Mean ± SD` 可填 `2` 或 `3`。
+6. **输出目录与续测**：默认 `~/Alohamini_workspace/logs/bench_<策略名>`；若目录中已有同模型已完成题卡，自动询问是否跳过已完成项续测，最后展示评测计划确认后才加载权重并连接机器人。
+
+**运行与现场判定：**
+
 - **18 维自动复位与计时**：`--auto-reset`（默认开启，`--no-auto-reset` 关闭）在**每回合推理开始前**平滑归位整机 18 维（双臂、升降与底盘速度 `x.vel/y.vel/theta.vel = 0.0`）至当前任务内置初始姿态（可用 `--benchmark-init-pose` 覆盖）。静态 `--fixed-dimensions` 覆盖对应复位轴，`--fixed-current` 在复位完成后绑定。回合耗时 `T_actual` 仅统计策略控制循环。
 - **快捷键与逐项判定**：回合中按 `Enter` / `Space`（或 `Ctrl+C`）完赛停表，按 `x` / `Esc` 安全急停。回合结束后按向导逐项回车确认：阶段（`0`–`4`、`x` 安全事故、`redo` 作废重跑）、完成件数（仅多目标 `T3`/`T4`/`T5` 在 `S2`/`S3` 时询问）、任务违约次数（回车=`0`）及本回合抓滑重抓次数（回车=夹爪自动检测值）。
 
@@ -55,23 +63,34 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
 
 所有任务 `S0`（`0` 分）表示未有效启动或远离目标。
 
-## 多任务与单任务权重切换
+## 命令行直跑与多权重切换
 
-- **多任务统一权重**：传入一次 `--policy.path`，每张卡自动切换 `policy.task` 与对应任务的初始姿态，跨任务时暂停提示换工位。
-- **单任务独立权重（如 ACT）**：可分任务运行并共用同一 `--benchmark-output` 与 `--model-name`（按 `(model_name, round_index, card_id)` 自动合并），也可使用 `--benchmark-manifest run.json` 单条命令自动切换任务权重与固定维度：
+需要固定参数复跑或脚本调用时，可直接传入全部参数（省略的项仍会由启动向导补问）：
+
+```bash
+# 多任务统一权重（或外部策略改用 --policy module:factory）
+alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
+  --policy.path ~/Alohamini_workspace/runs/my_policy/checkpoint \
+  --device cuda --fps 30 --benchmark2pro \
+  --model-name MyPolicy --benchmark-tasks T1 T2 T3 --benchmark-tiers L0 L1 L2 \
+  --benchmark-repeats 1 --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
+```
+
+- **常用筛选参数**：`--benchmark-tasks`、`--benchmark-tiers`、`--benchmark-cards`、`--benchmark-desktop-only`、`--benchmark-no-semantic`（无语言输入策略跳过 `S` 卡）、`--benchmark-order card|round`、`--benchmark-resume`（跳过已完成轮次）。
+- **单任务独立权重**：支持三种方式——① 用交互式启动向导的 `m` 模式自动分配并生成 `run_manifest.json`；② 按任务分次运行并共用同一 `--benchmark-output` 与 `--model-name`（按 `(model_name, round_index, card_id)` 自动合并）；③ 直接传入 `--benchmark-manifest run_manifest.json`（需要按任务定制 `fixed_dimensions`、`fixed_current` 或 `initial_pose` 时可直接编辑该 JSON）：
 
 ```json
 {
-  "model_name": "ACT",
-  "defaults": { "device": "cuda", "n_action_steps": 1, "temporal_ensemble_coeff": 0.01 },
+  "model_name": "MyPolicy",
+  "defaults": { "device": "cuda", "n_action_steps": 1 },
   "tasks": {
     "T1": {
-      "checkpoint": "~/Alohamini_workspace/runs/act_pickup/checkpoint",
+      "checkpoint": "~/Alohamini_workspace/runs/pickup_policy/checkpoint",
       "fixed_dimensions": ["lift_axis"],
       "fixed_current": ["arm_right", "base"]
     },
     "T6": {
-      "checkpoint": "~/Alohamini_workspace/runs/act_mugrack/checkpoint",
+      "checkpoint": "~/Alohamini_workspace/runs/mugrack_policy/checkpoint",
       "fixed_current": ["arm_right", "base"]
     }
   }
@@ -80,13 +99,13 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
 
 ```bash
 alohamini evaluate --host <PI_IP> --robot_model alohamini2pro \
-  --benchmark2pro --benchmark-manifest run.json --benchmark-no-semantic \
-  --benchmark-output ~/Alohamini_workspace/logs/bench_ACT
+  --benchmark2pro --benchmark-manifest ~/Alohamini_workspace/logs/bench_MyPolicy/run_manifest.json \
+  --benchmark-no-semantic --benchmark-output ~/Alohamini_workspace/logs/bench_MyPolicy
 ```
 
 ## 非交互模式与离线计分
 
-启用 `--benchmark-non-interactive` 时，安全急停记 `0` 分，`T2` 在退臂后实拍清除率 `>= 85%` 且有有效运动时记 `S4`，其余无自动验收器的回合写入 `<output_dir>/pending_annotations.jsonl`（`"stage": null`）并保留完整轨迹与计时指标。
+启用 `--benchmark-non-interactive` 时必须显式传入 `--policy`、`--policy.path` 或 `--benchmark-manifest`。安全急停记 `0` 分，`T2` 在退臂后实拍清除率 `>= 85%` 且有有效运动时记 `S4`，其余无自动验收器的回合写入 `<output_dir>/pending_annotations.jsonl`（`"stage": null`）并保留完整轨迹与计时指标。
 
 复核后补填 `"stage": "S0"`–`"S4"`（或对已保存的真机/EmbodiChain 仿真数据集计分）：
 
@@ -114,10 +133,10 @@ alohamini benchmark score-dataset ~/Alohamini_workspace/datasets/<dataset_name> 
 alohamini benchmark clearance --before start.png --after end.png --debug diff.png
 
 alohamini benchmark add-result ~/Alohamini_workspace/logs/bench_out \
-  --model-name ACT --card T1-L0-01 --round 1 --stage S4 --time 12.4
+  --model-name MyPolicy --card T1-L0-01 --round 1 --stage S4 --time 12.4
 
 alohamini benchmark report run_a/results.jsonl run_b/results.jsonl \
   --output leaderboard.md --xlsx-output leaderboard.xlsx --json-output leaderboard.json
 ```
 
-`--benchmark-output` 目录产出：`results.jsonl`、`pending_annotations.jsonl`（如有）、`summary.csv`、`summary.md`、`summary.xlsx`（工作表：`题卡`、`实验记录`、`结果汇总`）与 `whiteboard_debug/`。录制轨迹按 LeRobot v3 保存在 `~/Alohamini_workspace/datasets/<dataset_name>/`，题卡映射写入 `meta/benchmark2pro.json`。
+`--benchmark-output` 目录产出：`results.jsonl`、`pending_annotations.jsonl`（如有）、`run_manifest.json`（多权重交互模式自动保存）、`summary.csv`、`summary.md`、`summary.xlsx`（工作表：`题卡`、`实验记录`、`结果汇总`）与 `whiteboard_debug/`。录制轨迹按 LeRobot v3 保存在 `~/Alohamini_workspace/datasets/<dataset_name>/`，题卡映射写入 `meta/benchmark2pro.json`。
