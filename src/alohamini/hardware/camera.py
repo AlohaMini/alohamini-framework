@@ -9,7 +9,9 @@ import inspect
 import logging
 import math
 import multiprocessing
+import os
 import platform
+import struct
 import threading
 import time
 from collections import deque
@@ -26,6 +28,9 @@ _MAX_JPEG_BYTES = 8 * 1024 * 1024
 _LEGACY_IMAGE_IDLE_S = 10.0
 _CAPTURE_STALL_TIMEOUT_S = 4.0
 _RESPAWN_COOLDOWN_S = 1.0
+# Linux V4L2 camera-class control to prevent low-light exposure from dropping FPS.
+_V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009A0903
+_VIDIOC_S_CTRL = 0xC008561C
 _PREVIEW = 1
 _RGBD = 2
 
@@ -48,6 +53,7 @@ class CameraConfig:
     realsense_depth: bool = False
     realsense_imu: bool = False
     rgbd_fps: int = 5
+    fixed_framerate: bool = True
 
     def __post_init__(self) -> None:
         if type(self.rgbd_fps) is not int or self.rgbd_fps not in (5, 10):
@@ -90,6 +96,8 @@ class CameraConfig:
             raise ValueError("rotation must be 0, 90, 180 or 270 degrees clockwise")
         if type(self.mjpeg) is not bool or (self.mjpeg and self.rotation):
             raise ValueError("MJPEG passthrough requires a boolean flag and rotation=0")
+        if type(self.fixed_framerate) is not bool:
+            raise ValueError("fixed_framerate must be a bool")
 
 
 def camera_backend():
@@ -114,6 +122,38 @@ class JpegSnapshot:
     height: int
     depth: DepthFrame | None = None
     preview: bool = True
+
+
+def _disable_v4l2_dynamic_framerate(device: str | int | None) -> bool:
+    """Best-effort disable V4L2 exposure_dynamic_framerate so dark scenes keep target FPS."""
+    if platform.system() != "Linux":
+        return False
+    if type(device) is int and 0 <= device < 60:
+        path = f"/dev/video{device}"
+    elif isinstance(device, str) and device.startswith("/dev/"):
+        path = device
+    else:
+        return False
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as exc:
+        logging.debug("Skipping V4L2 dynamic-framerate lock for %s: %s", path, exc)
+        return False
+    try:
+        control = bytearray(struct.pack("Ii", _V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0))
+        fcntl.ioctl(fd, _VIDIOC_S_CTRL, control)
+        return True
+    except OSError as exc:
+        logging.debug(
+            "Camera %s did not accept V4L2 exposure_dynamic_framerate=0: %s", path, exc
+        )
+        return False
+    finally:
+        os.close(fd)
 
 
 def _configure_v4l2(capture, config, cv2):
@@ -143,6 +183,8 @@ def _configure_v4l2(capture, config, cv2):
             or capture.get(cv2.CAP_PROP_CONVERT_RGB)
         ):
             raise OSError(f"Camera rejected compressed-frame reads: {config.device}")
+    if config.fixed_framerate:
+        _disable_v4l2_dynamic_framerate(config.device)
 
 
 class _V4L2Capture:
@@ -308,6 +350,8 @@ def _capture(
             actual_fps = capture.get(cv2.CAP_PROP_FPS)
             if not math.isclose(config.fps, actual_fps, rel_tol=1e-3):
                 raise OSError(f"Camera failed to set fps={config.fps} (actual_fps={actual_fps})")
+            if config.fixed_framerate and platform.system() == "Linux":
+                _disable_v4l2_dynamic_framerate(config.device)
         else:
             capture = _V4L2Capture(
                 config,
@@ -483,7 +527,9 @@ class OpenCVCamera:
         self._used = self._closed = False
 
     def _device_label(self) -> str | int | None:
-        return self.config.device if self.config.device is not None else self.config.realsense_serial
+        if self.config.device is not None:
+            return self.config.device
+        return self.config.realsense_serial
 
     def _spawn_worker_locked(self, *, initial_state: int = _STATE_STARTING) -> bool:
         """Spawn the capture child under _lifecycle_lock without blocking readers."""

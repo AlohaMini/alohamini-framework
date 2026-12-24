@@ -19,16 +19,27 @@ from alohamini.hardware.camera import (
     _STATE_READY,
     _STATE_RECONNECTING,
     _STATE_STALLED,
+    _V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+    _VIDIOC_S_CTRL,
     CameraConfig,
     JpegSnapshot,
     OpenCVCamera,
     _capture,
+    _configure_v4l2,
+    _disable_v4l2_dynamic_framerate,
 )
 from alohamini.runtime.camera_stream import CameraStreamPublisher, encode_camera_stream_message
 
 
 def stall_once_then_recover_capture(
-    _config, output, stop, _stream_enabled, _legacy_until=None, *, capture_state=None, heartbeat=None
+    _config,
+    output,
+    stop,
+    _stream_enabled,
+    _legacy_until=None,
+    *,
+    capture_state=None,
+    heartbeat=None,
 ):
     """First spawned worker simulates an unresponsive V4L2 hang; second worker recovers."""
     output.cancel_join_thread()
@@ -431,6 +442,58 @@ class CameraReconnectTests(unittest.TestCase):
         camera._context = None
         camera._respawn_stalled_worker(4.2)
         self.assertIn("Camera 0 stalled", camera._recoverable_error)
+
+    def test_v4l2_configuration_disables_dynamic_framerate_best_effort(self):
+        import struct
+
+        calls = []
+
+        def fake_ioctl(fd, req, buf):
+            calls.append((fd, req, struct.unpack("Ii", bytes(buf))))
+            return 0
+
+        with (
+            patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
+            patch("alohamini.hardware.camera.os.open", return_value=42) as open_mock,
+            patch("alohamini.hardware.camera.os.close") as close_mock,
+            patch("fcntl.ioctl", side_effect=fake_ioctl),
+        ):
+            self.assertTrue(_disable_v4l2_dynamic_framerate("/dev/am_camera_wrist_left"))
+            self.assertTrue(_disable_v4l2_dynamic_framerate(0))
+        open_mock.assert_any_call("/dev/am_camera_wrist_left", os.O_RDWR | os.O_NONBLOCK)
+        open_mock.assert_any_call("/dev/video0", os.O_RDWR | os.O_NONBLOCK)
+        self.assertEqual(close_mock.call_count, 2)
+        self.assertEqual(
+            calls,
+            [
+                (42, _VIDIOC_S_CTRL, (_V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0)),
+                (42, _VIDIOC_S_CTRL, (_V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0)),
+            ],
+        )
+
+        # Unsupported V4L2 control (EINVAL) must not fail camera configuration.
+        device = self.device()
+        with (
+            patch("alohamini.hardware.camera.platform.system", return_value="Linux"),
+            patch("alohamini.hardware.camera.os.open", return_value=42),
+            patch("alohamini.hardware.camera.os.close") as close_mock,
+            patch("fcntl.ioctl", side_effect=OSError(22, "Invalid argument")),
+        ):
+            _configure_v4l2(device, self.config, cv2)
+        close_mock.assert_called_once_with(42)
+
+        # Opting out via fixed_framerate=False skips the ioctl completely.
+        with patch("alohamini.hardware.camera._disable_v4l2_dynamic_framerate") as disable_mock:
+            _configure_v4l2(
+                device,
+                CameraConfig(
+                    "/dev/am_camera_wrist_left", width=16, height=8, fixed_framerate=False
+                ),
+                cv2,
+            )
+        disable_mock.assert_not_called()
+        with self.assertRaises(ValueError):
+            CameraConfig("/dev/am_camera_wrist_left", fixed_framerate=1)
 
     def test_camera_status_reports_starting_ready_waking_reconnecting_and_error(self):
         camera = OpenCVCamera(CameraConfig("/dev/am_camera_wrist_left", mjpeg=True))
