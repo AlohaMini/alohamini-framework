@@ -20,6 +20,7 @@ SORT_REGIMES = (
 PRINTED_TASKS = {
     "tangram": ".tangram",
     "color-sort": ".color_sort",
+    "mug-tree": ".mug_tree",
 }
 
 

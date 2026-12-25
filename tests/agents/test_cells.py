@@ -349,3 +349,37 @@ def test_local_cells_fallback_runs_trusted_program_without_landlock():
         assert "NotExecuted: blocked" in err
         move_calls = [kw for n, _, kw in calls if n == "move_arms"]
         assert move_calls == [{"seconds": 1.0, "dry_run": True}, {"seconds": 1.0}]
+
+
+def test_robot_tools_respects_backend_supports_tool_capability():
+    from types import SimpleNamespace
+
+    from alohamini.agents.mcp_server import AlohaMiniMcpServer
+    from alohamini.agents.tools import RobotTools
+    from alohamini.agents.vision import Vision
+
+    def _make_backend(allow_lift):
+        backend = SimpleNamespace(
+            set_lift=lambda height_m, *, seconds=None, dry_run=False: {"lift_m": height_m},
+            move_arms=lambda poses, seconds=1.0, *, dry_run=False: {},
+            state=lambda: {"step": 0},
+            describe=lambda: "demo",
+            cameras=lambda: {},
+            action_contract=lambda: {"frame": "world", "control_fps": 30},
+        )
+        if allow_lift is not None:
+            backend.supports_tool = lambda name: allow_lift if name == "set_lift" else True
+        return backend
+
+    for allow_lift, expected in ((None, True), (True, True), (False, False)):
+        tools = RobotTools(_make_backend(allow_lift), Vision(), "test")
+        assert ("set_lift" in tools.handlers) is expected
+        assert "move_arms" in tools.handlers
+        server = AlohaMiniMcpServer(tools, backend_name="embodichain", allow_motion=True)
+        listed = {
+            t["name"]
+            for t in server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"][
+                "tools"
+            ]
+        }
+        assert ("set_lift" in listed) is expected

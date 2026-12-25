@@ -15,22 +15,24 @@
 | `reach` | 右爪保持起始开度，将 TCP 移到蓝色方块顶面上方 7 cm，方块位移不超过 6 mm。 |
 | `push` | 将蓝色方块完整推入橙色目标区。 |
 | `color-sort` | 按筐内样例颜色分拣 1–4 块积木，支持单臂、双臂和桌面交接。 |
+| `mug-tree` | 在降高桌面夹持红杯壁，按需升起升降轴（内置脚本演示 `300 → 450 mm`），将杯耳挂到杯架挂钩上后归位。 |
 | `tangram` | 左臂依次将圆形、五边形、方形拼块旋转并放入对应凹槽。 |
 
-按需准备 3MF 打印件，默认存放在 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`（可用 `--asset-dir` 指定）：
+按需准备 3MF 打印件，默认存放在 `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets`（可用 `--asset-dir` 指定；`mug-tree` 已内嵌资产，也可用 `--mug-tree` + `--mug` 覆盖）：
 
 | 参数 | 作品 | 打印规格 |
 | --- | --- | --- |
 | `--tangram` | [蒙特梭利宝宝形状配对盒](https://makerworld.com.cn/zh/models/2762435-meng-te-suo-li-bao-bao-xing-zhuang-pei-dui-he#profileId-3211362) | 0.2 mm 层高、2 层墙、15% 填充，底板长 235 mm |
 | `--blocks` | [早教益智积木](https://makerworld.com.cn/zh/models/856263-zao-jiao-yi-zhi-ji-mu#profileId-859550) | 12 款积木 |
 | `--basket` | [可堆叠收纳框（国际站）](https://makerworld.com/en/models/2207164-stackable-box-flat-bottom-with-cutouts-more-practi#profileId-3701453) | 大号 230 × 150 × 85 mm（80 mm 不兼容） |
+| `--mug-tree` + `--mug` | 仓库内置（`assets/mug_tree/`，可选自定义覆盖） | 杯架 `150 × 150 × 312 mm`，杯子 `122 × 82 × 95.5 mm` |
 
 ```bash
 # 首次准备打印件（仅 color-sort / tangram 需要）
 alohamini sim prepare-assets --tangram Shape_shorter_Coloured.3mf \
   --blocks 早教益智大块积木.3mf --basket 收纳框v大号.3mf
 
-# 最简启动（适用于 reach / push / color-sort / tangram）
+# 最简启动（适用于 reach / push / color-sort / mug-tree / tangram）
 alohamini sim demo color-sort
 alohamini sim collect color-sort --episodes 7 --output ~/Alohamini_workspace/datasets/sim_color_sort
 alohamini sim collect --recipe examples/simulation/color_sort.json \
@@ -74,7 +76,7 @@ alohamini sim demo tangram --replay
 
 | 任务组 | 默认 `--coordinates` | 默认 `--cameras` | 保存字段 |
 | --- | --- | --- | --- |
-| `color-sort` | `host` | `alohamini4` | 18 维 Host `action`/`observation.state`（14 归一化臂爪 + 3 固定底盘速度 + 600 mm 升降）、15 维 `simulation.qpos`/`simulation.target`，以及四路 640×480 MP4（`forward`、`chest`、`wrist_left`、`wrist_right`） |
+| `color-sort`、`mug-tree` | `host` | `alohamini4` | 18 维 Host `action`/`observation.state`（14 归一化臂爪 + 3 固定底盘速度 + 升降轴：`color-sort` 固定 `600 mm`、`mug-tree` 动态 `300–450 mm`）、15 维 `simulation.qpos`/`simulation.target`，以及四路 640×480 MP4（`forward`、`chest`、`wrist_left`、`wrist_right`） |
 | `reach`、`push`、`tangram` | `urdf` | `workspace` | 15 维 URDF `action`/`observation.state`（rad、m）与单路 `workspace` RGB 图像 |
 
 - **Host 坐标（`--coordinates host`）**：指令按参考编码器刻度量化并在 10 个物理子步间线性插值，肩抬与肘屈距折叠限位至少留 2°。插值方式与驱动上限记录在 `meta/simulation.json`。

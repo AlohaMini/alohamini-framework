@@ -70,11 +70,11 @@ def collect(
         raise ValueError("Sorting options require color-sort")
     if regimes is not None and len(regimes) != episodes:
         raise ValueError("Provide one regime per requested episode")
-    sorting = task == "color-sort"
+    host_default = task in ("color-sort", "mug-tree")
     if cameras is None:
-        cameras = "alohamini4" if sorting else "workspace"
+        cameras = "alohamini4" if host_default else "workspace"
     if coordinates is None:
-        coordinates = "host" if sorting else "urdf"
+        coordinates = "host" if host_default else "urdf"
     if coordinates not in ("urdf", "host"):
         raise ValueError("Select host or urdf coordinates")
     output = output.expanduser().absolute()
@@ -108,8 +108,11 @@ def collect(
     host = None
     initial = None
     if coordinates == "host":
-        initial = first_scene.initial if sorting else host_initial_positions()
-        host = HostCoordinates(MODEL, space.joints, initial["vertical_move"])
+        initial = getattr(first_scene, "initial", None) or host_initial_positions()
+        lift_target = (
+            None if getattr(first_scene, "dynamic_lift", False) else initial["vertical_move"]
+        )
+        host = HostCoordinates(MODEL, space.joints, lift_target)
     primary = host.feature if host else numeric
     features = {"action": primary.copy(), "observation.state": primary.copy()}
     if host:
@@ -187,7 +190,7 @@ def collect(
             base_xyz_m=BASE_XYZ,
             drive=(
                 dict(interpolation="linear", limits_si=host_drive_limits())
-                if host or sorting
+                if host or host_default
                 else dict(interpolation="hold")
             ),
             coordinate_system="host_reference" if host else "urdf_joint_positions",

@@ -8,4 +8,8 @@ EMBODICHAIN_TASKS = {
         "pentagonal slot, then the purple module in the left square slot."
     ),
     "color-sort": "Put each loose block in the basket with the matching color block.",
+    "mug-tree": (
+        "Grasp the red mug, raise the lift as needed, and hang its handle onto a peg on the "
+        "mug tree."
+    ),
 }

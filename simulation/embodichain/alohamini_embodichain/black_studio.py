@@ -125,15 +125,18 @@ def _mesh(name: str, mode: str | None = None) -> MeshCfg:
     )
 
 
-def furniture(mode: str | None = None):
+def furniture(mode: str | None = None, *, table_z: float | None = None):
     """Give the desk one supporting surface and an open, collidable underframe."""
     selected = render_mode(mode)
     manifest = _manifest()
     workspace = manifest["workspace"]
+    dz = 0.0 if table_z is None else float(table_z) - float(workspace["table_top_z"])
+    table_center = list(workspace["table_collider_center_xyz"])
+    table_center[2] += dz
     table = RigidObjectCfg(
         uid="table",
         body_type="static",
-        init_pos=workspace["table_collider_center_xyz"],
+        init_pos=table_center,
         shape=CubeCfg(size=workspace["table_collider_size_xyz"]),
         visuals=[VisualElementCfg(representation=_mesh("booth_desk_top", mode=selected))],
         attrs=RigidBodyPhysicsCfg(
@@ -142,13 +145,21 @@ def furniture(mode: str | None = None):
     )
     frame_mesh = _mesh("booth_desk_frame", mode=selected)
     frame_mesh.collision = MeshCollisionCfg(approximation="triangle_mesh")
-    frame = RigidObjectCfg(uid="booth_desk_frame", body_type="static", shape=frame_mesh)
+    frame = RigidObjectCfg(
+        uid="booth_desk_frame",
+        body_type="static",
+        init_pos=[0.0, 0.0, dz],
+        shape=frame_mesh,
+    )
     entities = [table, frame]
     for filename, spec in manifest["assets"]["meshes"].items():
         name = Path(filename).stem
         if name in {"booth_desk_top", "booth_desk_frame", "booth_carpet_floor"}:
             continue
-        position = manifest["enclosure_offset_xyz"] if spec.get("enclosure") else (0, 0, 0)
+        if name == "booth_desk_accessories":
+            position = (0.0, 0.0, dz)
+        else:
+            position = manifest["enclosure_offset_xyz"] if spec.get("enclosure") else (0, 0, 0)
         entities.append(
             VisualObjectCfg(uid=name, shape=_mesh(name, mode=selected), init_pos=position)
         )

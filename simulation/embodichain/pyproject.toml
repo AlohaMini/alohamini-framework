@@ -38,4 +38,5 @@ alohamini_embodichain = [
     "assets/tangram_layouts.csv",
     "assets/black_studio_booth/**/*",
     "assets/experts/*.py",
+    "assets/mug_tree/**/*",
 ]

@@ -27,18 +27,21 @@ def _command(units, tick):
 class HostCoordinates:
     """Use model-defined reference encoders, independent of device homing offsets."""
 
-    def __init__(self, model, joints, height_m):
+    def __init__(self, model, joints, height_m=None):
         spec = ModelJointSpecification.from_model(model)
         if set(joints) != spec.joints.keys():
             raise ValueError("Expected the model's complete named joint vector")
         names = state_names(model)
         self.feature = dict(dtype="float32", shape=[len(names)], names=names)
         self.fixed = dict.fromkeys(_BASE, 0.0)
-        self.fixed[_HEIGHT] = height_m * 1000
         self.lift = tuple(joints).index("vertical_move")
+        lift_row = spec.joints["vertical_move"]
+        self.lift_limits = (float(lift_row.lower), float(lift_row.upper))
         self.height_m = height_m
-        if not spec.joints["vertical_move"].lower <= height_m <= spec.joints["vertical_move"].upper:
-            raise ValueError("Lift target outside model travel")
+        if height_m is not None:
+            if not self.lift_limits[0] <= height_m <= self.lift_limits[1]:
+                raise ValueError("Lift target outside model travel")
+            self.fixed[_HEIGHT] = height_m * 1000
         codes, references = {}, {}
         for side in ("left", "right"):
             motors = [
@@ -76,7 +79,7 @@ class HostCoordinates:
                 units=asdict(units),
                 command_limits_rad=row.command_limits,
             )
-        if set(names) != profiles.keys() | self.fixed.keys():
+        if set(names) != profiles.keys() | self.fixed.keys() | {_HEIGHT}:
             raise ValueError("Host and simulation fields differ")
         self.description = dict(
             arm_signature=spec.arm_signature,
@@ -84,6 +87,7 @@ class HostCoordinates:
             fixed_targets=self.fixed,
             base_velocity_units=["m/s", "m/s", "deg/s"],
             lift_unit="mm",
+            lift_limits_mm=[v * 1000 for v in self.lift_limits],
             drive_target="reference_encoder_ticks",
         )
 
@@ -98,8 +102,13 @@ class HostCoordinates:
     def _ticks(self, target):
         if not np.isfinite(target).all():
             raise ValueError("Nonfinite joint vector")
-        if target[self.lift] != np.float32(self.height_m):
-            raise ValueError("Fixed lift target changed during the episode")
+        if self.height_m is not None:
+            if target[self.lift] != np.float32(self.height_m):
+                raise ValueError("Fixed lift target changed during the episode")
+        else:
+            lo, hi = self.lift_limits
+            if not np.float32(lo) <= target[self.lift] <= np.float32(hi):
+                raise ValueError(f"Lift target outside [{lo}, {hi}] m")
         for i, row, encoder, units in self.arms:
             goal = float(target[i])
             lo, hi = row.command_limits
@@ -124,7 +133,7 @@ class HostCoordinates:
     def frame(self, state, target):
         if not np.isfinite(state).all():
             raise ValueError("Nonfinite joint vector")
-        action = self.fixed.copy()
+        action = {**self.fixed, _HEIGHT: float(target[self.lift]) * 1000}
         feedback = {**self.fixed, _HEIGHT: float(state[self.lift]) * 1000}
         for i, row, encoder, units, tick in self._ticks(target):
             action[row.host_field] = _command(units, tick)
