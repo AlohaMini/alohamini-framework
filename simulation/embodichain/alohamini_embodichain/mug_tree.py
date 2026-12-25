@@ -83,7 +83,6 @@ class MugSpec:
     initial_xy: tuple[float, float]
     start_yaw_deg: float
     hull: np.ndarray
-    target_peg: int = TOP_LEFT_PEG_INDEX
 
 
 @dataclass(frozen=True)
@@ -137,7 +136,6 @@ class MugTreeScene:
                     "color": m.color_name,
                     "start_xy_m": list(m.initial_xy),
                     "start_yaw_deg": m.start_yaw_deg,
-                    "target_peg": m.target_peg,
                     "sim_mass_kg": MUG_MASS_KG,
                 }
                 for m in self.mugs
@@ -314,7 +312,7 @@ def _points(pose: np.ndarray, hull: np.ndarray) -> np.ndarray:
 
 
 def _peg_threaded(pose: np.ndarray, pegs: tuple[Peg, ...]) -> int | None:
-    """Return the peg index if a peg shaft threads strictly through the mug's handle loop."""
+    """Return the peg index if a peg shaft strictly crosses the mug's handle opening."""
     rot, pos = pose[:3, :3], pose[:3, 3]
     for peg in pegs:
         q0 = rot.T @ (peg.root_xyz - pos)
@@ -324,17 +322,15 @@ def _peg_threaded(pose: np.ndarray, pegs: tuple[Peg, ...]) -> int | None:
         if length < 1e-6:
             continue
         axis = seg / length
-        # Require the peg to pierce the handle symmetry plane (y=0) inside the
-        # handle opening (x in [40, 78] mm, strictly outside the cup hollow x <= 40 mm).
+        # Require the peg shaft to strictly cross the handle symmetry plane (y=0)
+        # inside the handle opening (x in [40, 78] mm, strictly outside the cup hollow x <= 40 mm).
         if abs(axis[1]) < 0.45:
             continue
-        s = float(np.clip(-q0[1] / seg[1], 0.0, 1.0))
+        s = float(-q0[1] / seg[1])
+        if not 0.0 <= s <= 1.0:
+            continue
         crossing = q0 + s * seg
-        if (
-            abs(crossing[1]) <= 0.012
-            and 0.040 <= crossing[0] <= 0.078
-            and 0.010 <= crossing[2] <= 0.084
-        ):
+        if 0.040 <= crossing[0] <= 0.078 and 0.010 <= crossing[2] <= 0.084:
             return peg.index
     return None
 
@@ -438,7 +434,7 @@ def rollout(world, scene: MugTreeScene, *, capture=None, viewer=False):
     phases = {"grasp": motion.frames}
 
     mug = scene.mugs[0]
-    peg = scene.pegs[mug.target_peg]
+    peg = scene.pegs[TOP_LEFT_PEG_INDEX]
     peg_mid = 0.5 * (peg.root_xyz + peg.tip_xyz)
 
     T_mug = _pose(world, mug.uid)

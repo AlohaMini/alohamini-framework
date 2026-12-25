@@ -46,8 +46,9 @@ class RobotTools:
         }
         if vision.estimator is not None:
             self.handlers["estimate_3d"] = vision.estimate_3d
+        supports = getattr(backend, "supports_tool", None)
         for name in ("move_arms", "set_grippers", "set_lift", "move_base"):
-            if hasattr(backend, name):
+            if hasattr(backend, name) and (supports is None or supports(name)):
                 self.handlers[name] = getattr(backend, name)
         if skills is not None:
             self.handlers["run_policy"] = skills.run

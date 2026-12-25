@@ -100,7 +100,18 @@ STUDIO_CAMERA = WorkspaceCamera((640, 480), 520, (0.035, 0.0, 1.45), (0.30, 0.0,
 
 
 def workspace_camera(scene):
-    return STUDIO_CAMERA if getattr(scene, "studio", None) is not None else TABLETOP_CAMERA
+    if getattr(scene, "studio", None) is None:
+        return TABLETOP_CAMERA
+    dz = float(getattr(scene, "table_z", TABLE_Z)) - TABLE_Z
+    if abs(dz) < 1e-6:
+        return STUDIO_CAMERA
+    eye = (STUDIO_CAMERA.eye_m[0], STUDIO_CAMERA.eye_m[1], STUDIO_CAMERA.eye_m[2] + dz)
+    look_at = (
+        STUDIO_CAMERA.look_at_m[0],
+        STUDIO_CAMERA.look_at_m[1],
+        STUDIO_CAMERA.look_at_m[2] + dz,
+    )
+    return WorkspaceCamera(STUDIO_CAMERA.size, STUDIO_CAMERA.focal_px, eye, look_at)
 
 
 def _import_urdf(model, directory, *, parked=False):

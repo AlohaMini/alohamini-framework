@@ -9,6 +9,7 @@ import numpy as np
 from alohamini._validation import finite_number
 from alohamini.agents.cells import Blocked, Dropped, NotExecuted
 from alohamini.agents.types import ControlStepLimit, arm_status, move_feedback, tcp_rotation
+from alohamini.runtime.control_defaults import LIFT_SPEED_M_S
 from alohamini.simulation.frames import vector
 
 from . import TASKS
@@ -46,9 +47,9 @@ _GOALS = {
         "release, withdraw and return both arms home."
     ),
     "mug-tree": (
-        "Grasp the mug wall with the left gripper, raise the lift axis, thread the handle onto "
-        f"the top-left peg, release, withdraw, allow {SETTLING_FRAMES} ticks to settle, and "
-        "return both arms and the lift axis home."
+        "Grasp the mug wall with the left gripper, raise the lift axis as needed, thread the "
+        f"handle onto a peg on the mug tree, release, withdraw, allow {SETTLING_FRAMES} ticks "
+        "to settle, and return both arms and the lift axis home."
     ),
     "tangram": (
         "Use the left gripper to grasp each handle in order. Lift each piece at least 25 mm, "
@@ -140,6 +141,7 @@ class Backend:
         )
         self.scene = make_scene(task, seed, 0, asset_dir, preset)
         self.table = float(getattr(self.scene, "table_z", TABLE_Z))
+        self._dynamic_lift = bool(getattr(self.scene, "dynamic_lift", False))
         goal = (
             _HANDOVER_GOAL
             if task == "color-sort" and any(b.cross for b in self.scene.loose)
@@ -215,8 +217,19 @@ class Backend:
         if self.step_limit is not None and self.motion.frames >= self.step_limit:
             raise ControlStepLimit
 
+    def supports_tool(self, name: str) -> bool:
+        if name == "set_lift":
+            return self._dynamic_lift
+        return hasattr(self, name)
+
+    def _lift_limits_m(self) -> list[float]:
+        lo, hi = self.world.command_limits.get(
+            "vertical_move", self.world.space.joints["vertical_move"].position_limits
+        )
+        return [float(lo), float(hi)]
+
     def action_contract(self):
-        return {
+        contract = {
             "robot_model": "alohamini2pro",
             "frame": "world",
             "control_fps": FPS,
@@ -225,16 +238,26 @@ class Backend:
             "gripper_open_rad": _OPEN,
             "home_moves_gripper": False,
         }
+        if self._dynamic_lift:
+            contract["dynamic_lift"] = True
+            contract["home_moves_lift"] = True
+        return contract
 
     def describe(self):
         settle = SORT_SETTLING_FRAMES if self.task == "color-sort" else SETTLING_FRAMES
-        return (
+        text = (
             f"AlohaMini2 Pro, X forward, Y left, Z up. Table z={self.table} m. "
             f"One tick is {1 / FPS:g} s. The head camera provides RGB and optical depth. "
             f"Gripper control is limited to {_CLOSED} rad (0) to {_OPEN} rad (1). "
             "Home restores the selected arm joints and preserves the gripper. "
             f"Let the pose settle for at least {settle} ticks after the move. "
         )
+        if self._dynamic_lift:
+            text += (
+                "Use set_lift(height_m) to adjust the lift column height; "
+                "home('both') also returns the lift axis to its starting height. "
+            )
+        return text
 
     def cameras(self):
         return self.world.camera_views(self.wrists)
@@ -244,6 +267,9 @@ class Backend:
         result = {"step": self.motion.frames}
         if self.step_limit is not None:
             result["step_limit"] = self.step_limit
+        if self._dynamic_lift:
+            result["lift_m"] = float(joints["vertical_move"])
+            result["lift_limits_m"] = self._lift_limits_m()
         for side in _ARMS:
             angle = joints[f"{side}_gripper"]
             names = self.world.robot.cfg.control_parts[f"{side}_arm"]
@@ -454,11 +480,31 @@ class Backend:
             self._settle_grippers(angles)
         return self.state()
 
-    def set_lift(self, height_m, seconds=1.0):
-        finite_number(seconds, "Motion duration")
-        if not 0 < seconds <= 10:
-            raise ValueError("Motion duration must be positive and at most 10 seconds")
-        self.motion.set_lift(height_m, seconds)
+    def set_lift(self, height_m, *, seconds=None, dry_run=False):
+        if type(dry_run) is not bool:
+            raise ValueError("dry_run must be boolean")
+        if not self._dynamic_lift:
+            raise ValueError(f"Task {self.task!r} uses a fixed lift height")
+        finite_number(height_m, "height_m")
+        lo, hi = self._lift_limits_m()
+        if not np.float32(lo) <= np.float32(height_m) <= np.float32(hi):
+            raise ValueError(f"Lift height {float(height_m):.4f} m outside [{lo:.4f}, {hi:.4f}] m")
+        current = float(self.world.joints()[self.world.names.index("vertical_move")])
+        if seconds is not None:
+            finite_number(seconds, "Motion duration")
+            if not 0 < seconds <= 20:
+                raise ValueError("Lift duration must be positive and at most 20 seconds")
+            duration = float(seconds)
+        else:
+            duration = max(1 / FPS, abs(float(height_m) - current) / LIFT_SPEED_M_S)
+        if dry_run:
+            return {
+                "reachable": True,
+                "executed": False,
+                "height_m": float(height_m),
+                "duration_s": float(duration),
+            }
+        self.motion.set_lift(float(height_m), duration)
         return self.state()
 
     def home(self, arm="both"):
@@ -469,7 +515,7 @@ class Backend:
         result = self.motion.return_to_start(
             sides,
             preserve_grip=True,
-            include_lift=arm == "both" and getattr(self.scene, "dynamic_lift", False),
+            include_lift=arm == "both" and self._dynamic_lift,
         )
         return dict(result, steps=self.motion.frames - initial)
 
@@ -486,7 +532,7 @@ class Backend:
                 self.motion.home_status(
                     self.postures,
                     preserve_grip=True,
-                    include_lift=getattr(self.scene, "dynamic_lift", False),
+                    include_lift=self._dynamic_lift,
                 )
             )
         else:

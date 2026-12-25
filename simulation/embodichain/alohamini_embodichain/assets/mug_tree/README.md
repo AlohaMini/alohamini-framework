@@ -2,7 +2,10 @@
 
 Bundled 3D-printed assets for the `mug-tree` active lift-axis tabletop task, aligned with the physical AlohaMini2 Pro `lift_axis_01` print kit.
 
-Contributed by [aaaaa272 in PR #21](https://github.com/AlohaMini/alohamini-framework/pull/21).
+## Provenance & Overrides
+
+- **Bundled distribution**: Contributed by [aaaaa272 in PR #21](https://github.com/AlohaMini/alohamini-framework/pull/21) and shipped directly inside the `alohamini-embodichain` package (wheel `package-data`) so `mug-tree` runs out of the box without an external download step.
+- **Custom print override**: To replace these meshes with local 3MF/STL prints (generating fresh CoACD collision hulls automatically), run `alohamini sim prepare-assets --mug-tree <tree.3mf> --mug <mug.3mf|stl|obj>`.
 
 ## Files & Dimensions
 

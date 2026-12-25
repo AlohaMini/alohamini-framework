@@ -75,7 +75,7 @@ def load_kit(asset_dir, task, *, required=()):
     directory = asset_root(asset_dir) / task
     manifest = directory / "kit.json"
     if not manifest.is_file():
-        options = " ".join(f"--{source} FILE.3mf" for source in _PARTS[task])
+        options = " ".join(f"--{source.replace('_', '-')} FILE.3mf" for source in _PARTS[task])
         raise ValueError(
             f"Missing {task} assets in {directory}. Run alohamini sim prepare-assets {options}"
             " with the original prints, or select their prepared --asset-dir."

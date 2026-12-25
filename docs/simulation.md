@@ -15,7 +15,7 @@ Run all commands from the repository root inside `conda activate alohamini` (exc
 | `reach` | Move the right TCP 7 cm above the blue block without moving the block over 6 mm. |
 | `push` | Push the blue block completely into the orange goal zone. |
 | `color-sort` | Sort 1–4 printed blocks into matching baskets using one arm, both arms, or a tabletop handover. |
-| `mug-tree` | Grasp the red mug on the lowered desk, raise the lift axis (`300 → 450 mm`), hang its handle on the top-left peg, and return home. |
+| `mug-tree` | Grasp the red mug on the lowered desk, raise the lift axis (`300 → 450 mm` in the scripted demo), hang its handle on a peg, and return home. |
 | `tangram` | Insert the circle, pentagon, and square pieces into their matching board slots in order. |
 
 Prepare the 3MF print kits once into `$ALOHAMINI_WORKSPACE/simulation/embodichain/printed-assets` (override with `--asset-dir`; `mug-tree` ships bundled assets and optionally accepts `--mug-tree` + `--mug`):
@@ -25,6 +25,7 @@ Prepare the 3MF print kits once into `$ALOHAMINI_WORKSPACE/simulation/embodichai
 | `--tangram` | [Montessori Shape Sorter for Baby's](https://makerworld.com/en/models/3081069-montessori-shape-sorter-for-baby-s#profileId-3470143) | 0.2 mm layer, 2 walls, 15% infill, 235 mm board |
 | `--blocks` | [Early childhood educational building blocks](https://makerworld.com/en/models/1015589-early-childhood-educational-building-blocks#profileId-1011097) | 12-piece block set |
 | `--basket` | [Stackable Box](https://makerworld.com/en/models/2207164-stackable-box-flat-bottom-with-cutouts-more-practi#profileId-3701453) | Large, 230 × 150 × 85 mm (80 mm incompatible) |
+| `--mug-tree` + `--mug` | Bundled in package (`assets/mug_tree/`, optional override) | Tree `150 × 150 × 312 mm`, mug `122 × 82 × 95.5 mm` |
 
 ```bash
 # Prepare printed 3MF assets once (required for color-sort / tangram)

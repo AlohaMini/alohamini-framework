@@ -9,7 +9,7 @@ EMBODICHAIN_TASKS = {
     ),
     "color-sort": "Put each loose block in the basket with the matching color block.",
     "mug-tree": (
-        "Grasp the red mug, raise the lift, and hang its handle onto the top-left peg of the "
+        "Grasp the red mug, raise the lift as needed, and hang its handle onto a peg on the "
         "mug tree."
     ),
 }
