@@ -48,7 +48,7 @@ def stall_once_then_recover_capture(
         marker.write_text("stalled", encoding="utf-8")
         # Simulate a hung kernel ioctl(VIDIOC_DQBUF) that ignores stop until terminated.
         if heartbeat is not None:
-            heartbeat.value = time.monotonic() - 10.0
+            heartbeat.value = time.monotonic() - 15.0
         while True:
             time.sleep(0.05)
     stamp = time.monotonic()
@@ -309,38 +309,43 @@ class CameraReconnectTests(unittest.TestCase):
 
     def test_stalled_capture_worker_is_killed_and_respawned_and_recovers(self):
         camera = OpenCVCamera(self.config)
-        self.addCleanup(camera.close)
-        camera._stall_timeout_s = 0.2
+        # Keep the real multi-second stall timeout so a spawned replacement worker on
+        # macOS/Windows has ample time to import cv2/numpy/zmq, while worker #1 still
+        # trips the watchdog immediately via its backdated (-15 s) heartbeat.
+        camera._stall_timeout_s = 4.0
         camera._history.append((1.0, b"stale"))
         with tempfile.TemporaryDirectory() as tmpdir:
             marker = Path(tmpdir) / "stalled.flag"
-            with (
-                patch.dict(os.environ, {"ALOHAMINI_TEST_STALL_MARKER": str(marker)}),
-                patch("alohamini.hardware.camera._RESPAWN_COOLDOWN_S", 0.15),
-                patch("alohamini.hardware.camera._capture", stall_once_then_recover_capture),
-            ):
-                camera.start()
-                deadline = time.monotonic() + 8.0
-                saw_stalled = False
-                recovered = ()
-                while time.monotonic() < deadline:
-                    state, _ = camera.status()
-                    if state == "stalled":
-                        saw_stalled = True
-                        with camera._lock:
-                            self.assertFalse(camera._history)
-                    try:
-                        recovered = camera.read_frame_history()
-                    except OSError:
-                        recovered = ()
-                    if recovered and recovered[0][1] == b"recovered":
-                        break
-                    threading.Event().wait(0.02)
-                self.assertTrue(marker.exists())
-                self.assertTrue(saw_stalled)
-                self.assertEqual(len(recovered), 1)
-                self.assertEqual(recovered[0][1], b"recovered")
-                self.assertEqual(camera.status()[0], "ready")
+            try:
+                with (
+                    patch.dict(os.environ, {"ALOHAMINI_TEST_STALL_MARKER": str(marker)}),
+                    patch("alohamini.hardware.camera._RESPAWN_COOLDOWN_S", 0.15),
+                    patch("alohamini.hardware.camera._capture", stall_once_then_recover_capture),
+                ):
+                    camera.start()
+                    deadline = time.monotonic() + 12.0
+                    saw_stalled = False
+                    recovered = ()
+                    while time.monotonic() < deadline:
+                        state, _ = camera.status()
+                        if state == "stalled":
+                            saw_stalled = True
+                            with camera._lock:
+                                self.assertFalse(camera._history)
+                        try:
+                            recovered = camera.read_frame_history()
+                        except OSError:
+                            recovered = ()
+                        if recovered and recovered[0][1] == b"recovered":
+                            break
+                        threading.Event().wait(0.02)
+                    self.assertTrue(marker.exists())
+                    self.assertTrue(saw_stalled)
+                    self.assertEqual(len(recovered), 1)
+                    self.assertEqual(recovered[0][1], b"recovered")
+                    self.assertEqual(camera.status()[0], "ready")
+            finally:
+                camera.close()
 
     def test_idle_mjpeg_live_disconnect_clears_recoverable_error_immediately_on_replug(self):
         mjpeg_config = CameraConfig(self.config.device, width=16, height=8, mjpeg=True)
