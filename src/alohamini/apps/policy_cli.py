@@ -283,8 +283,11 @@ def run_policy(options, *, dagger=None):
                 "Expected an AlohaMini checkpoint; use the LeRobot fork for LeRobot checkpoints"
             )
         merged_overrides = dict(overrides)
+        ov_device = None
         if ckpt_overrides:
-            merged_overrides.update(ckpt_overrides)
+            ov_copy = dict(ckpt_overrides)
+            ov_device = ov_copy.pop("device", None)
+            merged_overrides.update(ov_copy)
         if (
             execution.continuity == "blend"
             and execution.enabled
@@ -293,7 +296,7 @@ def run_policy(options, *, dagger=None):
             raise ValueError(
                 "Async blend uses --inference.replan_interval_s instead of --policy.n_action_steps"
             )
-        chosen_device = ckpt_device or device or "cuda"
+        chosen_device = ckpt_device or ov_device or device or "cuda"
 
         def load_checkpoint():
             from alohamini.learning.policy import NativePolicy
@@ -356,6 +359,8 @@ def run_policy(options, *, dagger=None):
         task_policy_factories = None
         manifest_init_poses = None
         manifest_model_name = None
+        manifest_ckpt_paths = None
+        manifest_task_overrides = None
         cli_manifest_defaults: dict[str, object] = {}
         for k, v in overrides.items():
             if k == "fixed_dataset" and v is not None:
@@ -383,6 +388,8 @@ def run_policy(options, *, dagger=None):
             task_policy_factories = manifest_data["task_policy_factories"]
             manifest_init_poses = manifest_data["task_initial_poses"]
             manifest_model_name = manifest_data["model_name"]
+            manifest_ckpt_paths = manifest_data.get("task_checkpoint_paths")
+            manifest_task_overrides = manifest_data.get("task_overrides")
 
         explicit_model_name = benchmark_kwargs.pop("model_name")
         if explicit_model_name is not None:
@@ -404,6 +411,10 @@ def run_policy(options, *, dagger=None):
         elif manifest_path is not None:
             policy_hint = str(Path(manifest_path).expanduser().resolve())
 
+        exec_summary = {
+            "type": "async" if execution.enabled else "sync",
+            "continuity": execution.continuity,
+        }
         is_interactive = not benchmark_kwargs["non_interactive"]
         run_benchmark2pro(
             options["host"],
@@ -415,6 +426,12 @@ def run_policy(options, *, dagger=None):
             manifest_defaults=cli_manifest_defaults or None,
             has_checkpoint_cli_options=has_checkpoint_cli_options,
             policy_hint=policy_hint,
+            primary_checkpoint_path=(
+                str(Path(checkpoint).expanduser().resolve()) if checkpoint is not None else None
+            ),
+            task_checkpoint_paths=manifest_ckpt_paths,
+            task_manifest_overrides=manifest_task_overrides,
+            execution_summary=exec_summary,
             interactive_setup=is_interactive,
             prompt_model_name=(explicit_model_name is None and manifest_model_name is None),
             prompt_tiers=(

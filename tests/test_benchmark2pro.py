@@ -2130,11 +2130,9 @@ def test_startup_wizard_per_task_manifest_autosave_resume_and_abort(tmp_path, mo
         [
             "1",  # Step 1: task T1
             str(runs / "t1_pickup_pol"),  # Step 2: run root auto-resolves to .../checkpoint
-            "",  # Step 3: accept inferred model name "t1_pickup_pol"
-            "std",  # Step 4: skip semantic S cards
-            "1",  # Step 5: 1 repeat
-            "",  # Step 6: accept default logs/bench_t1_pickup_pol
-            "q",  # Confirm: cancel!
+            "std",  # Step 3: skip semantic S cards
+            "1",  # Step 4: 1 repeat
+            "q",  # Plan confirm: cancel!
         ]
     )
     host_mock = Mock(return_value=client)
@@ -2158,18 +2156,21 @@ def test_startup_wizard_per_task_manifest_autosave_resume_and_abort(tmp_path, mo
     assert host_mock.call_count == 0
     assert not (ws / "logs" / "bench_t1_pickup_pol").exists()
 
-    # 2) Multi-task 'm' mode: pick T1 & T6, assign ckpt per task, auto-save run_manifest.json!
+    # 2) Multi-task 'm' mode: pick T1 & T6, assign ckpt per task, edit name to DualPol via 'e',
+    # auto-save run_manifest.json, and record full episode outcome in meta/benchmark2pro.json!
     run1_inputs = iter(
         [
             "1 6",  # Step 1: tasks T1, T6
             "m",  # Step 2: per-task mode
             str(ckpt_t1),  # T1 checkpoint
             str(runs / "t6_mugrack_pol"),  # T6 run dir (auto-resolves /checkpoint!)
-            "DualPol",  # Step 3: model name
-            "L2",  # Step 4: only L2 tier (T1-L2-01 + T6-L2-01)
-            "1",  # Step 5: 1 repeat
-            "",  # Step 6: accept default logs/bench_DualPol
-            "",  # Confirm: start!
+            "L2",  # Step 3: only L2 tier (T1-L2-01 + T6-L2-01)
+            "1",  # Step 4: 1 repeat
+            "e",  # Plan confirm -> edit name / output / inference!
+            "DualPol",  # New model name (auto-updates default out dir -> logs/bench_DualPol)
+            "",  # Accept default logs/bench_DualPol
+            "",  # Keep CLI inference overrides
+            "",  # Confirm refreshed plan: start!
             # Episode 1 (T1-L2-01): ready="", stage="4", viol="", retries=""
             "",
             "4",
@@ -2214,17 +2215,23 @@ def test_startup_wizard_per_task_manifest_autosave_resume_and_abort(tmp_path, mo
     assert m_data["model_name"] == "DualPol"
     assert m_data["defaults"] == {"device": "cuda", "n_action_steps": 1}
     assert set(m_data["tasks"]) == {"T1", "T6"}
+    bm_meta = json.loads(
+        (ws / "datasets" / "wiz_dual_run1" / "meta" / "benchmark2pro.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert bm_meta["episodes"][0]["stage"] == "S4"
+    assert bm_meta["episodes"][0]["sr"] == 1
+    assert "n_action_steps=1" in bm_meta["episodes"][0]["inference_summary"]
 
     # 3) Second run picks saved manifest via 'f1', detects 2/2 overlap, confirms auto-resume ->
     # finishes immediately without connecting to HostClient!
     run2_inputs = iter(
         [
             "a",  # Step 1: all 6 tasks -> narrowed to manifest's T1, T6 automatically!
-            "f1",  # Step 2: reuse saved bench_DualPol/run_manifest.json
-            "",  # Step 3: accept manifest's model_name "DualPol"
-            "L2",  # Step 4: L2 tier
-            "1",  # Step 5: 1 repeat
-            "",  # Step 6: accept default logs/bench_DualPol
+            "f1",  # Step 2: reuse saved bench_DualPol/run_manifest.json (auto model_name=DualPol)
+            "L2",  # Step 3: L2 tier
+            "1",  # Step 4: 1 repeat
             "",  # Overlap detected (2/2) -> Enter = Yes (resume & skip completed)
         ]
     )
@@ -2274,8 +2281,8 @@ def test_zero_flag_cli_launch_interactive_vs_non_interactive(tmp_path, monkeypat
     assert bad_rc != 0
     assert "non-interactive" in capsys.readouterr().err
 
-    # Zero-flag interactive CLI launches startup wizard cleanly and exits 0 on 'q'.
-    cli_inputs = iter(["1", "1", "", "L0", "1", "", "q"])
+    # Zero-flag interactive CLI launches streamlined 4-step startup wizard and exits 0 on 'q'.
+    cli_inputs = iter(["1", "1", "L0", "1", "q"])
     monkeypatch.setattr("builtins.input", lambda _: next(cli_inputs))
     out_buf = io.StringIO()
     with contextlib.redirect_stdout(out_buf):
@@ -2381,10 +2388,8 @@ def test_startup_wizard_auditor_edge_cases(tmp_path, monkeypatch):
             "math:fabs",  # Rejected by has_checkpoint_cli_options=True!
             str(disjoint_manifest),  # Rejected because disjoint from T1!
             str(step_ckpt / "policy.json"),  # Accepted as checkpoint!
-            "",  # Model name default
             "L0",  # Tiers
             "1",  # Repeats
-            "",  # Output dir default
             "maybe",  # Final confirm invalid -> must re-prompt, NOT connect!
             "n",  # Final confirm 'n' -> abort safely!
         ]
@@ -2412,7 +2417,166 @@ def test_startup_wizard_auditor_edge_cases(tmp_path, monkeypatch):
     edge_txt = edge_buf.getvalue()
     assert "原生权重专属参数" in edge_txt
     assert "无交集" in edge_txt
-    assert "输入无效，请按回车或 y 开始" in edge_txt
+    assert "输入无效，请按回车/y 开始" in edge_txt
+
+
+def test_dataset_indexed_discovery_ema_plan_edit_and_vocab_hint(tmp_path, monkeypatch):
+    """Test dataset-filtered discovery, checkpoint-ema, d/keyword/all search, plan edit 'e',
+    inference override parsing, and trained task vocabulary mismatch warning.
+    """
+    from alohamini.benchmark.runner import (
+        _discover_local_checkpoints,
+        _parse_inference_override_input,
+        infer_default_model_name,
+        run_benchmark2pro,
+    )
+
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    runs = ws / "runs"
+
+    # Build 3 checkpoints across 2 datasets, including a checkpoint-ema variant!
+    c_t1 = runs / "act_fixh570_demo" / "checkpoint"
+    c_t1.mkdir(parents=True)
+    (c_t1 / "policy.json").write_text(
+        json.dumps(
+            {
+                "kind": "act",
+                "training": {
+                    "dataset": "/home/ubuntu/Alohamini_workspace/datasets/pickup_fixh_570mm_rgb"
+                },
+                "config": {
+                    "chunk_size": 100,
+                    "n_action_steps": 100,
+                    "temporal_ensemble_coeff": None,
+                    "output_features": {"action": {"shape": [18]}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_t1_ema = runs / "jam_fixh570_demo" / "checkpoint-ema"
+    c_t1_ema.mkdir(parents=True)
+    (c_t1_ema / "policy.json").write_text(
+        json.dumps(
+            {
+                "kind": "jam",
+                "training": {
+                    "dataset": "/home/lyt/Alohamini_workspace/datasets/pickup_fixh_570mm_rgb"
+                },
+                "config": {
+                    "chunk_size": 8,
+                    "n_action_steps": 8,
+                    "output_features": {"action": {"shape": [7]}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_t6 = runs / "openwam_lift_demo" / "checkpoint"
+    c_t6.mkdir(parents=True)
+    (c_t6 / "policy.json").write_text(
+        json.dumps(
+            {
+                "kind": "openwam",
+                "training": {"dataset": "/home/ubuntu/Alohamini_workspace/datasets/lift_axis_01"},
+                "config": {
+                    "chunk_size": 32,
+                    "n_action_steps": 32,
+                    "output_features": {"action": {"shape": [18]}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Create local training dataset meta/tasks.jsonl so trained vocabulary hint triggers!
+    ds_meta = ws / "datasets" / "pickup_fixh_570mm_rgb" / "meta"
+    ds_meta.mkdir(parents=True)
+    (ds_meta / "tasks.jsonl").write_text(
+        '{"task_index": 0, "task": "pick up the blue-bowl"}\n'
+        '{"task_index": 1, "task": "pick up the red-bowl"}\n',
+        encoding="utf-8",
+    )
+
+    found = _discover_local_checkpoints(runs)
+    assert len(found) == 3
+    ema_entry = next(x for x in found if x["kind"] == "jam")
+    assert ema_entry["is_ema"] is True
+    assert ema_entry["dataset"] == "pickup_fixh_570mm_rgb"
+    assert ema_entry["action_dim"] == 7
+    assert infer_default_model_name(c_t1_ema) == "jam_fixh570_demo"
+
+    # Inference override parser validation
+    parsed_ov = _parse_inference_override_input(
+        "n_action_steps=20 te=0.01 fixed=base fixed_current=arm_right",
+        robot_model="alohamini2pro",
+    )
+    assert parsed_ov == {
+        "n_action_steps": 20,
+        "temporal_ensemble_coeff": 0.01,
+        "fixed_dimensions": ["base"],
+        "fixed_current": ["arm_right"],
+    }
+    with pytest.raises(ValueError, match="未知 fixed"):
+        _parse_inference_override_input("fixed=bad_axis", robot_model="alohamini2pro")
+
+    # End-to-end startup flow: T1 auto-filters out lift_axis_01, user tests 'd' dataset picker,
+    # '/ema' filter, selects EMA checkpoint #1, edits inference overrides via 'e', and cancels!
+    built_calls: list[tuple[str, dict | None]] = []
+
+    def tracking_builder(ckpt_path, *, ckpt_device=None, ckpt_overrides=None):
+        built_calls.append((str(ckpt_path), dict(ckpt_overrides) if ckpt_overrides else None))
+        return lambda: None
+
+    inputs = iter(
+        [
+            "1",  # Step 1: task T1 -> auto-filters to pickup_fixh_570mm_rgb
+            "d",  # Open dataset list
+            "d:lift_axis",  # Filter by dataset name
+            "/ema",  # Search by /ema -> matches ONLY jam_fixh570_demo/checkpoint-ema
+            "1",  # Pick #1 from filtered list
+            "L0",  # Step 3: tier L0
+            "1",  # Step 4: 1 repeat
+            "e",  # Plan confirm -> edit!
+            "JAM_EMA_Custom",  # Rename policy
+            "",  # Keep auto-updated default output dir
+            "n_action_steps=3 te=none fixed=base",  # Edit inference overrides
+            "q",  # Cancel cleanly after verifying refreshed plan!
+        ]
+    )
+    buf = io.StringIO()
+    host_mock = Mock()
+    with (
+        patch("alohamini.client.HostClient", host_mock),
+        contextlib.redirect_stdout(buf),
+    ):
+        res = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=tracking_builder,
+            execution_summary={"type": "sync", "continuity": "blend"},
+            interactive_setup=True,
+            prompt_model_name=True,
+            prompt_tiers=True,
+            prompt_output_dir=True,
+            repeats=None,
+            input_fn=lambda _: next(inputs),
+        )
+    assert res["aborted"] is True
+    assert host_mock.call_count == 0
+    txt = buf.getvalue()
+    assert "已匹配 T1 数据集" in txt
+    assert "jam_fixh570_demo/checkpoint-ema" in txt
+    assert "EMA | pickup_fixh_570mm_rgb | 7D" in txt
+    assert "pick up the blue-bowl" in txt
+    assert "题卡指令与训练词表句式不同" in txt
+    assert "n_action_steps=3/8 | te=none | exec=sync/blend | fixed=base" in txt
+    assert built_calls[-1][1] == {
+        "n_action_steps": 3,
+        "temporal_ensemble_coeff": None,
+        "fixed_dimensions": ["base"],
+    }
 
 
 def test_capture_live_camera_bgr_decodes_host_jpeg_bytes():
@@ -2439,3 +2603,210 @@ def test_capture_live_camera_bgr_decodes_host_jpeg_bytes():
     assert bgr.shape == (16, 24, 3)
     assert int(bgr[8, 12, 2]) > 230  # Red channel in BGR
     assert int(bgr[8, 12, 0]) < 25  # Blue channel in BGR
+
+
+def test_startup_wizard_v2_auditor_p0_p1_p2_fixes(tmp_path, monkeypatch):
+    """Hard regression tests covering all P0/P1/P2 findings from Startup-UX v2 audit."""
+    from alohamini.benchmark.runner import (
+        _discover_local_checkpoints,
+        _normalize_dataset_name,
+        _parse_inference_override_input,
+        infer_default_model_name,
+        load_benchmark_manifest,
+        run_benchmark2pro,
+    )
+    from alohamini.fixed import dimensions
+
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    runs = ws / "runs"
+
+    # P1-2: Real symlink checkpoint-ema -> checkpoints/000860/ema_pretrained_model + step export
+    real_ema_target = runs / "jam_real" / "checkpoints" / "000860" / "ema_pretrained_model"
+    real_ema_target.mkdir(parents=True)
+    (real_ema_target / "policy.json").write_text(
+        json.dumps(
+            {
+                "kind": "jam",
+                "training": {"dataset": r"C:\data\pickup_fixh_570mm_rgb", "weights": "ema"},
+                "config": {"output_features": {"action": {"shape": [7]}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ema_link = runs / "jam_real" / "checkpoint-ema"
+    ema_link.symlink_to(real_ema_target)
+    step_export = runs / "intact_real" / "checkpoint-000860"
+    step_export.mkdir(parents=True)
+    (step_export / "policy.json").write_text(
+        json.dumps(
+            {
+                "kind": "intact",
+                "training": {"dataset": "/home/lyt/datasets/lift_axis_01"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_kw_ckpt = runs / "my_run_demo" / "checkpoint"
+    run_kw_ckpt.mkdir(parents=True)
+    (run_kw_ckpt / "policy.json").write_text(
+        json.dumps({"kind": "act", "training": {"dataset": "/data/pickup_fixh_570mm_rgb"}}),
+        encoding="utf-8",
+    )
+
+    assert infer_default_model_name(ema_link) == "jam_real"
+    assert infer_default_model_name(step_export) == "intact_real"
+    # P2-3: Path traversal & Windows path normalization
+    assert _normalize_dataset_name("..") is None
+    assert _normalize_dataset_name(".") is None
+    assert _normalize_dataset_name(r"C:\data\pickup_fixh_570mm_rgb") == "pickup_fixh_570mm_rgb"
+
+    found = _discover_local_checkpoints(runs)
+    jam_item = next(x for x in found if x["kind"] == "jam")
+    assert jam_item["is_ema"] is True
+    assert jam_item["dataset"] == "pickup_fixh_570mm_rgb"
+    assert jam_item["label"] == "jam_real/checkpoint-ema"
+
+    # P0-2: fixed=none / fixed_current=none map to None (NOT []), empty raises ValueError
+    cleared = _parse_inference_override_input(
+        "fixed=none fixed_current=clear", robot_model="alohamini2pro"
+    )
+    assert cleared == {
+        "fixed_dimensions": None,
+        "fixed_dataset": None,
+        "fixed_current": None,
+    }
+    assert dimensions(cleared["fixed_dimensions"], "alohamini2pro") == []
+    with pytest.raises(ValueError, match="不能为空"):
+        _parse_inference_override_input("fixed=", robot_model="alohamini2pro")
+    with pytest.raises(ValueError, match="不能为空"):
+        _parse_inference_override_input("fixed_current=,", robot_model="alohamini2pro")
+
+    # P1-3 & P1-4: d + Enter, d99, bare d:, d -> d:lift_axis, and Linux root collision /run!
+    # Also P1-1: transactional 'e' edit rejects async-blend n_action_steps & overlapping fixed
+    # without poisoning effective_overrides!
+    seen_builder_calls: list[tuple[str, str | None, dict | None]] = []
+
+    def strict_builder(ckpt_path, *, ckpt_device=None, ckpt_overrides=None):
+        ov = dict(ckpt_overrides or {})
+        assert "device" not in ov, "device must be passed via ckpt_device, never ckpt_overrides!"
+        if "n_action_steps" in ov:
+            raise ValueError("Async blend uses --inference.replan_interval_s")
+        seen_builder_calls.append((str(ckpt_path), ckpt_device, ov))
+        return lambda: None
+
+    wizard_inputs = iter(
+        [
+            "1",  # Step 1: T1
+            "d",  # Open dataset list
+            "",  # Enter returns cleanly (NO bogus error!)
+            "d99",  # Out-of-range handled cleanly
+            "d:",  # Bare d: handled cleanly
+            "d",  # Open dataset list again
+            "d:lift_axis",  # Must strip d: and match intact_real/checkpoint-000860!
+            "/run",  # Linux /run dir exists on OS, MUST still search keyword 'run'!
+            "1",  # Pick #1 -> my_run_demo/checkpoint
+            "L0",  # Step 3: tier L0
+            "1",  # Step 4: repeat 1
+            "e",  # Plan edit!
+            "",  # Keep model name
+            "",  # Keep output dir
+            "n_action_steps=20",  # Rejected by strict_builder -> MUST NOT poison state!
+            "fixed=base fixed_current=base",  # Rejected overlap -> MUST NOT poison state!
+            "fixed=base",  # Succeeds cleanly!
+            "q",  # Cancel cleanly
+        ]
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        res = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=strict_builder,
+            manifest_defaults={"device": "cuda"},
+            interactive_setup=True,
+            prompt_model_name=True,
+            prompt_tiers=True,
+            prompt_output_dir=True,
+            repeats=None,
+            input_fn=lambda _: next(wizard_inputs),
+        )
+    assert res["aborted"] is True
+    txt = buf.getvalue()
+    assert "未找到有效 checkpoint" not in txt
+    assert "intact_real/checkpoint-000860" in txt
+    assert "my_run_demo/checkpoint" in txt
+    assert "不能重叠" in txt
+    assert seen_builder_calls[-1][1] == "cuda"
+    assert seen_builder_calls[-1][2] == {"fixed_dimensions": ["base"]}
+    assert "n_action_steps=20" not in txt
+
+    # P0-1 & P2-2: Real CLI with --device cpu + --policy.path + omitted --model-name/output ->
+    # Plan confirm triggers (P2-2) and 'e' edit passes real _make_checkpoint_factory AND invokes
+    # load_checkpoint() cleanly with single device='cpu' (never double-kwarg TypeError)!
+    captured_np_kwargs: list[dict] = []
+
+    def fake_native_policy(path, **kw):
+        captured_np_kwargs.append(dict(kw))
+        raise RuntimeError("sentinel-stop-after-args-check")
+
+    cli_inputs = iter(["e", "", "", "n_action_steps=5 fixed=none", ""])
+    monkeypatch.setattr("builtins.input", lambda _: next(cli_inputs))
+    cli_buf = io.StringIO()
+    with (
+        patch("alohamini.learning.policy.NativePolicy", side_effect=fake_native_policy),
+        contextlib.redirect_stdout(cli_buf),
+    ):
+        rc = main(
+            [
+                "evaluate",
+                "--host",
+                "127.0.0.1",
+                "--robot_model",
+                "alohamini2pro",
+                "--policy.path",
+                str(run_kw_ckpt),
+                "--device",
+                "cpu",
+                "--fixed-dimensions",
+                "base",
+                "--benchmark2pro",
+                "--benchmark-tasks",
+                "T1",
+                "--benchmark-tiers",
+                "L0",
+                "--benchmark-repeats",
+                "1",
+            ]
+        )
+    assert rc != 0  # Hit sentinel RuntimeError inside fake_native_policy (NOT TypeError!)
+    assert len(captured_np_kwargs) == 1
+    assert captured_np_kwargs[0]["device"] == "cpu"
+    assert captured_np_kwargs[0]["n_action_steps"] == 5
+    assert captured_np_kwargs[0]["fixed_dimensions"] is None
+    cli_txt = cli_buf.getvalue()
+    assert "n_action_steps=5" in cli_txt
+
+    # P2-1: load_benchmark_manifest returns per-task overrides for Plan Summary & metadata.
+    m_file = tmp_path / "m.json"
+    m_file.write_text(
+        json.dumps(
+            {
+                "model_name": "ManPol",
+                "defaults": {"n_action_steps": 15},
+                "tasks": {
+                    "T1": {"checkpoint": str(run_kw_ckpt), "fixed_dimensions": ["lift_axis"]},
+                    "T6": {"checkpoint": str(step_export), "n_action_steps": 25},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_m = load_benchmark_manifest(
+        m_file, checkpoint_factory_builder=lambda p, **_kw: (lambda: None)
+    )
+    assert loaded_m["task_overrides"]["T1"] == {
+        "n_action_steps": 15,
+        "fixed_dimensions": ["lift_axis"],
+    }
+    assert loaded_m["task_overrides"]["T6"] == {"n_action_steps": 25}

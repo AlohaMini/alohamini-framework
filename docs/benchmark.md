@@ -41,11 +41,11 @@ alohamini evaluate --host <PI_IP> --robot_model alohamini2pro --benchmark2pro
 Before loading weights or connecting to the robot, the startup wizard prompts only for options not passed on the CLI:
 
 1. **Task scope**: pick one or more of `T1`–`T6`, `d` (desktop 3 tasks), or `a` (all 6 tasks).
-2. **Policy / checkpoint**: scans `~/Alohamini_workspace/runs/` for native checkpoints and `~/Alohamini_workspace/logs/` for saved manifests; pick by index, paste a path or `module:factory`, or enter `m` when multiple tasks are selected to assign one checkpoint per task (auto-saves `<output_dir>/run_manifest.json` for reuse).
-3. **Policy name**: report grouping label and default output folder name (inferred from checkpoint path; press Enter to accept).
-4. **Difficulty tiers**: choose `all`, `std` (universal `L0`/`L1`/`L2` only, skipping `S` for non-language policies), or any subset (`L0`, `L0 L1`, etc.).
-5. **Repeats `K`**: Enter defaults to `1` for screening; enter `2` or `3` for formal `Mean ± SD` runs.
-6. **Output directory & resume**: defaults to `~/Alohamini_workspace/logs/bench_<model_name>`. If overlapping records for the same model already exist, the wizard offers to skip completed cards before showing the execution plan for confirmation.
+2. **Policy / checkpoint**: scans `~/Alohamini_workspace/runs/` (including `checkpoint-ema`, tagged with `[algo | EMA | dataset | action_dim]`) and `~/Alohamini_workspace/logs/` for saved manifests, automatically filtering to checkpoints trained on the selected task's dataset. Supports `d` to filter by dataset, `/keyword` to search, `all` to list everything, or `m` when multiple tasks are selected to assign per-task checkpoints (auto-saves `<output_dir>/run_manifest.json`).
+3. **Difficulty tiers**: choose `all`, `std` (universal `L0`/`L1`/`L2` only, skipping `S` for non-language policies), or any subset (`L0`, `L0 L1`, etc.).
+4. **Repeats `K`**: Enter defaults to `1` for screening; enter `2` or `3` for formal `Mean ± SD` runs.
+
+The wizard derives the default policy name and output directory (`~/Alohamini_workspace/logs/bench_<model_name>`, prompting to resume when overlapping records exist), then prints the execution plan (effective inference settings and trained task vocabulary when available): press Enter to launch, `e` to edit the policy name, output directory, or inference overrides (`n_action_steps` / `te` / `fixed` / `fixed_current`), or `n`/`q` to cancel.
 
 **Execution and field judgment:**
 
