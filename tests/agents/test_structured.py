@@ -257,7 +257,7 @@ def test_structured_agents_dynamically_expose_and_dispatch_lift_and_base(name):
         assert obs_payload["state"]["lift_limits_m"] == [0.0, 0.6]
         assert obs_payload["state"]["base_vel"] == [0.0, 0.0, 0.0]
 
-    # 4) Schema validation rejects malformed set_lift / empty move_base calls before dispatch.
+    # 4) Schema validation rejects malformed set_lift / empty or duration-only move_base calls.
     bad_lift = agent_with_replies(name, ("set_lift", {"height_m": 0.3, "seconds": 0}))
     bad_lift.prompt(wb_tools)
     with pytest.raises(ValueError, match="set_lift"):
@@ -266,3 +266,16 @@ def test_structured_agents_dynamically_expose_and_dispatch_lift_and_base(name):
     bad_base.prompt(wb_tools)
     with pytest.raises(ValueError, match="move_base"):
         bad_base.decide(None)
+    zero_vel_base = agent_with_replies(name, ("move_base", {"duration_s": 0.5}))
+    zero_vel_base.prompt(wb_tools)
+    with pytest.raises(ValueError, match="move_base"):
+        zero_vel_base.decide(None)
+
+    # 5) Read-only Host backend prompt clarifies dry_run=true only without misleading motion text.
+    ro_robot = SimpleNamespace(**{**wb_robot.__dict__, "_motion": False})
+    ro_tools = RobotTools(ro_robot, Vision(), "Inspect", max_calls=8)
+    ro_tools.refresh()
+    ro_driver = agent_with_replies(name)
+    ro_prompt = ro_driver.prompt(ro_tools)
+    assert "Whole-body tools available:" not in ro_prompt
+    assert "dry_run=true only" in ro_prompt

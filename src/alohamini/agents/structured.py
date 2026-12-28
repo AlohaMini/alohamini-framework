@@ -90,21 +90,27 @@ class StructuredAgent(GatewayAgent):
                 )
             )
         if "move_base" in tools.handlers:
+            base_params = fields(
+                {
+                    "vx": {"type": "number"},
+                    "vy": {"type": "number"},
+                    "vtheta_deg": {"type": "number"},
+                    "duration_s": {"type": "number", "exclusiveMinimum": 0},
+                    "dry_run": {"type": "boolean"},
+                },
+                minimum=1,
+            )
+            base_params["anyOf"] = [
+                {"required": ["vx"]},
+                {"required": ["vy"]},
+                {"required": ["vtheta_deg"]},
+            ]
             self.tools.append(
                 tool(
                     "move_base",
                     "Drive the omnidirectional mobile base at body-frame (vx, vy, vtheta_deg) "
                     "for duration_s then stop cleanly.",
-                    fields(
-                        {
-                            "vx": {"type": "number"},
-                            "vy": {"type": "number"},
-                            "vtheta_deg": {"type": "number"},
-                            "duration_s": {"type": "number", "exclusiveMinimum": 0},
-                            "dry_run": {"type": "boolean"},
-                        },
-                        minimum=1,
-                    ),
+                    base_params,
                 )
             )
         if tools.skills:
@@ -120,10 +126,17 @@ class StructuredAgent(GatewayAgent):
             if "move_arms" in tools.handlers
             else "Use one arm per call."
         )
+        is_read_only = hasattr(tools.backend, "_motion") and not tools.backend._motion
         whole_body = [name for name in ("set_lift", "move_base") if name in tools.handlers]
-        whole_body_note = (
-            f" Whole-body tools available: {', '.join(whole_body)}." if whole_body else ""
-        )
+        if whole_body and is_read_only:
+            whole_body_note = (
+                f" Whole-body dry-run checks available: {', '.join(whole_body)}"
+                " (dry_run=true only)."
+            )
+        elif whole_body:
+            whole_body_note = f" Whole-body tools available: {', '.join(whole_body)}."
+        else:
+            whole_body_note = ""
         if hasattr(tools.backend, "_motion"):
             host_rules = (
                 f"\n{HOST_SAFETY_RULES}" if tools.backend._motion else f"\n{HOST_READ_ONLY_NOTE}"
