@@ -66,6 +66,8 @@ def format_servo_error(error: int, *, voltage_raw: int | None = None) -> str:
             detail += f" (measured {voltage_raw / 10:.1f}V)"
         detail += f"; {_INPUT_VOLTAGE_HINT}"
     return detail
+
+
 # Name, block offset, width, sign bit to decode in the stored register value.
 _FIELDS = (
     ("position_raw", 0, 2, 15),
@@ -126,9 +128,16 @@ class _PacketPort:
         self.write_started = False
         self.is_using = False
         self._rx_buffer = bytearray()
+        self.protocol_anomalies: list[str] = []
+
+    def note_protocol_anomaly(self, reason: str) -> None:
+        if reason not in self.protocol_anomalies:
+            self.protocol_anomalies.append(reason)
 
     def _check_deadline(self) -> None:
         if self.isPacketTimeout():
+            if self._rx_buffer:
+                self.note_protocol_anomaly("truncated/incomplete frame")
             raise TimeoutError("Feedback transaction deadline exceeded")
 
     def readPort(self, length: int) -> bytes:
@@ -150,6 +159,7 @@ class _PacketPort:
                 remaining = min(remaining, self.write_timeout_s)
             if timeout > remaining:
                 raise TimeoutError("Insufficient time for the configured serial write timeout")
+            self.write_started = True
             return self.serial.write(bytes(packet))
         if self.write_timeout_s is None:
             self.write_started = True
@@ -206,9 +216,12 @@ class _PacketPort:
         while True:
             header = received.find(b"\xff\xff")
             if header < 0:
+                if len(received) > 1 or (len(received) == 1 and received != b"\xff"):
+                    self.note_protocol_anomaly("stray non-header bytes")
                 # A final 0xff may be the first byte of a split header.
                 received[:] = received[-1:] if received[-1:] == b"\xff" else b""
             elif header:
+                self.note_protocol_anomaly("stray non-header bytes")
                 self._check_deadline()
                 del received[:header]
 
@@ -218,6 +231,7 @@ class _PacketPort:
                 # LENGTH includes the error and checksum bytes. Reject a short
                 # length before it can turn the SDK's next read length negative.
                 if received[2] > 253 or not 2 <= length <= 250 or received[4] > 127:
+                    self.note_protocol_anomaly("invalid status frame header/length")
                     self._check_deadline()
                     del received[0]
                     continue
@@ -230,6 +244,7 @@ class _PacketPort:
                         return packet, COMM_SUCCESS
                     # The next valid packet may already start inside this bad
                     # candidate. Keep its prefix instead of discarding all bytes.
+                    self.note_protocol_anomaly("checksum mismatch")
                     self._check_deadline()
                     del received[0]
                     continue
@@ -239,7 +254,10 @@ class _PacketPort:
                 received.extend(chunk)
                 saw_data = True
             elif not self._wait_for_input():
-                return [], COMM_RX_CORRUPT if saw_data else COMM_RX_TIMEOUT
+                if saw_data:
+                    self.note_protocol_anomaly("truncated/incomplete frame")
+                    return [], COMM_RX_CORRUPT
+                return [], COMM_RX_TIMEOUT
 
 
 class FeetechFeedbackReader:
@@ -373,18 +391,23 @@ class FeetechFeedbackReader:
                 while len(samples) < len(ids) and not port.isPacketTimeout():
                     packet, result = port.read_packet()
                     if result == COMM_RX_CORRUPT:
+                        transient_missing = False
                         continue
                     if result != COMM_SUCCESS:
-                        transient_missing = result == COMM_RX_TIMEOUT
+                        transient_missing = (
+                            result == COMM_RX_TIMEOUT and not port.protocol_anomalies
+                        )
                         missing_reason = (
                             f"SyncRead reply receive failed: transport={result}; "
                             f"{handler.getTxRxResult(result)}"
                         )
                         break
                     if len(packet) != size + 6 or packet[3] != size + 2:
+                        port.note_protocol_anomaly("unexpected reply frame length")
                         continue
                     name = self._motors.get(packet[2])
                     if name not in selected or name in samples:
+                        port.note_protocol_anomaly("unexpected or duplicate motor reply ID")
                         continue
                     sample = (
                         MotorFeedback(
@@ -405,13 +428,26 @@ class FeetechFeedbackReader:
                             f"Servo packet error 0x{sample.packet_error:02x}: {detail}"
                         )
         except (OSError, ValueError) as exc:
-            transient_missing = phase == "reply receive" and isinstance(exc, TimeoutError)
+            transient_missing = (
+                phase == "reply receive"
+                and isinstance(exc, TimeoutError)
+                and not port.protocol_anomalies
+            )
             detail = f"{type(exc).__name__}: {exc}"
             if isinstance(exc, SerialTimeoutException):
                 detail += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
             missing_reason = f"SyncRead {phase} failed: {detail}"
         finally:
             port.is_using = False
+        if port.protocol_anomalies:
+            transient_missing = False
+            anomalies = ", ".join(port.protocol_anomalies)
+            if missing_reason == "Feedback reply missing before deadline":
+                missing_reason = (
+                    f"SyncRead reply receive failed: corrupt serial frames ({anomalies})"
+                )
+            elif anomalies not in missing_reason:
+                missing_reason = f"{missing_reason}; corrupt serial frames ({anomalies})"
         transient = set()
         for name in selected:
             if name not in samples:

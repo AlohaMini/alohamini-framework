@@ -253,4 +253,123 @@ def test_invalid_last_reply_cannot_continue_receiving_after_deadline(malformed):
     assert result.received_s > 1.00852
     assert not result.samples
     assert set(result.failures) == {"joint_1", "joint_2"}
+    assert not result.transient_failures
     assert len(serial.writes) == 1
+
+
+def test_pure_read_timeout_is_transient_but_corrupt_or_malformed_frames_are_not():
+    # 1. Pure silence (no corrupt bytes) for joint_1 -> transient_failures includes joint_1.
+    pure_timeout = read(MemorySerial([packet(2)]))
+    assert set(pure_timeout.samples) == {"joint_2"}
+    assert set(pure_timeout.failures) == {"joint_1"}
+    assert pure_timeout.transient_failures == frozenset({"joint_1"})
+
+    # 2. Checksum mismatch before a healthy packet -> NOT transient.
+    bad_crc = bytearray(packet(1))
+    bad_crc[-1] ^= 1
+    res_crc = read(MemorySerial([bytes(bad_crc) + packet(2)]))
+    assert set(res_crc.samples) == {"joint_2"}
+    assert set(res_crc.failures) == {"joint_1"}
+    assert not res_crc.transient_failures
+    assert "checksum mismatch" in res_crc.failures["joint_1"]
+
+    # 3. Impossible header length before a healthy packet -> NOT transient.
+    bad_hdr = bytes([255, 255, 1, 0, 0, 0])
+    res_hdr = read(MemorySerial([bad_hdr + packet(2)]))
+    assert set(res_hdr.samples) == {"joint_2"}
+    assert not res_hdr.transient_failures
+    assert "invalid status frame header/length" in res_hdr.failures["joint_1"]
+
+    # 4. Checksum-valid frame with wrong payload length (e.g. 2-byte reply for 15-byte read).
+    wrong_len = packet(1, data=b"\x01\x02")
+    res_len = read(MemorySerial([wrong_len + packet(2)]))
+    assert set(res_len.samples) == {"joint_2"}
+    assert not res_len.transient_failures
+    assert "unexpected reply frame length" in res_len.failures["joint_1"]
+
+    # 5. Truncated packet before a healthy packet -> NOT transient.
+    res_trunc = read(MemorySerial([packet(1)[:6] + packet(2)]))
+    assert set(res_trunc.samples) == {"joint_2"}
+    assert not res_trunc.transient_failures
+
+    # 6. Unexpected motor ID -> NOT transient.
+    res_id = read(MemorySerial([packet(99) + packet(2)]))
+    assert set(res_id.samples) == {"joint_2"}
+    assert not res_id.transient_failures
+    assert "unexpected or duplicate motor reply ID" in res_id.failures["joint_1"]
+
+    # 7. Duplicate motor ID reply -> NOT transient.
+    res_dup = read(MemorySerial([packet(2) + packet(2)]))
+    assert set(res_dup.samples) == {"joint_2"}
+    assert not res_dup.transient_failures
+    assert "unexpected or duplicate motor reply ID" in res_dup.failures["joint_1"]
+
+    # 8. Stray non-header noise bytes alone -> NOT transient.
+    res_stray = read(MemorySerial([bytes([0xAA, 0xBB, 0xCC]) + packet(2)]))
+    assert set(res_stray.samples) == {"joint_2"}
+    assert not res_stray.transient_failures
+    assert "stray non-header bytes" in res_stray.failures["joint_1"]
+
+
+def test_bus_device_read_feedback_only_marks_pure_timeouts_transient():
+    from alohamini.hardware.feetech_device import FeetechBusDevice
+
+    class ScriptedSerial(MemorySerial):
+        def __init__(self, responses):
+            super().__init__()
+            self._responses = list(responses)
+
+        def write(self, data):
+            self.writes.append(bytes(data))
+            self.pending = self._responses.pop(0) if self._responses else b""
+            return len(data)
+
+    def _run_case(responses):
+        serial = ScriptedSerial(responses)
+        specs = motors(1, 2)
+        device = FeetechBusDevice(
+            "/dev/test-bus",
+            specs,
+            position_calibrations={},
+            velocity_limits={},
+        )
+        device._serial = serial
+        device._verified = {m.name for m in specs}
+        device._reader = FeetechFeedbackReader(serial, specs, clock_id="test-bus")
+        from scservo_sdk.protocol_packet_handler import protocol_packet_handler
+
+        device._handler = protocol_packet_handler()
+        return device.read_feedback()
+
+    # Case A: Pure timeout in primary + pure timeout in fallback -> transient.
+    batch_pure = _run_case([packet(2), b"", b""])
+    assert set(batch_pure.samples) == {"joint_2"}
+    assert batch_pure.transient_failures == frozenset({"joint_1"})
+
+    # Case B: Primary checksum error + fallback pure timeout -> NOT transient.
+    bad_crc = bytearray(packet(1))
+    bad_crc[-1] ^= 1
+    batch_primary_crc = _run_case([bytes(bad_crc) + packet(2), b"", b""])
+    assert set(batch_primary_crc.samples) == {"joint_2"}
+    assert not batch_primary_crc.transient_failures
+    assert "checksum mismatch" in batch_primary_crc.failures["joint_1"]
+
+    # Case C: Primary wrong reply length + fallback pure timeout -> NOT transient.
+    batch_primary_len = _run_case([packet(1, data=b"\x01\x02") + packet(2), b"", b""])
+    assert set(batch_primary_len.samples) == {"joint_2"}
+    assert not batch_primary_len.transient_failures
+    assert "unexpected reply frame length" in batch_primary_len.failures["joint_1"]
+
+    # Case D: Primary pure timeout + fallback checksum error -> NOT transient.
+    bad_reg = bytearray(packet(1, data=b"\x05\x00"))
+    bad_reg[-1] ^= 1
+    batch_fallback_crc = _run_case([packet(2), bytes(bad_reg)])
+    assert set(batch_fallback_crc.samples) == {"joint_2"}
+    assert not batch_fallback_crc.transient_failures
+    assert "checksum mismatch" in batch_fallback_crc.failures["joint_1"]
+
+    # Case E: Primary pure timeout + fallback wrong-length frame (e.g. write ACK) -> NOT transient.
+    batch_fallback_len = _run_case([packet(2), packet(1, data=b"")])
+    assert set(batch_fallback_len.samples) == {"joint_2"}
+    assert not batch_fallback_len.transient_failures
+    assert "unexpected reply frame length" in batch_fallback_len.failures["joint_1"]
