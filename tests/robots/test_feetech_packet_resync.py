@@ -373,3 +373,97 @@ def test_bus_device_read_feedback_only_marks_pure_timeouts_transient():
     assert set(batch_fallback_len.samples) == {"joint_2"}
     assert not batch_fallback_len.transient_failures
     assert "unexpected reply frame length" in batch_fallback_len.failures["joint_1"]
+
+
+def test_partial_frame_direct_serial_timeout_and_write_timeout_are_not_transient():
+    from scservo_sdk.protocol_packet_handler import protocol_packet_handler
+
+    from alohamini.hardware.feetech_device import FeetechBusDevice
+
+    # 1) Direct TimeoutError raised by serial.read() AFTER yielding partial bytes -> NOT transient.
+    class PartialThenTimeoutSerial(MemorySerial):
+        def __init__(self):
+            super().__init__()
+            self._calls = 0
+
+        def read(self, size=1):
+            self._calls += 1
+            if self._calls == 1:
+                return packet(1)[:5]
+            raise TimeoutError("simulated read stall after partial frame")
+
+    batch_partial = read(PartialThenTimeoutSerial())
+    assert "joint_1" in batch_partial.failures
+    assert not batch_partial.transient_failures
+    assert "truncated/incomplete frame" in batch_partial.failures["joint_1"]
+
+    # 2) Fallback register read where serial.write() raises plain TimeoutError -> NOT transient!
+    class WriteTimeoutFallbackSerial(MemorySerial):
+        def __init__(self):
+            super().__init__()
+            self._writes = 0
+
+        def write(self, data):
+            self._writes += 1
+            if self._writes == 1:
+                self.pending = packet(2)
+                return len(data)
+            raise TimeoutError("simulated transmit write timeout")
+
+    specs = motors(1, 2)
+    device = FeetechBusDevice(
+        "/dev/test-bus",
+        specs,
+        position_calibrations={},
+        velocity_limits={},
+    )
+    serial_wt = WriteTimeoutFallbackSerial()
+    device._serial = serial_wt
+    device._handler = protocol_packet_handler()
+    device._reader = FeetechFeedbackReader(serial_wt, specs, clock_id="session-1")
+    device._verified = {"joint_1", "joint_2"}
+    device._ready = True
+    batch_wt = device.read_feedback()
+    assert set(batch_wt.samples) == {"joint_2"}
+    assert "joint_1" in batch_wt.failures
+    assert not batch_wt.transient_failures
+    assert "Serial write timed out" in batch_wt.failures["joint_1"]
+
+    # 3) Fallback register read where serial.read() yields partial bytes then raises TimeoutError!
+    class PartialFallbackReadSerial(MemorySerial):
+        def __init__(self):
+            super().__init__()
+            self._writes = 0
+            self._fb_reads = 0
+
+        def write(self, data):
+            self._writes += 1
+            if self._writes == 1:
+                self.pending = packet(2)
+            return len(data)
+
+        def read(self, size=1):
+            if self._writes >= 2:
+                self._fb_reads += 1
+                if self._fb_reads == 1:
+                    return packet(1, data=b"\x01\x02")[:3]
+                raise TimeoutError("simulated fallback read stall after partial frame")
+            return super().read(size)
+
+    device2 = FeetechBusDevice(
+        "/dev/test-bus",
+        specs,
+        position_calibrations={},
+        velocity_limits={},
+    )
+    serial_pf = PartialFallbackReadSerial()
+    device2._serial = serial_pf
+    device2._handler = protocol_packet_handler()
+    device2._reader = FeetechFeedbackReader(serial_pf, specs, clock_id="session-2")
+    device2._verified = {"joint_1", "joint_2"}
+    device2._ready = True
+    batch_pf = device2.read_feedback()
+    assert set(batch_pf.samples) == {"joint_2"}
+    assert "joint_1" in batch_pf.failures
+    assert not batch_pf.transient_failures
+    assert "truncated/incomplete frame" in batch_pf.failures["joint_1"]

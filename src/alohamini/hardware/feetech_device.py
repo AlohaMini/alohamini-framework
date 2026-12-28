@@ -494,16 +494,23 @@ class FeetechBusDevice(MotorsBus):
                 if isinstance(exc, SerialTimeoutException):
                     reason += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
                 elif isinstance(exc, TimeoutError):
-                    transient_read_timeout = value is None and not port.protocol_anomalies
-                    description = (
-                        "No valid reply from servo before timeout"
-                        if value is None
-                        else "Servo write timed out; command acceptance is unknown"
-                    )
-                    reason = (
-                        f"{description}. Check motor power supply, bus cable, servo ID, "
-                        f"and baud rate; {reason}"
-                    )
+                    if port.write_started and not port.write_completed:
+                        # Request transmission itself timed out (not a receive timeout).
+                        transient_read_timeout = False
+                        reason = f"Serial write timed out while transmitting request; {reason}"
+                    else:
+                        transient_read_timeout = (
+                            value is None and port.write_completed and not port.protocol_anomalies
+                        )
+                        description = (
+                            "No valid reply from servo before timeout"
+                            if value is None
+                            else "Servo write timed out; command acceptance is unknown"
+                        )
+                        reason = (
+                            f"{description}. Check motor power supply, bus cable, servo ID, "
+                            f"and baud rate; {reason}"
+                        )
                     if port.protocol_anomalies:
                         reason += f"; corrupt serial frames ({', '.join(port.protocol_anomalies)})"
             finally:

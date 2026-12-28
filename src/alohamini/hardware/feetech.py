@@ -126,8 +126,10 @@ class _PacketPort:
         self.deadline = deadline
         self.write_timeout_s = write_timeout_s
         self.write_started = False
+        self.write_completed = False
         self.is_using = False
         self._rx_buffer = bytearray()
+        self._rx_bytes_in_flight = 0
         self.protocol_anomalies: list[str] = []
 
     def note_protocol_anomaly(self, reason: str) -> None:
@@ -136,7 +138,7 @@ class _PacketPort:
 
     def _check_deadline(self) -> None:
         if self.isPacketTimeout():
-            if self._rx_buffer:
+            if self._rx_buffer or self._rx_bytes_in_flight:
                 self.note_protocol_anomaly("truncated/incomplete frame")
             raise TimeoutError("Feedback transaction deadline exceeded")
 
@@ -144,10 +146,21 @@ class _PacketPort:
         self._check_deadline()  # Also bounds continuous malformed traffic inside SDK rxPacket.
         if length < 0:
             raise ValueError("Invalid packet length")
-        return self.serial.read(length)
+        try:
+            data = self.serial.read(length)
+        except TimeoutError:
+            if self._rx_buffer or self._rx_bytes_in_flight:
+                self.note_protocol_anomaly("truncated/incomplete frame")
+            raise
+        if data:
+            self._rx_bytes_in_flight += len(data)
+        return data
 
     def writePort(self, packet: list[int]) -> int:
         self._check_deadline()
+        self.write_completed = False
+        self._rx_bytes_in_flight = 0
+        raw = bytes(packet)
         if _PLATFORM == "darwin":
             # Changing write_timeout reconfigures the macOS serial port and can drop this reply.
             timeout = self.serial.write_timeout
@@ -160,17 +173,26 @@ class _PacketPort:
             if timeout > remaining:
                 raise TimeoutError("Insufficient time for the configured serial write timeout")
             self.write_started = True
-            return self.serial.write(bytes(packet))
+            written = self.serial.write(raw)
+            if written == len(raw):
+                self.write_completed = True
+            return written
         if self.write_timeout_s is None:
             self.write_started = True
-            return self.serial.write(bytes(packet))
+            written = self.serial.write(raw)
+            if written == len(raw):
+                self.write_completed = True
+            return written
         previous = self.serial.write_timeout
         budget = min(self.write_timeout_s, self.deadline - time.monotonic())
         try:
             self.serial.write_timeout = max(0.0, budget)
             self._check_deadline()
             self.write_started = True
-            return self.serial.write(bytes(packet))
+            written = self.serial.write(raw)
+            if written == len(raw):
+                self.write_completed = True
+            return written
         finally:
             self.serial.write_timeout = previous
 
@@ -241,6 +263,7 @@ class _PacketPort:
                     if received[size - 1] == (~sum(received[2 : size - 1]) & 0xFF):
                         packet = list(received[:size])
                         del received[:size]
+                        self._rx_bytes_in_flight = len(received)
                         return packet, COMM_SUCCESS
                     # The next valid packet may already start inside this bad
                     # candidate. Keep its prefix instead of discarding all bytes.
@@ -428,6 +451,8 @@ class FeetechFeedbackReader:
                             f"Servo packet error 0x{sample.packet_error:02x}: {detail}"
                         )
         except (OSError, ValueError) as exc:
+            if phase == "reply receive" and (port._rx_buffer or port._rx_bytes_in_flight):
+                port.note_protocol_anomaly("truncated/incomplete frame")
             transient_missing = (
                 phase == "reply receive"
                 and isinstance(exc, TimeoutError)
