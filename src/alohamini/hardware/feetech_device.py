@@ -242,9 +242,7 @@ class FeetechBusDevice(MotorsBus):
         if hold_tolerance_rad < 0:
             raise ValueError("Hold tolerance must be nonnegative")
         self._hold_tolerance_rad = hold_tolerance_rad
-        super().__init__(
-            position_calibrations=position_calibrations, position_units=position_units
-        )
+        super().__init__(position_calibrations=position_calibrations, position_units=position_units)
         if position_profiles is None:
             self._position_profiles = {name: PositionMotionProfile() for name in self._positions}
         else:
@@ -338,9 +336,7 @@ class FeetechBusDevice(MotorsBus):
             write_timeout_s=budget if register else None,
         )
 
-    def _allow_passive_voltage_warning(
-        self, address: int, width: int, value: int | None
-    ) -> bool:
+    def _allow_passive_voltage_warning(self, address: int, width: int, value: int | None) -> bool:
         """Pure 0x01 input-voltage warnings are non-fatal on torque-OFF passive leaders."""
         if not self._passive_bus or self._passive_holds or self._calibrating:
             return False
@@ -388,7 +384,8 @@ class FeetechBusDevice(MotorsBus):
         # repeat EEPROM, EEPROM lock, torque enable, or calibration commands.
         repeatable = (
             value is None
-            or address in (
+            or address
+            in (
                 _ACCELERATION,
                 _GOAL_POSITION,
                 _GOAL_TIME,
@@ -420,6 +417,7 @@ class FeetechBusDevice(MotorsBus):
                     if result != 0:
                         break
                     if packet[2] != self._ids[name]:
+                        port.note_protocol_anomaly("unexpected motor reply ID")
                         continue
                     error = packet[4]
                     # A voltage-only alarm does not invalidate proof that torque
@@ -452,11 +450,15 @@ class FeetechBusDevice(MotorsBus):
                     # (the SDK readTxRx otherwise slices its checksum as data).
                     if len(packet) == expected + 6 and packet[3] == expected + 2:
                         return bytes(packet[5:-1])
+                    port.note_protocol_anomaly("unexpected reply frame length")
                 if result == 0 and error:
                     reason = f"servo_error=0x{error:02x} ({format_servo_error(error)})"
                 else:
                     transient_read_timeout = (
-                        value is None and error == 0 and result == COMM_RX_TIMEOUT
+                        value is None
+                        and error == 0
+                        and result == COMM_RX_TIMEOUT
+                        and not port.protocol_anomalies
                     )
                     reason = f"transport={result}, servo_error=0x{error:02x}"
                     description = {
@@ -467,18 +469,20 @@ class FeetechBusDevice(MotorsBus):
                         )
                         + ". Check motor power supply, bus cable, servo ID, and baud rate",
                         COMM_RX_CORRUPT: "Invalid servo reply (corrupt data or checksum error)",
-                        COMM_TX_FAIL: (
-                            "Failed to send servo request; check USB/serial connection"
-                        ),
+                        COMM_TX_FAIL: ("Failed to send servo request; check USB/serial connection"),
                     }.get(result)
                     if description is not None:
                         reason = f"{description}; {reason}"
+                    if port.protocol_anomalies:
+                        reason += f"; corrupt serial frames ({', '.join(port.protocol_anomalies)})"
                 retry = not error and result in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT, COMM_TX_FAIL)
             except OSError as exc:
                 if deadline is not None and not port.write_started:
                     error_cls = (
                         _TransientRegisterTimeoutError
-                        if value is None and isinstance(exc, TimeoutError)
+                        if value is None
+                        and isinstance(exc, TimeoutError)
+                        and not port.protocol_anomalies
                         else ConnectionError
                     )
                     raise error_cls(f"{context}: request not sent: {exc}") from exc
@@ -490,7 +494,7 @@ class FeetechBusDevice(MotorsBus):
                 if isinstance(exc, SerialTimeoutException):
                     reason += f"; {_SERIAL_WRITE_TIMEOUT_HINT}"
                 elif isinstance(exc, TimeoutError):
-                    transient_read_timeout = value is None
+                    transient_read_timeout = value is None and not port.protocol_anomalies
                     description = (
                         "No valid reply from servo before timeout"
                         if value is None
@@ -500,6 +504,8 @@ class FeetechBusDevice(MotorsBus):
                         f"{description}. Check motor power supply, bus cable, servo ID, "
                         f"and baud rate; {reason}"
                     )
+                    if port.protocol_anomalies:
+                        reason += f"; corrupt serial frames ({', '.join(port.protocol_anomalies)})"
             finally:
                 port.is_using = False
             if not retry or attempt + 1 == attempts:
@@ -1403,11 +1409,7 @@ class FeetechBusDevice(MotorsBus):
         not physical motion, and never enables torque or changes output caps.
         """
         self._check_thread()
-        if (
-            not self._ready
-            or self._verified != self._ids.keys()
-            or self._modes != self._ids.keys()
-        ):
+        if not self._ready or self._verified != self._ids.keys() or self._modes != self._ids.keys():
             raise ConnectionError("Bus has not passed connection validation")
         if not positions_rad or not positions_rad.keys() <= self._positions.keys():
             raise ValueError("Expected nonempty known position-controlled motors")
@@ -1418,11 +1420,7 @@ class FeetechBusDevice(MotorsBus):
 
     def _encode_output_limits(self, limits: Mapping[str, float]) -> dict[str, int]:
         self._check_thread()
-        if (
-            not self._ready
-            or self._verified != self._ids.keys()
-            or self._modes != self._ids.keys()
-        ):
+        if not self._ready or self._verified != self._ids.keys() or self._modes != self._ids.keys():
             raise ConnectionError("Bus has not passed connection validation")
         if not limits or not limits.keys() <= self._positions.keys():
             raise ValueError("Output limits require known position-controlled motors")
