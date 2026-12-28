@@ -184,3 +184,85 @@ def test_optional_estimate_is_a_shared_structured_tool():
     result = driver.invoke(decision.function, tools)
     assert result["xyz"] == [2, 3, 1] and result["source"] == "metric3d"
     assert result["estimated"] and not robot.goto.called
+
+
+@pytest.mark.parametrize("name", ["ora", "neso"])
+def test_structured_agents_dynamically_expose_and_dispatch_lift_and_base(name):
+    # 1) Tabletop backend without lift/base: tools stay hidden and calls are rejected.
+    tabletop = scene()
+    driver = agent_with_replies(name, ("set_lift", {"height_m": 0.3}))
+    prompt_text = driver.prompt(tabletop)
+    exposed = {item["function"]["name"] for item in driver.tools}
+    assert "set_lift" not in exposed and "move_base" not in exposed
+    assert "Whole-body tools" not in prompt_text
+    with pytest.raises(ValueError, match="Unknown agent action set_lift"):
+        driver.decide(None)
+
+    # 2) Partial capability gating via supports_tool: only move_base exposed.
+    partial_robot = SimpleNamespace(
+        **{
+            **tabletop.backend.__dict__,
+            "set_lift": Mock(return_value={"executed": True}),
+            "move_base": Mock(return_value={"executed": True}),
+            "supports_tool": lambda tool_name: tool_name == "move_base",
+        }
+    )
+    partial_tools = RobotTools(partial_robot, Vision(), "Drive", max_calls=8)
+    partial_tools.refresh()
+    driver = agent_with_replies(name)
+    driver.prompt(partial_tools)
+    exposed_partial = {item["function"]["name"] for item in driver.tools}
+    assert "move_base" in exposed_partial and "set_lift" not in exposed_partial
+
+    # 3) Whole-body backend (like HostBackend): both set_lift and move_base exposed & dispatched.
+    pose = tabletop.backend.state()["left"]
+    wb_state = {
+        "left": pose,
+        "right": pose,
+        "lift_m": 0.25,
+        "lift_limits_m": [0.0, 0.6],
+        "base_vel": [0.0, 0.0, 0.0],
+    }
+    wb_robot = SimpleNamespace(
+        state=lambda: wb_state,
+        describe=lambda: "Host whole-body",
+        goto=Mock(return_value={"executed": True}),
+        gripper=Mock(return_value={"opening": 1}),
+        set_lift=Mock(return_value={"executed": False, "dry_run": True, "height_m": 0.35}),
+        move_base=Mock(return_value={"executed": True, "vx": 0.1, "vy": 0.0, "vtheta_deg": 15.0}),
+        supports_tool=lambda tool_name: tool_name in ("set_lift", "move_base"),
+        cameras=lambda: {"head": CameraView(np.zeros((32, 32, 3), np.uint8))},
+        verdict=lambda: {"success": False},
+    )
+    wb_tools = RobotTools(wb_robot, Vision(), "Whole body", max_calls=16)
+    wb_tools.refresh()
+
+    calls = [
+        ("set_lift", {"height_m": 0.35, "seconds": 1.5, "dry_run": True}),
+        ("move_base", {"vx": 0.1, "vtheta_deg": 15.0, "duration_s": 0.4}),
+    ]
+    if name == "neso":
+        calls.insert(0, ("get_observation", {}))
+    driver = agent_with_replies(name, *calls)
+    session = Mock()
+    result = run_episode(driver, wb_tools, None, session, max_turns=len(calls))
+    assert result["errors"] == 0 and result["cells"] == len(calls)
+    wb_prompt = session.start.call_args.args[0]
+    assert "set_lift" in wb_prompt and "move_base" in wb_prompt
+    wb_robot.set_lift.assert_called_once_with(0.35, seconds=1.5, dry_run=True)
+    wb_robot.move_base.assert_called_once_with(0.1, 0.0, 15.0, duration_s=0.4)
+    if name == "neso":
+        obs_payload = json.loads(session.feedback.call_args_list[0].args[2])
+        assert obs_payload["state"]["lift_m"] == pytest.approx(0.25)
+        assert obs_payload["state"]["lift_limits_m"] == [0.0, 0.6]
+        assert obs_payload["state"]["base_vel"] == [0.0, 0.0, 0.0]
+
+    # 4) Schema validation rejects malformed set_lift / empty move_base calls before dispatch.
+    bad_lift = agent_with_replies(name, ("set_lift", {"height_m": 0.3, "seconds": 0}))
+    bad_lift.prompt(wb_tools)
+    with pytest.raises(ValueError, match="set_lift"):
+        bad_lift.decide(None)
+    bad_base = agent_with_replies(name, ("move_base", {}))
+    bad_base.prompt(wb_tools)
+    with pytest.raises(ValueError, match="move_base"):
+        bad_base.decide(None)

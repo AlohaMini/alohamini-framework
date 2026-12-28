@@ -38,6 +38,9 @@ def _state(robot):
             euler(pose["rotation"]) if pose["rotation"] is not None else None
         )
         result[f"{arm}_gripper"] = pose["opening"]
+    for key in ("lift_m", "lift_limits_m", "base_vel"):
+        if key in robot:
+            result[key] = robot[key]
     return result
 
 

@@ -74,6 +74,39 @@ class StructuredAgent(GatewayAgent):
                     ),
                 )
             )
+        if "set_lift" in tools.handlers:
+            self.tools.append(
+                tool(
+                    "set_lift",
+                    "Move the vertical lift column to absolute height_m (metres).",
+                    fields(
+                        {
+                            "height_m": {"type": "number"},
+                            "seconds": {"type": "number", "exclusiveMinimum": 0},
+                            "dry_run": {"type": "boolean"},
+                        },
+                        ["height_m"],
+                    ),
+                )
+            )
+        if "move_base" in tools.handlers:
+            self.tools.append(
+                tool(
+                    "move_base",
+                    "Drive the omnidirectional mobile base at body-frame (vx, vy, vtheta_deg) "
+                    "for duration_s then stop cleanly.",
+                    fields(
+                        {
+                            "vx": {"type": "number"},
+                            "vy": {"type": "number"},
+                            "vtheta_deg": {"type": "number"},
+                            "duration_s": {"type": "number", "exclusiveMinimum": 0},
+                            "dry_run": {"type": "boolean"},
+                        },
+                        minimum=1,
+                    ),
+                )
+            )
         if tools.skills:
             self.tools.append(
                 tool(
@@ -87,16 +120,19 @@ class StructuredAgent(GatewayAgent):
             if "move_arms" in tools.handlers
             else "Use one arm per call."
         )
+        whole_body = [name for name in ("set_lift", "move_base") if name in tools.handlers]
+        whole_body_note = (
+            f" Whole-body tools available: {', '.join(whole_body)}." if whole_body else ""
+        )
         if hasattr(tools.backend, "_motion"):
             host_rules = (
-                f"\n{HOST_SAFETY_RULES}"
-                if tools.backend._motion
-                else f"\n{HOST_READ_ONLY_NOTE}"
+                f"\n{HOST_SAFETY_RULES}" if tools.backend._motion else f"\n{HOST_READ_ONLY_NOTE}"
             )
         else:
             host_rules = ""
         return (
-            f"{tools.backend.describe()}{host_rules}\n{mode} Cameras: {', '.join(tools.views)}. "
+            f"{tools.backend.describe()}{host_rules}\n{mode}{whole_body_note} "
+            f"Cameras: {', '.join(tools.views)}. "
             "Use one tool call per turn. Images follow each tool response. "
             "Positions are URDF TCP coordinates in metres in the shared scene frame. "
             "rotation is the measured TCP-to-scene rotation matrix. "
@@ -128,4 +164,14 @@ class StructuredAgent(GatewayAgent):
         args = json.loads(function["arguments"])
         if function["name"] in ("run_policy", "estimate_3d"):
             return tools.dispatch(function["name"], [], args)
+        if function["name"] == "set_lift":
+            kw = {k: args[k] for k in ("seconds", "dry_run") if k in args}
+            return tools.dispatch("set_lift", [args["height_m"]], kw)
+        if function["name"] == "move_base":
+            kw = {k: args[k] for k in ("duration_s", "dry_run") if k in args}
+            return tools.dispatch(
+                "move_base",
+                [args.get("vx", 0.0), args.get("vy", 0.0), args.get("vtheta_deg", 0.0)],
+                kw,
+            )
         return self.execute(function["name"], args, tools)
