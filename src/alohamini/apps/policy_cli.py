@@ -348,6 +348,7 @@ def run_policy(options, *, dagger=None):
     else:
         raise ValueError("Specify --policy or --policy.path")
     if benchmark2pro:
+        import os
         from pathlib import Path
 
         from alohamini.benchmark.runner import (
@@ -360,6 +361,7 @@ def run_policy(options, *, dagger=None):
         manifest_init_poses = None
         manifest_model_name = None
         manifest_ckpt_paths = None
+        manifest_policy_specs = None
         manifest_task_overrides = None
         cli_manifest_defaults: dict[str, object] = {}
         for k, v in overrides.items():
@@ -389,6 +391,7 @@ def run_policy(options, *, dagger=None):
             manifest_init_poses = manifest_data["task_initial_poses"]
             manifest_model_name = manifest_data["model_name"]
             manifest_ckpt_paths = manifest_data.get("task_checkpoint_paths")
+            manifest_policy_specs = manifest_data.get("task_policy_specs")
             manifest_task_overrides = manifest_data.get("task_overrides")
 
         explicit_model_name = benchmark_kwargs.pop("model_name")
@@ -405,16 +408,29 @@ def run_policy(options, *, dagger=None):
 
         policy_hint = None
         if checkpoint is not None:
-            policy_hint = str(Path(checkpoint).expanduser().resolve())
+            policy_hint = os.path.abspath(os.path.expanduser(str(checkpoint)))
         elif isinstance(options.get("policy_factory"), str):
             policy_hint = options["policy_factory"]
         elif manifest_path is not None:
             policy_hint = str(Path(manifest_path).expanduser().resolve())
 
-        exec_summary = {
+        exec_summary: dict[str, object] = {
             "type": "async" if execution.enabled else "sync",
             "continuity": execution.continuity,
         }
+        if execution.replan_interval_s is not None:
+            exec_summary["replan_interval_s"] = float(execution.replan_interval_s)
+        if execution.prediction_lead_s != 0.1:
+            exec_summary["prediction_lead_s"] = float(execution.prediction_lead_s)
+        if execution.max_prediction_age_s != 5.0:
+            exec_summary["max_prediction_age_s"] = float(execution.max_prediction_age_s)
+        if execution.tcp_tracking is not None:
+            exec_summary["tcp_tracking"] = dict(execution.tcp_tracking)
+        if qplanner_path:
+            exec_summary["qplanner"] = {
+                "path": str(Path(qplanner_path).expanduser().resolve()),
+                "options": dict(planner_options),
+            }
         is_interactive = not benchmark_kwargs["non_interactive"]
         run_benchmark2pro(
             options["host"],
@@ -427,9 +443,17 @@ def run_policy(options, *, dagger=None):
             has_checkpoint_cli_options=has_checkpoint_cli_options,
             policy_hint=policy_hint,
             primary_checkpoint_path=(
-                str(Path(checkpoint).expanduser().resolve()) if checkpoint is not None else None
+                os.path.abspath(os.path.expanduser(str(checkpoint)))
+                if checkpoint is not None
+                else None
+            ),
+            primary_policy_spec=(
+                options["policy_factory"]
+                if isinstance(options.get("policy_factory"), str)
+                else None
             ),
             task_checkpoint_paths=manifest_ckpt_paths,
+            task_policy_specs=manifest_policy_specs,
             task_manifest_overrides=manifest_task_overrides,
             execution_summary=exec_summary,
             interactive_setup=is_interactive,

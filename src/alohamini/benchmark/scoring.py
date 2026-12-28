@@ -87,6 +87,11 @@ class EpisodeOutcome:
     dataset_root: str | None = None
     source: str = "real"
     notes: str = ""
+    eval_id: str | None = None
+    checkpoint_path: str | None = None
+    weight_variant: str | None = None
+    checkpoint_step: str | None = None
+    inference_summary: str | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +131,11 @@ class EpisodeScore:
     frame_duration_s: float | None = None
     timing_source: str = "unknown"
     grasp_attempts: int | None = None
+    eval_id: str | None = None
+    checkpoint_path: str | None = None
+    weight_variant: str | None = None
+    checkpoint_step: str | None = None
+    inference_summary: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -201,6 +211,11 @@ def score_episode(
         "dataset_root": outcome.dataset_root,
         "source": outcome.source,
         "notes": outcome.notes,
+        "eval_id": outcome.eval_id,
+        "checkpoint_path": outcome.checkpoint_path,
+        "weight_variant": outcome.weight_variant,
+        "checkpoint_step": outcome.checkpoint_step,
+        "inference_summary": outcome.inference_summary,
     }
 
     # Level 2: Safety accident -> immediate stop, 0 score, 0% progress, SR=0.
@@ -444,6 +459,62 @@ def _summarize_slice(records: Sequence[EpisodeScore]) -> dict:
     }
 
 
+def disambiguate_model_labels(records: Sequence[EpisodeScore]) -> dict[tuple[str, str], str]:
+    """Map (model_name, eval_id or '') -> display label, splitting conflicting runs on same task.
+
+    - Multi-task runs for one model (e.g. T1 ckpt + T3 ckpt under 'ACT') have at most one
+      eval_id per task_id, so they remain grouped cleanly under 'ACT'.
+    - Conflicting runs on the SAME (model_name, task_id) (e.g. normal vs EMA, step 400 vs 860,
+      or n_action_steps=8 vs 20) get distinct labels so SR/Score are never silently mixed.
+    """
+    task_evals: dict[tuple[str, str], set[str]] = defaultdict(set)
+    model_evals: dict[str, set[str]] = defaultdict(set)
+    sample_by_key: dict[tuple[str, str], EpisodeScore] = {}
+    for rec in records:
+        eid = rec.eval_id or ""
+        task_evals[(rec.model_name, rec.task_id)].add(eid)
+        model_evals[rec.model_name].add(eid)
+        sample_by_key.setdefault((rec.model_name, eid), rec)
+
+    conflicted_models = {m_name for (m_name, _tid), eids in task_evals.items() if len(eids) > 1}
+
+    labels: dict[tuple[str, str], str] = {}
+    for m_name, eids in model_evals.items():
+        if m_name not in conflicted_models:
+            for eid in eids:
+                labels[(m_name, eid)] = m_name
+            continue
+        # Build readable disambiguation tags from fields that actually differ.
+        samples = {eid: sample_by_key[(m_name, eid)] for eid in eids}
+        variants = {s.weight_variant for s in samples.values()}
+        steps = {s.checkpoint_step for s in samples.values()}
+        infers = {s.inference_summary for s in samples.values()}
+        raw_labels: dict[str, str] = {}
+        for eid, s in samples.items():
+            parts: list[str] = []
+            if len(variants) > 1 and s.weight_variant:
+                parts.append("EMA" if s.weight_variant == "ema" else s.weight_variant)
+            if len(steps) > 1 and s.checkpoint_step:
+                parts.append(f"step{s.checkpoint_step}")
+            if len(infers) > 1 and s.inference_summary:
+                clean_infer = s.inference_summary.replace(" | ", ", ").replace("|", "/")
+                parts.append(clean_infer)
+            if not parts:
+                parts.append(eid or "legacy")
+            raw_labels[eid] = f"{m_name} [{', '.join(parts)}]"
+        # Guarantee uniqueness even if human-readable summaries collide.
+        counts: dict[str, int] = defaultdict(int)
+        for lbl in raw_labels.values():
+            counts[lbl] += 1
+        for eid, lbl in raw_labels.items():
+            if counts[lbl] > 1:
+                suffix = eid[-8:] if eid else "legacy"
+                labels[(m_name, eid)] = f"{lbl}#{suffix}"
+            else:
+                labels[(m_name, eid)] = lbl
+    return labels
+
+
 def aggregate_results(
     records: Sequence[EpisodeScore],
     *,
@@ -451,9 +522,11 @@ def aggregate_results(
 ) -> dict:
     """Aggregate scored episodes by model, task, tier, common slices, EPH, and card Mean±SD."""
     _ = BENCHMARK2PRO_CARDS if cards is None else cards
+    label_map = disambiguate_model_labels(records)
     by_model: dict[str, list[EpisodeScore]] = defaultdict(list)
     for rec in records:
-        by_model[rec.model_name].append(rec)
+        group_label = label_map[(rec.model_name, rec.eval_id or "")]
+        by_model[group_label].append(rec)
 
     models_out: dict[str, dict] = {}
     for model_name, model_records in sorted(by_model.items()):
@@ -544,18 +617,23 @@ def _fmt_tiers(tiers: dict, key: str, sd_key: str | None = None) -> str:
     return " / ".join(_fmt_metric(tiers[t], key, sd_key) for t in ("L0", "L1", "L2"))
 
 
+def _escape_md_cell(text: str) -> str:
+    return text.replace("|", r"\|")
+
+
 def render_summary_markdown(summary: dict) -> str:
     """Render plain monochrome Markdown tables suitable for logs and papers."""
     models = list(summary.get("models", {}).keys())
     if not models:
         return "# AlohaMini-Bench (benchmark2pro) Summary\n\nNo scored episodes.\n"
+    md_models = [_escape_md_cell(m) for m in models]
 
     lines = [
         "# AlohaMini-Bench (benchmark2pro) 评测结果汇总",
         "",
         "## 主结果表（SR % / Score 0-100，分档格式 L0 / L1 / L2）",
         "",
-        "| 任务与能力 (L0/L1/L2) | 指标 | " + " | ".join(models) + " |",
+        "| 任务与能力 (L0/L1/L2) | 指标 | " + " | ".join(md_models) + " |",
         "| :--- | :---: | " + " | ".join(":---:" for _ in models) + " |",
     ]
     for task_id, spec in TASKS.items():
@@ -639,7 +717,7 @@ def render_summary_markdown(summary: dict) -> str:
             "",
             "## 部署能力视图（按专家示范耗时 T_demo 升序排列：平均步骤完成进度 Prog%）",
             "",
-            "| 任务 | T_demo (s) | " + " | ".join(models) + " |",
+            "| 任务 | T_demo (s) | " + " | ".join(md_models) + " |",
             "| :--- | :---: | " + " | ".join(":---:" for _ in models) + " |",
         ]
     )

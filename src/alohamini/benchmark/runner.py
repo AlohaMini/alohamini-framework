@@ -5,8 +5,6 @@ from __future__ import annotations
 import gc
 import importlib
 import json
-import math
-import re
 import sys
 import threading
 import time
@@ -14,6 +12,24 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 
+from .checkpoints import (
+    _coerce_ensemble_coeff,
+    _discover_local_checkpoints,
+    _extract_checkpoint_step,
+    _filter_checkpoints_for_tasks,
+    _format_ckpt_tag,
+    _format_inference_summary,
+    _group_datasets,
+    _infer_task_hint,
+    _is_ema_name,
+    _normalize_dataset_name,
+    _parse_inference_override_input,
+    _read_checkpoint_kind,
+    _read_checkpoint_meta,
+    _read_dataset_tasks,
+    _resolve_checkpoint_dir,
+    infer_default_model_name,
+)
 from .dataset_metrics import (
     DemoReference,
     extract_episode_metrics,
@@ -21,6 +37,17 @@ from .dataset_metrics import (
     load_demo_refs,
 )
 from .excel_export import write_summary_xlsx
+from .manifest import (
+    _build_task_reset_config,
+    _clamp_reset_target,
+    _discover_saved_manifests,
+    _infer_manifest_model_name,
+    _parse_init_pose_override,
+    _save_generated_manifest,
+    _save_run_config,
+    _validate_pose_dict,
+    load_benchmark_manifest,
+)
 from .scoring import (
     WHITEBOARD_SUCCESS_THRESHOLD,
     EpisodeOutcome,
@@ -33,6 +60,19 @@ from .scoring import (
     write_results_jsonl,
     write_summary_csv,
 )
+from .session import (
+    EvalIdentity,
+    _build_schedule,
+    _json_safe,
+    _pending_key,
+    _record_key,
+    _sanitize_slug,
+    _upsert_pending,
+    _upsert_record,
+    _write_pending_jsonl,
+    compute_eval_identity,
+    default_output_dir_slug,
+)
 from .suite import (
     BENCHMARK2PRO_VERSION,
     TASKS,
@@ -42,12 +82,83 @@ from .suite import (
     get_card,
     load_suite,
 )
-from .vision import (
-    _pick_camera_name,
-    compute_dataset_whiteboard_clearance,
-    compute_whiteboard_clearance,
-    load_episode_boundary_frames,
+from .wizard import (
+    _prompt_episode_judgment,
+    _prompt_model_name,
+    _prompt_output_dir,
+    _prompt_policy_selection,
+    _prompt_repeats,
+    _prompt_resume_if_needed,
+    _prompt_task_scope,
+    _prompt_tier_scope,
+    _StartupAborted,
+    _step_badge,
 )
+
+# Preserve explicit backwards-compatible exports for external callers and unit tests.
+__all__ = [
+    "EvalIdentity",
+    "_StartupAborted",
+    "_EpisodeHotkeyWatcher",
+    "_build_schedule",
+    "_build_task_reset_config",
+    "_capture_initial_reset_config",
+    "_capture_live_camera_bgr",
+    "_clamp_reset_target",
+    "_coerce_ensemble_coeff",
+    "_discover_local_checkpoints",
+    "_discover_saved_manifests",
+    "_extract_checkpoint_step",
+    "_filter_checkpoints_for_tasks",
+    "_format_ckpt_tag",
+    "_format_inference_summary",
+    "_group_datasets",
+    "_infer_manifest_model_name",
+    "_infer_task_hint",
+    "_json_safe",
+    "_load_and_validate_policy",
+    "_merge_demo_refs",
+    "_normalize_dataset_name",
+    "_parse_inference_override_input",
+    "_parse_init_pose_override",
+    "_parse_roi",
+    "_pending_key",
+    "_policy_checkpoint_label",
+    "_prompt_episode_judgment",
+    "_prompt_model_name",
+    "_prompt_output_dir",
+    "_prompt_policy_selection",
+    "_prompt_repeats",
+    "_prompt_resume_if_needed",
+    "_prompt_task_scope",
+    "_prompt_tier_scope",
+    "_read_checkpoint_kind",
+    "_read_checkpoint_meta",
+    "_read_dataset_tasks",
+    "_read_fresh_snapshot",
+    "_record_key",
+    "_release_policy_holder",
+    "_reset_robot_to_initial",
+    "_resolve_checkpoint_dir",
+    "_resolve_policy_factory",
+    "_sanitize_slug",
+    "_save_generated_manifest",
+    "_save_run_config",
+    "_set_policy_task",
+    "_step_badge",
+    "_upsert_pending",
+    "_upsert_record",
+    "_validate_pose_dict",
+    "_write_pending_jsonl",
+    "backfill_result",
+    "compute_eval_identity",
+    "default_output_dir_slug",
+    "infer_default_model_name",
+    "load_benchmark_manifest",
+    "parse_operator_tag",
+    "run_benchmark2pro",
+    "score_saved_dataset",
+]
 
 
 def _set_policy_task(policy, prompt: str) -> None:
@@ -99,1431 +210,6 @@ def _merge_demo_refs(refs_path: str | Path | None) -> dict[str, DemoReference]:
     if refs_path is not None:
         refs.update(load_demo_refs(refs_path))
     return refs
-
-
-class _StartupAborted(Exception):
-    """Internal control-flow signal when operator cancels during the startup wizard."""
-
-
-_STEP_LABELS = ("①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧")
-
-
-def _step_badge(index: int) -> str:
-    return _STEP_LABELS[index] if 0 <= index < len(_STEP_LABELS) else f"({index + 1})"
-
-
-def _sanitize_slug(name: str) -> str:
-    cleaned = re.sub(r"[^0-9A-Za-z._-]+", "_", name.strip()).strip("._")
-    return cleaned or "policy"
-
-
-def infer_default_model_name(source: str | Path | None) -> str:
-    """Infer a readable default policy name from a checkpoint path or module:factory."""
-    if source is None:
-        return "policy"
-    text = str(source).strip()
-    if not text:
-        return "policy"
-    if ":" in text and not Path(text).expanduser().exists():
-        mod, _, attr = text.partition(":")
-        candidate = attr.strip() or mod.rsplit(".", 1)[-1].strip()
-        return candidate or "policy"
-    path = Path(text).expanduser().resolve()
-    generic = {
-        "checkpoint",
-        "checkpoint-ema",
-        "checkpoints",
-        "pretrained_model",
-        "ema_pretrained_model",
-        "last",
-        "latest",
-        "best",
-    }
-    cur = path
-    for _ in range(4):
-        low = cur.name.lower()
-        is_step = bool(re.fullmatch(r"(?:(?:step|checkpoint)[_-]?)?\d+(?:[_-]ema)?", low))
-        if low in generic or is_step:
-            if cur.parent != cur and cur.parent.name.lower() not in ("runs", ""):
-                cur = cur.parent
-                continue
-        break
-    return cur.name or "policy"
-
-
-def _resolve_checkpoint_dir(raw_path: str | Path) -> Path | None:
-    """Resolve a user-supplied checkpoint, policy.json, or run dir to a checkpoint dir."""
-    text = str(raw_path).strip().strip("'\"").strip()
-    if not text:
-        return None
-    try:
-        base = Path(text).expanduser()
-        if base.name == "policy.json" and base.is_file():
-            return base.parent.resolve()
-    except (OSError, ValueError):
-        return None
-    candidates = [
-        base,
-        base / "checkpoint",
-        base / "checkpoint-ema",
-        base / "checkpoints" / "last" / "pretrained_model",
-        base / "checkpoints" / "last",
-    ]
-    for cand in candidates:
-        try:
-            if (cand / "policy.json").is_file():
-                return cand.resolve()
-        except (OSError, ValueError):
-            continue
-    ckpts_dir = base / "checkpoints"
-    try:
-        if ckpts_dir.is_dir():
-            best_path: Path | None = None
-            best_mtime = -1.0
-            for step_dir in ckpts_dir.iterdir():
-                if not step_dir.is_dir():
-                    continue
-                for cand in (step_dir / "pretrained_model", step_dir):
-                    manifest = cand / "policy.json"
-                    if manifest.is_file():
-                        mtime = manifest.stat().st_mtime
-                        if mtime > best_mtime:
-                            best_mtime = mtime
-                            best_path = cand.resolve()
-            if best_path is not None:
-                return best_path
-    except (OSError, ValueError):
-        return None
-    return None
-
-
-def _normalize_dataset_name(raw_ds: object) -> str | None:
-    if not isinstance(raw_ds, str) or not raw_ds.strip():
-        return None
-    parts = [p for p in re.split(r"[/\\]+", raw_ds.strip()) if p]
-    if not parts:
-        return None
-    name = parts[-1]
-    if name in (".", ".."):
-        return None
-    return name
-
-
-def _read_checkpoint_meta(ckpt_dir: Path, *, is_ema: bool = False) -> dict:
-    """Read lightweight stdlib-only metadata from policy.json (and optional train_config.json)."""
-    meta: dict[str, object] = {
-        "kind": None,
-        "dataset": None,
-        "action_dim": None,
-        "n_action_steps": None,
-        "chunk_size": None,
-        "temporal_ensemble_coeff": None,
-        "is_ema": bool(is_ema or "ema" in ckpt_dir.name.lower()),
-    }
-    try:
-        data = json.loads((ckpt_dir / "policy.json").read_text(encoding="utf-8"))
-        if not isinstance(data, Mapping):
-            return meta
-        kind = data.get("kind")
-        if isinstance(kind, str) and kind.strip():
-            meta["kind"] = kind.strip()
-        training = data.get("training") if isinstance(data.get("training"), Mapping) else {}
-        if training.get("weights") == "ema":
-            meta["is_ema"] = True
-        ds_raw = training.get("dataset") or data.get("dataset")
-        if not ds_raw:
-            tc_path = ckpt_dir / "train_config.json"
-            if tc_path.is_file():
-                try:
-                    tc = json.loads(tc_path.read_text(encoding="utf-8"))
-                    if isinstance(tc, Mapping):
-                        ds_raw = tc.get("dataset")
-                except Exception:
-                    pass
-        if not ds_raw and isinstance(data.get("source_info"), Mapping):
-            ds_raw = data["source_info"].get("dataset")
-        meta["dataset"] = _normalize_dataset_name(ds_raw)
-        cfg = data.get("config") if isinstance(data.get("config"), Mapping) else {}
-        out_feats = (
-            cfg.get("output_features") if isinstance(cfg.get("output_features"), Mapping) else {}
-        )
-        act_feat = out_feats.get("action") if isinstance(out_feats.get("action"), Mapping) else {}
-        shape = act_feat.get("shape")
-        if (
-            isinstance(shape, list)
-            and shape
-            and isinstance(shape[0], int)
-            and not isinstance(shape[0], bool)
-        ):
-            meta["action_dim"] = int(shape[0])
-        if cfg.get("n_action_steps") is not None:
-            meta["n_action_steps"] = cfg.get("n_action_steps")
-        if cfg.get("chunk_size") is not None:
-            meta["chunk_size"] = cfg.get("chunk_size")
-        if "temporal_ensemble_coeff" in cfg:
-            meta["temporal_ensemble_coeff"] = cfg.get("temporal_ensemble_coeff")
-    except Exception:
-        return meta
-    return meta
-
-
-def _read_checkpoint_kind(ckpt_dir: Path) -> str | None:
-    val = _read_checkpoint_meta(ckpt_dir).get("kind")
-    return str(val) if isinstance(val, str) else None
-
-
-def _read_dataset_tasks(dataset_name: str | None, datasets_root: Path) -> list[str]:
-    """Best-effort lookup of task prompt vocabulary from a local training dataset."""
-    safe_ds = _normalize_dataset_name(dataset_name)
-    if not safe_ds:
-        return []
-    ds_dir = datasets_root / safe_ds
-    if not ds_dir.is_dir():
-        return []
-    tasks_jsonl = ds_dir / "meta" / "tasks.jsonl"
-    if tasks_jsonl.is_file():
-        found: list[str] = []
-        try:
-            for line in tasks_jsonl.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                if not isinstance(obj, Mapping):
-                    continue
-                t = obj.get("task")
-                if isinstance(t, str) and t.strip() and t.strip() not in found:
-                    found.append(t.strip())
-            if found:
-                return found
-        except Exception:
-            pass
-    tasks_pq = ds_dir / "meta" / "tasks.parquet"
-    if tasks_pq.is_file():
-        try:
-            import pyarrow.parquet as pq
-
-            tbl = pq.read_table(tasks_pq).to_pydict()
-            for col in ("task", "__index_level_0__"):
-                vals = tbl.get(col)
-                if isinstance(vals, list):
-                    found = []
-                    for v in vals:
-                        if isinstance(v, str) and v.strip() and v.strip() not in found:
-                            found.append(v.strip())
-                    if found:
-                        return found
-        except Exception:
-            pass
-    return []
-
-
-def _discover_local_checkpoints(
-    runs_root: Path, *, max_items: int | None = None
-) -> list[dict]:
-    """Discover native checkpoints under workspace runs/, including checkpoint-ema & metadata."""
-    if not runs_root.is_dir():
-        return []
-    runs_resolved = runs_root.resolve()
-    discovered: list[dict] = []
-    seen_resolved: set[Path] = set()
-    try:
-        entries = list(runs_root.iterdir())
-    except OSError:
-        return []
-
-    def _add_candidate(display_cand: Path, *, is_ema: bool = False) -> None:
-        manifest = display_cand / "policy.json"
-        try:
-            if not manifest.is_file():
-                return
-            resolved = display_cand.resolve()
-            if resolved in seen_resolved:
-                return
-            mtime = manifest.stat().st_mtime
-        except OSError:
-            return
-        seen_resolved.add(resolved)
-        try:
-            rel_label = str(display_cand.relative_to(runs_root))
-        except ValueError:
-            try:
-                rel_label = str(resolved.relative_to(runs_resolved))
-            except ValueError:
-                rel_label = str(resolved)
-        meta = _read_checkpoint_meta(
-            resolved, is_ema=(is_ema or "ema" in display_cand.name.lower())
-        )
-        discovered.append(
-            {
-                "path": resolved,
-                "display_path": display_cand,
-                "label": rel_label,
-                "mtime": mtime,
-                **meta,
-            }
-        )
-
-    for run_dir in entries:
-        if not run_dir.is_dir():
-            continue
-        # 1) Primary symlink/directory + explicit EMA & named checkpoint-* exports
-        primary_candidates: list[tuple[Path, bool]] = [
-            (run_dir / "checkpoint", False),
-            (run_dir / "checkpoint-ema", True),
-            (run_dir, False),
-        ]
-        try:
-            for child in sorted(run_dir.iterdir()):
-                if (
-                    child.is_dir()
-                    and child.name.startswith("checkpoint-")
-                    and child.name != "checkpoint-ema"
-                ):
-                    primary_candidates.append((child, "ema" in child.name.lower()))
-        except OSError:
-            pass
-        found_primary = False
-        for cand, ema_flag in primary_candidates:
-            before_n = len(discovered)
-            _add_candidate(cand, is_ema=ema_flag)
-            if len(discovered) > before_n and not ema_flag:
-                found_primary = True
-
-        # 2) Fallback to newest checkpoints/<step>[/pretrained_model] when no top-level link exists
-        if not found_primary:
-            step_cands: list[tuple[Path, bool]] = [
-                (run_dir / "checkpoints" / "last" / "pretrained_model", False),
-                (run_dir / "checkpoints" / "last" / "ema_pretrained_model", True),
-                (run_dir / "checkpoints" / "last", False),
-            ]
-            ckpts_dir = run_dir / "checkpoints"
-            if ckpts_dir.is_dir():
-                try:
-                    for step_dir in ckpts_dir.iterdir():
-                        if step_dir.is_dir():
-                            step_cands.append((step_dir / "pretrained_model", False))
-                            step_cands.append((step_dir / "ema_pretrained_model", True))
-                            step_cands.append((step_dir, False))
-                except OSError:
-                    pass
-            best_cand: Path | None = None
-            best_ema = False
-            best_mtime = -1.0
-            for cand, ema_flag in step_cands:
-                manifest = cand / "policy.json"
-                try:
-                    if manifest.is_file():
-                        mtime = manifest.stat().st_mtime
-                        if mtime > best_mtime:
-                            best_mtime = mtime
-                            best_cand = cand
-                            best_ema = ema_flag
-                except OSError:
-                    continue
-            if best_cand is not None:
-                _add_candidate(best_cand, is_ema=best_ema)
-
-    discovered.sort(key=lambda item: item["mtime"], reverse=True)
-    return discovered[:max_items] if max_items is not None else discovered
-
-
-def _discover_saved_manifests(logs_root: Path, *, max_items: int = 4) -> list[dict]:
-    """Discover previously saved run_manifest.json files under workspace logs/."""
-    if not logs_root.is_dir():
-        return []
-    patterns = ("*/run_manifest.json", "benchmark2pro/*/run_manifest.json")
-    found: list[dict] = []
-    seen: set[Path] = set()
-    for pat in patterns:
-        try:
-            matches = list(logs_root.glob(pat))
-        except OSError:
-            continue
-        for p in matches:
-            try:
-                resolved = p.resolve()
-                if resolved in seen or not resolved.is_file():
-                    continue
-                data = json.loads(resolved.read_text(encoding="utf-8"))
-                tasks_map = data.get("tasks")
-                if not isinstance(tasks_map, Mapping) or not tasks_map:
-                    continue
-                task_ids = sorted(str(k).upper() for k in tasks_map if str(k).upper() in TASKS)
-                if not task_ids:
-                    continue
-                seen.add(resolved)
-                try:
-                    label = str(resolved.relative_to(logs_root.resolve()))
-                except ValueError:
-                    label = str(resolved)
-                found.append(
-                    {
-                        "path": resolved,
-                        "label": label,
-                        "model_name": data.get("model_name"),
-                        "tasks": task_ids,
-                        "mtime": resolved.stat().st_mtime,
-                    }
-                )
-            except Exception:
-                continue
-    found.sort(key=lambda item: item["mtime"], reverse=True)
-    return found[:max_items]
-
-
-def _infer_task_hint(policy, model_name: str, *, extra_hint: str | None = None) -> str | None:
-    """Best-effort hint for interactive task picker from model/run name or policy.task."""
-    hints = [model_name.lower()]
-    if extra_hint:
-        hints.append(infer_default_model_name(extra_hint).lower())
-    inst_dict = getattr(policy, "__dict__", None)
-    if isinstance(inst_dict, dict) and isinstance(inst_dict.get("task"), str):
-        hints.append(inst_dict["task"].lower())
-    joined = " ".join(hints)
-    tokens = {tok for tok in re.split(r"[^a-z0-9]+", joined) if tok}
-    keyword_map = (
-        ("T1", ("pickup", "bowl", "plate")),
-        ("T2", ("whiteboard", "wipe", "erase")),
-        ("T3", ("tangram", "module_to_shape", "pentagon")),
-        ("T4", ("floor_toy", "floor", "retrieve")),
-        ("T5", ("color_sort", "block", "basket")),
-        ("T6", ("lift_axis", "mug", "rack", "cup", "mugrack")),
-    )
-    matches: list[str] = []
-    for tid, words in keyword_map:
-        if any(
-            (w in joined if "_" in w else w in tokens)
-            for w in words
-        ):
-            matches.append(tid)
-    return matches[0] if len(matches) == 1 else None
-
-
-def _prompt_task_scope(
-    input_fn: Callable[[str], str],
-    *,
-    suggested_task: str | None = None,
-    step_prefix: str = "",
-    allow_quit: bool = False,
-) -> tuple[list[str] | None, bool]:
-    """Interactive task picker when operator did not specify --benchmark-tasks."""
-    header = (
-        "\n  1) T1 pickup (6+2卡)    2) T2 白板擦除 (6卡)    3) T3 七巧板 (6卡)\n"
-        "  4) T4 移动抓取 (6卡)    5) T5 双臂积木 (6+2卡)  6) T6 杯架挂杯 (6卡)\n"
-        "  d) 桌面 3 任务 (T1/T3/T5, 18+4卡)    a) 全部 6 任务 (36+4卡)\n"
-        "  支持多选（空格或逗号分隔，如 1 6 或 T1 T3）"
-    )
-    if not step_prefix:
-        header = "\n未指定 --benchmark-tasks，请选择本次要测的任务范围：" + header
-    print(header, flush=True)
-    default_label = suggested_task if suggested_task else "a"
-    prompt_text = (
-        f"{step_prefix}选择本次评测任务 [默认 {default_label}]: "
-        if step_prefix
-        else f"请选择 [默认 {default_label}]: "
-    )
-    while True:
-        raw = input_fn(prompt_text).strip()
-        if allow_quit and raw.lower() == "q":
-            raise _StartupAborted()
-        choice = raw or default_label
-        low = choice.lower()
-        if low in ("a", "all"):
-            return None, False
-        if low in ("d", "desktop"):
-            return None, True
-        num_map = {"1": "T1", "2": "T2", "3": "T3", "4": "T4", "5": "T5", "6": "T6"}
-        tokens = [t.strip() for t in choice.replace(",", " ").split() if t.strip()]
-        resolved: list[str] = []
-        valid = True
-        for tok in tokens:
-            if tok in num_map:
-                resolved.append(num_map[tok])
-            elif tok.upper() in TASKS:
-                resolved.append(tok.upper())
-            else:
-                valid = False
-                break
-        if valid and resolved:
-            return list(dict.fromkeys(resolved)), False
-        print(f"输入无效 {choice!r}，请输入 1-6、d、a 或 T1..T6。", flush=True)
-
-
-def _infer_manifest_model_name(manifest_file: Path, explicit_name: object) -> str:
-    if isinstance(explicit_name, str) and explicit_name.strip():
-        return explicit_name.strip()
-    stem = manifest_file.stem
-    if stem.lower() in ("run_manifest", "manifest", "run"):
-        parent = manifest_file.parent.name
-        if parent.startswith("bench_") and len(parent) > 6:
-            return parent[6:]
-        if parent and parent.lower() not in ("logs", "benchmark2pro"):
-            return parent
-        return "policy"
-    return stem or "policy"
-
-
-_TASK_DATASET_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "T1": ("pickup", "fixh570", "bowl"),
-    "T2": ("whiteboard", "wipe"),
-    "T3": ("module_to_shape", "tangram"),
-    "T4": ("floor_toy", "floor"),
-    "T5": ("color_sort", "color155"),
-    "T6": ("lift_axis", "mug", "mugrack"),
-}
-
-
-def _format_ckpt_tag(item: Mapping[str, object]) -> str:
-    parts: list[str] = []
-    kind = item.get("kind")
-    if isinstance(kind, str) and kind:
-        parts.append(kind)
-    if item.get("is_ema"):
-        parts.append("EMA")
-    ds = item.get("dataset")
-    if isinstance(ds, str) and ds:
-        parts.append(ds)
-    adim = item.get("action_dim")
-    if isinstance(adim, int) and adim > 0:
-        parts.append(f"{adim}D")
-    return f"  [{' | '.join(parts)}]" if parts else ""
-
-
-def _filter_checkpoints_for_tasks(
-    ckpts: Sequence[dict],
-    task_ids: Sequence[str],
-    refs: Mapping[str, DemoReference] | None = None,
-) -> list[dict]:
-    """Rank and filter checkpoints whose dataset or run name matches the selected task(s)."""
-    exact_datasets: set[str] = set()
-    keywords: set[str] = set()
-    for tid in task_ids:
-        if refs and tid in refs and refs[tid].dataset_name:
-            exact_datasets.add(refs[tid].dataset_name.lower())
-        keywords.update(_TASK_DATASET_KEYWORDS.get(tid, ()))
-    scored: list[tuple[int, float, dict]] = []
-    for item in ckpts:
-        ds_low = str(item.get("dataset") or "").lower()
-        lbl_low = str(item.get("label") or "").lower()
-        score = 0
-        if ds_low and ds_low in exact_datasets:
-            score = 2
-        elif any(kw in ds_low for kw in keywords if ds_low) or any(
-            kw in lbl_low for kw in keywords
-        ):
-            score = 1
-        if score > 0:
-            scored.append((score, float(item.get("mtime") or 0.0), item))
-    scored.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
-    return [tup[2] for tup in scored]
-
-
-def _group_datasets(ckpts: Sequence[dict]) -> list[tuple[str, list[dict]]]:
-    groups: dict[str, list[dict]] = {}
-    for item in ckpts:
-        ds = str(item.get("dataset") or "(未记录数据集)")
-        groups.setdefault(ds, []).append(item)
-    return sorted(
-        groups.items(),
-        key=lambda kv: (-len(kv[1]), -max(float(x.get("mtime") or 0.0) for x in kv[1])),
-    )
-
-
-def _format_inference_summary(
-    ckpt_meta: Mapping[str, object] | None,
-    overrides: Mapping[str, object] | None,
-    execution_summary: Mapping[str, object] | None,
-) -> str:
-    """Render a concise one-line summary of effective inference/deployment parameters."""
-    ov = overrides or {}
-    meta = ckpt_meta or {}
-    n_act = ov.get("n_action_steps", meta.get("n_action_steps"))
-    chunk = meta.get("chunk_size")
-    te = (
-        ov["temporal_ensemble_coeff"]
-        if "temporal_ensemble_coeff" in ov
-        else meta.get("temporal_ensemble_coeff")
-    )
-    parts: list[str] = []
-    if n_act is not None:
-        chunk_txt = f"/{chunk}" if chunk is not None else ""
-        parts.append(f"n_action_steps={n_act}{chunk_txt}")
-    elif chunk is not None:
-        parts.append(f"chunk_size={chunk}")
-    if te is not None or "temporal_ensemble_coeff" in ov:
-        parts.append(f"te={'none' if te is None else te}")
-    if execution_summary:
-        exec_type = execution_summary.get("type")
-        cont = execution_summary.get("continuity")
-        if exec_type or cont:
-            parts.append(f"exec={exec_type or 'sync'}/{cont or 'none'}")
-    fixed_dims = ov.get("fixed_dimensions")
-    if fixed_dims:
-        parts.append(f"fixed={','.join(str(x) for x in fixed_dims)}")
-    fixed_cur = ov.get("fixed_current")
-    if fixed_cur:
-        parts.append(f"fixed_current={','.join(str(x) for x in fixed_cur)}")
-    return " | ".join(parts) if parts else "默认权重配置"
-
-
-def _parse_inference_override_input(raw: str, *, robot_model: str) -> dict[str, object]:
-    """Parse concise inline key=value inference overrides entered in plan edit mode."""
-    from alohamini.fixed import dimensions
-
-    valid_groups = {"arm_left", "arm_right", "base", "lift_axis"}
-    valid_dims = set(dimensions(["arm_left", "arm_right", "base", "lift_axis"], robot_model))
-    valid_targets = valid_groups | valid_dims
-
-    parsed: dict[str, object] = {}
-    for token in raw.split():
-        if "=" not in token:
-            raise ValueError(
-                f"无法解析 {token!r}，请用 key=value 格式"
-                "（如 n_action_steps=20 te=none fixed=base fixed_current=arm_right）"
-            )
-        k_raw, v_raw = token.split("=", 1)
-        key = k_raw.strip().lower()
-        val = v_raw.strip()
-        if key in ("n_action_steps", "steps", "n_act"):
-            num = int(val)
-            if num < 1:
-                raise ValueError("n_action_steps 必须 >= 1")
-            parsed["n_action_steps"] = num
-        elif key in ("te", "temporal_ensemble_coeff", "ensemble"):
-            parsed["temporal_ensemble_coeff"] = _coerce_ensemble_coeff(val)
-        elif key in ("fixed", "fixed_dimensions"):
-            if val.lower() in ("none", "clear", "-"):
-                parsed["fixed_dimensions"] = None
-                parsed["fixed_dataset"] = None
-            else:
-                items = [x.strip() for x in val.split(",") if x.strip()]
-                if not items:
-                    raise ValueError("fixed_dimensions 不能为空（清空请填 fixed=none）")
-                bad = [x for x in items if x not in valid_targets]
-                if bad:
-                    raise ValueError(f"未知 fixed 维度/关节组: {', '.join(bad)}")
-                parsed["fixed_dimensions"] = items
-        elif key == "fixed_current":
-            if val.lower() in ("none", "clear", "-"):
-                parsed["fixed_current"] = None
-            else:
-                items = [x.strip() for x in val.split(",") if x.strip()]
-                if not items:
-                    raise ValueError("fixed_current 不能为空（清空请填 fixed_current=none）")
-                bad = [x for x in items if x not in valid_targets]
-                if bad:
-                    raise ValueError(f"未知 fixed_current 维度/关节组: {', '.join(bad)}")
-                parsed["fixed_current"] = items
-        else:
-            raise ValueError(
-                f"不支持的参数 {k_raw!r}；可用: n_action_steps、te、fixed、fixed_current"
-            )
-    return parsed
-
-
-def _prompt_policy_selection(
-    input_fn: Callable[[str], str],
-    *,
-    selected_tasks: list[str],
-    checkpoint_factory_builder: Callable[..., Callable] | None,
-    robot_model: str,
-    runs_root: Path,
-    logs_root: Path,
-    refs: Mapping[str, DemoReference] | None = None,
-    has_checkpoint_cli_options: bool = False,
-    require_all_tasks: bool = False,
-    step_prefix: str = "",
-) -> dict:
-    """Dataset-aware interactive policy/checkpoint picker (single, per-task m, and manifests)."""
-    all_ckpts = _discover_local_checkpoints(runs_root)
-    manifests = _discover_saved_manifests(logs_root)
-    ds_groups = _group_datasets(all_ckpts)
-    page_limit = 15
-
-    def _initial_view(task_scope: Sequence[str]) -> tuple[list[dict], str, bool]:
-        if not all_ckpts:
-            return [], "空", False
-        matched = _filter_checkpoints_for_tasks(all_ckpts, task_scope, refs=refs)
-        if matched:
-            task_tag = ",".join(task_scope)
-            return matched, f"已匹配 {task_tag} 数据集", False
-        return list(all_ckpts), "全部本地权重（未匹配到对应数据集名称）", False
-
-    def _render_catalog(
-        visible_all: list[dict],
-        scope_label: str,
-        *,
-        show_all_rows: bool,
-        include_manifests: bool,
-        multi_task_hint: bool,
-        indent: str = "  ",
-    ) -> list[dict]:
-        displayed = visible_all if show_all_rows else visible_all[:page_limit]
-        lines: list[str] = []
-        if displayed:
-            total_note = (
-                f"显示 {len(displayed)}/{len(visible_all)} 个"
-                if len(displayed) < len(visible_all)
-                else f"共 {len(displayed)} 个"
-            )
-            grand_note = (
-                f"，本地总计 {len(all_ckpts)} 个" if len(visible_all) != len(all_ckpts) else ""
-            )
-            lines.append(f"\n{indent}{scope_label}（{total_note}{grand_note}）:")
-            for idx, item in enumerate(displayed, start=1):
-                lines.append(f"{indent}  {idx}) {item['label']}{_format_ckpt_tag(item)}")
-        elif all_ckpts:
-            lines.append(
-                f"\n{indent}当前筛选（{scope_label}）无匹配项，"
-                f"输入 all 查看全部 {len(all_ckpts)} 个权重。"
-            )
-        else:
-            lines.append(
-                f"\n{indent}({runs_root} 中未发现本地 checkpoint，可直接粘贴路径或 module:factory)"
-            )
-        if include_manifests and manifests:
-            lines.append(f"{indent}已保存的多权重清单 ({logs_root}):")
-            for idx, item in enumerate(manifests, start=1):
-                m_name = item.get("model_name") or "未命名"
-                t_str = ",".join(item["tasks"])
-                lines.append(f"{indent}  f{idx}) {item['label']}  ({m_name}: {t_str})")
-        if all_ckpts:
-            lines.append(
-                f"{indent}检索: d 按数据集筛选 | /关键词 过滤(如 /smolvla 或 /ema) | all 显示全部"
-            )
-        if multi_task_hint:
-            lines.append(
-                f"{indent}输入编号/路径/module:factory 共用同一策略，或输入 m 按任务分别选权重"
-            )
-        print("\n".join(lines), flush=True)
-        return displayed
-
-    def _handle_filter_command(
-        cleaned: str,
-        *,
-        task_scope: Sequence[str],
-        indent: str = "  ",
-    ) -> tuple[bool, tuple[list[dict], str, bool] | None]:
-        low = cleaned.lower()
-        if low == "all":
-            return True, (list(all_ckpts), "全部本地权重", True)
-        if low == "d":
-            if not ds_groups:
-                print(f"{indent}当前未发现任何本地数据集权重。", flush=True)
-                return True, None
-            print(f"\n{indent}本地可用数据集（共 {len(ds_groups)} 个）:", flush=True)
-            for idx, (ds_name, items) in enumerate(ds_groups, start=1):
-                print(f"{indent}  d{idx}) {ds_name} ({len(items)} 个权重)", flush=True)
-            pick = input_fn(
-                f"{indent}输入 d1-d{len(ds_groups)} 或数据集关键词筛选 [直接回车返回]: "
-            ).strip()
-            if not pick:
-                return True, None
-            if pick.lower() == "q":
-                raise _StartupAborted()
-            cleaned_pick = pick.strip()
-            low_pick = cleaned_pick.lower()
-            if low_pick.startswith("d:"):
-                cleaned_pick = cleaned_pick[2:].strip()
-                low_pick = cleaned_pick.lower()
-                if not low_pick:
-                    print(f"{indent}数据集关键词不能为空，已返回当前列表。", flush=True)
-                    return True, None
-            dm = re.fullmatch(r"d?(\d+)", low_pick)
-            if dm:
-                d_idx = int(dm.group(1))
-                if 1 <= d_idx <= len(ds_groups):
-                    ds_name, items = ds_groups[d_idx - 1]
-                    return True, (list(items), f"数据集 {ds_name}", True)
-                print(f"{indent}数据集编号超出范围（有效 1-{len(ds_groups)}）。", flush=True)
-                return True, None
-            matched = [
-                it
-                for it in all_ckpts
-                if low_pick in str(it.get("dataset") or "").lower()
-                or low_pick in str(it.get("label") or "").lower()
-            ]
-            return True, (matched, f"数据集筛选 {cleaned_pick!r}", True)
-        dm = re.fullmatch(r"d(\d+)", low)
-        if dm:
-            if not ds_groups:
-                print(f"{indent}当前未发现任何本地数据集权重。", flush=True)
-                return True, None
-            d_idx = int(dm.group(1))
-            if 1 <= d_idx <= len(ds_groups):
-                ds_name, items = ds_groups[d_idx - 1]
-                return True, (list(items), f"数据集 {ds_name}", True)
-            print(f"{indent}数据集编号超出范围（有效 d1-d{len(ds_groups)}）。", flush=True)
-            return True, None
-        if low.startswith("d:"):
-            q_ds = cleaned[2:].strip().lower()
-            if not q_ds:
-                print(
-                    f"{indent}请在 d: 后输入数据集关键词（如 d:pickup_fixh_570mm_rgb），"
-                    "或输入 d 列出数据集。",
-                    flush=True,
-                )
-                return True, None
-            matched = [
-                it for it in all_ckpts if q_ds in str(it.get("dataset") or "").lower()
-            ]
-            return True, (matched, f"数据集包含 {q_ds!r}", True)
-        if cleaned.startswith("/") and len(cleaned) > 1 and "/" not in cleaned[1:]:
-            is_ckpt_or_manifest = _resolve_checkpoint_dir(cleaned) is not None
-            if not is_ckpt_or_manifest and low.endswith(".json"):
-                try:
-                    is_ckpt_or_manifest = Path(cleaned).is_file()
-                except (OSError, ValueError):
-                    is_ckpt_or_manifest = False
-            if not is_ckpt_or_manifest:
-                kw = cleaned[1:].strip().lower()
-                matched = [
-                    it
-                    for it in all_ckpts
-                    if kw in str(it.get("label") or "").lower()
-                    or kw in str(it.get("kind") or "").lower()
-                    or kw in str(it.get("dataset") or "").lower()
-                    or (kw == "ema" and bool(it.get("is_ema")))
-                ]
-                return True, (matched, f"关键词 {kw!r}", True)
-        return False, None
-
-    def _parse_single_source(
-        raw_text: str, displayed: list[dict]
-    ) -> tuple[Callable, dict[str, str], str, Path | None]:
-        cleaned = raw_text.strip().strip("'\"").strip()
-        if not cleaned:
-            raise ValueError("请输入权重编号、路径、/关键词、d 或 module:factory")
-        if re.fullmatch(r"\d+", cleaned):
-            if not displayed:
-                raise ValueError("当前列表为空，请输入 all / d 检索，或直接粘贴路径")
-            idx = int(cleaned)
-            if not (1 <= idx <= len(displayed)):
-                raise ValueError(f"编号超出当前列表范围（有效 1-{len(displayed)}）")
-            if checkpoint_factory_builder is None:
-                raise ValueError("当前环境不支持加载原生 checkpoint，请使用 module:factory")
-            chosen = displayed[idx - 1]
-            ckpt_path = chosen["display_path"]
-            return (
-                checkpoint_factory_builder(str(ckpt_path)),
-                {"checkpoint": str(ckpt_path)},
-                infer_default_model_name(ckpt_path),
-                Path(ckpt_path),
-            )
-        resolved_ckpt = _resolve_checkpoint_dir(cleaned)
-        if resolved_ckpt is not None:
-            if checkpoint_factory_builder is None:
-                raise ValueError("当前环境不支持加载原生 checkpoint，请使用 module:factory")
-            return (
-                checkpoint_factory_builder(str(resolved_ckpt)),
-                {"checkpoint": str(resolved_ckpt)},
-                infer_default_model_name(resolved_ckpt),
-                resolved_ckpt,
-            )
-        path_exists = False
-        try:
-            path_exists = Path(cleaned).expanduser().exists()
-        except (OSError, ValueError):
-            path_exists = False
-        if ":" in cleaned and not path_exists:
-            if has_checkpoint_cli_options:
-                raise ValueError(
-                    "已传入原生权重专属参数（如 --device/--fixed-*/--policy.*），"
-                    "不能加载外部 module:factory，请选择原生 checkpoint"
-                )
-            factory = _resolve_policy_factory(cleaned)
-            return factory, {"policy": cleaned}, infer_default_model_name(cleaned), None
-        raise ValueError(
-            f"未找到有效 checkpoint（目录需含 policy.json）且不是有效的 module:factory: {cleaned}"
-        )
-
-    def _load_manifest_choice(manifest_file: Path) -> dict:
-        loaded = load_benchmark_manifest(
-            manifest_file,
-            checkpoint_factory_builder=checkpoint_factory_builder,
-            robot_model=robot_model,
-            has_checkpoint_cli_options=has_checkpoint_cli_options,
-        )
-        m_tasks = sorted(loaded["task_policy_factories"])
-        overlap = [t for t in selected_tasks if t in m_tasks]
-        if not overlap:
-            raise ValueError(
-                f"清单仅包含 {', '.join(m_tasks)}，与当前所选任务 {', '.join(selected_tasks)} "
-                "无交集，请重新选择"
-            )
-        if require_all_tasks and len(overlap) < len(selected_tasks):
-            missing = [t for t in selected_tasks if t not in m_tasks]
-            raise ValueError(
-                f"清单缺少指定题卡所需的任务 {', '.join(missing)}，请更换清单或权重"
-            )
-        return {
-            "default_factory": None,
-            "per_task_factories": loaded["task_policy_factories"],
-            "manifest_initial_poses": loaded["task_initial_poses"],
-            "inferred_model_name": _infer_manifest_model_name(
-                manifest_file, loaded.get("model_name")
-            ),
-            "manifest_tasks": overlap,
-            "generated_manifest_entries": None,
-            "selected_checkpoint_path": None,
-            "per_task_checkpoint_paths": loaded.get("task_checkpoint_paths", {}),
-            "per_task_overrides": loaded.get("task_overrides", {}),
-            "source_label": f"清单 {manifest_file.name} ({', '.join(overlap)})",
-        }
-
-    multi_task = len(selected_tasks) > 1
-    visible_all, scope_label, show_all_rows = _initial_view(selected_tasks)
-    displayed = _render_catalog(
-        visible_all,
-        scope_label,
-        show_all_rows=show_all_rows,
-        include_manifests=True,
-        multi_task_hint=multi_task,
-    )
-
-    if multi_task:
-        prompt_text = f"{step_prefix}选择策略 / 权重 [编号 / d / /关键词 / m 按任务 / q]: "
-    else:
-        tid = selected_tasks[0]
-        prompt_text = (
-            f"{step_prefix}选择 {tid} ({TASKS[tid].name_zh}) 策略 / 权重 "
-            "[编号 / d / /关键词 / 路径 / q]: "
-        )
-
-    while True:
-        raw = input_fn(prompt_text).strip()
-        if raw.lower() == "q":
-            raise _StartupAborted()
-        cleaned = raw.strip("'\"").strip()
-        low = cleaned.lower()
-
-        handled, filtered = _handle_filter_command(cleaned, task_scope=selected_tasks)
-        if handled:
-            if filtered is not None:
-                visible_all, scope_label, show_all_rows = filtered
-                displayed = _render_catalog(
-                    visible_all,
-                    scope_label,
-                    show_all_rows=show_all_rows,
-                    include_manifests=True,
-                    multi_task_hint=multi_task,
-                )
-            continue
-
-        if multi_task and low == "m":
-            per_task_factories: dict[str, Callable] = {}
-            per_task_ckpts: dict[str, Path] = {}
-            generated_entries: dict[str, dict[str, str]] = {}
-            assigned_names: list[str] = []
-            skip_hint = "" if require_all_tasks else " / s 跳过"
-            for tid in selected_tasks:
-                t_vis, t_scope, t_all = _initial_view([tid])
-                t_disp = _render_catalog(
-                    t_vis,
-                    f"{tid} ({TASKS[tid].name_zh}) — {t_scope}",
-                    show_all_rows=t_all,
-                    include_manifests=False,
-                    multi_task_hint=False,
-                    indent="    ",
-                )
-                while True:
-                    t_raw = input_fn(
-                        f"    - {tid} ({TASKS[tid].name_zh}) 权重 "
-                        f"[编号 / d / /关键词 / 路径{skip_hint}]: "
-                    ).strip()
-                    if t_raw.lower() == "q":
-                        raise _StartupAborted()
-                    if t_raw.lower() == "s":
-                        if require_all_tasks:
-                            print(
-                                "      已通过 --benchmark-cards 指定该任务，不能跳过。",
-                                flush=True,
-                            )
-                            continue
-                        break
-                    t_clean = t_raw.strip("'\"").strip()
-                    t_handled, t_filt = _handle_filter_command(
-                        t_clean, task_scope=[tid], indent="      "
-                    )
-                    if t_handled:
-                        if t_filt is not None:
-                            t_vis, t_scope, t_all = t_filt
-                            t_disp = _render_catalog(
-                                t_vis,
-                                f"{tid} ({TASKS[tid].name_zh}) — {t_scope}",
-                                show_all_rows=t_all,
-                                include_manifests=False,
-                                multi_task_hint=False,
-                                indent="    ",
-                            )
-                        continue
-                    try:
-                        factory, entry_spec, inferred, ckpt_p = _parse_single_source(
-                            t_clean, t_disp
-                        )
-                        per_task_factories[tid] = factory
-                        if ckpt_p is not None:
-                            per_task_ckpts[tid] = ckpt_p
-                        generated_entries[tid] = entry_spec
-                        assigned_names.append(inferred)
-                        break
-                    except Exception as exc:
-                        print(f"      输入无效: {exc}", flush=True)
-            if not per_task_factories:
-                print("  未分配任何任务权重，请重新选择或输入 q 退出。", flush=True)
-                continue
-            default_name = assigned_names[0] if len(set(assigned_names)) == 1 else "MyPolicy"
-            return {
-                "default_factory": None,
-                "per_task_factories": per_task_factories,
-                "manifest_initial_poses": {},
-                "inferred_model_name": default_name,
-                "manifest_tasks": list(per_task_factories),
-                "generated_manifest_entries": generated_entries,
-                "selected_checkpoint_path": None,
-                "per_task_checkpoint_paths": per_task_ckpts,
-                "source_label": f"按任务 {len(per_task_factories)} 个独立权重",
-            }
-
-        m_match = re.fullmatch(r"f(\d+)", low)
-        if m_match:
-            if not manifests:
-                print("当前未发现已保存清单，可直接粘贴 .json 路径。", flush=True)
-                continue
-            idx = int(m_match.group(1))
-            if 1 <= idx <= len(manifests):
-                try:
-                    return _load_manifest_choice(manifests[idx - 1]["path"])
-                except Exception as exc:
-                    print(f"清单加载失败: {exc}", flush=True)
-                    continue
-            print(f"清单编号超出范围（有效 f1-f{len(manifests)}）。", flush=True)
-            continue
-
-        # Check checkpoint / policy.json BEFORE treating .json as a multi-task manifest.
-        if _resolve_checkpoint_dir(cleaned) is None and low.endswith(".json"):
-            try:
-                m_path = Path(cleaned).expanduser()
-                is_file = m_path.is_file()
-            except (OSError, ValueError) as exc:
-                print(f"路径无效: {exc}", flush=True)
-                continue
-            if is_file:
-                try:
-                    return _load_manifest_choice(m_path)
-                except Exception as exc:
-                    print(f"清单加载失败: {exc}", flush=True)
-                    continue
-            print(f"未找到清单文件: {m_path}", flush=True)
-            continue
-
-        try:
-            factory, entry_spec, inferred, ckpt_p = _parse_single_source(cleaned, displayed)
-            src_desc = entry_spec.get("checkpoint") or entry_spec.get("policy") or inferred
-            return {
-                "default_factory": factory,
-                "per_task_factories": {},
-                "manifest_initial_poses": {},
-                "inferred_model_name": inferred,
-                "manifest_tasks": None,
-                "generated_manifest_entries": None,
-                "selected_checkpoint_path": ckpt_p,
-                "per_task_checkpoint_paths": {},
-                "source_label": str(src_desc),
-            }
-        except Exception as exc:
-            print(f"输入无效: {exc}", flush=True)
-
-
-def _prompt_model_name(
-    input_fn: Callable[[str], str],
-    *,
-    default_name: str,
-    step_prefix: str = "",
-) -> str:
-    """Confirm or customize policy display name used for tables and default output folder."""
-    raw = input_fn(
-        f"{step_prefix}策略名称（汇总表分组与目录标识）[直接回车={default_name}]: "
-    ).strip()
-    if raw.lower() == "q":
-        raise _StartupAborted()
-    return raw or default_name
-
-
-def _prompt_tier_scope(
-    input_fn: Callable[[str], str],
-    *,
-    has_semantic: bool,
-    step_prefix: str = "",
-) -> tuple[list[str] | None, bool]:
-    """Interactive difficulty tier + semantic card selector."""
-    if has_semantic:
-        print(
-            "  可选档位: L0 (分布内) / L1 (轻度OOD) / L2 (强OOD) / S (语言语义，仅语言策略)\n"
-            "  快捷输入: all (全部含S) | std (仅通用 L0+L1+L2，跳过S) | L0 | L0 L1 | L2 | S",
-            flush=True,
-        )
-    else:
-        print(
-            "  可选档位: L0 (分布内) / L1 (轻度OOD) / L2 (强OOD)\n"
-            "  快捷输入: all (L0+L1+L2) | L0 | L0 L1 | L2",
-            flush=True,
-        )
-    tier_map = {"0": "L0", "1": "L1", "2": "L2", "l0": "L0", "l1": "L1", "l2": "L2", "s": "S"}
-    while True:
-        raw = input_fn(f"{step_prefix}选择难度档位 [直接回车=all]: ").strip()
-        low = raw.lower()
-        if low == "q":
-            raise _StartupAborted()
-        if not raw or low == "all":
-            return None, has_semantic
-        if low in ("std", "nos", "no-s", "non-semantic", "通用"):
-            return None, False
-        tokens = [t.strip().lower() for t in raw.replace(",", " ").split() if t.strip()]
-        resolved: list[str] = []
-        valid = True
-        printed_error = False
-        for tok in tokens:
-            mapped = tier_map.get(tok)
-            if mapped is None:
-                valid = False
-                break
-            if mapped == "S" and not has_semantic:
-                print("  当前所选任务不含 S 语义题卡（或已禁用 S 卡），请选 L0/L1/L2。", flush=True)
-                valid = False
-                printed_error = True
-                break
-            resolved.append(mapped)
-        if valid and resolved:
-            unique_tiers = list(dict.fromkeys(resolved))
-            return unique_tiers, ("S" in unique_tiers)
-        if not printed_error:
-            print("  输入无效，请输入 all、std、L0、L1、L2（或多选空格分隔）。", flush=True)
-
-
-def _prompt_repeats(
-    input_fn: Callable[[str], str],
-    *,
-    step_prefix: str = "",
-    allow_quit: bool = False,
-) -> int:
-    """Ask for per-card repeat count K interactively when --benchmark-repeats was omitted."""
-    while True:
-        raw = input_fn(
-            f"{step_prefix}每张题卡重复测几轮（筛选填 1，正式 Mean±SD 建议 2 或 3）[直接回车=1]: "
-        ).strip()
-        if allow_quit and raw.lower() == "q":
-            raise _StartupAborted()
-        if not raw:
-            return 1
-        try:
-            k = int(raw)
-            if k >= 1:
-                return k
-        except ValueError:
-            pass
-        print(f"输入无效 {raw!r}，请输入 >= 1 的整数（或直接回车默认 1）。", flush=True)
-
-
-def _prompt_output_dir(
-    input_fn: Callable[[str], str],
-    *,
-    default_dir: Path,
-    step_prefix: str = "",
-) -> Path:
-    """Confirm or customize the benchmark output directory."""
-    while True:
-        raw = input_fn(f"{step_prefix}结果输出目录 [直接回车={default_dir}]: ").strip()
-        if raw.lower() == "q":
-            raise _StartupAborted()
-        cleaned = raw.strip("'\"").strip()
-        if not cleaned:
-            return default_dir
-        try:
-            cand = Path(cleaned).expanduser().resolve()
-            if cand.exists() and not cand.is_dir():
-                print(f"  路径已存在且不是目录: {cand}，请重新输入。", flush=True)
-                continue
-            return cand
-        except (OSError, ValueError) as exc:
-            print(f"  路径无效: {exc}，请重新输入。", flush=True)
-
-
-def _prompt_resume_if_needed(
-    input_fn: Callable[[str], str],
-    *,
-    overlap_count: int,
-    total_planned: int,
-    out_root: Path,
-) -> bool:
-    """Ask whether to skip overlapping completed trials found in output_dir."""
-    while True:
-        raw = (
-            input_fn(
-                f"检测到 {out_root} 中已有 {overlap_count}/{total_planned} 轮同模型记录，"
-                "是否跳过已完成题卡续测？[Y/n]: "
-            )
-            .strip()
-            .lower()
-        )
-        if raw == "q":
-            raise _StartupAborted()
-        if raw in ("", "y", "yes"):
-            return True
-        if raw in ("n", "no"):
-            return False
-        print("请输入 y（续测跳过已完成）或 n（重新测试并更新记录）。", flush=True)
-
-
-def _json_safe(value: object) -> object:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _save_generated_manifest(
-    out_root: Path,
-    *,
-    model_name: str,
-    defaults: Mapping[str, object] | None,
-    task_entries: Mapping[str, Mapping[str, str]],
-) -> Path:
-    """Save or merge an interactively built per-task manifest to <out_root>/run_manifest.json."""
-    out_root.mkdir(parents=True, exist_ok=True)
-    manifest_path = out_root / "run_manifest.json"
-    existing_defaults: dict[str, object] = {}
-    existing_tasks: dict[str, dict[str, object]] = {}
-    if manifest_path.is_file():
-        try:
-            prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(prev.get("defaults"), Mapping):
-                existing_defaults = dict(prev["defaults"])
-            if isinstance(prev.get("tasks"), Mapping):
-                for k, v in prev["tasks"].items():
-                    if isinstance(v, Mapping):
-                        existing_tasks[str(k).upper()] = dict(v)
-        except Exception:
-            pass
-    if defaults:
-        for k, v in defaults.items():
-            if v is None and k != "temporal_ensemble_coeff":
-                existing_defaults.pop(k, None)
-            else:
-                existing_defaults[k] = _json_safe(v)
-    for tid, spec in task_entries.items():
-        merged_entry = dict(existing_tasks.get(tid.upper(), {}))
-        merged_entry.pop("checkpoint", None)
-        merged_entry.pop("policy_path", None)
-        merged_entry.pop("policy", None)
-        merged_entry.pop("policy_factory", None)
-        merged_entry.update(spec)
-        existing_tasks[tid.upper()] = merged_entry
-    payload: dict[str, object] = {"model_name": model_name}
-    if existing_defaults:
-        payload["defaults"] = existing_defaults
-    payload["tasks"] = existing_tasks
-    manifest_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    return manifest_path
-
-
-def _prompt_episode_judgment(
-    input_fn: Callable[[str], str],
-    *,
-    card: BenchmarkCard,
-    round_idx: int,
-    repeats: int,
-    t_actual: float,
-    l_actual: float | None,
-    auto_clearance: float | None,
-    auto_retries: int | None,
-    early_reason: str | None,
-) -> tuple[dict | None, bool]:
-    """Step-by-step fill-in-the-blank interactive operator judgment with per-task S0-S4 rubric."""
-    spec = TASKS[card.task_id]
-    l_str = f"{l_actual:.2f}" if l_actual is not None else "-"
-    print(
-        "\n------------------------------------------------------------\n"
-        f"【本回合判定】{card.card_id} (R{round_idx}/{repeats}) | "
-        f"耗时 {t_actual:.1f}s | 路程 L={l_str}\n"
-        "  0) S0 (0分)      未启动 / 远离目标 / 未有效靠近\n"
-        f"  1) S1 (10分)     {spec.s1_desc}\n"
-        f"  2) S2 (25分)     {spec.s2_desc}\n"
-        f"  3) S3 (50分)     {spec.s3_desc}\n"
-        f"  4) S4 (70-100分) {spec.s4_desc}\n"
-        "  x) 安全事故 (0分)    redo) 本遍作废立即重跑\n"
-        "------------------------------------------------------------",
-        flush=True,
-    )
-
-    default_stage_input = ""
-    stage_hint = ""
-    if early_reason == "safety":
-        default_stage_input = "x"
-        stage_hint = " [直接回车=x安全事故]"
-    elif (
-        card.requires_whiteboard_cv
-        and auto_clearance is not None
-        and auto_clearance >= WHITEBOARD_SUCCESS_THRESHOLD
-    ):
-        default_stage_input = "4"
-        stage_hint = f" [直接回车=4(CV={auto_clearance * 100:.1f}%达标)]"
-
-    stage: str | None = None
-    while stage is None:
-        raw = input_fn(f"① 本回合达到哪个阶段 [0/1/2/3/4/x/redo]{stage_hint}: ").strip()
-        if not raw and default_stage_input:
-            raw = default_stage_input
-        low = raw.lower()
-        if low == "redo":
-            print("[BENCH] 已标记本次回合无效，立即重跑当前题卡。", flush=True)
-            return None, True
-        if low in ("x", "safety", "estop", "e-stop"):
-            return (
-                {
-                    "stage": "S0",
-                    "safety_violation": 1,
-                    "task_violations": 0,
-                    "completed_items": None,
-                    "total_items": card.target_count,
-                    "clearance_ratio": auto_clearance,
-                    "retries": int(auto_retries or 0),
-                    "notes": "safety-stop",
-                },
-                False,
-            )
-        # Backwards-compatible single-line shortcut (e.g. "s4 v=1", "s3 k=2/3", "4 v=1").
-        if any(ch.isspace() for ch in raw) or "=" in raw:
-            parts = raw.split(None, 1)
-            first_tok = parts[0]
-            rest = parts[1] if len(parts) > 1 else ""
-            shortcut = raw
-            if re.fullmatch(r"[0-4]", first_tok):
-                shortcut = f"S{first_tok}" + (f" {rest}" if rest else "")
-            try:
-                parsed = parse_operator_tag(
-                    shortcut,
-                    default_total_items=card.target_count,
-                    auto_clearance=auto_clearance,
-                    auto_retries=auto_retries,
-                )
-                if parsed["total_items"] != card.target_count:
-                    raise ValueError(
-                        f"本卡目标总件数为 {card.target_count}，不能改为 {parsed['total_items']}"
-                    )
-                return parsed, False
-            except ValueError as exc:
-                print(f"输入格式有误: {exc}", flush=True)
-                continue
-        if re.fullmatch(r"[0-4]", low):
-            stage = f"S{low}"
-        elif re.fullmatch(r"s[0-4]", low):
-            stage = low.upper()
-        else:
-            print("输入无效，请输入 0、1、2、3、4、x 或 redo。", flush=True)
-
-    step_labels = ("②", "③", "④", "⑤")
-    step_idx = 0
-
-    completed_items: int | None = None
-    if card.target_count > 1 and stage in ("S2", "S3"):
-        while True:
-            raw_k = input_fn(
-                f"{step_labels[step_idx]} 完成目标件数（共 {card.target_count} 件，"
-                f"填 0-{card.target_count}）[直接回车跳过]: "
-            ).strip()
-            if not raw_k:
-                completed_items = None
-                break
-            try:
-                k_val = int(raw_k)
-                if 0 <= k_val <= card.target_count:
-                    completed_items = k_val
-                    break
-            except ValueError:
-                pass
-            print(f"请输入 0 到 {card.target_count} 之间的整数，或直接回车跳过。", flush=True)
-        step_idx += 1
-
-    clearance_val = auto_clearance
-    if card.requires_whiteboard_cv and clearance_val is None and stage in ("S2", "S3", "S4"):
-        while True:
-            raw_c = input_fn(
-                f"{step_labels[step_idx]} T2 未获取到自动清除率，可手填清除率 "
-                "(如 0.85 或 85) [直接回车跳过]: "
-            ).strip()
-            if not raw_c:
-                break
-            try:
-                is_pct = raw_c.endswith("%")
-                c_num = float(raw_c.rstrip("%"))
-                c_norm = c_num / 100.0 if (is_pct or c_num > 1.0) else c_num
-                if math.isfinite(c_norm) and 0.0 <= c_norm <= 1.0:
-                    clearance_val = c_norm
-                    break
-            except ValueError:
-                pass
-            print("请输入 0-1 或 0-100 之间的清除率数值，或直接回车跳过。", flush=True)
-        step_idx += 1
-
-    v_dist = 0
-    while True:
-        raw_v = input_fn(
-            f"{step_labels[step_idx]} 是否有任务违约（抓错颜色/碰翻无关物等，填次数）[直接回车=0]: "
-        ).strip()
-        if not raw_v:
-            v_dist = 0
-            break
-        try:
-            v_val = int(raw_v)
-            if v_val >= 0:
-                v_dist = v_val
-                break
-        except ValueError:
-            pass
-        print("请输入 >= 0 的整数（直接回车表示无违约 0）。", flush=True)
-    step_idx += 1
-
-    retries = int(auto_retries or 0)
-    if stage != "S0" and not card.requires_whiteboard_cv:
-        auto_label = (
-            f"夹爪自动检测={auto_retries}" if auto_retries is not None else "默认=0"
-        )
-        while True:
-            raw_r = input_fn(
-                f"{step_labels[step_idx]} 本回合内抓滑重抓次数（{auto_label}，不是重复测几轮）"
-                f"[直接回车={retries}]: "
-            ).strip()
-            if not raw_r:
-                break
-            try:
-                r_val = int(raw_r)
-                if r_val >= 0:
-                    retries = r_val
-                    break
-            except ValueError:
-                pass
-            print(f"请输入 >= 0 的整数（直接回车沿用 {retries}）。", flush=True)
-
-    return (
-        {
-            "stage": stage,
-            "safety_violation": 0,
-            "task_violations": v_dist,
-            "completed_items": completed_items,
-            "total_items": card.target_count,
-            "clearance_ratio": clearance_val,
-            "retries": retries,
-            "notes": "",
-        },
-        False,
-    )
 
 
 class _EpisodeHotkeyWatcher:
@@ -1597,66 +283,6 @@ class _EpisodeHotkeyWatcher:
         return False
 
 
-def _build_schedule(
-    selected_cards: Sequence[BenchmarkCard], *, repeats: int, order: str
-) -> list[tuple[BenchmarkCard, int]]:
-    if order not in ("card", "round"):
-        raise ValueError(f"--benchmark-order must be 'card' or 'round', got {order!r}")
-    if order == "card":
-        return [(card, round_idx) for card in selected_cards for round_idx in range(1, repeats + 1)]
-    return [(card, round_idx) for round_idx in range(1, repeats + 1) for card in selected_cards]
-
-
-def _upsert_record(records: list[EpisodeScore], new_rec: EpisodeScore) -> list[EpisodeScore]:
-    """Upsert matching (model_name, round_index, card_id) without clobbering other tasks."""
-    key = (new_rec.model_name, new_rec.round_index, new_rec.card_id)
-    updated: list[EpisodeScore] = []
-    replaced = False
-    for rec in records:
-        if (rec.model_name, rec.round_index, rec.card_id) == key:
-            updated.append(new_rec)
-            replaced = True
-        else:
-            updated.append(rec)
-    if not replaced:
-        updated.append(new_rec)
-    return updated
-
-
-def _pending_key(entry: Mapping) -> tuple[str, int, str]:
-    return (
-        str(entry.get("model_name", "")),
-        int(entry.get("round_index", 1)),
-        str(entry.get("card_id", "")),
-    )
-
-
-def _upsert_pending(pending: list[dict], new_item: dict) -> list[dict]:
-    """Upsert pending annotation keyed by (model_name, round_index, card_id) without duplicates."""
-    key = _pending_key(new_item)
-    updated: list[dict] = []
-    replaced = False
-    for entry in pending:
-        if _pending_key(entry) == key:
-            updated.append(new_item)
-            replaced = True
-        else:
-            updated.append(entry)
-    if not replaced:
-        updated.append(new_item)
-    return updated
-
-
-def _write_pending_jsonl(pending: Sequence[Mapping], path: Path) -> None:
-    if not pending:
-        if path.exists():
-            path.unlink()
-        return
-    with path.open("w", encoding="utf-8") as p_stream:
-        for entry in pending:
-            p_stream.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
-
-
 def _read_fresh_snapshot(client, robot_model: str, *, timeout_s: float = 5.0):
     """Fetch a fresh controllable Host snapshot with bounded retry (mirrors evaluation.py)."""
     from alohamini.apps.evaluation import EvaluationGuard
@@ -1682,15 +308,15 @@ def _read_fresh_snapshot(client, robot_model: str, *, timeout_s: float = 5.0):
         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
 
-def _capture_live_camera_bgr(
-    client, camera: str | None, *, timeout_s: float = 1.5
-) -> tuple | None:
+def _capture_live_camera_bgr(client, camera: str | None, *, timeout_s: float = 1.5) -> tuple | None:
     """Capture a fresh live BGR frame (waking Host JPEG encoders after state-only reset)."""
     try:
         import cv2
         import numpy as np
 
         from alohamini.errors import ResponseTimeoutError
+
+        from .vision import _pick_camera_name
 
         read_fn = getattr(client, "refresh", None) or client.read
         deadline = time.monotonic() + timeout_s
@@ -1732,280 +358,6 @@ def _capture_initial_reset_config(snapshot, robot_model: str) -> dict | None:
     config = capture(snapshot, selected)
     config["source"] = "benchmark2pro_startup_pose"
     return config
-
-
-def _validate_pose_dict(pose: Mapping, *, allowed_dims: set[str], context: str) -> dict[str, float]:
-    """Validate canonical pose dimension names, finite values, and zero base velocities."""
-    velocities = {"x.vel", "y.vel", "theta.vel"}
-    cleaned: dict[str, float] = {}
-    for raw_k, raw_v in pose.items():
-        k = str(raw_k)
-        if k not in allowed_dims:
-            raise ValueError(f"Unknown pose dimension {k!r} in {context}")
-        v = float(raw_v)
-        if not math.isfinite(v):
-            raise ValueError(f"Non-finite pose value for {k!r} in {context}: {raw_v!r}")
-        if k in velocities and v != 0.0:
-            raise ValueError(f"Initial base velocity {k!r} must be 0.0 in {context}, got {v!r}")
-        cleaned[k] = v
-    return cleaned
-
-
-def _parse_init_pose_override(
-    init_pose_path: str | Path | Mapping | None,
-    *,
-    robot_model: str = "alohamini2pro",
-) -> dict[str, dict[str, float]] | None:
-    """Parse --benchmark-init-pose JSON file/string/dict into validated per-task or '*' pose map."""
-    if init_pose_path is None:
-        return None
-    from alohamini.fixed import dimensions
-
-    allowed_dims = set(dimensions(["arm_left", "arm_right", "base", "lift_axis"], robot_model))
-    if isinstance(init_pose_path, Mapping):
-        raw = dict(init_pose_path)
-    else:
-        text = str(init_pose_path).strip()
-        if text.startswith("{"):
-            raw = json.loads(text)
-        else:
-            raw = json.loads(Path(text).expanduser().read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping) or not raw:
-        raise ValueError("--benchmark-init-pose must be a non-empty JSON object")
-    if all(isinstance(v, Mapping) for v in raw.values()):
-        result: dict[str, dict[str, float]] = {}
-        for tid, pose in raw.items():
-            key = str(tid).upper()
-            if key != "*" and key not in TASKS:
-                raise ValueError(f"Unknown task_id {tid!r} in --benchmark-init-pose")
-            result[key] = _validate_pose_dict(
-                pose, allowed_dims=allowed_dims, context=f"--benchmark-init-pose[{key}]"
-            )
-        return result
-    return {
-        "*": _validate_pose_dict(raw, allowed_dims=allowed_dims, context="--benchmark-init-pose")
-    }
-
-
-def _clamp_reset_target(name: str, value: float, live_metadata: Mapping | None) -> float:
-    """Keep dataset/custom reset targets strictly inside live Host safe bounds."""
-    if name in ("x.vel", "y.vel", "theta.vel"):
-        return 0.0
-    if not isinstance(live_metadata, Mapping):
-        return float(value)
-    if name == "lift_axis.height_mm":
-        lift = live_metadata.get("lift_axis")
-        if isinstance(lift, Mapping) and "soft_min_mm" in lift and "soft_max_mm" in lift:
-            return max(float(lift["soft_min_mm"]), min(float(lift["soft_max_mm"]), float(value)))
-        return max(0.0, min(600.0, float(value)))
-    motors = live_metadata.get("motors")
-    if isinstance(motors, Mapping):
-        motor_key = name.removesuffix(".pos")
-        motor_meta = motors.get(motor_key)
-        if isinstance(motor_meta, Mapping):
-            norm = motor_meta.get("normalization")
-            if norm == "range_0_100":
-                return max(0.0, min(100.0, float(value)))
-            if norm == "range_m100_100":
-                return max(-100.0, min(100.0, float(value)))
-    return float(value)
-
-
-def _build_task_reset_config(
-    task_id: str,
-    startup_reset_config: Mapping | None,
-    robot_model: str,
-    *,
-    refs: Mapping[str, DemoReference],
-    init_pose_override: Mapping[str, Mapping[str, float]] | None,
-    manifest_initial_poses: Mapping[str, Mapping[str, float]] | None,
-    policy_fixed_config: Mapping | None,
-    live_metadata: Mapping | None,
-) -> tuple[dict | None, str]:
-    """Build validated 18-DoF v1 reset config (arms + lift + base vel=0) for the active task."""
-    from alohamini.fixed import dimensions, validate
-
-    allowed_dims = set(dimensions(["arm_left", "arm_right", "base", "lift_axis"], robot_model))
-    base_targets: dict[str, float] = {}
-    source_label = "启动待机姿态"
-    source_key = "benchmark2pro_startup_pose"
-
-    if startup_reset_config and isinstance(startup_reset_config.get("targets"), Mapping):
-        for k, v in startup_reset_config["targets"].items():
-            if k in allowed_dims:
-                base_targets[k] = _clamp_reset_target(k, float(v), live_metadata)
-
-    ref = refs.get(task_id)
-    if ref is not None and ref.initial_pose:
-        for k, v in ref.initial_pose.items():
-            if k in allowed_dims:
-                base_targets[k] = _clamp_reset_target(k, float(v), live_metadata)
-        source_label = f"{task_id} 数据集初始姿态 ({ref.dataset_name or ref.dataset_root})"
-        source_key = f"benchmark2pro_dataset_initial_pose:{task_id}"
-
-    if manifest_initial_poses and task_id in manifest_initial_poses:
-        for k, v in manifest_initial_poses[task_id].items():
-            if k in allowed_dims:
-                base_targets[k] = _clamp_reset_target(k, float(v), live_metadata)
-        source_label = f"{task_id} 清单自定义初始姿态"
-        source_key = f"benchmark2pro_manifest_initial_pose:{task_id}"
-
-    if init_pose_override:
-        override_pose = init_pose_override.get(task_id) or init_pose_override.get("*")
-        if override_pose:
-            for k, v in override_pose.items():
-                if k in allowed_dims:
-                    base_targets[k] = _clamp_reset_target(k, float(v), live_metadata)
-            source_label = f"{task_id} 自定义初始姿态 (--benchmark-init-pose)"
-            source_key = f"benchmark2pro_custom_initial_pose:{task_id}"
-
-    # Respect static policy fixed targets (e.g. --fixed-dimensions) so reset aligns with FixedGuard.
-    # Unbound --fixed-current dimensions are bound AFTER this reset completes!
-    if isinstance(policy_fixed_config, Mapping) and isinstance(
-        policy_fixed_config.get("targets"), Mapping
-    ):
-        for k, v in policy_fixed_config["targets"].items():
-            if k in allowed_dims:
-                base_targets[k] = _clamp_reset_target(k, float(v), live_metadata)
-
-    # Always hold base velocities at 0.0 during pre-episode reset so wheels are completely still.
-    for vel_dim in ("x.vel", "y.vel", "theta.vel"):
-        if vel_dim in allowed_dims:
-            base_targets[vel_dim] = 0.0
-
-    if not base_targets:
-        return None, source_label
-    config = {"version": 1, "targets": base_targets, "source": source_key}
-    validate(config, robot_model)
-    return config, source_label
-
-
-def _coerce_ensemble_coeff(value):
-    if value is None:
-        return None
-    if isinstance(value, str):
-        low = value.strip().lower()
-        if low == "none":
-            return None
-        if low == "checkpoint":
-            return "checkpoint"
-        num = float(low)
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        num = float(value)
-    else:
-        raise ValueError(f"Invalid temporal_ensemble_coeff in manifest: {value!r}")
-    if not math.isfinite(num) or num < 0:
-        raise ValueError(f"temporal_ensemble_coeff must be finite and >= 0, got {value!r}")
-    return num
-
-
-def load_benchmark_manifest(
-    manifest_path: str | Path,
-    *,
-    checkpoint_factory_builder: Callable[..., Callable] | None = None,
-    robot_model: str = "alohamini2pro",
-    has_checkpoint_cli_options: bool = False,
-) -> dict:
-    """Load per-task checkpoint/policy manifest JSON for single-task model switching."""
-    from alohamini.fixed import dimensions
-
-    path = Path(manifest_path).expanduser().resolve()
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, Mapping):
-        raise ValueError(f"Benchmark manifest must be a JSON object: {path}")
-    raw_tasks = data.get("tasks")
-    if not isinstance(raw_tasks, Mapping) or not raw_tasks:
-        raise ValueError(f"Benchmark manifest requires a non-empty 'tasks' mapping: {path}")
-
-    allowed_dims = set(dimensions(["arm_left", "arm_right", "base", "lift_axis"], robot_model))
-    defaults = data.get("defaults") if isinstance(data.get("defaults"), Mapping) else {}
-    override_keys = (
-        "n_action_steps",
-        "temporal_ensemble_coeff",
-        "fixed_dimensions",
-        "fixed_dataset",
-        "fixed_current",
-        "calibration_mode",
-        "goal_images",
-        "time_scale",
-        "language_replan_interval_s",
-    )
-    task_factories: dict[str, Callable] = {}
-    task_initial_poses: dict[str, dict[str, float]] = {}
-    task_checkpoint_paths: dict[str, Path] = {}
-    task_overrides: dict[str, dict[str, object]] = {}
-
-    def _resolve_rel(raw_p: str) -> str:
-        p = Path(str(raw_p)).expanduser()
-        return str(p if p.is_absolute() else (path.parent / p).resolve())
-
-    for raw_tid, entry in raw_tasks.items():
-        tid = str(raw_tid).upper()
-        if tid not in TASKS:
-            raise ValueError(f"Unknown task_id {raw_tid!r} in manifest {path}")
-        if not isinstance(entry, Mapping):
-            raise ValueError(f"Manifest entry for {tid} must be an object")
-        merged = {**defaults, **entry}
-        if isinstance(merged.get("initial_pose"), Mapping):
-            task_initial_poses[tid] = _validate_pose_dict(
-                merged["initial_pose"],
-                allowed_dims=allowed_dims,
-                context=f"manifest[{tid}].initial_pose",
-            )
-        ckpt = merged.get("checkpoint") or merged.get("policy_path")
-        pol_spec = merged.get("policy") or merged.get("policy_factory")
-        if ckpt and pol_spec:
-            raise ValueError(f"Manifest task {tid} cannot specify both checkpoint and policy")
-        if ckpt:
-            if checkpoint_factory_builder is None:
-                raise ValueError(f"Checkpoint loading is unavailable for manifest task {tid}")
-            ckpt_str = _resolve_rel(str(ckpt))
-            ckpt_overrides: dict[str, object] = {}
-            for k in override_keys:
-                if k not in merged:
-                    continue
-                val = merged[k]
-                if k == "temporal_ensemble_coeff":
-                    ckpt_overrides[k] = _coerce_ensemble_coeff(val)
-                elif k == "calibration_mode":
-                    if val is not None:
-                        ckpt_overrides[k] = str(val)
-                elif k == "fixed_dataset":
-                    if val is not None:
-                        ckpt_overrides[k] = _resolve_rel(str(val))
-                elif k == "goal_images":
-                    if isinstance(val, Mapping):
-                        ckpt_overrides[k] = {
-                            str(cam): _resolve_rel(str(img_p)) for cam, img_p in val.items()
-                        }
-                    elif val is not None:
-                        raise ValueError(f"Manifest task {tid} goal_images must be an object")
-                elif val is not None:
-                    ckpt_overrides[k] = val
-            task_factories[tid] = checkpoint_factory_builder(
-                ckpt_str,
-                ckpt_device=merged.get("device"),
-                ckpt_overrides=ckpt_overrides,
-            )
-            task_checkpoint_paths[tid] = Path(ckpt_str)
-            task_overrides[tid] = dict(ckpt_overrides)
-        elif pol_spec:
-            if has_checkpoint_cli_options:
-                raise ValueError(
-                    f"Manifest task {tid} uses external policy {pol_spec!r}, which cannot be "
-                    "combined with checkpoint-only CLI options (--device/--fixed-*/--policy.*)"
-                )
-            task_factories[tid] = _resolve_policy_factory(pol_spec)
-        else:
-            raise ValueError(f"Manifest task {tid} must specify 'checkpoint' or 'policy'")
-
-    return {
-        "model_name": data.get("model_name"),
-        "task_policy_factories": task_factories,
-        "task_initial_poses": task_initial_poses,
-        "task_checkpoint_paths": task_checkpoint_paths,
-        "task_overrides": task_overrides,
-    }
 
 
 def _policy_checkpoint_label(policy) -> str | None:
@@ -2093,7 +445,9 @@ def run_benchmark2pro(
     has_checkpoint_cli_options: bool = False,
     policy_hint: str | None = None,
     primary_checkpoint_path: str | Path | None = None,
+    primary_policy_spec: str | None = None,
     task_checkpoint_paths: Mapping[str, str | Path] | None = None,
+    task_policy_specs: Mapping[str, str] | None = None,
     task_manifest_overrides: Mapping[str, Mapping[str, object]] | None = None,
     execution_summary: Mapping[str, object] | None = None,
     interactive_setup: bool = False,
@@ -2131,11 +485,11 @@ def run_benchmark2pro(
       auto-loaded; every episode (starting from Episode 1) resets smoothly BEFORE inference starts.
     - Exact episode wall clock starts inside `run_evaluation()` right after preparation & reset,
       so pre-episode fixed.restore() never inflates real_time, E_time, or EPH.
-    - Interactive runs support a unified step-by-step startup wizard (task scope, checkpoint/policy
-      selection with auto-discovery & per-task manifest generation, model name, tiers/semantic,
-      repeats, output directory & auto-resume detection) and fill-in-the-blank episode judgment.
-    - Supports both multi-task checkpoints (`--policy.path`), external `--policy module:factory`,
-      and single-task multi-checkpoint manifests (`--benchmark-manifest`) with GPU cleanup.
+    - Separates display `model_name` from evaluation identity (`eval_id`) covering checkpoint
+      version, EMA flag, step, and effective inference config so variants never collide in resume,
+      JSONL upsert, or aggregated reports.
+    - Interactive runs support a unified step-by-step startup wizard, immutable per-run config
+      snapshots (`run_configs/`), and fill-in-the-blank episode judgment.
     """
     from alohamini.analysis.provenance import capture_policy, write_evaluation
     from alohamini.apps.evaluation import (
@@ -2170,8 +524,7 @@ def run_benchmark2pro(
         _resolve_policy_factory(policy_factory) if policy_factory is not None else None
     )
     per_task_factories: dict[str, Callable] = {
-        str(k).upper(): _resolve_policy_factory(v)
-        for k, v in (task_policy_factories or {}).items()
+        str(k).upper(): _resolve_policy_factory(v) for k, v in (task_policy_factories or {}).items()
     }
     active_manifest_poses: dict[str, dict[str, float]] = {
         str(k).upper(): dict(v) for k, v in (manifest_initial_poses or {}).items()
@@ -2189,9 +542,20 @@ def run_benchmark2pro(
     active_ckpt_path: Path | None = (
         Path(primary_checkpoint_path).expanduser() if primary_checkpoint_path is not None else None
     )
+    active_policy_spec: str | None = (
+        primary_policy_spec
+        if primary_policy_spec is not None
+        else (policy_factory if isinstance(policy_factory, str) else None)
+    )
     active_task_ckpts: dict[str, Path] = {
         str(k).upper(): Path(v).expanduser() for k, v in (task_checkpoint_paths or {}).items()
     }
+    active_task_policy_specs: dict[str, str] = {
+        str(k).upper(): str(v) for k, v in (task_policy_specs or {}).items()
+    }
+    for k, v in (task_policy_factories or {}).items():
+        if isinstance(v, str):
+            active_task_policy_specs.setdefault(str(k).upper(), v)
     active_task_overrides: dict[str, dict[str, object]] = {
         str(k).upper(): dict(v) for k, v in (task_manifest_overrides or {}).items()
     }
@@ -2236,6 +600,10 @@ def run_benchmark2pro(
         if not interactive_setup and default_factory is not None and not per_task_factories:
             policy_holder[0] = _load_and_validate_policy(default_factory, fps=fps)
             active_policy_factory = default_factory
+            if active_ckpt_path is None and active_policy_spec is None:
+                lbl = _policy_checkpoint_label(policy_holder[0])
+                if lbl:
+                    active_ckpt_path = Path(lbl).expanduser()
 
         wizard_step = 0
         wizard_header_printed = False
@@ -2308,6 +676,7 @@ def run_benchmark2pro(
                     has_checkpoint_cli_options=has_checkpoint_cli_options,
                     require_all_tasks=(card_ids is not None),
                     step_prefix=_next_wizard_prefix(),
+                    resolve_policy_factory=_resolve_policy_factory,
                 )
                 default_factory = picked["default_factory"]
                 per_task_factories = dict(picked["per_task_factories"])
@@ -2316,10 +685,16 @@ def run_benchmark2pro(
                 generated_manifest_entries = picked["generated_manifest_entries"]
                 if picked.get("selected_checkpoint_path") is not None:
                     active_ckpt_path = Path(picked["selected_checkpoint_path"])
+                if picked.get("selected_policy_spec") is not None:
+                    active_policy_spec = str(picked["selected_policy_spec"])
                 if picked.get("per_task_checkpoint_paths"):
                     active_task_ckpts = {
                         str(k).upper(): Path(v)
                         for k, v in picked["per_task_checkpoint_paths"].items()
+                    }
+                if picked.get("per_task_policy_specs"):
+                    active_task_policy_specs = {
+                        str(k).upper(): str(v) for k, v in picked["per_task_policy_specs"].items()
                     }
                 if picked.get("per_task_overrides"):
                     active_task_overrides = {
@@ -2395,20 +770,34 @@ def run_benchmark2pro(
                         f"No checkpoint/policy configured for task {card.task_id} in manifest"
                     )
 
+            active_tids = list(dict.fromkeys(c.task_id for c in selected_cards))
             schedule = _build_schedule(selected_cards, repeats=repeats, order=order)
             stamp = time.strftime("%Y%m%d_%H%M%S")
+
+            def _compute_task_identities() -> dict[str, EvalIdentity]:
+                identities: dict[str, EvalIdentity] = {}
+                for tid in active_tids:
+                    ckpt_p = active_task_ckpts.get(tid) or active_ckpt_path
+                    pol_spec = active_task_policy_specs.get(tid) or active_policy_spec
+                    merged_ov = {**effective_overrides, **active_task_overrides.get(tid, {})}
+                    identities[tid] = compute_eval_identity(
+                        checkpoint_path=ckpt_p,
+                        policy_spec=pol_spec,
+                        overrides=merged_ov or None,
+                        execution_summary=execution_summary,
+                    )
+                return identities
+
+            task_identities = _compute_task_identities()
 
             def _resolve_out_root() -> Path:
                 if chosen_output_dir is not None:
                     return Path(chosen_output_dir).expanduser().resolve()
                 if interactive_setup and not non_interactive and prompt_output_dir:
-                    return (
-                        ws_paths.logs / f"bench_{_sanitize_slug(chosen_model_name)}"
-                    ).resolve()
+                    slug = default_output_dir_slug(chosen_model_name, task_identities)
+                    return (ws_paths.logs / slug).resolve()
                 return (
-                    ws_paths.logs
-                    / "benchmark2pro"
-                    / f"{_sanitize_slug(chosen_model_name)}_{stamp}"
+                    ws_paths.logs / "benchmark2pro" / f"{_sanitize_slug(chosen_model_name)}_{stamp}"
                 )
 
             def _inspect_out_root(target_dir: Path) -> tuple[list[EpisodeScore], list[dict], int]:
@@ -2421,13 +810,19 @@ def run_benchmark2pro(
                         raw_ln = raw_ln.strip()
                         if raw_ln:
                             pend_list = _upsert_pending(pend_list, json.loads(raw_ln))
-                ex_keys: set[tuple[str, int, str]] = {
-                    (r.model_name, r.round_index, r.card_id) for r in ex_recs
-                } | {_pending_key(entry) for entry in pend_list}
+                ex_keys: set[tuple[str, str, int, str]] = {_record_key(r) for r in ex_recs} | {
+                    _pending_key(entry) for entry in pend_list
+                }
                 ov_cnt = sum(
                     1
                     for card, r_idx in schedule
-                    if (chosen_model_name, r_idx, card.card_id) in ex_keys
+                    if (
+                        chosen_model_name,
+                        task_identities[card.task_id].eval_id or "",
+                        r_idx,
+                        card.card_id,
+                    )
+                    in ex_keys
                 )
                 return ex_recs, pend_list, ov_cnt
 
@@ -2452,13 +847,19 @@ def run_benchmark2pro(
             ) -> list[tuple[BenchmarkCard, int]]:
                 if not use_resume:
                     return list(schedule)
-                ex_keys = {
-                    (r.model_name, r.round_index, r.card_id) for r in ex_recs
-                } | {_pending_key(entry) for entry in pend_list}
+                ex_keys = {_record_key(r) for r in ex_recs} | {
+                    _pending_key(entry) for entry in pend_list
+                }
                 return [
                     (card, r_idx)
                     for card, r_idx in schedule
-                    if (chosen_model_name, r_idx, card.card_id) not in ex_keys
+                    if (
+                        chosen_model_name,
+                        task_identities[card.task_id].eval_id or "",
+                        r_idx,
+                        card.card_id,
+                    )
+                    not in ex_keys
                 ]
 
             remaining_schedule = _compute_remaining(
@@ -2470,13 +871,12 @@ def run_benchmark2pro(
                 while True:
                     primary_meta = None
                     meta_ckpts: list[Path] = []
-                    active_tids = list(dict.fromkeys(c.task_id for c in selected_cards))
                     if (
                         active_ckpt_path is not None
                         and (active_ckpt_path / "policy.json").is_file()
                     ):
                         primary_meta = _read_checkpoint_meta(
-                            active_ckpt_path, is_ema=("ema" in active_ckpt_path.name.lower())
+                            active_ckpt_path, is_ema=_is_ema_name(active_ckpt_path.name)
                         )
                         meta_ckpts.append(active_ckpt_path)
                     elif active_task_ckpts:
@@ -2486,7 +886,7 @@ def run_benchmark2pro(
                                 meta_ckpts.append(p)
                         if len(meta_ckpts) == 1:
                             primary_meta = _read_checkpoint_meta(
-                                meta_ckpts[0], is_ema=("ema" in meta_ckpts[0].name.lower())
+                                meta_ckpts[0], is_ema=_is_ema_name(meta_ckpts[0].name)
                             )
 
                     meta_badge = _format_ckpt_tag(primary_meta) if primary_meta else ""
@@ -2495,7 +895,7 @@ def run_benchmark2pro(
                         for tid in active_tids[:3]:
                             t_p = active_task_ckpts.get(tid)
                             t_meta = (
-                                _read_checkpoint_meta(t_p, is_ema=("ema" in t_p.name.lower()))
+                                _read_checkpoint_meta(t_p, is_ema=_is_ema_name(t_p.name))
                                 if t_p is not None and (t_p / "policy.json").is_file()
                                 else None
                             )
@@ -2529,6 +929,13 @@ def run_benchmark2pro(
                     reset_summary = (
                         "开启（每回合推理前归位 18 维初始姿态）" if auto_reset else "关闭"
                     )
+                    unique_eids = list(
+                        dict.fromkeys(
+                            ident.eval_id
+                            for ident in task_identities.values()
+                            if ident.eval_id is not None
+                        )
+                    )
                     plan_lines = [
                         "\n------------------------------------------------------------",
                         "【本次评测计划】",
@@ -2536,6 +943,13 @@ def run_benchmark2pro(
                         f"  权重来源: {policy_source_label}",
                         f"  推理参数: {infer_line}",
                     ]
+                    if unique_eids:
+                        eid_disp = (
+                            unique_eids[0]
+                            if len(unique_eids) == 1
+                            else f"{unique_eids[0]} 等 {len(unique_eids)} 项"
+                        )
+                        plan_lines.append(f"  评测标识: {eid_disp}")
                     if trained_tasks:
                         vocab_disp = " | ".join(trained_tasks[:6]) + (
                             " | ..." if len(trained_tasks) > 6 else ""
@@ -2579,6 +993,7 @@ def run_benchmark2pro(
                     if confirm in ("e", "edit"):
                         prev_model = chosen_model_name
                         prev_out = out_root
+                        prev_identities = dict(task_identities)
                         chosen_model_name = _prompt_model_name(
                             input_fn, default_name=chosen_model_name, step_prefix="  "
                         )
@@ -2660,8 +1075,13 @@ def run_benchmark2pro(
                                 flush=True,
                             )
 
+                        task_identities = _compute_task_identities()
                         out_root = _resolve_out_root()
-                        if out_root != prev_out or chosen_model_name != prev_model:
+                        if (
+                            out_root != prev_out
+                            or chosen_model_name != prev_model
+                            or task_identities != prev_identities
+                        ):
                             existing_records, pending_entries, overlap_count = _inspect_out_root(
                                 out_root
                             )
@@ -2686,6 +1106,7 @@ def run_benchmark2pro(
                 "dataset_root": None,
                 "results_jsonl": None,
                 "pending_annotations_jsonl": None,
+                "run_config_json": None,
                 "summary_csv": None,
                 "summary_md": None,
                 "summary_xlsx": None,
@@ -2699,21 +1120,10 @@ def run_benchmark2pro(
         model_name = chosen_model_name
         manifest_initial_poses = active_manifest_poses
         out_root.mkdir(parents=True, exist_ok=True)
-        if generated_manifest_entries:
-            saved_manifest = _save_generated_manifest(
-                out_root,
-                model_name=model_name,
-                defaults=effective_overrides or manifest_defaults,
-                task_entries=generated_manifest_entries,
-            )
-            print(
-                f"[BENCH] 已自动保存多权重清单: {saved_manifest} "
-                "（下次可直接用 --benchmark-manifest 复用）",
-                flush=True,
-            )
 
         records: list[EpisodeScore] = list(existing_records)
         if not remaining_schedule:
+            # Never overwrite run_manifest.json or write empty run_configs on a 0-trial resume.
             if interactive_setup and not non_interactive:
                 print(
                     f"[BENCH] 所选 {len(schedule)} 轮题卡均已完成，直接刷新汇总报表。",
@@ -2728,6 +1138,7 @@ def run_benchmark2pro(
                 "dataset_root": None,
                 "results_jsonl": str(results_path),
                 "pending_annotations_jsonl": str(pending_path) if pending_entries else None,
+                "run_config_json": None,
                 "summary_csv": str(out_root / "summary.csv"),
                 "summary_md": str(out_root / "summary.md"),
                 "summary_xlsx": str(xlsx_path),
@@ -2765,6 +1176,33 @@ def run_benchmark2pro(
         EvaluationGuard(client, robot_model).check(initial)
         _bind_calibration(policy_holder[0], initial)
         check_calibration(policy_holder[0].robot_metadata, initial)
+
+        # Persist config snapshot and reusable manifest only after startup & Host checks pass.
+        run_config_path = _save_run_config(
+            out_root,
+            stamp=stamp,
+            model_name=model_name,
+            task_identities=task_identities,
+            defaults=effective_overrides or manifest_defaults,
+            execution_summary=execution_summary,
+            tasks=active_tids,
+            tiers=list(dict.fromkeys(c.tier for c in selected_cards)),
+            repeats=repeats,
+            order=order,
+            auto_reset=auto_reset,
+        )
+        if generated_manifest_entries:
+            saved_manifest = _save_generated_manifest(
+                out_root,
+                model_name=model_name,
+                defaults=effective_overrides or manifest_defaults,
+                task_entries=generated_manifest_entries,
+            )
+            print(
+                f"[BENCH] 已自动保存多权重清单: {saved_manifest} "
+                "（下次可直接用 --benchmark-manifest 复用）",
+                flush=True,
+            )
         # When auto_reset=True, defer _capture_current_targets until AFTER the task's reset so
         # --fixed-current locks onto the reset dataset pose instead of a stale startup pose!
         if not auto_reset:
@@ -2782,9 +1220,7 @@ def run_benchmark2pro(
 
         # Only embed fixed_dimensions in dataset metadata when one shared policy covers all tasks.
         ds_fixed = (
-            fixed_config
-            if (fixed_config and not per_task_factories and not auto_reset)
-            else None
+            fixed_config if (fixed_config and not per_task_factories and not auto_reset) else None
         )
         dataset = LocalDataset(
             ds_path,
@@ -2897,6 +1333,7 @@ def run_benchmark2pro(
                 if auto_reset
                 else (None, "")
             )
+            card_ident = task_identities.get(card.task_id)
 
             while True:
                 ref = refs.get(card.task_id)
@@ -3096,6 +1533,12 @@ def run_benchmark2pro(
                 auto_clearance: float | None = None
                 if card.requires_whiteboard_cv and early_reason != "safety":
                     try:
+                        from .vision import (
+                            compute_dataset_whiteboard_clearance,
+                            compute_whiteboard_clearance,
+                            load_episode_boundary_frames,
+                        )
+
                         debug_img = (
                             out_root / "whiteboard_debug" / f"r{round_idx}_{card.card_id}.png"
                         )
@@ -3163,9 +1606,7 @@ def run_benchmark2pro(
                             "completed_items": judged.get("completed_items"),
                             "total_items": int(judged.get("total_items", card.target_count)),
                             "clearance_ratio": judged.get("clearance_ratio", auto_clearance),
-                            "retries": int(
-                                judged.get("retries", int(auto_retries or 0))
-                            ),
+                            "retries": int(judged.get("retries", int(auto_retries or 0))),
                             "notes": str(judged.get("notes", "auto-verified")),
                         }
                     elif early_reason == "safety":
@@ -3213,6 +1654,29 @@ def run_benchmark2pro(
                     )
                     parsed = parsed_opt or {}
 
+                ep_ckpt_label = _policy_checkpoint_label(policy)
+                ep_ov = {**effective_overrides, **active_task_overrides.get(card.task_id, {})}
+                ep_ckpt_meta = (
+                    _read_checkpoint_meta(
+                        Path(ep_ckpt_label), is_ema=_is_ema_name(Path(ep_ckpt_label).name)
+                    )
+                    if ep_ckpt_label and (Path(ep_ckpt_label) / "policy.json").is_file()
+                    else None
+                )
+                ep_infer_summary = (
+                    card_ident.inference_summary
+                    if card_ident is not None and card_ident.inference_summary is not None
+                    else _format_inference_summary(ep_ckpt_meta, ep_ov, execution_summary)
+                )
+                ep_eval_id = card_ident.eval_id if card_ident is not None else None
+                ep_ckpt_path = (
+                    card_ident.checkpoint_path
+                    if card_ident is not None and card_ident.checkpoint_path is not None
+                    else ep_ckpt_label
+                )
+                ep_weight_variant = card_ident.weight_variant if card_ident is not None else None
+                ep_ckpt_step = card_ident.checkpoint_step if card_ident is not None else None
+
                 if pending_unverified:
                     pending_item = {
                         "episode_index": recorded_ep_idx,
@@ -3220,6 +1684,11 @@ def run_benchmark2pro(
                         "task_id": card.task_id,
                         "tier": card.tier,
                         "model_name": model_name,
+                        "eval_id": ep_eval_id,
+                        "checkpoint_path": ep_ckpt_path,
+                        "weight_variant": ep_weight_variant,
+                        "checkpoint_step": ep_ckpt_step,
+                        "inference_summary": ep_infer_summary,
                         "round_index": round_idx,
                         "stage": None,
                         "status": "pending_judgment",
@@ -3237,16 +1706,6 @@ def run_benchmark2pro(
                     }
                     pending_entries = _upsert_pending(pending_entries, pending_item)
                     _write_pending_jsonl(pending_entries, pending_path)
-                    pend_ckpt_label = _policy_checkpoint_label(policy)
-                    pend_ckpt_meta = (
-                        _read_checkpoint_meta(Path(pend_ckpt_label))
-                        if pend_ckpt_label and (Path(pend_ckpt_label) / "policy.json").is_file()
-                        else None
-                    )
-                    pend_ov = {
-                        **effective_overrides,
-                        **active_task_overrides.get(card.task_id, {}),
-                    }
                     manifest_entries.append(
                         {
                             "episode_index": recorded_ep_idx,
@@ -3256,11 +1715,12 @@ def run_benchmark2pro(
                             "tier": card.tier,
                             "prompt": card.prompt,
                             "status": "pending_judgment",
-                            "policy_checkpoint": pend_ckpt_label,
+                            "eval_id": ep_eval_id,
+                            "weight_variant": ep_weight_variant,
+                            "checkpoint_step": ep_ckpt_step,
+                            "policy_checkpoint": ep_ckpt_label,
                             "fixed_dimensions": fixed_config,
-                            "inference_summary": _format_inference_summary(
-                                pend_ckpt_meta, pend_ov, execution_summary
-                            ),
+                            "inference_summary": ep_infer_summary,
                         }
                     )
                     print(
@@ -3314,25 +1774,20 @@ def run_benchmark2pro(
                     dataset_root=str(ds_path),
                     source="real",
                     notes=parsed["notes"],
+                    eval_id=ep_eval_id,
+                    checkpoint_path=ep_ckpt_path,
+                    weight_variant=ep_weight_variant,
+                    checkpoint_step=ep_ckpt_step,
+                    inference_summary=ep_infer_summary,
                 )
                 scored = score_episode(outcome, card=card)
                 records = _upsert_record(records, scored)
-                scored_key = (scored.model_name, scored.round_index, scored.card_id)
+                scored_key = _record_key(scored)
                 if any(_pending_key(entry) == scored_key for entry in pending_entries):
                     pending_entries = [
                         entry for entry in pending_entries if _pending_key(entry) != scored_key
                     ]
                     _write_pending_jsonl(pending_entries, pending_path)
-                ep_ckpt_label = _policy_checkpoint_label(policy)
-                ep_ckpt_meta = (
-                    _read_checkpoint_meta(Path(ep_ckpt_label))
-                    if ep_ckpt_label and (Path(ep_ckpt_label) / "policy.json").is_file()
-                    else None
-                )
-                ep_ov = {**effective_overrides, **active_task_overrides.get(card.task_id, {})}
-                ep_infer_summary = _format_inference_summary(
-                    ep_ckpt_meta, ep_ov, execution_summary
-                )
                 manifest_entries.append(
                     {
                         "episode_index": recorded_ep_idx,
@@ -3347,6 +1802,9 @@ def run_benchmark2pro(
                         "t_actual_s": scored.t_actual_s,
                         "l_actual": scored.l_actual,
                         "retries": scored.retries,
+                        "eval_id": ep_eval_id,
+                        "weight_variant": ep_weight_variant,
+                        "checkpoint_step": ep_ckpt_step,
                         "policy_checkpoint": ep_ckpt_label,
                         "fixed_dimensions": fixed_config,
                         "inference_summary": ep_infer_summary,
@@ -3399,6 +1857,7 @@ def run_benchmark2pro(
         "dataset_root": str(ds_path),
         "results_jsonl": str(results_path),
         "pending_annotations_jsonl": str(pending_path) if pending_entries else None,
+        "run_config_json": str(run_config_path),
         "summary_csv": str(out_root / "summary.csv"),
         "summary_md": str(out_root / "summary.md"),
         "summary_xlsx": str(xlsx_path),
@@ -3429,6 +1888,11 @@ def backfill_result(
     refs_path: str | Path | None = None,
     robot_model: str = "alohamini2pro",
     source: str = "real",
+    eval_id: str | None = None,
+    checkpoint_path: str | None = None,
+    weight_variant: str | None = None,
+    checkpoint_step: str | None = None,
+    inference_summary: str | None = None,
 ) -> dict:
     """Backfill or update a single scored card in output_dir and refresh CSV/MD/XLSX."""
     out_root = Path(output_dir).expanduser().resolve()
@@ -3438,6 +1902,79 @@ def backfill_result(
     refs = _merge_demo_refs(refs_path)
     ref = refs.get(card.task_id)
     l_demo = ref.median_l_demo if ref is not None else None
+
+    # Load existing results & pending annotations up front so add-result updates the
+    # matching eval_id in place instead of creating a conflicting [legacy] duplicate row.
+    results_path = out_root / "results.jsonl"
+    existing = load_results_jsonl(results_path) if results_path.is_file() else []
+    pending_path = out_root / "pending_annotations.jsonl"
+    pending_entries: list[dict] = []
+    if pending_path.is_file():
+        try:
+            for ln in pending_path.read_text(encoding="utf-8").splitlines():
+                ln = ln.strip()
+                if ln:
+                    pending_entries.append(json.loads(ln))
+        except Exception:
+            pending_entries = []
+
+    matching_meta: dict[str, dict[str, str | None]] = {}
+    for entry in pending_entries:
+        if (
+            str(entry.get("model_name", "")) == model_name
+            and int(entry.get("round_index", 1)) == int(round_index)
+            and str(entry.get("card_id", "")) == card.card_id
+        ):
+            eid_key = str(entry.get("eval_id") or "")
+            matching_meta.setdefault(
+                eid_key,
+                {
+                    "eval_id": entry.get("eval_id"),
+                    "checkpoint_path": entry.get("checkpoint_path"),
+                    "weight_variant": entry.get("weight_variant"),
+                    "checkpoint_step": entry.get("checkpoint_step"),
+                    "inference_summary": entry.get("inference_summary"),
+                },
+            )
+    for rec in existing:
+        if (
+            rec.model_name == model_name
+            and rec.round_index == int(round_index)
+            and rec.card_id == card.card_id
+        ):
+            eid_key = str(rec.eval_id or "")
+            matching_meta.setdefault(
+                eid_key,
+                {
+                    "eval_id": rec.eval_id,
+                    "checkpoint_path": rec.checkpoint_path,
+                    "weight_variant": rec.weight_variant,
+                    "checkpoint_step": rec.checkpoint_step,
+                    "inference_summary": rec.inference_summary,
+                },
+            )
+
+    if eval_id is None:
+        if len(matching_meta) > 1:
+            candidates = sorted(k or "<legacy>" for k in matching_meta)
+            raise ValueError(
+                f"Multiple eval_id variants found for {model_name} {card.card_id} "
+                f"(R{round_index}): {', '.join(candidates)}; pass --eval-id to specify "
+                "which variant to update."
+            )
+        if len(matching_meta) == 1:
+            inherited = next(iter(matching_meta.values()))
+            eval_id = inherited["eval_id"]
+            checkpoint_path = checkpoint_path or inherited["checkpoint_path"]
+            weight_variant = weight_variant or inherited["weight_variant"]
+            checkpoint_step = checkpoint_step or inherited["checkpoint_step"]
+            inference_summary = inference_summary or inherited["inference_summary"]
+    elif eval_id in matching_meta:
+        inherited = matching_meta[eval_id]
+        checkpoint_path = checkpoint_path or inherited["checkpoint_path"]
+        weight_variant = weight_variant or inherited["weight_variant"]
+        checkpoint_step = checkpoint_step or inherited["checkpoint_step"]
+        inference_summary = inference_summary or inherited["inference_summary"]
 
     metrics = None
     ds_str = None
@@ -3453,6 +1990,8 @@ def backfill_result(
         )
         if clearance_ratio is None and card.requires_whiteboard_cv:
             try:
+                from .vision import compute_dataset_whiteboard_clearance
+
                 wb = compute_dataset_whiteboard_clearance(ds_path, episode_index)
                 clearance_ratio = wb.clearance_ratio
             except Exception:
@@ -3500,13 +2039,22 @@ def backfill_result(
         dataset_root=ds_str,
         source=source,
         notes=notes,
+        eval_id=eval_id,
+        checkpoint_path=checkpoint_path,
+        weight_variant=weight_variant,
+        checkpoint_step=checkpoint_step,
+        inference_summary=inference_summary,
     )
     scored = score_episode(outcome, card=card)
 
-    results_path = out_root / "results.jsonl"
-    existing = load_results_jsonl(results_path) if results_path.is_file() else []
     records = _upsert_record(existing, scored)
     write_results_jsonl(records, results_path)
+    scored_key = _record_key(scored)
+    if pending_entries and any(_pending_key(entry) == scored_key for entry in pending_entries):
+        remaining_pending = [
+            entry for entry in pending_entries if _pending_key(entry) != scored_key
+        ]
+        _write_pending_jsonl(remaining_pending, pending_path)
     csv_path = write_summary_csv(records, out_root / "summary.csv")
     summary = aggregate_results(records, cards=cards)
     md_path = out_root / "summary.md"
@@ -3605,6 +2153,8 @@ def score_saved_dataset(
             and card.requires_whiteboard_cv
         ):
             try:
+                from .vision import compute_dataset_whiteboard_clearance
+
                 wb = compute_dataset_whiteboard_clearance(
                     root, ep_idx, camera=whiteboard_camera, roi=roi_tuple
                 )
@@ -3656,6 +2206,11 @@ def score_saved_dataset(
             dataset_root=str(root),
             source=source if raw_source is None else str(raw_source),
             notes="" if raw_notes is None else str(raw_notes),
+            eval_id=item.get("eval_id"),
+            checkpoint_path=item.get("checkpoint_path"),
+            weight_variant=item.get("weight_variant"),
+            checkpoint_step=item.get("checkpoint_step"),
+            inference_summary=item.get("inference_summary"),
         )
         scored_records.append(score_episode(outcome, card=card))
 

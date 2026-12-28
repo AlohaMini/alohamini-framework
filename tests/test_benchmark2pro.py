@@ -1029,9 +1029,11 @@ def test_minimal_cli_and_suite_imports_stay_stdlib_only():
     code = (
         "import sys; "
         "from alohamini.benchmark import default_cards, load_builtin_demo_refs; "
+        "import alohamini.benchmark.checkpoints, alohamini.benchmark.session, "
+        "alohamini.benchmark.manifest, alohamini.benchmark.wizard, alohamini.benchmark.runner; "
         "assert len(default_cards()) == 40; "
         "assert len(load_builtin_demo_refs()) == 6; "
-        "heavy = [m for m in ('cv2', 'numpy', 'pyarrow') if m in sys.modules]; "
+        "heavy = [m for m in ('cv2', 'numpy', 'pyarrow', 'torch') if m in sys.modules]; "
         "assert not heavy, f'Unexpected heavy imports: {heavy}'"
     )
     proc = subprocess.run(
@@ -2335,9 +2337,7 @@ def test_startup_wizard_auditor_edge_cases(tmp_path, monkeypatch):
     tier_inputs = iter(["L3", "S", "L0"])
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        chosen_tiers, inc_sem = _prompt_tier_scope(
-            lambda _: next(tier_inputs), has_semantic=False
-        )
+        chosen_tiers, inc_sem = _prompt_tier_scope(lambda _: next(tier_inputs), has_semantic=False)
     assert chosen_tiers == ["L0"] and inc_sem is False
     assert "输入无效" in buf.getvalue()
     assert "不含 S 语义题卡" in buf.getvalue()
@@ -2403,7 +2403,7 @@ def test_startup_wizard_auditor_edge_cases(tmp_path, monkeypatch):
             "127.0.0.1",
             "alohamini2pro",
             tasks=["T1"],
-            checkpoint_factory_builder=lambda p, **_kw: (lambda: None),
+            checkpoint_factory_builder=lambda p, **_kw: lambda: None,
             has_checkpoint_cli_options=True,
             interactive_setup=True,
             prompt_model_name=True,
@@ -2803,10 +2803,607 @@ def test_startup_wizard_v2_auditor_p0_p1_p2_fixes(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     loaded_m = load_benchmark_manifest(
-        m_file, checkpoint_factory_builder=lambda p, **_kw: (lambda: None)
+        m_file, checkpoint_factory_builder=lambda p, **_kw: lambda: None
     )
     assert loaded_m["task_overrides"]["T1"] == {
         "n_action_steps": 15,
         "fixed_dimensions": ["lift_axis"],
     }
     assert loaded_m["task_overrides"]["T6"] == {"n_action_steps": 25}
+
+
+def test_eval_identity_isolation_for_ema_steps_and_inference_configs(tmp_path, monkeypatch):
+    """P1-1: Separate display model_name from eval_id across EMA, steps, and inference configs."""
+    import zipfile
+
+    from alohamini.benchmark.runner import (
+        compute_eval_identity,
+        default_output_dir_slug,
+        run_benchmark2pro,
+    )
+    from alohamini.benchmark.scoring import EpisodeScore, aggregate_results, load_results_jsonl
+    from alohamini.datasets.record import state_names
+
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    runs = ws / "runs"
+
+    step400 = runs / "jam" / "checkpoints" / "000400" / "pretrained_model"
+    step860_std = runs / "jam" / "checkpoints" / "000860" / "pretrained_model"
+    step860_ema = runs / "jam" / "checkpoints" / "000860" / "ema_pretrained_model"
+    for p, weights_tag in (
+        (step400, "standard"),
+        (step860_std, "standard"),
+        (step860_ema, "ema"),
+    ):
+        p.mkdir(parents=True)
+        (p / "policy.json").write_text(
+            json.dumps(
+                {
+                    "kind": "jam",
+                    "training": {"dataset": "pickup_fixh_570mm_rgb", "weights": weights_tag},
+                    "config": {"n_action_steps": 8, "chunk_size": 16},
+                }
+            ),
+            encoding="utf-8",
+        )
+    std_link = runs / "jam" / "checkpoint"
+    ema_link = runs / "jam" / "checkpoint-ema"
+    std_link.symlink_to(step860_std)
+    ema_link.symlink_to(step860_ema)
+
+    id_std = compute_eval_identity(checkpoint_path=std_link)
+    id_ema = compute_eval_identity(checkpoint_path=ema_link)
+    id_s400 = compute_eval_identity(checkpoint_path=step400)
+    id_cfg20 = compute_eval_identity(checkpoint_path=std_link, overrides={"n_action_steps": 20})
+
+    assert len({id_std.eval_id, id_ema.eval_id, id_s400.eval_id, id_cfg20.eval_id}) == 4
+    assert id_std.weight_variant == "standard" and id_std.checkpoint_step == "000860"
+    assert id_ema.weight_variant == "ema" and id_ema.checkpoint_step == "000860"
+    assert id_s400.checkpoint_step == "000400"
+    assert default_output_dir_slug("jam", {"T1": id_std}) == "bench_jam"
+    assert default_output_dir_slug("jam", {"T1": id_ema}) == "bench_jam_ema"
+    assert default_output_dir_slug("jam", {"T1": id_s400}) == "bench_jam_step000400"
+
+    # Run Standard (S4) then EMA (S2) then Standard+n_action_steps=20 (S3) into the SAME dir
+    # with resume=True and identical display model_name="jam". None may skip or overwrite another!
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+    shared_out = tmp_path / "shared_bench"
+
+    def _make_pol(ckpt_p: Path):
+        def _load():
+            p = Mock()
+            p.task = "init"
+            p.checkpoint = str(ckpt_p)
+            p.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+            p.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+            return p
+
+        return _load
+
+    def _run_one(ckpt_p: Path, stage: str, ds_name: str, *, overrides: dict | None = None) -> dict:
+        with (
+            patch("alohamini.client.HostClient", return_value=client),
+            patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+            patch("alohamini.apps.evaluation.run_evaluation", return_value=5),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            return run_benchmark2pro(
+                "127.0.0.1",
+                "alohamini2pro",
+                policy_factory=_make_pol(ckpt_p),
+                primary_checkpoint_path=ckpt_p,
+                manifest_defaults=overrides,
+                model_name="jam",
+                card_ids=["T1-L0-01"],
+                repeats=1,
+                auto_reset=False,
+                output_dir=shared_out,
+                dataset_name=ds_name,
+                non_interactive=True,
+                resume=True,
+                judge_fn=lambda card, metrics, c: {"stage": stage},
+            )
+
+    r_std = _run_one(std_link, "S4", "id_std_run")
+    r_ema = _run_one(ema_link, "S2", "id_ema_run")
+    r_cfg = _run_one(std_link, "S3", "id_cfg_run", overrides={"n_action_steps": 20})
+    assert r_std["trial_count"] == 1
+    assert r_ema["trial_count"] == 2
+    assert r_cfg["trial_count"] == 3
+    assert Path(r_std["run_config_json"]).is_file()
+    assert Path(r_ema["run_config_json"]).is_file()
+    assert Path(r_cfg["run_config_json"]).is_file()
+
+    # Duplicate EMA run with resume=True skips without connecting to Host or adding run_config.
+    host_noop = Mock(return_value=client)
+    before_cfgs = sorted((shared_out / "run_configs").glob("*.json"))
+    with patch("alohamini.client.HostClient", host_noop):
+        r_noop = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=_make_pol(ema_link),
+            primary_checkpoint_path=ema_link,
+            model_name="jam",
+            card_ids=["T1-L0-01"],
+            repeats=1,
+            auto_reset=False,
+            output_dir=shared_out,
+            non_interactive=True,
+            resume=True,
+            judge_fn=lambda card, metrics, c: {"stage": "S0"},
+        )
+    assert host_noop.call_count == 0
+    assert r_noop["run_config_json"] is None
+    assert r_noop["trial_count"] == 3
+    assert sorted((shared_out / "run_configs").glob("*.json")) == before_cfgs
+
+    recs = load_results_jsonl(shared_out / "results.jsonl")
+    assert len(recs) == 3
+    assert len({r.eval_id for r in recs}) == 3
+    summary = aggregate_results(recs)
+    # Conflicting runs on T1 under "jam" MUST be split into 3 distinct model entries!
+    assert len(summary["models"]) == 3
+    assert any("EMA" in k for k in summary["models"])
+    assert any("n_action_steps=20" in k for k in summary["models"])
+    # Excel workbook must also contain the disambiguated model labels (never collapsed to "jam").
+    with zipfile.ZipFile(shared_out / "summary.xlsx", "r") as zf:
+        sheet2 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
+        sheet3 = zf.read("xl/worksheets/sheet3.xml").decode("utf-8")
+    for lbl in summary["models"]:
+        assert lbl in sheet2
+        assert lbl in sheet3
+
+    # Multi-task runs for ONE model (T1 ckpt + T6 ckpt, one eval_id per task) stay grouped cleanly.
+    t1_rec = recs[0]
+    t6_rec = EpisodeScore.from_dict(
+        {
+            **t1_rec.to_dict(),
+            "card_id": "T6-L0-01",
+            "task_id": "T6",
+            "model_name": "DualPol",
+            "eval_id": "standard-step000500-otherhash",
+        }
+    )
+    t1_dual = EpisodeScore.from_dict({**t1_rec.to_dict(), "model_name": "DualPol"})
+    dual_summary = aggregate_results([t1_dual, t6_rec])
+    assert list(dual_summary["models"].keys()) == ["DualPol"]
+
+
+def test_manifest_no_stale_defaults_and_noop_resume_preserves_manifest(tmp_path, monkeypatch):
+    """P1-2: Prevent stale defaults leakage across runs and preserve manifest on 0-trial resume."""
+    from alohamini.benchmark.runner import (
+        _save_generated_manifest,
+        load_benchmark_manifest,
+        run_benchmark2pro,
+    )
+    from alohamini.datasets.record import state_names
+
+    out = tmp_path / "manifest_dir"
+    c1 = tmp_path / "t1_std"
+    c1_ema = tmp_path / "t1_ema"
+    c3 = tmp_path / "t3_std"
+    for p in (c1, c1_ema, c3):
+        p.mkdir()
+        (p / "policy.json").write_text(json.dumps({"kind": "jam"}), encoding="utf-8")
+
+    # Run 1 writes T1 + T3 with top-level default n_action_steps=20.
+    m_path = _save_generated_manifest(
+        out,
+        model_name="Jam",
+        defaults={"n_action_steps": 20, "device": "cuda"},
+        task_entries={"T1": {"checkpoint": str(c1)}, "T3": {"checkpoint": str(c3)}},
+    )
+    # Run 2 updates ONLY T1 to EMA with temporal_ensemble_coeff=0.01 (NO n_action_steps=20!).
+    _save_generated_manifest(
+        out,
+        model_name="Jam",
+        defaults={"temporal_ensemble_coeff": 0.01},
+        task_entries={"T1": {"checkpoint": str(c1_ema)}},
+    )
+    raw2 = json.loads(m_path.read_text(encoding="utf-8"))
+    assert "defaults" not in raw2
+    loaded2 = load_benchmark_manifest(
+        m_path, checkpoint_factory_builder=lambda p, **_kw: lambda: None
+    )
+    assert loaded2["task_overrides"]["T1"] == {"temporal_ensemble_coeff": 0.01}
+    assert loaded2["task_overrides"]["T3"] == {"n_action_steps": 20}
+
+    # Run 3 updates ALL tasks with no defaults -> top-level defaults stays absent, zero stale keys!
+    _save_generated_manifest(
+        out,
+        model_name="Jam",
+        defaults={},
+        task_entries={"T1": {"checkpoint": str(c1_ema)}, "T3": {"checkpoint": str(c3)}},
+    )
+    raw3 = json.loads(m_path.read_text(encoding="utf-8"))
+    assert "defaults" not in raw3
+    loaded3 = load_benchmark_manifest(
+        m_path, checkpoint_factory_builder=lambda p, **_kw: lambda: None
+    )
+    assert loaded3["task_overrides"]["T1"] == {}
+    assert loaded3["task_overrides"]["T3"] == {}
+
+    # End-to-end 0-trial resume MUST NOT overwrite existing run_manifest.json!
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    run_out = ws / "logs" / "bench_KeepMe"
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+
+    def fake_builder(ckpt_path, *, ckpt_device=None, ckpt_overrides=None):
+        def _load():
+            p = Mock()
+            p.task = "init"
+            p.checkpoint = str(ckpt_path)
+            p.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+            p.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+            return p
+
+        return _load
+
+    # Execute 2 trials in per-task 'm' mode (T1 + T3) so run_manifest.json is created.
+    inputs_run1 = iter(
+        [
+            "1 3",  # Step 1: T1, T3 (multi-task enables 'm' mode)
+            "m",  # Step 2: per-task manifest mode
+            str(c1),  # T1 ckpt
+            str(c3),  # T3 ckpt
+            "L2",  # Step 3: L2 tier (T1-L2-01, T3-L2-01)
+            "1",  # Step 4: 1 repeat
+            "",  # Confirm plan
+            "",  # Ready T1-L2-01
+            "4",  # Stage S4
+            "",  # Violations
+            "",  # Retries
+            "",  # Task switch T1 -> T3
+            "",  # Ready T3-L2-01
+            "4",  # Stage S4
+            "",  # Violations
+            "",  # Retries
+        ]
+    )
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=4),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=fake_builder,
+            manifest_defaults={"n_action_steps": 12},
+            model_name="KeepMe",
+            output_dir=run_out,
+            interactive_setup=True,
+            prompt_tiers=True,
+            repeats=None,
+            auto_reset=False,
+            dataset_name="keep_manifest_run1",
+            input_fn=lambda _: next(inputs_run1),
+        )
+    saved_m = run_out / "run_manifest.json"
+    sentinel_text = saved_m.read_text(encoding="utf-8")
+    assert '"n_action_steps": 12' in sentinel_text
+
+    # Now re-run with resume=True (same ckpt + same n_action_steps=12 -> 0 remaining trials)
+    # and add a sentinel marker inside run_manifest.json to verify it is NEVER overwritten!
+    patched_manifest = json.loads(sentinel_text)
+    patched_manifest["sentinel"] = "untouched"
+    saved_m.write_text(json.dumps(patched_manifest, indent=2) + "\n", encoding="utf-8")
+
+    inputs_run2 = iter(["1 3", "m", str(c1), str(c3), "L2", "1"])
+    host_noop = Mock(return_value=client)
+    with (
+        patch("alohamini.client.HostClient", host_noop),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        res_noop = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=fake_builder,
+            manifest_defaults={"n_action_steps": 12},
+            model_name="KeepMe",
+            output_dir=run_out,
+            interactive_setup=True,
+            prompt_tiers=True,
+            repeats=None,
+            auto_reset=False,
+            resume=True,
+            resume_explicit=True,
+            input_fn=lambda _: next(inputs_run2),
+        )
+    assert host_noop.call_count == 0
+    assert res_noop["run_config_json"] is None
+    assert json.loads(saved_m.read_text(encoding="utf-8"))["sentinel"] == "untouched"
+
+
+def test_discover_local_checkpoints_independent_ema_and_step_fallback(tmp_path):
+    """P2-1: Presence of top-level checkpoint must never hide EMA under checkpoints/<step>/."""
+    from alohamini.benchmark.runner import _discover_local_checkpoints
+
+    runs = tmp_path / "runs"
+
+    # Case 1: top-level checkpoint exists, EMA only under checkpoints/000860/ema_pretrained_model.
+    r1_std = runs / "run_std_plus_step_ema" / "checkpoint"
+    r1_ema = runs / "run_std_plus_step_ema" / "checkpoints" / "000860" / "ema_pretrained_model"
+    for p, w in ((r1_std, "standard"), (r1_ema, "ema")):
+        p.mkdir(parents=True)
+        (p / "policy.json").write_text(
+            json.dumps({"kind": "jam", "training": {"weights": w}}), encoding="utf-8"
+        )
+
+    # Case 2: neither top-level dir exists; both pretrained_model & ema_pretrained_model under step.
+    r2_std = runs / "run_step_both" / "checkpoints" / "000500" / "pretrained_model"
+    r2_ema = runs / "run_step_both" / "checkpoints" / "000500" / "ema_pretrained_model"
+    for p, w in ((r2_std, "standard"), (r2_ema, "ema")):
+        p.mkdir(parents=True)
+        (p / "policy.json").write_text(
+            json.dumps({"kind": "act", "training": {"weights": w}}), encoding="utf-8"
+        )
+
+    # Case 3: top-level checkpoint-ema exists, standard only under checkpoints/000300/.
+    r3_ema = runs / "run_ema_plus_step_std" / "checkpoint-ema"
+    r3_std = runs / "run_ema_plus_step_std" / "checkpoints" / "000300" / "pretrained_model"
+    for p, w in ((r3_ema, "ema"), (r3_std, "standard")):
+        p.mkdir(parents=True)
+        (p / "policy.json").write_text(
+            json.dumps({"kind": "intact", "training": {"weights": w}}), encoding="utf-8"
+        )
+
+    found = _discover_local_checkpoints(runs)
+    by_label = {item["label"]: item for item in found}
+
+    assert "run_std_plus_step_ema/checkpoint" in by_label
+    assert not by_label["run_std_plus_step_ema/checkpoint"]["is_ema"]
+    r1_ema_key = "run_std_plus_step_ema/checkpoints/000860/ema_pretrained_model"
+    assert r1_ema_key in by_label
+    assert by_label[r1_ema_key]["is_ema"]
+    assert by_label[r1_ema_key]["step"] == "000860"
+
+    assert "run_step_both/checkpoints/000500/pretrained_model" in by_label
+    assert not by_label["run_step_both/checkpoints/000500/pretrained_model"]["is_ema"]
+    assert "run_step_both/checkpoints/000500/ema_pretrained_model" in by_label
+    assert by_label["run_step_both/checkpoints/000500/ema_pretrained_model"]["is_ema"]
+
+    assert "run_ema_plus_step_std/checkpoint-ema" in by_label
+    assert by_label["run_ema_plus_step_std/checkpoint-ema"]["is_ema"]
+    assert "run_ema_plus_step_std/checkpoints/000300/pretrained_model" in by_label
+    assert not by_label["run_ema_plus_step_std/checkpoints/000300/pretrained_model"]["is_ema"]
+
+
+def test_reviewer_edge_cases_identity_backfill_markdown_and_ema_tokens(tmp_path):
+    """Regression tests for reviewer P1/P2 findings: execution/qplanner identity, TE normalization,
+    add-result eval_id updates, Markdown table escaping, token-bounded EMA, flat EMA step dirs,
+    and same-second run_config uniqueness.
+    """
+    import os
+    import re
+
+    from alohamini.benchmark.cli import main as bench_cli_main
+    from alohamini.benchmark.runner import (
+        _discover_local_checkpoints,
+        _resolve_checkpoint_dir,
+        _save_run_config,
+        backfill_result,
+        compute_eval_identity,
+    )
+    from alohamini.benchmark.scoring import (
+        EpisodeOutcome,
+        aggregate_results,
+        load_results_jsonl,
+        render_summary_markdown,
+        score_episode,
+        write_results_jsonl,
+    )
+
+    runs = tmp_path / "runs"
+    # 1) Token-bounded EMA detection: semantic/kinematics must NOT be misclassified as EMA!
+    sem_ckpt = runs / "smolvla_semantic"
+    sem_ckpt.mkdir(parents=True)
+    (sem_ckpt / "policy.json").write_text(
+        json.dumps(
+            {
+                "kind": "smolvla",
+                "config": {"n_action_steps": 8, "temporal_ensemble_coeff": None},
+            }
+        ),
+        encoding="utf-8",
+    )
+    kin_ckpt = runs / "act_kinematics"
+    kin_ckpt.mkdir(parents=True)
+    (kin_ckpt / "policy.json").write_text(
+        json.dumps({"kind": "act", "config": {"temporal_ensemble_coeff": 0}}), encoding="utf-8"
+    )
+    id_sem = compute_eval_identity(checkpoint_path=sem_ckpt)
+    assert id_sem.weight_variant == "standard" and id_sem.dir_suffix == ""
+    id_kin = compute_eval_identity(checkpoint_path=kin_ckpt)
+    assert id_kin.weight_variant == "standard" and id_kin.dir_suffix == ""
+
+    # 2) temporal_ensemble_coeff canonicalization: explicit none == null == checkpoint; 0 == 0.0.
+    id_sem_te_none = compute_eval_identity(
+        checkpoint_path=sem_ckpt, overrides={"temporal_ensemble_coeff": None}
+    )
+    id_sem_te_ckpt = compute_eval_identity(
+        checkpoint_path=sem_ckpt, overrides={"temporal_ensemble_coeff": "checkpoint"}
+    )
+    assert id_sem.eval_id == id_sem_te_none.eval_id == id_sem_te_ckpt.eval_id
+    id_kin_te_zero = compute_eval_identity(
+        checkpoint_path=kin_ckpt, overrides={"temporal_ensemble_coeff": 0.0}
+    )
+    assert id_kin.eval_id == id_kin_te_zero.eval_id
+
+    # 3) Async replan_interval_s and qplanner MUST produce distinct eval_ids!
+    id_replan_02 = compute_eval_identity(
+        checkpoint_path=sem_ckpt,
+        execution_summary={"type": "async", "continuity": "blend", "replan_interval_s": 0.2},
+    )
+    id_replan_08 = compute_eval_identity(
+        checkpoint_path=sem_ckpt,
+        execution_summary={"type": "async", "continuity": "blend", "replan_interval_s": 0.8},
+    )
+    id_qplan = compute_eval_identity(
+        checkpoint_path=sem_ckpt,
+        execution_summary={"type": "sync", "continuity": "none", "qplanner": {"path": "/tmp/q"}},
+    )
+    assert len({id_sem.eval_id, id_replan_02.eval_id, id_replan_08.eval_id, id_qplan.eval_id}) == 4
+    assert "replan=0.2s" in (id_replan_02.inference_summary or "")
+    assert "qplanner=q" in (id_qplan.inference_summary or "")
+
+    # 4) Flat EMA step dir does not shadow standard pretrained_model; _resolve_checkpoint_dir
+    # also resolves EMA-only step exports.
+    flat_run = runs / "flat_ema_run"
+    std_sub = flat_run / "checkpoints" / "000860" / "pretrained_model"
+    ema_flat = flat_run / "checkpoints" / "000860-ema"
+    std_sub.mkdir(parents=True)
+    ema_flat.mkdir(parents=True)
+    (std_sub / "policy.json").write_text(
+        json.dumps({"kind": "jam", "training": {"weights": "standard"}}), encoding="utf-8"
+    )
+    (ema_flat / "policy.json").write_text(
+        json.dumps({"kind": "jam", "training": {"weights": "ema"}}), encoding="utf-8"
+    )
+    os.utime(std_sub / "policy.json", (1000, 1000))
+    os.utime(ema_flat / "policy.json", (2000, 2000))
+    found = _discover_local_checkpoints(runs)
+    flat_labels = {
+        item["label"]: item["is_ema"] for item in found if "flat_ema_run" in item["label"]
+    }
+    assert flat_labels == {
+        "flat_ema_run/checkpoints/000860/pretrained_model": False,
+        "flat_ema_run/checkpoints/000860-ema": True,
+    }
+    ema_only_run = runs / "ema_only_step"
+    ema_only_target = ema_only_run / "checkpoints" / "000400" / "ema_pretrained_model"
+    ema_only_target.mkdir(parents=True)
+    (ema_only_target / "policy.json").write_text(json.dumps({"kind": "jam"}), encoding="utf-8")
+    assert _resolve_checkpoint_dir(ema_only_run) == ema_only_target.resolve()
+
+    # 5) backfill_result / add-result updates existing eval_id in place, clears pending,
+    # and raises on ambiguity unless --eval-id is given.
+    out_dir = tmp_path / "backfill_out"
+    rec_std = score_episode(
+        EpisodeOutcome(
+            card_id="T1-L0-01",
+            task_id="T1",
+            tier="L0",
+            model_name="Jam",
+            stage="S2",
+            t_actual_s=15.0,
+            eval_id=id_sem.eval_id,
+            weight_variant="standard",
+            checkpoint_step="000860",
+            inference_summary="n_action_steps=8 | te=none",
+        )
+    )
+    write_results_jsonl([rec_std], out_dir / "results.jsonl")
+    (out_dir / "pending_annotations.jsonl").write_text(
+        json.dumps(
+            {
+                "model_name": "Jam",
+                "eval_id": id_sem.eval_id,
+                "round_index": 1,
+                "card_id": "T1-L0-01",
+                "task_id": "T1",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    backfill_result(out_dir, model_name="Jam", card_id="T1-L0-01", stage="S4", t_actual_s=12.0)
+    updated_recs = load_results_jsonl(out_dir / "results.jsonl")
+    assert len(updated_recs) == 1
+    assert updated_recs[0].stage == "S4"
+    assert updated_recs[0].eval_id == id_sem.eval_id
+    assert not (out_dir / "pending_annotations.jsonl").exists()
+
+    # Add a second conflicting variant -> bare backfill must raise; --eval-id succeeds!
+    rec_ema = score_episode(
+        EpisodeOutcome(
+            card_id="T1-L0-01",
+            task_id="T1",
+            tier="L0",
+            model_name="Jam",
+            stage="S1",
+            t_actual_s=18.0,
+            eval_id="ema-step000860-deadbeef01",
+            weight_variant="ema",
+            checkpoint_step="000860",
+            inference_summary="n_action_steps=8 | te=0.01",
+        )
+    )
+    write_results_jsonl([updated_recs[0], rec_ema], out_dir / "results.jsonl")
+    with pytest.raises(ValueError, match="Multiple eval_id variants"):
+        backfill_result(out_dir, model_name="Jam", card_id="T1-L0-01", stage="S3")
+    rc = bench_cli_main(
+        [
+            "add-result",
+            str(out_dir),
+            "--model-name",
+            "Jam",
+            "--card",
+            "T1-L0-01",
+            "--stage",
+            "S4",
+            "--eval-id",
+            "ema-step000860-deadbeef01",
+        ]
+    )
+    assert rc == 0
+    recs_after = load_results_jsonl(out_dir / "results.jsonl")
+    assert len(recs_after) == 2
+    assert next(r for r in recs_after if r.eval_id == "ema-step000860-deadbeef01").stage == "S4"
+
+    # 6) Markdown table header columns must ALWAYS match delimiter columns (no unescaped '|').
+    pipe_rec = score_episode(
+        EpisodeOutcome(
+            card_id="T1-L0-01",
+            task_id="T1",
+            tier="L0",
+            model_name="A|B",
+            stage="S4",
+            t_actual_s=10.0,
+        )
+    )
+    md = render_summary_markdown(aggregate_results([*recs_after, pipe_rec]))
+    table_lines = [ln for ln in md.splitlines() if ln.startswith("|")]
+    for idx, ln in enumerate(table_lines):
+        if ":---" in ln:
+            hdr_cols = len(re.findall(r"(?<!\\)\|", table_lines[idx - 1]))
+            sep_cols = len(re.findall(r"(?<!\\)\|", ln))
+            assert hdr_cols == sep_cols, f"Broken Markdown table:\n{table_lines[idx - 1]}\n{ln}"
+
+    # 7) _save_run_config never overwrites same-second snapshot.
+    cfg1 = _save_run_config(
+        out_dir,
+        stamp="20261228_120000",
+        model_name="Jam",
+        task_identities={"T1": id_sem},
+        defaults=None,
+        execution_summary=None,
+        tasks=["T1"],
+        tiers=["L0"],
+        repeats=1,
+        order="card",
+        auto_reset=True,
+    )
+    cfg2 = _save_run_config(
+        out_dir,
+        stamp="20261228_120000",
+        model_name="Jam",
+        task_identities={"T1": id_sem},
+        defaults=None,
+        execution_summary=None,
+        tasks=["T1"],
+        tiers=["L1"],
+        repeats=1,
+        order="card",
+        auto_reset=True,
+    )
+    assert cfg1 != cfg2 and cfg1.is_file() and cfg2.is_file()
+    assert json.loads(cfg1.read_text(encoding="utf-8"))["tiers"] == ["L0"]
+    assert json.loads(cfg2.read_text(encoding="utf-8"))["tiers"] == ["L1"]

@@ -13,7 +13,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .dataset_metrics import load_builtin_demo_refs
-from .scoring import EpisodeScore
+from .scoring import EpisodeScore, disambiguate_model_labels
 from .suite import BENCHMARK2PRO_CARDS, TASKS, BenchmarkCard
 
 
@@ -284,7 +284,12 @@ def write_summary_xlsx(
         return f_sr, f_etime, f_epath, f_score, f_prog
 
     # Populate all recorded rows first, then keep unrecorded rows for recorded models if needed.
-    models_seen = sorted({r.model_name for r in records}) if records else ["Model"]
+    label_map = disambiguate_model_labels(records)
+    models_seen = (
+        sorted({label_map[(r.model_name, r.eval_id or "")] for r in records})
+        if records
+        else ["Model"]
+    )
     row_idx = 2
     for seq, rec in enumerate(records, start=1):
         spec = TASKS[rec.task_id]
@@ -293,7 +298,7 @@ def write_summary_xlsx(
             [
                 (seq, 0),
                 (rec.round_index, 0),
-                (rec.model_name, 0),
+                (label_map[(rec.model_name, rec.eval_id or "")], 0),
                 (rec.card_id, 0),
                 (rec.task_id, 0),
                 (rec.tier, 0),

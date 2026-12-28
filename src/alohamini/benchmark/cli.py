@@ -124,6 +124,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     add_r.add_argument("--episode", dest="episode_index", type=int, default=None)
     add_r.add_argument("--source", choices=("real", "sim"), default="real")
+    add_r.add_argument(
+        "--eval-id",
+        dest="eval_id",
+        default=None,
+        help="可选目标 eval_id（目录存在同策略多变体冲突时用于精确指定要修正的记录）",
+    )
     add_r.add_argument("--notes", default="")
     return parser
 
@@ -307,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
             dataset_root=args.dataset_root,
             episode_index=args.episode_index,
             source=args.source,
+            eval_id=args.eval_id,
         )
         sc = res["scored"]
         print(
