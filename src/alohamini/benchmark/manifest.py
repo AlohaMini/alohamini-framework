@@ -163,25 +163,37 @@ def _save_run_config(
     repeats: int,
     order: str,
     auto_reset: bool,
+    card_ids: Sequence[str] | None = None,
+    policy_source_label: str | None = None,
+    policy_specs: Mapping[str, str] | None = None,
+    init_pose_override: Mapping[str, Mapping[str, float]] | None = None,
+    manifest_initial_poses: Mapping[str, Mapping[str, float]] | None = None,
+    target_path: Path | None = None,
 ) -> Path:
     """Write an immutable per-run reproducible configuration snapshot under run_configs/."""
-    cfg_dir = out_root / "run_configs"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    primary_eid = next((ident.eval_id for ident in task_identities.values() if ident.eval_id), None)
-    suffix = f"_{_sanitize_slug(primary_eid)}" if primary_eid else ""
-    stem = f"run_{stamp}{suffix}"
-    cfg_path = cfg_dir / f"{stem}.json"
-    counter = 2
-    while cfg_path.exists():
-        cfg_path = cfg_dir / f"{stem}_{counter}.json"
-        counter += 1
+    if target_path is not None:
+        cfg_path = target_path
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        cfg_dir = out_root / "run_configs"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        primary_eid = next(
+            (ident.eval_id for ident in task_identities.values() if ident.eval_id), None
+        )
+        suffix = f"_{_sanitize_slug(primary_eid)}" if primary_eid else ""
+        stem = f"run_{stamp}{suffix}"
+        cfg_path = cfg_dir / f"{stem}.json"
+        counter = 2
+        while cfg_path.exists():
+            cfg_path = cfg_dir / f"{stem}_{counter}.json"
+            counter += 1
     clean_defaults: dict[str, object] = {}
     if defaults:
         for k, v in defaults.items():
             if v is None and k != "temporal_ensemble_coeff":
                 continue
             clean_defaults[str(k)] = _json_safe(v)
-    payload = {
+    payload: dict[str, object] = {
         "schema_version": 1,
         "timestamp": stamp,
         "model_name": model_name,
@@ -204,6 +216,16 @@ def _save_run_config(
             for tid, ident in sorted(task_identities.items())
         },
     }
+    if card_ids is not None:
+        payload["card_ids"] = list(card_ids)
+    if policy_source_label:
+        payload["policy_source"] = str(policy_source_label)
+    if policy_specs:
+        payload["policy_specs"] = {str(k): str(v) for k, v in sorted(policy_specs.items())}
+    if init_pose_override:
+        payload["init_pose_override"] = _json_safe(init_pose_override)
+    if manifest_initial_poses:
+        payload["manifest_initial_poses"] = _json_safe(manifest_initial_poses)
     cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return cfg_path
 
@@ -383,12 +405,22 @@ def load_benchmark_manifest(
     task_factories: dict[str, Callable] = {}
     task_initial_poses: dict[str, dict[str, float]] = {}
     task_checkpoint_paths: dict[str, Path] = {}
+    task_checkpoint_display_paths: dict[str, Path] = {}
     task_policy_specs: dict[str, str] = {}
     task_overrides: dict[str, dict[str, object]] = {}
 
     def _resolve_rel(raw_p: str) -> str:
         p = Path(str(raw_p)).expanduser()
         return str(p if p.is_absolute() else (path.parent / p).resolve())
+
+    def _pin_rel(raw_p: str) -> tuple[Path, Path]:
+        p = Path(str(raw_p)).expanduser()
+        display_p = p if p.is_absolute() else (path.parent / p)
+        try:
+            pinned_p = display_p.resolve()
+        except OSError:
+            pinned_p = display_p
+        return pinned_p, display_p
 
     for raw_tid, entry in raw_tasks.items():
         tid = str(raw_tid).upper()
@@ -410,7 +442,7 @@ def load_benchmark_manifest(
         if ckpt:
             if checkpoint_factory_builder is None:
                 raise ValueError(f"Checkpoint loading is unavailable for manifest task {tid}")
-            ckpt_str = _resolve_rel(str(ckpt))
+            pinned_ckpt, display_ckpt = _pin_rel(str(ckpt))
             ckpt_overrides: dict[str, object] = {}
             for k in _OVERRIDE_KEYS:
                 if k not in merged:
@@ -434,11 +466,12 @@ def load_benchmark_manifest(
                 elif val is not None:
                     ckpt_overrides[k] = val
             task_factories[tid] = checkpoint_factory_builder(
-                ckpt_str,
+                str(pinned_ckpt),
                 ckpt_device=merged.get("device"),
                 ckpt_overrides=ckpt_overrides,
             )
-            task_checkpoint_paths[tid] = Path(ckpt_str)
+            task_checkpoint_paths[tid] = pinned_ckpt
+            task_checkpoint_display_paths[tid] = display_ckpt
             task_overrides[tid] = dict(ckpt_overrides)
         elif pol_spec:
             if has_checkpoint_cli_options:
@@ -456,6 +489,7 @@ def load_benchmark_manifest(
         "task_policy_factories": task_factories,
         "task_initial_poses": task_initial_poses,
         "task_checkpoint_paths": task_checkpoint_paths,
+        "task_checkpoint_display_paths": task_checkpoint_display_paths,
         "task_policy_specs": task_policy_specs,
         "task_overrides": task_overrides,
     }

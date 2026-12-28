@@ -125,12 +125,14 @@ class EvalIdentity:
 def compute_eval_identity(
     *,
     checkpoint_path: str | Path | None = None,
+    display_path: str | Path | None = None,
     policy_spec: str | None = None,
     overrides: Mapping[str, object] | None = None,
     execution_summary: Mapping[str, object] | None = None,
 ) -> EvalIdentity:
     """Compute a deterministic evaluation identity from checkpoint version, EMA, and config."""
     ckpt_p = Path(checkpoint_path).expanduser() if checkpoint_path is not None else None
+    disp_p = Path(display_path).expanduser() if display_path is not None else ckpt_p
     resolved: Path | None = None
     ckpt_meta: dict[str, object] | None = None
     weight_variant: str | None = None
@@ -143,12 +145,15 @@ def compute_eval_identity(
             resolved = ckpt_p.resolve()
         except OSError:
             resolved = ckpt_p
-        explicit_step_in_input = _extract_checkpoint_step(ckpt_p) is not None
+        explicit_step_in_input = disp_p is not None and _extract_checkpoint_step(disp_p) is not None
         manifest = resolved / "policy.json"
+        ema_name_hit = (
+            _is_ema_name(ckpt_p.name)
+            or _is_ema_name(resolved.name)
+            or (disp_p is not None and _is_ema_name(disp_p.name))
+        )
         if manifest.is_file():
-            ckpt_meta = _read_checkpoint_meta(
-                ckpt_p, is_ema=(_is_ema_name(ckpt_p.name) or _is_ema_name(resolved.name))
-            )
+            ckpt_meta = _read_checkpoint_meta(resolved, is_ema=ema_name_hit)
             weight_variant = "ema" if ckpt_meta.get("is_ema") else "standard"
             step_val = ckpt_meta.get("step")
             checkpoint_step = str(step_val) if isinstance(step_val, str) and step_val else None
@@ -160,9 +165,10 @@ def compute_eval_identity(
                 pass
             ckpt_digest = hasher.hexdigest()[:12]
         else:
-            is_ema = _is_ema_name(ckpt_p.name) or _is_ema_name(resolved.name)
-            weight_variant = "ema" if is_ema else "standard"
-            checkpoint_step = _extract_checkpoint_step(resolved) or _extract_checkpoint_step(ckpt_p)
+            weight_variant = "ema" if ema_name_hit else "standard"
+            checkpoint_step = _extract_checkpoint_step(resolved) or (
+                _extract_checkpoint_step(disp_p) if disp_p is not None else None
+            )
             ckpt_digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
 
     effective_cfg = _normalize_inference_config(ckpt_meta, overrides, execution_summary)

@@ -3407,3 +3407,553 @@ def test_reviewer_edge_cases_identity_backfill_markdown_and_ema_tokens(tmp_path)
     assert cfg1 != cfg2 and cfg1.is_file() and cfg2.is_file()
     assert json.loads(cfg1.read_text(encoding="utf-8"))["tiers"] == ["L0"]
     assert json.loads(cfg2.read_text(encoding="utf-8"))["tiers"] == ["L1"]
+
+
+def test_checkpoint_pinning_and_post_load_verification_prevent_symlink_drift(tmp_path, monkeypatch):
+    """P1-1 follow-up: Pin resolved checkpoint at selection time and verify loaded identity."""
+    from alohamini.benchmark.runner import run_benchmark2pro
+    from alohamini.benchmark.scoring import load_results_jsonl
+    from alohamini.datasets.record import state_names
+
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    runs = ws / "runs"
+    step400 = runs / "jam" / "checkpoints" / "000400" / "pretrained_model"
+    step860 = runs / "jam" / "checkpoints" / "000860" / "pretrained_model"
+    for p, step_num in ((step400, 400), (step860, 860)):
+        p.mkdir(parents=True)
+        (p / "policy.json").write_text(
+            json.dumps(
+                {
+                    "kind": "jam",
+                    "training": {"dataset": "pickup_fixh_570mm_rgb", "step": step_num},
+                    "config": {"n_action_steps": 8},
+                }
+            ),
+            encoding="utf-8",
+        )
+    live_link = runs / "jam" / "checkpoint"
+    live_link.symlink_to(step400)
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+    loaded_paths: list[str] = []
+
+    def fake_builder(ckpt_path, *, ckpt_device=None, ckpt_overrides=None):
+        def _load():
+            resolved_now = str(Path(ckpt_path).resolve())
+            loaded_paths.append(resolved_now)
+            p = Mock()
+            p.task = "init"
+            p.checkpoint = resolved_now
+            p.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+            p.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+            return p
+
+        return _load
+
+    # Part A: During wizard plan confirmation, training advances symlink 000400 -> 000860.
+    # Because wizard pins the resolved directory at selection time, it MUST load & record 000400!
+    step_answers = iter(["1", "1", "L2", "1", "", "", "4", "", ""])
+
+    def racing_input(prompt: str) -> str:
+        if "确认开始并连接机器人" in prompt:
+            live_link.unlink()
+            live_link.symlink_to(step860)
+        return next(step_answers)
+
+    out_a = tmp_path / "pinned_out"
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=5),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        res_a = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            checkpoint_factory_builder=fake_builder,
+            interactive_setup=True,
+            prompt_model_name=True,
+            prompt_tiers=True,
+            output_dir=out_a,
+            repeats=None,
+            auto_reset=False,
+            dataset_name="pin_symlink_run_a",
+            input_fn=racing_input,
+        )
+    assert loaded_paths == [str(step400.resolve())]
+    recs_a = load_results_jsonl(out_a / "results.jsonl")
+    assert len(recs_a) == 1
+    assert recs_a[0].checkpoint_step == "000400"
+    assert recs_a[0].checkpoint_path == str(step400.resolve())
+    cfg_a = json.loads(Path(res_a["run_config_json"]).read_text(encoding="utf-8"))
+    assert cfg_a["identities"]["T1"]["checkpoint_step"] == "000400"
+    assert cfg_a["card_ids"] == ["T1-L2-01"]
+    assert "policy_source" in cfg_a
+
+    # Part B: Even if an external custom factory ignores pinning and loads 000860 when 000400
+    # was planned, post-load verification MUST update identity so results record 000860!
+    def drifting_factory():
+        p = Mock()
+        p.task = "init"
+        p.checkpoint = str(step860.resolve())
+        p.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+        p.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+        return p
+
+    out_b = tmp_path / "drift_out"
+    stderr_buf = io.StringIO()
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=5),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(stderr_buf),
+    ):
+        res_b = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=drifting_factory,
+            primary_checkpoint_path=step400,
+            model_name="jam",
+            card_ids=["T1-L2-01"],
+            repeats=1,
+            auto_reset=False,
+            output_dir=out_b,
+            dataset_name="pin_symlink_run_b",
+            non_interactive=True,
+            judge_fn=lambda card, metrics, c: {"stage": "S4"},
+        )
+    recs_b = load_results_jsonl(out_b / "results.jsonl")
+    assert recs_b[0].checkpoint_step == "000860"
+    assert recs_b[0].checkpoint_path == str(step860.resolve())
+    cfg_b = json.loads(Path(res_b["run_config_json"]).read_text(encoding="utf-8"))
+    assert cfg_b["identities"]["T1"]["checkpoint_step"] == "000860"
+    assert "实际加载权重身份与计划不同" in stderr_buf.getvalue()
+
+
+def test_backfill_preserves_original_safety_violations_timing_and_diagnostics(tmp_path):
+    """P1-2 follow-up: Field-level backfill must preserve safety violations and measurements."""
+    from alohamini.benchmark.cli import main as bench_cli_main
+    from alohamini.benchmark.scoring import (
+        EpisodeOutcome,
+        load_results_jsonl,
+        score_episode,
+        write_results_jsonl,
+    )
+
+    out_dir = tmp_path / "bf_preserve"
+    orig = score_episode(
+        EpisodeOutcome(
+            card_id="T1-L0-01",
+            task_id="T1",
+            tier="L0",
+            model_name="Jam",
+            stage="S0",
+            t_actual_s=12.4,
+            safety_violation=1,
+            task_violations=0,
+            l_actual=1.5,
+            l_demo=1.2,
+            retries=3,
+            effective_fps=29.8,
+            p95_inference_ms=18.5,
+            joint_hold_events=2,
+            frame_count=372,
+            frame_duration_s=12.4,
+            timing_source="wall_clock",
+            grasp_attempts=4,
+            episode_index=0,
+            dataset_root="/tmp/fake_ds",
+            source="real",
+            notes="hit table",
+            eval_id="standard-step000860-abcdef1234",
+            weight_variant="standard",
+            checkpoint_step="000860",
+        )
+    )
+    assert orig.sr == 0 and orig.score == 0.0
+    write_results_jsonl([orig], out_dir / "results.jsonl")
+
+    # Updating ONLY --stage S4 via CLI must NOT wipe safety_violation, timing, trajectory, etc.!
+    rc = bench_cli_main(
+        [
+            "add-result",
+            str(out_dir),
+            "--model-name",
+            "Jam",
+            "--card",
+            "T1-L0-01",
+            "--stage",
+            "S4",
+        ]
+    )
+    assert rc == 0
+    recs = load_results_jsonl(out_dir / "results.jsonl")
+    assert len(recs) == 1
+    r = recs[0]
+    assert r.eval_id == "standard-step000860-abcdef1234"
+    assert r.stage == "S4"
+    assert r.safety_violation == 1
+    assert r.sr == 0 and r.score == 0.0
+    assert r.t_actual_s == pytest.approx(12.4)
+    assert r.l_actual == pytest.approx(1.5)
+    assert r.retries == 3
+    assert r.frame_count == 372
+    assert r.timing_source == "wall_clock"
+    assert r.grasp_attempts == 4
+    assert r.p95_inference_ms == pytest.approx(18.5)
+    assert r.joint_hold_events == 2
+    assert r.dataset_root == "/tmp/fake_ds"
+    assert r.notes == "hit table"
+
+    # Explicitly clearing --safety-violation 0 allows clean success while keeping measurements!
+    rc2 = bench_cli_main(
+        [
+            "add-result",
+            str(out_dir),
+            "--model-name",
+            "Jam",
+            "--card",
+            "T1-L0-01",
+            "--stage",
+            "S4",
+            "--safety-violation",
+            "0",
+        ]
+    )
+    assert rc2 == 0
+    r2 = load_results_jsonl(out_dir / "results.jsonl")[0]
+    assert r2.safety_violation == 0
+    assert r2.sr == 1 and r2.score > 70.0
+    assert r2.t_actual_s == pytest.approx(12.4)
+    assert r2.l_actual == pytest.approx(1.5)
+    assert r2.l_demo == pytest.approx(1.2)
+    assert r2.retries == 3
+    assert r2.frame_count == 372
+
+    # Upgrading multi-item card S2(k=1/4) -> S4 without --completed-items must not keep k=1!
+    t5_orig = score_episode(
+        EpisodeOutcome(
+            card_id="T5-L0-01",
+            task_id="T5",
+            tier="L0",
+            model_name="Jam",
+            stage="S2",
+            t_actual_s=20.0,
+            completed_items=1,
+            total_items=4,
+            eval_id="standard-step000860-abcdef1234",
+        )
+    )
+    write_results_jsonl([r2, t5_orig], out_dir / "results.jsonl")
+    rc3 = bench_cli_main(
+        [
+            "add-result",
+            str(out_dir),
+            "--model-name",
+            "Jam",
+            "--card",
+            "T5-L0-01",
+            "--stage",
+            "S4",
+        ]
+    )
+    assert rc3 == 0
+    t5_up = next(
+        rec for rec in load_results_jsonl(out_dir / "results.jsonl") if rec.card_id == "T5-L0-01"
+    )
+    assert t5_up.sr == 1 and t5_up.completed_items == 4 and t5_up.t_actual_s == pytest.approx(20.0)
+
+
+def test_score_saved_dataset_reads_each_record_own_dataset_root(tmp_path):
+    """P1-3 follow-up: Offline scorer must read each record's own dataset_root, not mix runs."""
+    from alohamini.benchmark.runner import score_saved_dataset
+    from alohamini.benchmark.scoring import load_results_jsonl
+
+    ds_std = _write_synthetic_alohamini_dataset(
+        tmp_path / "ds_std",
+        [np.linspace(0.0, 1.0, 10)[:, None] * np.ones((1, 18), dtype=np.float32)],
+    )
+    ds_ema = _write_synthetic_alohamini_dataset(
+        tmp_path / "ds_ema",
+        [np.linspace(0.0, 2.0, 25)[:, None] * np.ones((1, 18), dtype=np.float32)],
+    )
+
+    ann = tmp_path / "pending_annotations.jsonl"
+    ann.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "episode_index": 0,
+                        "card_id": "T1-L0-01",
+                        "model_name": "Jam",
+                        "eval_id": "standard-step000860-11111111",
+                        "weight_variant": "standard",
+                        "stage": "S4",
+                        "dataset_root": str(ds_std),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "episode_index": 0,
+                        "card_id": "T1-L0-01",
+                        "model_name": "Jam",
+                        "eval_id": "ema-step000860-22222222",
+                        "weight_variant": "ema",
+                        "stage": "S4",
+                        "dataset_root": str(ds_ema),
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "offline_out"
+    score_saved_dataset(ds_std, ann, output_dir=out_dir)
+    recs = {r.weight_variant: r for r in load_results_jsonl(out_dir / "results.jsonl")}
+    assert recs["standard"].frame_count == 10
+    assert recs["standard"].dataset_root == str(ds_std.resolve())
+    assert recs["ema"].frame_count == 25
+    assert recs["ema"].dataset_root == str(ds_ema.resolve())
+
+    # Missing per-record dataset_root must raise instead of silently falling back to CLI root!
+    bad_ann = tmp_path / "bad_ann.jsonl"
+    bad_ann.write_text(
+        json.dumps(
+            {
+                "episode_index": 0,
+                "card_id": "T1-L0-01",
+                "model_name": "Jam",
+                "stage": "S4",
+                "dataset_root": str(tmp_path / "does_not_exist"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="missing dataset_root"):
+        score_saved_dataset(ds_std, bad_ann, output_dir=tmp_path / "bad_out")
+
+
+def test_aggregate_results_prevents_collision_with_literal_disambiguated_model_name(tmp_path):
+    """P2-1 follow-up: Auto-generated 'Jam [EMA]' must NEVER collide with literal 'Jam [EMA]'."""
+    import zipfile
+
+    from alohamini.benchmark.excel_export import write_summary_xlsx
+    from alohamini.benchmark.scoring import (
+        EpisodeOutcome,
+        aggregate_results,
+        disambiguate_model_labels,
+        score_episode,
+    )
+
+    r_std = score_episode(
+        EpisodeOutcome(
+            card_id="T1-L0-01",
+            task_id="T1",
+            tier="L0",
+            model_name="Jam",
+            stage="S4",
+            t_actual_s=10.0,
+            eval_id="standard-step000860-11111111",
+            weight_variant="standard",
+            checkpoint_step="000860",
+        )
+    )
+    r_ema = score_episode(
+        EpisodeOutcome(
+            card_id="T1-L0-01",
+            task_id="T1",
+            tier="L0",
+            model_name="Jam",
+            stage="S2",
+            t_actual_s=20.0,
+            eval_id="ema-step000860-22222222",
+            weight_variant="ema",
+            checkpoint_step="000860",
+        )
+    )
+    r_literal = score_episode(
+        EpisodeOutcome(
+            card_id="T1-L0-01",
+            task_id="T1",
+            tier="L0",
+            model_name="Jam [EMA]",
+            stage="S0",
+            t_actual_s=30.0,
+            eval_id="standard-step000500-33333333",
+            weight_variant="standard",
+            checkpoint_step="000500",
+        )
+    )
+    records = [r_std, r_ema, r_literal]
+    lmap = disambiguate_model_labels(records)
+    assert len(set(lmap.values())) == 3
+    summary = aggregate_results(records)
+    assert len(summary["models"]) == 3
+    assert all(entry["total_trials"] == 1 for entry in summary["models"].values())
+    xlsx = write_summary_xlsx(records, tmp_path / "collision_free.xlsx")
+    with zipfile.ZipFile(xlsx, "r") as zf:
+        s2 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
+        s3 = zf.read("xl/worksheets/sheet3.xml").decode("utf-8")
+    for lbl in summary["models"]:
+        assert lbl in s2 and lbl in s3
+
+
+def test_round2_reviewer_hot_swap_resume_and_mixed_manifest_identity(tmp_path, monkeypatch):
+    """Regression tests for Round-2 reviewer findings: policy_spec+checkpoint resume, hot-swap
+    run_config updates, EMA->standard drift classification, and mixed CLI+manifest isolation.
+    """
+    from alohamini.benchmark.runner import run_benchmark2pro
+    from alohamini.benchmark.scoring import load_results_jsonl
+    from alohamini.datasets.record import state_names
+
+    ws = tmp_path / "ws"
+    monkeypatch.setenv("ALOHAMINI_WORKSPACE", str(ws))
+    runs = ws / "runs"
+    step400_std = runs / "jam" / "checkpoints" / "000400" / "pretrained_model"
+    step860_std = runs / "jam" / "checkpoints" / "000860" / "pretrained_model"
+    ema_link = runs / "jam" / "checkpoint-ema"
+    for p, step_num in ((step400_std, 400), (step860_std, 860)):
+        p.mkdir(parents=True)
+        (p / "policy.json").write_text(
+            json.dumps(
+                {
+                    "kind": "jam",
+                    "training": {"weights": "standard", "step": step_num},
+                }
+            ),
+            encoding="utf-8",
+        )
+    ema_link.symlink_to(step400_std)
+
+    clock = Clock()
+    client = _ContextEvaluationClient(clock)
+    names = state_names("alohamini2pro")
+
+    def _pol_for(ckpt_p: Path):
+        def _load():
+            p = Mock()
+            p.task = "init"
+            p.checkpoint = str(ckpt_p.resolve())
+            p.robot_metadata = copy.deepcopy(client.state.payload["_robot_metadata"])
+            p.select_action.side_effect = lambda snap: {n: snap.payload[n] for n in names}
+            return p
+
+        return _load
+
+    # 1) --policy spec returning a policy with .checkpoint: resume skips without re-running!
+    out_spec = tmp_path / "out_spec"
+    with (
+        patch(
+            "alohamini.benchmark.runner._resolve_policy_factory",
+            return_value=_pol_for(step400_std),
+        ),
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=4),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        r1 = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory="pkg.mod:make_native",
+            model_name="SpecPol",
+            card_ids=["T1-L2-01"],
+            repeats=1,
+            auto_reset=False,
+            output_dir=out_spec,
+            dataset_name="r2_spec_run1",
+            non_interactive=True,
+            judge_fn=lambda c, m, cl: {"stage": "S4"},
+        )
+    assert r1["trial_count"] == 1
+    host_noop = Mock(return_value=client)
+    with (
+        patch(
+            "alohamini.benchmark.runner._resolve_policy_factory",
+            return_value=_pol_for(step400_std),
+        ),
+        patch("alohamini.client.HostClient", host_noop),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        r2 = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory="pkg.mod:make_native",
+            model_name="SpecPol",
+            card_ids=["T1-L2-01"],
+            repeats=1,
+            auto_reset=False,
+            output_dir=out_spec,
+            non_interactive=True,
+            resume=True,
+            judge_fn=lambda c, m, cl: {"stage": "S0"},
+        )
+    assert host_noop.call_count == 0
+    assert r2["trial_count"] == 1
+
+    # 2) Hot-swap updates run_config.json in place AND mixed primary policy_spec does not leak!
+    out_hs = tmp_path / "out_hs"
+    with (
+        patch(
+            "alohamini.benchmark.runner._resolve_policy_factory",
+            side_effect=lambda f: f if callable(f) else _pol_for(step400_std),
+        ),
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=4),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        res_hs = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory="pkg.mod:unused_default",
+            task_policy_factories={"T1": _pol_for(step400_std), "T6": _pol_for(step860_std)},
+            model_name="HotSwap",
+            card_ids=["T1-L2-01", "T6-L2-01"],
+            repeats=1,
+            auto_reset=False,
+            output_dir=out_hs,
+            dataset_name="r2_hotswap_run",
+            non_interactive=True,
+            judge_fn=lambda c, m, cl: {"stage": "S4"},
+        )
+    cfg_hs = json.loads(Path(res_hs["run_config_json"]).read_text(encoding="utf-8"))
+    assert cfg_hs["identities"]["T1"]["checkpoint_step"] == "000400"
+    assert cfg_hs["identities"]["T6"]["checkpoint_step"] == "000860"
+    assert "policy_specs" not in cfg_hs
+
+    # 3) Planned EMA display_path drifting to loaded standard checkpoint -> classified 'standard'!
+    out_drift = tmp_path / "out_drift"
+    with (
+        patch("alohamini.client.HostClient", return_value=client),
+        patch("alohamini.client.time.monotonic", side_effect=lambda: clock.now),
+        patch("alohamini.apps.evaluation.run_evaluation", return_value=4),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(io.StringIO()),
+    ):
+        run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=_pol_for(step860_std),
+            primary_checkpoint_path=step400_std,
+            primary_checkpoint_display_path=ema_link,
+            model_name="DriftStd",
+            card_ids=["T1-L2-01"],
+            repeats=1,
+            auto_reset=False,
+            output_dir=out_drift,
+            dataset_name="r2_drift_std",
+            non_interactive=True,
+            judge_fn=lambda c, m, cl: {"stage": "S4"},
+        )
+    drift_rec = load_results_jsonl(out_drift / "results.jsonl")[0]
+    assert drift_rec.weight_variant == "standard"
+    assert drift_rec.checkpoint_step == "000860"

@@ -259,7 +259,7 @@ def _prompt_policy_selection(
 
     def _parse_single_source(
         raw_text: str, displayed: list[dict]
-    ) -> tuple[Callable, dict[str, str], str, Path | None, str | None]:
+    ) -> tuple[Callable, dict[str, str], str, Path | None, Path | None, str | None]:
         cleaned = raw_text.strip().strip("'\"").strip()
         if not cleaned:
             raise ValueError("请输入权重编号、路径、/关键词、d 或 module:factory")
@@ -272,12 +272,14 @@ def _prompt_policy_selection(
             if checkpoint_factory_builder is None:
                 raise ValueError("当前环境不支持加载原生 checkpoint，请使用 module:factory")
             chosen = displayed[idx - 1]
-            ckpt_path = chosen["display_path"]
+            display_p = Path(chosen["display_path"])
+            pinned_p = Path(chosen["path"]).resolve()
             return (
-                checkpoint_factory_builder(str(ckpt_path)),
-                {"checkpoint": str(ckpt_path)},
-                infer_default_model_name(ckpt_path),
-                Path(ckpt_path),
+                checkpoint_factory_builder(str(pinned_p)),
+                {"checkpoint": str(pinned_p)},
+                infer_default_model_name(display_p),
+                pinned_p,
+                display_p,
                 None,
             )
         resolved_ckpt = _resolve_checkpoint_dir(cleaned)
@@ -292,6 +294,7 @@ def _prompt_policy_selection(
                 checkpoint_factory_builder(str(resolved_ckpt)),
                 {"checkpoint": str(resolved_ckpt)},
                 infer_default_model_name(display_p),
+                resolved_ckpt,
                 display_p,
                 None,
             )
@@ -307,7 +310,14 @@ def _prompt_policy_selection(
                     "不能加载外部 module:factory，请选择原生 checkpoint"
                 )
             factory = resolve_policy_factory(cleaned)
-            return factory, {"policy": cleaned}, infer_default_model_name(cleaned), None, cleaned
+            return (
+                factory,
+                {"policy": cleaned},
+                infer_default_model_name(cleaned),
+                None,
+                None,
+                cleaned,
+            )
         raise ValueError(
             f"未找到有效 checkpoint（目录需含 policy.json）且不是有效的 module:factory: {cleaned}"
         )
@@ -340,8 +350,10 @@ def _prompt_policy_selection(
             "manifest_tasks": overlap,
             "generated_manifest_entries": None,
             "selected_checkpoint_path": None,
+            "selected_checkpoint_display_path": None,
             "selected_policy_spec": None,
             "per_task_checkpoint_paths": loaded.get("task_checkpoint_paths", {}),
+            "per_task_checkpoint_display_paths": loaded.get("task_checkpoint_display_paths", {}),
             "per_task_policy_specs": loaded.get("task_policy_specs", {}),
             "per_task_overrides": loaded.get("task_overrides", {}),
             "source_label": f"清单 {manifest_file.name} ({', '.join(overlap)})",
@@ -389,6 +401,7 @@ def _prompt_policy_selection(
         if multi_task and low == "m":
             per_task_factories: dict[str, Callable] = {}
             per_task_ckpts: dict[str, Path] = {}
+            per_task_display_ckpts: dict[str, Path] = {}
             per_task_specs: dict[str, str] = {}
             generated_entries: dict[str, dict[str, str]] = {}
             assigned_names: list[str] = []
@@ -435,12 +448,14 @@ def _prompt_policy_selection(
                             )
                         continue
                     try:
-                        factory, entry_spec, inferred, ckpt_p, pol_spec = _parse_single_source(
-                            t_clean, t_disp
+                        factory, entry_spec, inferred, ckpt_p, disp_p, pol_spec = (
+                            _parse_single_source(t_clean, t_disp)
                         )
                         per_task_factories[tid] = factory
                         if ckpt_p is not None:
                             per_task_ckpts[tid] = ckpt_p
+                        if disp_p is not None:
+                            per_task_display_ckpts[tid] = disp_p
                         if pol_spec is not None:
                             per_task_specs[tid] = pol_spec
                         generated_entries[tid] = entry_spec
@@ -460,8 +475,10 @@ def _prompt_policy_selection(
                 "manifest_tasks": list(per_task_factories),
                 "generated_manifest_entries": generated_entries,
                 "selected_checkpoint_path": None,
+                "selected_checkpoint_display_path": None,
                 "selected_policy_spec": None,
                 "per_task_checkpoint_paths": per_task_ckpts,
+                "per_task_checkpoint_display_paths": per_task_display_ckpts,
                 "per_task_policy_specs": per_task_specs,
                 "source_label": f"按任务 {len(per_task_factories)} 个独立权重",
             }
@@ -499,10 +516,13 @@ def _prompt_policy_selection(
             continue
 
         try:
-            factory, entry_spec, inferred, ckpt_p, pol_spec = _parse_single_source(
+            factory, entry_spec, inferred, ckpt_p, disp_p, pol_spec = _parse_single_source(
                 cleaned, displayed
             )
-            src_desc = entry_spec.get("checkpoint") or entry_spec.get("policy") or inferred
+            if disp_p is not None and ckpt_p is not None and str(disp_p) != str(ckpt_p):
+                src_desc = f"{disp_p} -> {ckpt_p}"
+            else:
+                src_desc = entry_spec.get("checkpoint") or entry_spec.get("policy") or inferred
             return {
                 "default_factory": factory,
                 "per_task_factories": {},
@@ -511,8 +531,10 @@ def _prompt_policy_selection(
                 "manifest_tasks": None,
                 "generated_manifest_entries": None,
                 "selected_checkpoint_path": ckpt_p,
+                "selected_checkpoint_display_path": disp_p,
                 "selected_policy_spec": pol_spec,
                 "per_task_checkpoint_paths": {},
+                "per_task_checkpoint_display_paths": {},
                 "per_task_policy_specs": {},
                 "source_label": str(src_desc),
             }

@@ -445,8 +445,10 @@ def run_benchmark2pro(
     has_checkpoint_cli_options: bool = False,
     policy_hint: str | None = None,
     primary_checkpoint_path: str | Path | None = None,
+    primary_checkpoint_display_path: str | Path | None = None,
     primary_policy_spec: str | None = None,
     task_checkpoint_paths: Mapping[str, str | Path] | None = None,
+    task_checkpoint_display_paths: Mapping[str, str | Path] | None = None,
     task_policy_specs: Mapping[str, str] | None = None,
     task_manifest_overrides: Mapping[str, Mapping[str, object]] | None = None,
     execution_summary: Mapping[str, object] | None = None,
@@ -539,17 +541,38 @@ def run_benchmark2pro(
     output_dir_custom = output_dir is not None
     chosen_resume = bool(resume)
     generated_manifest_entries: dict[str, dict[str, str]] | None = None
-    active_ckpt_path: Path | None = (
-        Path(primary_checkpoint_path).expanduser() if primary_checkpoint_path is not None else None
-    )
+
+    def _pin_path(raw_p: str | Path) -> tuple[Path, Path]:
+        disp = Path(raw_p).expanduser()
+        try:
+            pinned = disp.resolve()
+        except OSError:
+            pinned = disp
+        return pinned, disp
+
+    active_ckpt_path: Path | None = None
+    active_ckpt_display_path: Path | None = None
+    if primary_checkpoint_path is not None:
+        active_ckpt_path, inferred_disp = _pin_path(primary_checkpoint_path)
+        active_ckpt_display_path = (
+            Path(primary_checkpoint_display_path).expanduser()
+            if primary_checkpoint_display_path is not None
+            else inferred_disp
+        )
     active_policy_spec: str | None = (
         primary_policy_spec
         if primary_policy_spec is not None
         else (policy_factory if isinstance(policy_factory, str) else None)
     )
-    active_task_ckpts: dict[str, Path] = {
-        str(k).upper(): Path(v).expanduser() for k, v in (task_checkpoint_paths or {}).items()
-    }
+    active_task_ckpts: dict[str, Path] = {}
+    active_task_ckpt_display_paths: dict[str, Path] = {}
+    for k, v in (task_checkpoint_paths or {}).items():
+        tid_u = str(k).upper()
+        pinned_t, disp_t = _pin_path(v)
+        active_task_ckpts[tid_u] = pinned_t
+        active_task_ckpt_display_paths[tid_u] = disp_t
+    for k, v in (task_checkpoint_display_paths or {}).items():
+        active_task_ckpt_display_paths[str(k).upper()] = Path(v).expanduser()
     active_task_policy_specs: dict[str, str] = {
         str(k).upper(): str(v) for k, v in (task_policy_specs or {}).items()
     }
@@ -600,10 +623,10 @@ def run_benchmark2pro(
         if not interactive_setup and default_factory is not None and not per_task_factories:
             policy_holder[0] = _load_and_validate_policy(default_factory, fps=fps)
             active_policy_factory = default_factory
-            if active_ckpt_path is None and active_policy_spec is None:
+            if active_ckpt_path is None:
                 lbl = _policy_checkpoint_label(policy_holder[0])
                 if lbl:
-                    active_ckpt_path = Path(lbl).expanduser()
+                    active_ckpt_path, active_ckpt_display_path = _pin_path(lbl)
 
         wizard_step = 0
         wizard_header_printed = False
@@ -684,14 +707,25 @@ def run_benchmark2pro(
                 policy_source_label = picked["source_label"]
                 generated_manifest_entries = picked["generated_manifest_entries"]
                 if picked.get("selected_checkpoint_path") is not None:
-                    active_ckpt_path = Path(picked["selected_checkpoint_path"])
+                    active_ckpt_path, inferred_disp = _pin_path(picked["selected_checkpoint_path"])
+                    raw_disp = picked.get("selected_checkpoint_display_path")
+                    active_ckpt_display_path = (
+                        Path(raw_disp).expanduser() if raw_disp is not None else inferred_disp
+                    )
                 if picked.get("selected_policy_spec") is not None:
                     active_policy_spec = str(picked["selected_policy_spec"])
                 if picked.get("per_task_checkpoint_paths"):
-                    active_task_ckpts = {
-                        str(k).upper(): Path(v)
-                        for k, v in picked["per_task_checkpoint_paths"].items()
-                    }
+                    active_task_ckpts = {}
+                    active_task_ckpt_display_paths = {}
+                    raw_disp_map = picked.get("per_task_checkpoint_display_paths") or {}
+                    for k, v in picked["per_task_checkpoint_paths"].items():
+                        tid_u = str(k).upper()
+                        pinned_t, disp_t = _pin_path(v)
+                        active_task_ckpts[tid_u] = pinned_t
+                        raw_t_disp = raw_disp_map.get(k) or raw_disp_map.get(tid_u)
+                        active_task_ckpt_display_paths[tid_u] = (
+                            Path(raw_t_disp).expanduser() if raw_t_disp is not None else disp_t
+                        )
                 if picked.get("per_task_policy_specs"):
                     active_task_policy_specs = {
                         str(k).upper(): str(v) for k, v in picked["per_task_policy_specs"].items()
@@ -774,14 +808,23 @@ def run_benchmark2pro(
             schedule = _build_schedule(selected_cards, repeats=repeats, order=order)
             stamp = time.strftime("%Y%m%d_%H%M%S")
 
+            def _task_source_paths(tid: str) -> tuple[Path | None, Path | None, str | None]:
+                if tid in per_task_factories:
+                    return (
+                        active_task_ckpts.get(tid),
+                        active_task_ckpt_display_paths.get(tid),
+                        active_task_policy_specs.get(tid),
+                    )
+                return active_ckpt_path, active_ckpt_display_path, active_policy_spec
+
             def _compute_task_identities() -> dict[str, EvalIdentity]:
                 identities: dict[str, EvalIdentity] = {}
                 for tid in active_tids:
-                    ckpt_p = active_task_ckpts.get(tid) or active_ckpt_path
-                    pol_spec = active_task_policy_specs.get(tid) or active_policy_spec
+                    ckpt_p, disp_p, pol_spec = _task_source_paths(tid)
                     merged_ov = {**effective_overrides, **active_task_overrides.get(tid, {})}
                     identities[tid] = compute_eval_identity(
                         checkpoint_path=ckpt_p,
+                        display_path=disp_p,
                         policy_spec=pol_spec,
                         overrides=merged_ov or None,
                         execution_summary=execution_summary,
@@ -1152,6 +1195,80 @@ def run_benchmark2pro(
         if ds_path.exists():
             raise FileExistsError(f"Benchmark evaluation dataset already exists: {ds_path}")
 
+        verified_tasks: set[str] = set()
+
+        def _verify_loaded_policy_identity(task_id: str, loaded_policy) -> bool:
+            """Re-verify loaded policy checkpoint against planned identity to prevent drift.
+
+            Returns True if task_identities changed.
+            """
+            verified_tasks.add(task_id)
+            loaded_lbl = _policy_checkpoint_label(loaded_policy)
+            if not loaded_lbl:
+                return False
+            loaded_pinned, _ = _pin_path(loaded_lbl)
+            planned = task_identities.get(task_id)
+            _, planned_disp, pol_spec = _task_source_paths(task_id)
+            use_disp = (
+                planned_disp
+                if (planned is not None and planned.checkpoint_path == str(loaded_pinned))
+                else loaded_pinned
+            )
+            merged_ov = {**effective_overrides, **active_task_overrides.get(task_id, {})}
+            verified = compute_eval_identity(
+                checkpoint_path=loaded_pinned,
+                display_path=use_disp,
+                policy_spec=pol_spec,
+                overrides=merged_ov or None,
+                execution_summary=execution_summary,
+            )
+            if planned is not None and planned.eval_id == verified.eval_id:
+                return False
+            if (
+                planned is not None
+                and planned.eval_id is not None
+                and planned.checkpoint_path is not None
+            ):
+                print(
+                    f"[WARN] {task_id} 实际加载权重身份与计划不同 "
+                    f"({planned.eval_id} -> {verified.eval_id})，已按实际加载权重记录结果。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            task_identities[task_id] = verified
+            if task_id in per_task_factories:
+                active_task_ckpts[task_id] = loaded_pinned
+                if use_disp == loaded_pinned:
+                    active_task_ckpt_display_paths[task_id] = loaded_pinned
+            else:
+                # Propagate verified checkpoint to every task sharing default_factory.
+                for tid_other in active_tids:
+                    if tid_other == task_id or tid_other in per_task_factories:
+                        continue
+                    verified_tasks.add(tid_other)
+                    other_ov = {
+                        **effective_overrides,
+                        **active_task_overrides.get(tid_other, {}),
+                    }
+                    _, other_disp, other_spec = _task_source_paths(tid_other)
+                    other_planned = task_identities.get(tid_other)
+                    other_use_disp = (
+                        other_disp
+                        if (
+                            other_planned is not None
+                            and other_planned.checkpoint_path == str(loaded_pinned)
+                        )
+                        else loaded_pinned
+                    )
+                    task_identities[tid_other] = compute_eval_identity(
+                        checkpoint_path=loaded_pinned,
+                        display_path=other_use_disp,
+                        policy_spec=other_spec,
+                        overrides=other_ov or None,
+                        execution_summary=execution_summary,
+                    )
+            return True
+
         # Load the first REMAINING task's policy BEFORE connecting to Host so bad paths fail safely.
         first_task = remaining_schedule[0][0].task_id
         if policy_holder[0] is None:
@@ -1159,6 +1276,29 @@ def run_benchmark2pro(
             policy_holder[0] = _load_and_validate_policy(first_factory, fps=fps)
             active_policy_task = first_task
             active_policy_factory = first_factory
+        if _verify_loaded_policy_identity(first_task, policy_holder[0]) and chosen_resume:
+            # Re-filter remaining schedule against the verified loaded eval_id before connecting.
+            remaining_schedule = _compute_remaining(
+                existing_records, pending_entries, chosen_resume
+            )
+            if not remaining_schedule:
+                summary = aggregate_results(records, cards=cards)
+                md = render_summary_markdown(summary)
+                (out_root / "summary.md").write_text(md, encoding="utf-8")
+                xlsx_path = write_summary_xlsx(records, out_root / "summary.xlsx", cards=cards)
+                return {
+                    "output_dir": str(out_root),
+                    "dataset_root": None,
+                    "results_jsonl": str(results_path),
+                    "pending_annotations_jsonl": str(pending_path) if pending_entries else None,
+                    "run_config_json": None,
+                    "summary_csv": str(out_root / "summary.csv"),
+                    "summary_md": str(out_root / "summary.md"),
+                    "summary_xlsx": str(xlsx_path),
+                    "trial_count": len(records),
+                    "pending_count": len(pending_entries),
+                    "summary": summary,
+                }
 
         evaluation_context = capture_policy(policy_holder[0])
         manifest_entries: list[dict] = []
@@ -1178,19 +1318,34 @@ def run_benchmark2pro(
         check_calibration(policy_holder[0].robot_metadata, initial)
 
         # Persist config snapshot and reusable manifest only after startup & Host checks pass.
-        run_config_path = _save_run_config(
-            out_root,
-            stamp=stamp,
-            model_name=model_name,
-            task_identities=task_identities,
-            defaults=effective_overrides or manifest_defaults,
-            execution_summary=execution_summary,
-            tasks=active_tids,
-            tiers=list(dict.fromkeys(c.tier for c in selected_cards)),
-            repeats=repeats,
-            order=order,
-            auto_reset=auto_reset,
-        )
+        all_policy_specs: dict[str, str] = {}
+        for tid in active_tids:
+            _, _, ps = _task_source_paths(tid)
+            if ps:
+                all_policy_specs[tid] = ps
+
+        def _write_run_config_snapshot(*, target: Path | None = None) -> Path:
+            return _save_run_config(
+                out_root,
+                stamp=stamp,
+                model_name=model_name,
+                task_identities=task_identities,
+                defaults=effective_overrides or manifest_defaults,
+                execution_summary=execution_summary,
+                tasks=active_tids,
+                tiers=list(dict.fromkeys(c.tier for c in selected_cards)),
+                repeats=repeats,
+                order=order,
+                auto_reset=auto_reset,
+                card_ids=[c.card_id for c in selected_cards],
+                policy_source_label=policy_source_label,
+                policy_specs=all_policy_specs or None,
+                init_pose_override=init_pose_override,
+                manifest_initial_poses=manifest_initial_poses or None,
+                target_path=target,
+            )
+
+        run_config_path = _write_run_config_snapshot()
         if generated_manifest_entries:
             saved_manifest = _save_generated_manifest(
                 out_root,
@@ -1302,6 +1457,8 @@ def run_benchmark2pro(
                     policy_holder[0] = _load_and_validate_policy(next_factory, fps=fps)
                     active_policy_factory = next_factory
                     active_policy_task = card.task_id
+                    if _verify_loaded_policy_identity(card.task_id, policy_holder[0]):
+                        _write_run_config_snapshot(target=run_config_path)
                     fresh_snap = _read_fresh_snapshot(client, robot_model)
                     _bind_calibration(policy_holder[0], fresh_snap)
                     check_calibration(policy_holder[0].robot_metadata, fresh_snap)
@@ -1317,8 +1474,23 @@ def run_benchmark2pro(
                         _log_fixed_targets(policy_holder[0], fixed_config)
                 else:
                     active_policy_task = card.task_id
+                    if card.task_id not in verified_tasks:
+                        if _verify_loaded_policy_identity(card.task_id, policy_holder[0]):
+                            _write_run_config_snapshot(target=run_config_path)
 
             policy = policy_holder[0]
+            card_ident = task_identities.get(card.task_id)
+            if chosen_resume:
+                completed_keys = {_record_key(r) for r in records} | {
+                    _pending_key(entry) for entry in pending_entries
+                }
+                if (
+                    model_name,
+                    (card_ident.eval_id if card_ident is not None else "") or "",
+                    round_idx,
+                    card.card_id,
+                ) in completed_keys:
+                    continue
             task_reset_config, reset_source_label = (
                 _build_task_reset_config(
                     card.task_id,
@@ -1333,7 +1505,6 @@ def run_benchmark2pro(
                 if auto_reset
                 else (None, "")
             )
-            card_ident = task_identities.get(card.task_id)
 
             while True:
                 ref = refs.get(card.task_id)
@@ -1876,25 +2047,30 @@ def backfill_result(
     round_index: int = 1,
     t_actual_s: float | None = None,
     l_actual: float | None = None,
-    safety_violation: int = 0,
-    task_violations: int = 0,
+    safety_violation: int | None = None,
+    task_violations: int | None = None,
     completed_items: int | None = None,
     clearance_ratio: float | None = None,
     retries: int | None = None,
-    notes: str = "",
+    notes: str | None = None,
     dataset_root: str | Path | None = None,
     episode_index: int | None = None,
     suite_path: str | Path | None = None,
     refs_path: str | Path | None = None,
     robot_model: str = "alohamini2pro",
-    source: str = "real",
+    source: str | None = None,
     eval_id: str | None = None,
     checkpoint_path: str | None = None,
     weight_variant: str | None = None,
     checkpoint_step: str | None = None,
     inference_summary: str | None = None,
 ) -> dict:
-    """Backfill or update a single scored card in output_dir and refresh CSV/MD/XLSX."""
+    """Backfill or update a single scored card in output_dir and refresh CSV/MD/XLSX.
+
+    Performs field-level updates when modifying an existing scored or pending record: any
+    unspecified diagnostic, timing, trajectory, or safety/task violation field is preserved
+    from the existing entry unless explicitly overridden by the caller.
+    """
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     cards = load_suite(suite_path) if suite_path is not None else default_cards()
@@ -1919,6 +2095,8 @@ def backfill_result(
             pending_entries = []
 
     matching_meta: dict[str, dict[str, str | None]] = {}
+    matching_recs: dict[str, EpisodeScore] = {}
+    matching_pending: dict[str, dict] = {}
     for entry in pending_entries:
         if (
             str(entry.get("model_name", "")) == model_name
@@ -1926,6 +2104,7 @@ def backfill_result(
             and str(entry.get("card_id", "")) == card.card_id
         ):
             eid_key = str(entry.get("eval_id") or "")
+            matching_pending.setdefault(eid_key, entry)
             matching_meta.setdefault(
                 eid_key,
                 {
@@ -1943,6 +2122,7 @@ def backfill_result(
             and rec.card_id == card.card_id
         ):
             eid_key = str(rec.eval_id or "")
+            matching_recs[eid_key] = rec
             matching_meta.setdefault(
                 eid_key,
                 {
@@ -1976,11 +2156,31 @@ def backfill_result(
         checkpoint_step = checkpoint_step or inherited["checkpoint_step"]
         inference_summary = inference_summary or inherited["inference_summary"]
 
+    target_eid_key = str(eval_id or "")
+    prev_rec = matching_recs.get(target_eid_key)
+    prev_pend = matching_pending.get(target_eid_key)
+
     metrics = None
-    ds_str = None
+    ds_str = (
+        str(Path(dataset_root).expanduser().resolve())
+        if dataset_root is not None
+        else (
+            prev_rec.dataset_root
+            if prev_rec is not None and prev_rec.dataset_root is not None
+            else (prev_pend.get("dataset_root") if prev_pend is not None else None)
+        )
+    )
+    final_ep_idx = (
+        episode_index
+        if episode_index is not None
+        else (
+            prev_rec.episode_index
+            if prev_rec is not None and prev_rec.episode_index is not None
+            else (prev_pend.get("episode_index") if prev_pend is not None else None)
+        )
+    )
     if dataset_root is not None and episode_index is not None:
         ds_path = Path(dataset_root).expanduser().resolve()
-        ds_str = str(ds_path)
         metrics = extract_episode_metrics(
             ds_path,
             episode_index,
@@ -1997,19 +2197,85 @@ def backfill_result(
             except Exception:
                 clearance_ratio = None
 
-    final_t = (
-        t_actual_s
-        if t_actual_s is not None
-        else (metrics.duration_s if metrics is not None else card.h_max_s)
+    def _pick(explicit, metric_val, rec_attr: str, pend_key: str, default):
+        if explicit is not None:
+            return explicit
+        if metric_val is not None:
+            return metric_val
+        if prev_rec is not None:
+            rv = getattr(prev_rec, rec_attr, None)
+            if rv is not None:
+                return rv
+        if prev_pend is not None and prev_pend.get(pend_key) is not None:
+            return prev_pend[pend_key]
+        return default
+
+    final_t = _pick(
+        t_actual_s,
+        None if metrics is None else metrics.duration_s,
+        "t_actual_s",
+        "t_actual_s",
+        card.h_max_s,
     )
-    final_l = (
-        l_actual if l_actual is not None else (None if metrics is None else metrics.path_length)
+    final_l = _pick(
+        l_actual,
+        None if metrics is None else metrics.path_length,
+        "l_actual",
+        "l_actual",
+        None,
     )
-    final_retries = (
-        retries
-        if retries is not None
-        else (int(metrics.auto_retries) if metrics and metrics.auto_retries is not None else 0)
+    final_l_demo = (
+        l_demo if refs_path is not None else _pick(None, None, "l_demo", "l_demo", l_demo)
     )
+    final_retries = _pick(
+        retries,
+        None if metrics is None else metrics.auto_retries,
+        "retries",
+        "retries",
+        0,
+    )
+    final_safety = _pick(safety_violation, None, "safety_violation", "safety_violation", 0)
+    final_task_v = _pick(task_violations, None, "task_violations", "task_violations", 0)
+    new_stage_norm = stage.upper().strip()
+    if (
+        completed_items is None
+        and prev_rec is not None
+        and card.target_count > 1
+        and new_stage_norm != prev_rec.stage
+        and (new_stage_norm in ("S0", "S1", "S4") or prev_rec.stage == "S4")
+    ):
+        final_completed = None
+    else:
+        final_completed = _pick(completed_items, None, "completed_items", "completed_items", None)
+    final_clearance = _pick(clearance_ratio, None, "clearance_ratio", "clearance_ratio", None)
+    if metrics is not None:
+        # Caller supplied a fresh (dataset_root, episode_index): never mix telemetry from old ep.
+        final_eff_fps = metrics.effective_fps
+        final_p95 = metrics.p95_inference_ms
+        final_holds = metrics.joint_hold_events
+        final_frames = metrics.frame_count
+        final_frame_dur = metrics.frame_duration_s
+        final_grasp = metrics.grasp_attempts
+    else:
+        final_eff_fps = _pick(None, None, "effective_fps", "effective_fps", None)
+        final_p95 = _pick(None, None, "p95_inference_ms", "p95_inference_ms", None)
+        final_holds = _pick(None, None, "joint_hold_events", "joint_hold_events", 0)
+        final_frames = _pick(None, None, "frame_count", "frame_count", None)
+        final_frame_dur = _pick(None, None, "frame_duration_s", "frame_duration_s", None)
+        final_grasp = _pick(None, None, "grasp_attempts", "grasp_attempts", None)
+    if t_actual_s is not None:
+        final_timing_src = "manual"
+    elif metrics is not None:
+        final_timing_src = metrics.timing_source
+    elif prev_rec is not None and prev_rec.timing_source:
+        final_timing_src = prev_rec.timing_source
+    elif prev_pend is not None and prev_pend.get("timing_source"):
+        final_timing_src = str(prev_pend["timing_source"])
+    else:
+        final_timing_src = "manual"
+    final_source = _pick(source, None, "source", "source", "real")
+    final_notes = _pick(notes, None, "notes", "notes", "")
+
     outcome = EpisodeOutcome(
         card_id=card.card_id,
         task_id=card.task_id,
@@ -2018,27 +2284,25 @@ def backfill_result(
         round_index=int(round_index),
         stage=stage,
         t_actual_s=float(final_t),
-        safety_violation=int(safety_violation),
-        task_violations=int(task_violations),
+        safety_violation=int(final_safety),
+        task_violations=int(final_task_v),
         l_actual=None if final_l is None else float(final_l),
-        l_demo=l_demo,
-        completed_items=completed_items,
+        l_demo=None if final_l_demo is None else float(final_l_demo),
+        completed_items=final_completed,
         total_items=card.target_count,
-        clearance_ratio=clearance_ratio,
+        clearance_ratio=None if final_clearance is None else float(final_clearance),
         retries=int(final_retries),
-        effective_fps=None if metrics is None else metrics.effective_fps,
-        p95_inference_ms=None if metrics is None else metrics.p95_inference_ms,
-        joint_hold_events=0 if metrics is None else metrics.joint_hold_events,
-        frame_count=None if metrics is None else metrics.frame_count,
-        frame_duration_s=None if metrics is None else metrics.frame_duration_s,
-        timing_source="manual"
-        if t_actual_s is not None
-        else (metrics.timing_source if metrics is not None else "manual"),
-        grasp_attempts=None if metrics is None else metrics.grasp_attempts,
-        episode_index=episode_index,
+        effective_fps=final_eff_fps,
+        p95_inference_ms=final_p95,
+        joint_hold_events=int(final_holds),
+        frame_count=final_frames,
+        frame_duration_s=final_frame_dur,
+        timing_source=final_timing_src,
+        grasp_attempts=final_grasp,
+        episode_index=final_ep_idx,
         dataset_root=ds_str,
-        source=source,
-        notes=notes,
+        source=str(final_source),
+        notes=str(final_notes),
         eval_id=eval_id,
         checkpoint_path=checkpoint_path,
         weight_variant=weight_variant,
@@ -2107,9 +2371,19 @@ def score_saved_dataset(
         raw_ep_idx = item.get("episode_index")
         ep_idx = None if raw_ep_idx is None else int(raw_ep_idx)
         card = get_card(str(item["card_id"]), cards)
+        raw_item_ds = item.get("dataset_root")
+        if isinstance(raw_item_ds, str) and raw_item_ds.strip():
+            item_root = Path(raw_item_ds).expanduser().resolve()
+            if ep_idx is not None and not item_root.is_dir():
+                raise FileNotFoundError(
+                    f"Annotation for {card.card_id} (episode {ep_idx}) references missing "
+                    f"dataset_root: {item_root}"
+                )
+        else:
+            item_root = root
         metrics = (
             extract_episode_metrics(
-                root,
+                item_root,
                 ep_idx,
                 task_id=card.task_id,
                 target_count=card.target_count,
@@ -2156,7 +2430,7 @@ def score_saved_dataset(
                 from .vision import compute_dataset_whiteboard_clearance
 
                 wb = compute_dataset_whiteboard_clearance(
-                    root, ep_idx, camera=whiteboard_camera, roi=roi_tuple
+                    item_root, ep_idx, camera=whiteboard_camera, roi=roi_tuple
                 )
                 clearance = wb.clearance_ratio
             except Exception:
@@ -2183,7 +2457,7 @@ def score_saved_dataset(
             card_id=card.card_id,
             task_id=card.task_id,
             tier=card.tier,
-            model_name=str(item.get("model_name") or model_name or root.name),
+            model_name=str(item.get("model_name") or model_name or item_root.name),
             round_index=1 if raw_round is None else int(raw_round),
             stage=str(raw_stage),
             t_actual_s=t_actual,
@@ -2195,15 +2469,27 @@ def score_saved_dataset(
             total_items=card.target_count if raw_total is None else int(raw_total),
             clearance_ratio=None if clearance is None else float(clearance),
             retries=retries_val,
-            effective_fps=None if metrics is None else metrics.effective_fps,
-            p95_inference_ms=None if metrics is None else metrics.p95_inference_ms,
-            joint_hold_events=0 if metrics is None else metrics.joint_hold_events,
-            frame_count=None if metrics is None else metrics.frame_count,
-            frame_duration_s=None if metrics is None else metrics.frame_duration_s,
+            effective_fps=(
+                metrics.effective_fps if metrics is not None else item.get("effective_fps")
+            ),
+            p95_inference_ms=(
+                metrics.p95_inference_ms if metrics is not None else item.get("p95_inference_ms")
+            ),
+            joint_hold_events=(
+                metrics.joint_hold_events
+                if metrics is not None
+                else int(item.get("joint_hold_events") or 0)
+            ),
+            frame_count=metrics.frame_count if metrics is not None else item.get("frame_count"),
+            frame_duration_s=(
+                metrics.frame_duration_s if metrics is not None else item.get("frame_duration_s")
+            ),
             timing_source=timing_src,
-            grasp_attempts=None if metrics is None else metrics.grasp_attempts,
+            grasp_attempts=(
+                metrics.grasp_attempts if metrics is not None else item.get("grasp_attempts")
+            ),
             episode_index=ep_idx,
-            dataset_root=str(root),
+            dataset_root=str(item_root),
             source=source if raw_source is None else str(raw_source),
             notes="" if raw_notes is None else str(raw_notes),
             eval_id=item.get("eval_id"),

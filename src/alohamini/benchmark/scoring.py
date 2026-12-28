@@ -460,13 +460,18 @@ def _summarize_slice(records: Sequence[EpisodeScore]) -> dict:
 
 
 def disambiguate_model_labels(records: Sequence[EpisodeScore]) -> dict[tuple[str, str], str]:
-    """Map (model_name, eval_id or '') -> display label, splitting conflicting runs on same task.
+    """Map (model_name, eval_id or '') -> globally unique display label per logical group.
 
     - Multi-task runs for one model (e.g. T1 ckpt + T3 ckpt under 'ACT') have at most one
-      eval_id per task_id, so they remain grouped cleanly under 'ACT'.
+      eval_id per task_id, so they remain grouped cleanly under one logical group 'ACT'.
     - Conflicting runs on the SAME (model_name, task_id) (e.g. normal vs EMA, step 400 vs 860,
-      or n_action_steps=8 vs 20) get distinct labels so SR/Score are never silently mixed.
+      or n_action_steps=8 vs 20) become distinct logical groups.
+    - Enforces a global 1-to-1 bijection between distinct logical groups and display labels so
+      auto-generated labels (e.g. 'Jam [EMA]') can NEVER collide with a user-entered model of
+      the same name.
     """
+    import hashlib
+
     task_evals: dict[tuple[str, str], set[str]] = defaultdict(set)
     model_evals: dict[str, set[str]] = defaultdict(set)
     sample_by_key: dict[tuple[str, str], EpisodeScore] = {}
@@ -478,18 +483,21 @@ def disambiguate_model_labels(records: Sequence[EpisodeScore]) -> dict[tuple[str
 
     conflicted_models = {m_name for (m_name, _tid), eids in task_evals.items() if len(eids) > 1}
 
-    labels: dict[tuple[str, str], str] = {}
+    # Build canonical logical group key -> member (model_name, eid) pairs + initial display label.
+    group_members: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    group_raw_label: dict[tuple[str, str], str] = {}
     for m_name, eids in model_evals.items():
         if m_name not in conflicted_models:
-            for eid in eids:
-                labels[(m_name, eid)] = m_name
+            gkey = (m_name, "")
+            for eid in sorted(eids):
+                group_members[gkey].append((m_name, eid))
+            group_raw_label[gkey] = m_name
             continue
         # Build readable disambiguation tags from fields that actually differ.
         samples = {eid: sample_by_key[(m_name, eid)] for eid in eids}
         variants = {s.weight_variant for s in samples.values()}
         steps = {s.checkpoint_step for s in samples.values()}
         infers = {s.inference_summary for s in samples.values()}
-        raw_labels: dict[str, str] = {}
         for eid, s in samples.items():
             parts: list[str] = []
             if len(variants) > 1 and s.weight_variant:
@@ -501,17 +509,50 @@ def disambiguate_model_labels(records: Sequence[EpisodeScore]) -> dict[tuple[str
                 parts.append(clean_infer)
             if not parts:
                 parts.append(eid or "legacy")
-            raw_labels[eid] = f"{m_name} [{', '.join(parts)}]"
-        # Guarantee uniqueness even if human-readable summaries collide.
-        counts: dict[str, int] = defaultdict(int)
-        for lbl in raw_labels.values():
-            counts[lbl] += 1
-        for eid, lbl in raw_labels.items():
-            if counts[lbl] > 1:
-                suffix = eid[-8:] if eid else "legacy"
-                labels[(m_name, eid)] = f"{lbl}#{suffix}"
-            else:
-                labels[(m_name, eid)] = lbl
+            gkey = (m_name, eid)
+            group_members[gkey].append((m_name, eid))
+            group_raw_label[gkey] = f"{m_name} [{', '.join(parts)}]"
+
+    # Globally disambiguate ANY display-label collision across ALL distinct logical groups!
+    label_groups: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for gkey, lbl in group_raw_label.items():
+        label_groups[lbl].append(gkey)
+
+    final_group_label: dict[tuple[str, str], str] = {}
+    used_labels: set[str] = set()
+    for gkey in sorted(group_raw_label):
+        lbl = group_raw_label[gkey]
+        if len(label_groups[lbl]) == 1 and lbl not in used_labels:
+            final_group_label[gkey] = lbl
+            used_labels.add(lbl)
+            continue
+        m_name, g_eid = gkey
+        member_eids = sorted({eid for _, eid in group_members[gkey] if eid})
+        if g_eid:
+            tag = g_eid[-8:]
+        elif len(member_eids) == 1:
+            tag = member_eids[0][-8:]
+        else:
+            digest = hashlib.sha256(f"{m_name}|{'|'.join(member_eids)}".encode()).hexdigest()[:6]
+            tag = f"id_{digest}"
+        cand = f"{lbl}#{tag}"
+        if cand in used_labels:
+            digest = hashlib.sha256(
+                f"{m_name}|{g_eid}|{'|'.join(member_eids)}".encode()
+            ).hexdigest()[:8]
+            cand = f"{lbl}#{digest}"
+        counter = 2
+        while cand in used_labels:
+            cand = f"{lbl}#{tag}_{counter}"
+            counter += 1
+        final_group_label[gkey] = cand
+        used_labels.add(cand)
+
+    labels: dict[tuple[str, str], str] = {}
+    for gkey, members in group_members.items():
+        lbl = final_group_label[gkey]
+        for member in members:
+            labels[member] = lbl
     return labels
 
 
@@ -530,6 +571,8 @@ def aggregate_results(
 
     models_out: dict[str, dict] = {}
     for model_name, model_records in sorted(by_model.items()):
+        raw_model_names = sorted({r.model_name for r in model_records})
+        eval_ids_in_group = sorted({r.eval_id for r in model_records if r.eval_id})
         tasks_out: dict[str, dict] = {}
         for task_id in TASKS:
             task_recs = [r for r in model_records if r.task_id == task_id]
@@ -578,6 +621,8 @@ def aggregate_results(
             )
 
         models_out[model_name] = {
+            "model_name": raw_model_names[0] if len(raw_model_names) == 1 else model_name,
+            "eval_ids": eval_ids_in_group,
             "total_trials": len(model_records),
             "tasks": tasks_out,
             "semantic_S": _summarize_slice(semantic_recs),

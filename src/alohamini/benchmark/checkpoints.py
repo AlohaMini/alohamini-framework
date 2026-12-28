@@ -170,6 +170,8 @@ def _read_checkpoint_meta(ckpt_dir: Path, *, is_ema: bool = False) -> dict:
         training = data.get("training") if isinstance(data.get("training"), Mapping) else {}
         if training.get("weights") == "ema":
             meta["is_ema"] = True
+        elif training.get("weights") == "standard":
+            meta["is_ema"] = False
         if meta["step"] is None:
             raw_step = training.get("step") or data.get("step")
             if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 0:

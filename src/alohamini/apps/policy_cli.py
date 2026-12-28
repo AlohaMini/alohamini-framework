@@ -333,8 +333,12 @@ def run_policy(options, *, dagger=None):
     manifest_path = benchmark_kwargs.pop("manifest_path", None)
     if manifest_path is not None and not benchmark2pro:
         raise ValueError("--benchmark-manifest requires --benchmark2pro")
+    pinned_checkpoint: str | None = None
     if checkpoint is not None:
-        options["policy_factory"] = _make_checkpoint_factory(checkpoint)
+        from pathlib import Path
+
+        pinned_checkpoint = str(Path(checkpoint).expanduser().resolve())
+        options["policy_factory"] = _make_checkpoint_factory(pinned_checkpoint)
     elif options.get("policy_factory"):
         if qplanner_path or device is not None or overrides or execution != type(execution)():
             raise ValueError("Checkpoint options require --policy.path, not --policy")
@@ -361,6 +365,7 @@ def run_policy(options, *, dagger=None):
         manifest_init_poses = None
         manifest_model_name = None
         manifest_ckpt_paths = None
+        manifest_ckpt_display_paths = None
         manifest_policy_specs = None
         manifest_task_overrides = None
         cli_manifest_defaults: dict[str, object] = {}
@@ -391,6 +396,7 @@ def run_policy(options, *, dagger=None):
             manifest_init_poses = manifest_data["task_initial_poses"]
             manifest_model_name = manifest_data["model_name"]
             manifest_ckpt_paths = manifest_data.get("task_checkpoint_paths")
+            manifest_ckpt_display_paths = manifest_data.get("task_checkpoint_display_paths")
             manifest_policy_specs = manifest_data.get("task_policy_specs")
             manifest_task_overrides = manifest_data.get("task_overrides")
 
@@ -442,7 +448,8 @@ def run_policy(options, *, dagger=None):
             manifest_defaults=cli_manifest_defaults or None,
             has_checkpoint_cli_options=has_checkpoint_cli_options,
             policy_hint=policy_hint,
-            primary_checkpoint_path=(
+            primary_checkpoint_path=pinned_checkpoint,
+            primary_checkpoint_display_path=(
                 os.path.abspath(os.path.expanduser(str(checkpoint)))
                 if checkpoint is not None
                 else None
@@ -453,6 +460,7 @@ def run_policy(options, *, dagger=None):
                 else None
             ),
             task_checkpoint_paths=manifest_ckpt_paths,
+            task_checkpoint_display_paths=manifest_ckpt_display_paths,
             task_policy_specs=manifest_policy_specs,
             task_manifest_overrides=manifest_task_overrides,
             execution_summary=exec_summary,

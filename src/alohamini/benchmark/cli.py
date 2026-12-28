@@ -114,8 +114,8 @@ def _build_parser() -> argparse.ArgumentParser:
     add_r.add_argument("--round", dest="round_index", type=int, default=1)
     add_r.add_argument("--time", dest="t_actual_s", type=float, default=None, help="实测真实秒数")
     add_r.add_argument("--path-length", dest="l_actual", type=float, default=None)
-    add_r.add_argument("--safety-violation", type=int, default=0)
-    add_r.add_argument("--task-violations", type=int, default=0)
+    add_r.add_argument("--safety-violation", type=int, default=None)
+    add_r.add_argument("--task-violations", type=int, default=None)
     add_r.add_argument("--completed-items", type=int, default=None)
     add_r.add_argument("--clearance", dest="clearance_ratio", type=float, default=None)
     add_r.add_argument("--retries", type=int, default=None)
@@ -123,14 +123,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dataset", dest="dataset_root", help="可选关联已录制数据集以自动算路程与重试"
     )
     add_r.add_argument("--episode", dest="episode_index", type=int, default=None)
-    add_r.add_argument("--source", choices=("real", "sim"), default="real")
+    add_r.add_argument("--source", choices=("real", "sim"), default=None)
     add_r.add_argument(
         "--eval-id",
         dest="eval_id",
         default=None,
         help="可选目标 eval_id（目录存在同策略多变体冲突时用于精确指定要修正的记录）",
     )
-    add_r.add_argument("--notes", default="")
+    add_r.add_argument("--notes", default=None)
     return parser
 
 
