@@ -524,17 +524,23 @@ def test_episode_whiteboard_clearance_from_mp4_and_parquet(tmp_path):
 
 def test_extract_metrics_alohamini_episodes_and_lerobot_v3(tmp_path):
     # 31 frames at 30 Hz -> duration = 1.0 s.
-    # Move arm_left_shoulder_pan (index 0) linearly 0 -> 100 (delta = 1.0 in dimensionless space)
+    # Both shoulder_lift axes are Host arm coordinates, distinct from the 600 mm lift.
     # Move lift_axis.height_mm (index 17) linearly 0 -> 300 (delta = 0.5 in dimensionless space)
     # Move x.vel (index 14) constantly at 1.0 m/s for 1.0 s (integrated displacement = 1.0 m -> 1.0)
     n = 31
     ep0 = np.zeros((n, 18), dtype=np.float32)
-    ep0[:, 0] = np.linspace(0.0, 100.0, n)
+    ep0[:, 1] = np.linspace(0.0, 60.0, n)
+    ep0[:, 8] = np.linspace(0.0, -80.0, n)
     ep0[:, 14] = 1.0
     ep0[:, 17] = np.linspace(0.0, 300.0, n)
 
-    ds_native = _write_synthetic_alohamini_dataset(tmp_path / "native", [ep0], fps=30)
-    # T1 active_groups = (arm_left, arm_right) -> only index 0 moves => L == 1.0
+    ds_native = _write_synthetic_alohamini_dataset(tmp_path / "native", [ep0, ep0[-1:]], fps=30)
+    # An immediate stop has a nonzero shoulder pose but no measured displacement.
+    stopped = extract_episode_metrics(ds_native, 1, task_id="T1")
+    assert stopped.frame_count == 1 and stopped.path_length == 0.0
+    assert stopped.grasp_attempts is None and stopped.auto_retries is None
+
+    # T1 uses both arms: hypot(0.6, -0.8) == 1.0.
     m_t1 = extract_episode_metrics(ds_native, 0, task_id="T1")
     assert m_t1.duration_s == pytest.approx(1.0, abs=1e-3)
     assert m_t1.path_length == pytest.approx(1.0, abs=1e-3)
@@ -551,8 +557,8 @@ def test_extract_metrics_alohamini_episodes_and_lerobot_v3(tmp_path):
     assert m_t4.path_length == pytest.approx(math.hypot(1.0, 1.0), abs=1e-3)
 
     # LeRobot v3 dataset calibration & refs round-trip.
-    ep1 = ep0.copy()
-    ep1[:, 0] = np.linspace(0.0, 200.0, n)
+    ep1 = np.zeros_like(ep0)
+    ep1[:, 0] = np.linspace(-100.0, 100.0, n)
     ds_v3 = _write_synthetic_lerobot_v3_dataset(tmp_path / "v3", [ep0, ep1], fps=30)
     ref = calibrate_demo_reference(ds_v3, "T1")
     assert ref.episode_count == 2
@@ -562,6 +568,60 @@ def test_extract_metrics_alohamini_episodes_and_lerobot_v3(tmp_path):
     refs_file = save_demo_refs(tmp_path / "demo_refs.json", {"T1": ref})
     loaded = load_demo_refs(refs_file)
     assert loaded["T1"].median_l_demo == ref.median_l_demo
+
+
+def test_path_units_from_v3_metadata_and_explicit_feature_units(tmp_path):
+    from alohamini.calibration.joint_space import StandardJointSpace
+
+    names = state_names("alohamini2pro")
+    spec = StandardJointSpace.from_model("alohamini2pro")
+    lo, hi = spec.joints["left_shoulder_lift"].position_limits
+    ep = np.zeros((2, len(names)))
+    ep[1, 1] = (hi - lo) / 2
+    ep[1, 8] = -0.5
+    ep[:, 16] = np.pi / 2
+    ep[1, 17] = 300
+    root = _write_synthetic_lerobot_v3_dataset(tmp_path / "units", [ep], fps=1)
+    units = ["normalized[-100,100]"] * len(names)
+    units[1], units[8], units[16], units[17] = "rad", "standard", "rad/s", "mm"
+    sidecar = root / "meta" / "alohamini.json"
+    sidecar.write_text(json.dumps({"state_units": units}))
+    assert extract_episode_metrics(root, 0, task_id="T2").path_length == pytest.approx(
+        math.hypot(1, 0.5, 0.5), abs=1e-4
+    )
+    assert extract_episode_metrics(root, 0, task_id="T4").path_length == pytest.approx(1.5)
+
+    # A field-specific declaration wins over the sidecar. Other fields keep their units.
+    p = root / "meta" / "info.json"
+    info = json.loads(p.read_text())
+    info["features"]["observation.state"]["units"] = {names[8]: "normalized[-100,100]"}
+    p.write_text(json.dumps(info))
+    assert extract_episode_metrics(root, 0, task_id="T1").path_length == pytest.approx(
+        math.hypot(1, 0.005), abs=1e-4
+    )
+
+
+def test_calibrate_demo_aggregates_unrounded_paths(tmp_path, monkeypatch):
+    from alohamini.benchmark import cli, dataset_metrics
+
+    episodes = []
+    for shoulder in (10.004, 10.004, 10.01):
+        states = np.zeros((2, 18))
+        states[1, 1] = shoulder
+        episodes.append(states)
+    root = _write_synthetic_lerobot_v3_dataset(tmp_path / "recalibrate", episodes)
+    custom = tmp_path / "custom.json"
+    builtin = tmp_path / "builtin.json"
+    monkeypatch.setattr(cli, "BUILTIN_DEMO_REFS_PATH", builtin)
+    monkeypatch.setattr(dataset_metrics, "BUILTIN_DEMO_REFS_PATH", builtin)
+    args = ["benchmark", "calibrate-demo", str(root), "--task", "T1", "--output", str(custom)]
+    assert main([*args, "--update-builtin"]) == 0
+    for path in (custom, builtin):
+        ref = load_demo_refs(path)["T1"]
+        assert ref.path_metric_version == 2
+        assert ref.mean_l_demo == 0.1001
+        assert ref.p10_l_demo == 0.1
+        assert ref.p90_l_demo == 0.1001
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +648,7 @@ def test_cli_benchmark_subcommands(tmp_path):
     before = _make_whiteboard_image(strokes=strokes)
     after = _make_whiteboard_image(strokes=[])
     ep_t1 = np.zeros((30, 18), dtype=np.float32)
-    ep_t1[:, 0] = np.linspace(0.0, 80.0, 30)
+    ep_t1[:, 1] = np.linspace(0.0, 80.0, 30)
     ep_t2 = np.zeros((45, 18), dtype=np.float32)
     ep_t2[:, 17] = np.linspace(0.0, 240.0, 45)
     ds = _write_synthetic_alohamini_dataset(
@@ -613,6 +673,9 @@ def test_cli_benchmark_subcommands(tmp_path):
         encoding="utf-8",
     )
     out_dir = tmp_path / "scored"
+    custom_refs = save_demo_refs(
+        tmp_path / "custom_refs.json", {"T1": calibrate_demo_reference(ds, "T1", max_episodes=1)}
+    )
     with contextlib.redirect_stdout(io.StringIO()):
         assert (
             main(
@@ -622,6 +685,8 @@ def test_cli_benchmark_subcommands(tmp_path):
                     str(ds),
                     "--annotations",
                     str(ann),
+                    "--refs",
+                    str(custom_refs),
                     "--output",
                     str(out_dir),
                     "--model-name",
@@ -633,6 +698,7 @@ def test_cli_benchmark_subcommands(tmp_path):
     scored = load_results_jsonl(out_dir / "results.jsonl")
     assert len(scored) == 2
     assert scored[0].sr == 1 and scored[0].l_actual == pytest.approx(0.8, abs=0.02)
+    assert scored[0].l_demo == 0.8 and scored[1].l_demo == 9.1332
     # T2 episode auto-detected >=85% ink clearance from video and promoted S2 -> S4!
     assert scored[1].sr == 1 and scored[1].stage == "S4" and scored[1].clearance_ratio >= 0.90
 
@@ -676,7 +742,9 @@ def test_evaluate_benchmark2pro_end_to_end_mocked(tmp_path, monkeypatch):
 
     def select_action(snap):
         seen_tasks.append(policy.task)
-        return {name: snap.payload[name] for name in names}
+        action = {name: snap.payload[name] for name in names}
+        action["arm_left_shoulder_lift.pos"] += 1.0
+        return action
 
     policy.select_action.side_effect = select_action
     factory_calls = 0
@@ -752,6 +820,10 @@ def test_evaluate_benchmark2pro_end_to_end_mocked(tmp_path, monkeypatch):
     assert {p["round_index"] for p in pending} == {1, 2}
     assert all(p["stage"] is None and p["status"] == "pending_judgment" for p in pending)
     assert all(p["l_actual"] is not None and p["t_actual_s"] >= 0 for p in pending)
+    for p in pending:
+        assert p["frame_count"] > 1
+        assert p["l_actual"] == pytest.approx((p["frame_count"] - 1) / 100, abs=1e-4)
+        assert p["l_demo"] == 4.0453
     assert (out_dir / "summary.md").is_file()
     assert (out_dir / "summary.xlsx").is_file()
     manifest = json.loads(
@@ -873,6 +945,7 @@ def test_builtin_demo_refs_loaded_automatically():
     assert set(refs.keys()) == {"T1", "T2", "T3", "T4", "T5", "T6"}
     for tid in ("T1", "T2", "T3", "T4", "T5", "T6"):
         assert refs[tid].status == "calibrated"
+        assert refs[tid].path_metric_version == 2
         assert refs[tid].median_l_demo is not None and refs[tid].median_l_demo > 0
         pose = refs[tid].initial_pose
         assert pose is not None and len(pose) == 18
@@ -888,7 +961,14 @@ def test_builtin_demo_refs_loaded_automatically():
     assert refs["T2"].initial_pose["lift_axis.height_mm"] == pytest.approx(0.0, abs=0.01)
     assert refs["T6"].initial_pose["lift_axis.height_mm"] == pytest.approx(299.84, abs=0.1)
     assert refs["T2"].dataset_name == "wipe_whiteboard_01"
-    assert refs["T2"].median_l_demo == pytest.approx(8.2993, abs=1e-4)
+    assert [refs[k].median_l_demo for k in sorted(refs)] == [
+        4.0453,
+        9.1332,
+        20.3860,
+        14.9468,
+        19.8740,
+        5.7963,
+    ]
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -948,7 +1028,7 @@ def test_task_picker_card_first_order_redo_and_multisession_append(tmp_path, mon
 
     # Session 1: No --benchmark-tasks -> interactive picker chooses "1" (T1), tier L2 (1 card),
     # repeats=2 card-first, triggers 'redo' on Round 1 then scores both repeats cleanly!
-    # Also uses built-in demo_refs_v1.json automatically (T1 L_demo = 3.1473)!
+    # Also uses built-in demo_refs_v1.json automatically (T1 L_demo = 4.0453)!
     # Inputs: picker="1", ready="", stage="redo",
     #         ready="", stage="4", viol="", retry="",
     #         ready="", stage="3", viol="", retry=""
@@ -984,7 +1064,7 @@ def test_task_picker_card_first_order_redo_and_multisession_append(tmp_path, mon
     recs1 = load_results_jsonl(out_dir / "results.jsonl")
     assert [(r.card_id, r.round_index) for r in recs1] == [("T1-L2-01", 1), ("T1-L2-01", 2)]
     # Built-in T1 L_demo loaded automatically without --benchmark-refs!
-    assert recs1[0].l_demo == pytest.approx(3.1473, abs=1e-4)
+    assert recs1[0].l_demo == pytest.approx(4.0453, abs=1e-4)
 
     # Session 2: Separate single-task checkpoint runs T3-L2 into the SAME output_dir
     # WITHOUT --benchmark-resume -> MUST preserve Session 1's T1 records (never overwrite!).
@@ -1019,7 +1099,7 @@ def test_task_picker_card_first_order_redo_and_multisession_append(tmp_path, mon
         ("T1-L2-01", 2),
         ("T3-L2-01", 1),
     ]
-    assert all_recs[2].l_demo == pytest.approx(16.5359, abs=1e-4)
+    assert all_recs[2].l_demo == pytest.approx(20.386, abs=1e-4)
 
 
 def test_minimal_cli_and_suite_imports_stay_stdlib_only():
@@ -1139,7 +1219,7 @@ def test_stdlib_xlsx_export_and_add_result_backfill(tmp_path):
     assert rc1 == 0 and rc2 == 0
     recs = load_results_jsonl(out_dir / "results.jsonl")
     assert len(recs) == 2
-    assert recs[0].sr == 1 and recs[0].l_demo == pytest.approx(3.1473, abs=1e-4)
+    assert recs[0].sr == 1 and recs[0].l_demo == pytest.approx(4.0453, abs=1e-4)
     assert recs[1].sr == 0 and recs[1].score == 45.0
 
     xlsx = out_dir / "summary.xlsx"
@@ -1156,6 +1236,7 @@ def test_stdlib_xlsx_export_and_add_result_backfill(tmp_path):
         }.issubset(names)
         s2_xml = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
         assert "T1-L0-01" in s2_xml and "T3-L0-01" in s2_xml
+        assert "<v>4.0453</v>" in s2_xml and "<v>20.386</v>" in s2_xml
 
     # Report --xlsx-output also writes valid xlsx cleanly.
     merged_xlsx = tmp_path / "merged.xlsx"
@@ -1565,7 +1646,7 @@ def test_non_interactive_resume_pending_dedup_and_null_safe_score_merge(tmp_path
     t1_rec = next(r for r in final_recs if r.card_id == "T1-L0-02")
     assert t1_rec.sr == 1
     assert t1_rec.l_actual is not None and t1_rec.l_actual > 0
-    assert t1_rec.l_demo == pytest.approx(3.1473, abs=1e-4)
+    assert t1_rec.l_demo == pytest.approx(4.0453, abs=1e-4)
     assert t1_rec.timing_source in ("safety_monotonic", "parquet_timestamp", "parquet_frames")
 
 
@@ -3533,6 +3614,28 @@ def test_checkpoint_pinning_and_post_load_verification_prevent_symlink_drift(tmp
     assert cfg_b["identities"]["T1"]["checkpoint_step"] == "000860"
     assert "实际加载权重身份与计划不同" in stderr_buf.getvalue()
 
+    # A post-load resume refreshes Excel without another trial or a stale L_demo.
+    import zipfile
+
+    (out_b / "summary.xlsx").unlink()
+    with patch("alohamini.client.HostClient") as host:
+        resumed = run_benchmark2pro(
+            "127.0.0.1",
+            "alohamini2pro",
+            policy_factory=drifting_factory,
+            primary_checkpoint_path=step400,
+            model_name="jam",
+            card_ids=["T1-L2-01"],
+            repeats=1,
+            auto_reset=False,
+            output_dir=out_b,
+            non_interactive=True,
+            resume=True,
+        )
+    host.assert_not_called()
+    with zipfile.ZipFile(resumed["summary_xlsx"]) as zf:
+        assert b"<v>4.0453</v>" in zf.read("xl/worksheets/sheet2.xml")
+
 
 def test_backfill_preserves_original_safety_violations_timing_and_diagnostics(tmp_path):
     """P1-2 follow-up: Field-level backfill must preserve safety violations and measurements."""
@@ -3633,6 +3736,18 @@ def test_backfill_preserves_original_safety_violations_timing_and_diagnostics(tm
     assert r2.l_demo == pytest.approx(1.2)
     assert r2.retries == 3
     assert r2.frame_count == 372
+
+    # An explicitly remeasured trajectory must also use the current reference.
+    ep = np.zeros((4, 18))
+    ep[:, 8] = [0, -100, 100, -100]
+    dataset = _write_synthetic_lerobot_v3_dataset(tmp_path / "remeasure", [ep])
+    args = ["add-result", str(out_dir), "--model-name", "Jam", "--card", "T1-L0-01"]
+    assert (
+        bench_cli_main([*args, "--stage", "S4", "--dataset", str(dataset), "--episode", "0"]) == 0
+    )
+    updated = load_results_jsonl(out_dir / "results.jsonl")[0]
+    assert updated.l_actual == 5.0 and updated.l_demo == 4.0453
+    assert updated.e_path == 0.8091
 
     # Upgrading multi-item card S2(k=1/4) -> S4 without --completed-items must not keep k=1!
     t5_orig = score_episode(

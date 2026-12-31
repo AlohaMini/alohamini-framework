@@ -21,12 +21,16 @@ Activate the `alohamini` environment. The benchmark is algorithm-agnostic and ac
 
 | Task | Name | Capability | Active Groups (DoF) | `T_demo` | `H_max` | `L_demo` | Init Lift | Cards |
 |---|---|---|---|---:|---:|---:|---:|---|
-| `T1` | Tabletop Pick-and-Place | Basic generalization | `arm_left`, `arm_right` (7) | 5.6 s | 45 s | 3.1473 | `569.8 mm` | 6 + 2 `S` |
-| `T2` | Whiteboard Wiping | Active perception | `arm_left`, `arm_right`, `lift_axis` (8) | 29.0 s | 60 s | 8.2993 | `0.0 mm` | 6 |
-| `T3` | Tangram Insertion | Fine manipulation | `arm_left`, `arm_right` (7) | 48.4 s | 90 s | 16.5359 | `592.6 mm` | 6 |
-| `T4` | Mobile Floor Retrieval | Mobility & environment | `arm_left`, `arm_right`, `base` (16) | 46.9 s | 90 s | 11.8122 | `0.0 mm` | 6 |
-| `T5` | Bimanual Block Sorting | Task understanding | `arm_left`, `arm_right` (14) | 17.8 s | 90 s | 16.2136 | `599.6 mm` | 6 + 2 `S` |
-| `T6` | Mug Rack Hanging | Spatial perception | `arm_left`, `arm_right`, `lift_axis` (8) | 20.5 s | 60 s | 4.9210 | `299.8 mm` | 6 |
+| `T1` | Tabletop Pick-and-Place | Basic generalization | `arm_left`, `arm_right` (7) | 5.6 s | 45 s | 4.0453 | `569.8 mm` | 6 + 2 `S` |
+| `T2` | Whiteboard Wiping | Active perception | `arm_left`, `arm_right`, `lift_axis` (8) | 29.0 s | 60 s | 9.1332 | `0.0 mm` | 6 |
+| `T3` | Tangram Insertion | Fine manipulation | `arm_left`, `arm_right` (7) | 48.4 s | 90 s | 20.3860 | `592.6 mm` | 6 |
+| `T4` | Mobile Floor Retrieval | Mobility & environment | `arm_left`, `arm_right`, `base` (16) | 46.9 s | 90 s | 14.9468 | `0.0 mm` | 6 |
+| `T5` | Bimanual Block Sorting | Task understanding | `arm_left`, `arm_right` (14) | 17.8 s | 90 s | 19.8740 | `599.6 mm` | 6 + 2 `S` |
+| `T6` | Mug Rack Hanging | Spatial perception | `arm_left`, `arm_right`, `lift_axis` (8) | 20.5 s | 60 s | 5.7963 | `299.8 mm` | 6 |
+
+Path metric version 2 uses the state feature units, then `meta/alohamini.json` (`state_units`) for missing entries. In Host coordinates, divide arm and gripper changes by 100, including both `shoulder_lift` joints. Divide the vertical axis displacement in millimetres by 600. Sum the per-step Euclidean norms over the active groups and round after aggregation.
+
+Use matching `L_actual` and `L_demo` versions. To rescore old trajectories, omit both fields from a copy of the annotations and run `score-dataset` into a separate output directory. Keep the original timing and judgments. Recalibrate custom references with `calibrate-demo` before passing `--refs`.
 
 Evaluations can run per task, tier, or card subset; press `q` to save and exit anytime, and reuse the same output directory to merge or resume.
 

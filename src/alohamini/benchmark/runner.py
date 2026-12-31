@@ -2224,8 +2224,13 @@ def backfill_result(
         "l_actual",
         None,
     )
+    # Recomputed distances and their reference must use the same normalization.
+    # A judgment-only edit still preserves the original pair.
+    remeasured = metrics is not None and l_actual is None
     final_l_demo = (
-        l_demo if refs_path is not None else _pick(None, None, "l_demo", "l_demo", l_demo)
+        l_demo
+        if remeasured or refs_path is not None
+        else _pick(None, None, "l_demo", "l_demo", l_demo)
     )
     final_retries = _pick(
         retries,

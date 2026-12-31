@@ -11,7 +11,7 @@ import math
 import re
 import statistics
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -47,6 +47,7 @@ class EpisodeMetrics:
 
 
 BUILTIN_DEMO_REFS_PATH = Path(__file__).resolve().parent / "assets" / "demo_refs_v1.json"
+PATH_METRIC_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class DemoReference:
     dataset_name: str = ""
     status: str = "calibrated"
     initial_pose: dict[str, float] | None = None
+    path_metric_version: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -105,6 +107,7 @@ class DemoReference:
                 )
             ),
             initial_pose=pose,
+            path_metric_version=data.get("path_metric_version"),
         )
 
 
@@ -133,13 +136,23 @@ def _state_field_names(info: dict) -> list[str]:
     raise ValueError("meta/info.json is missing observation.state feature names")
 
 
-def _state_field_units(info: dict, names: Sequence[str]) -> list[str | None]:
-    units = info.get("features", {}).get("observation.state", {}).get("units")
-    if isinstance(units, dict):
-        return [units.get(name) for name in names]
-    if isinstance(units, list) and len(units) == len(names):
-        return list(units)
-    return [None] * len(names)
+def _state_field_units(info: dict, names: Sequence[str], root: Path) -> list[str | None]:
+    """Prefer feature units, filling missing fields from the AlohaMini v3 sidecar."""
+
+    def aligned(units) -> list[str | None]:
+        if isinstance(units, dict):
+            return [units.get(name) for name in names]
+        if isinstance(units, list) and len(units) == len(names):
+            return units
+        return [None] * len(names)
+
+    units = aligned(info["features"]["observation.state"].get("units"))
+    sidecar = root / "meta" / "alohamini.json"
+    if not all(units) and sidecar.is_file():
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        fallback = aligned(metadata.get("state_units"))
+        return [unit or other for unit, other in zip(units, fallback, strict=True)]
+    return units
 
 
 def _group_of_field(name: str) -> str:
@@ -149,7 +162,7 @@ def _group_of_field(name: str) -> str:
         return "arm_right"
     if name in ("x.vel", "y.vel", "theta.vel") or name.startswith("base_"):
         return "base"
-    if "lift" in name or name == "vertical_move":
+    if name.partition(".")[0] in ("lift_axis", "vertical_move"):
         return "lift_axis"
     return "other"
 
@@ -218,13 +231,15 @@ def _dimensionless_deltas(
             divisor = spans[name][0] if name in spans else math.pi
         elif unit == "m":
             divisor = spans[name][0] if name in spans else 0.6
-        elif unit == "mm" or name.endswith("height_mm"):
+        elif unit == "mm" or (not unit and name.endswith("height_mm")):
             divisor = 600.0
         elif unit in ("standard", "normalized", "unitless"):
             divisor = 1.0
+        elif unit in ("normalized[-100,100]", "percent"):
+            divisor = 100.0
         else:
-            # Default Host format: arms [-100, 100], grippers [0, 100], lift [0, 600] mm.
-            divisor = 600.0 if ("lift" in name or name == "vertical_move") else 100.0
+            # Legacy Host: shoulder_lift is an arm rotation, not the vertical axis.
+            divisor = 600.0 if _group_of_field(name) == "lift_axis" else 100.0
         cols.append(diff / divisor)
     return np.column_stack(cols)
 
@@ -528,7 +543,7 @@ def _extract_episode_metrics_from_loaded(
         episode_index=int(episode_index),
         frame_count=n_frames,
         duration_s=round(duration_s, 3),
-        path_length=round(path_length, 4),
+        path_length=path_length,
         effective_fps=None if eff_fps is None else round(eff_fps, 2),
         p95_inference_ms=p95_ms,
         joint_hold_events=int(holds),
@@ -555,7 +570,7 @@ def extract_episode_metrics(
     root = Path(dataset_root).expanduser()
     info, fmt = _load_info(root)
     names = _state_field_names(info)
-    units = _state_field_units(info, names)
+    units = _state_field_units(info, names, root)
     fps = float(info.get("fps") or 30.0)
 
     if active_groups is None and task_id is not None:
@@ -581,7 +596,8 @@ def extract_episode_metrics(
         target_count=target_count,
         robot_model=robot_model,
     )
-    return metrics
+    # Calibration aggregates full-precision lengths. Round only the public episode result.
+    return replace(metrics, path_length=round(metrics.path_length, 4))
 
 
 def calibrate_demo_reference(
@@ -604,7 +620,7 @@ def calibrate_demo_reference(
 
     info, fmt = _load_info(root)
     names = _state_field_names(info)
-    units = _state_field_units(info, names)
+    units = _state_field_units(info, names, root)
     fps = float(info.get("fps") or 30.0)
     allowed = set(spec.active_groups)
     active_idx = [i for i, n in enumerate(names) if _group_of_field(n) in allowed] or list(
@@ -678,6 +694,7 @@ def calibrate_demo_reference(
         dataset_format=fmt,
         status="calibrated",
         initial_pose=initial_pose,
+        path_metric_version=PATH_METRIC_VERSION,
     )
 
 
